@@ -7,7 +7,7 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v20-cfc27b9627f88cdc4898e0cf572fe7ea910bd4b337d0d6baa95202ab8d6fd956` |
+| Model identity | `psm-model-sha256-v20-32c3053e3f9f97d73a7d9d5c3b056f2c47d490946f32c545b4350d0f7019a5f7` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Memory accesses / transparent queries | 23 / 10 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 7 / 0 |
-| Relations / fields / type uses / frontiers | 148 / 23 / 114 / 20 |
+| Relations / fields / type uses / frontiers | 148 / 28 / 114 / 20 |
 | Source instructions / exact encodings / observed bytes | 66 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -704,19 +704,24 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G4 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G5 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
 | G5 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G5 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #22 / source guard context C6 `true` via call O6 / actual O4 / delta 0 |
 | G6 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G7 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
 | G7 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G7 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O13 / actual O9 / delta 0 |
 | G8 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
 | G9 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G9 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O19 / actual O13 / delta 0 |
 | G10 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G11 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
 | G11 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G11 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #3 / source guard context C3 `true` via call O25 / actual O17 / delta 0 |
 | G12 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G13 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G14 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
 | G14 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G14 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #2 / source guard context C2 `true` via call O37 / actual O26 / delta 0 |
 | G14 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G15 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G16 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
@@ -731,10 +736,12 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S1 | G1, G13 | 1 | no | +0x20/4B / R | F1, F17 |
 | S2 | G2, G4 | 1 | yes | +0x18/4B / R | F2, F4 |
 | S3 | G3, G16 | 1 | yes | +0x10/4B / R | F3, F22 |
-| S4 | G5, G7, G9, G11 | 1 | no | +0x0/8B / RW / data pointer | F5, F6, F8, F9, F11, F12, F14, F15 |
+| S4 | G5, G11 | 2 | no | +0x0/8B / RW / data pointer<br>+0x10/4B / R | F5, F6, F14, F15, F23, F26 |
 | S5 | G6, G8, G15 | 1 | yes | +0x8/8B / R / code pointer | F7, F10, F21 |
-| S6 | G10, G12 | 1 | yes | +0x0/8B / R / code pointer | F13, F16 |
-| S7 | G14 | 2 | no | +0x0/8B / RW / data pointer<br>+0x20/4B / R | F18, F19, F20 |
+| S6 | G7 | 2 | no | +0x0/8B / RW / data pointer<br>+0x20/4B / R | F8, F9, F24 |
+| S7 | G9 | 2 | no | +0x0/8B / RW / data pointer<br>+0x28/4B / R | F11, F12, F25 |
+| S8 | G10, G12 | 1 | yes | +0x0/8B / R / code pointer | F13, F16 |
+| S9 | G14 | 3 | no | +0x0/8B / RW / data pointer<br>+0x18/4B / R<br>+0x20/4B / R | F18, F19, F20, F27 |
 
 ## Object origin evidence
 
@@ -910,15 +917,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| vehicle_virtual_destructor O2 / G0 +0x28 / 4 bytes | — | construct_destroy_reuse_image O13 -> vehicle_virtual_destructor O4 | C10 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` |
-| vehicle_virtual_query O2 / G1 +0x20 / 4 bytes | — | construct_destroy_reuse_image O9 -> vehicle_virtual_query O4 | C9 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` |
-| ped_virtual_query O2 / G2 +0x18 / 4 bytes | — | construct_destroy_reuse_image O26 -> ped_virtual_query O4 | C13 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` |
-| entity_virtual_destructor O2 / G3 +0x10 / 4 bytes | — | construct_destroy_reuse_image O17 -> entity_virtual_destructor O4 | C11 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` |
-| entity_virtual_query O2 / G16 +0x10 / 4 bytes | — | construct_destroy_reuse_image O4 -> entity_virtual_query O4 | C8 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` |
+| vehicle_virtual_destructor O2 / G0 +0x28 / 4 bytes / source guard C0 `true` | construct_destroy_reuse_image / G9 +0x28 / 4 bytes (delta +0x0, may) | construct_destroy_reuse_image O13 -> vehicle_virtual_destructor O4 | C10 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` |
+| vehicle_virtual_query O2 / G1 +0x20 / 4 bytes / source guard C1 `true` | construct_destroy_reuse_image / G7 +0x20 / 4 bytes (delta +0x0, may) | construct_destroy_reuse_image O9 -> vehicle_virtual_query O4 | C9 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` |
+| ped_virtual_query O2 / G2 +0x18 / 4 bytes / source guard C2 `true` | construct_destroy_reuse_image / G14 +0x18 / 4 bytes (delta +0x0, may) | construct_destroy_reuse_image O26 -> ped_virtual_query O4 | C13 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` |
+| entity_virtual_destructor O2 / G3 +0x10 / 4 bytes / source guard C3 `true` | construct_destroy_reuse_image / G11 +0x10 / 4 bytes (delta +0x0, may) | construct_destroy_reuse_image O17 -> entity_virtual_destructor O4 | C11 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` |
+| entity_virtual_query O2 / G16 +0x10 / 4 bytes / source guard C6 `true` | construct_destroy_reuse_image / G5 +0x10 / 4 bytes (delta +0x0, may) | construct_destroy_reuse_image O4 -> entity_virtual_query O4 | C8 / construct_destroy_reuse_image / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` |
 
 ## Typed guard atoms
 

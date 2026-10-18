@@ -7,7 +7,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v20-c4b8cab4c3bfb123776774e072a52ead657aa036b3d4595fd60378b5be7da742` |
+| Model identity | `psm-model-sha256-v20-f3fe8b30906f86a43b84f1ea3404942ceb43d7ca7d66680fbe8f53812ce3be9f` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 9999 / 0 |
-| Relations / fields / type uses / frontiers | 40005 / 1 / 30003 / 0 |
+| Relations / fields / type uses / frontiers | 40005 / 2 / 30003 / 0 |
 | Source instructions / exact encodings / observed bytes | 29998 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 | Detail rows per section | Up to 128; oversized sections are evenly sampled |
@@ -692,6 +692,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G5515 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O2 / actual O2 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -699,7 +700,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x10/4B / R | F0 |
+| S0 | G0, G5515 | 1 | yes | +0x10/4B / R | F0, F1 |
 
 ## Object origin evidence
 
@@ -985,11 +986,12 @@ _Showing 128 evenly sampled rows out of 30003; model counts and test assertions 
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| relay_9999 O2 / G0 +0x10 / 4 bytes | — | function F5514 O2 -> relay_9999 O4 | C5515 / function F5514 / `callsite(psm-function-sha256-v1-8d0f618fb5bc0f04789e835e7368f52f394a034b4b1b89bac1691deabf5152ee,op=2) && (true)` |
+| relay_9999 O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | function F5514 / G5515 +0x10 / 4 bytes (delta +0x0, may) | function F5514 O2 -> relay_9999 O4 | C5515 / function F5514 / `callsite(psm-function-sha256-v1-8d0f618fb5bc0f04789e835e7368f52f394a034b4b1b89bac1691deabf5152ee,op=2) && (true)` |
+| relay_9999 O2 / G5515 +0x10 / 4 bytes / source guard C5515 `true` | — | function F813 O2 -> function F5514 O2 | C814 / function F813 / `callsite(psm-function-sha256-v1-15c25e38fca68496087433d5a36ff5298c087d2e3f2fc9d7a929ccf33413fd62,op=2) && (true)` |
 
 ## Typed guard atoms
 

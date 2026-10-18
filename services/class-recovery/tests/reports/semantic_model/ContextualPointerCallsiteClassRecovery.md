@@ -7,7 +7,7 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-pointer-call-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-f6dba8f29b9c456518b0d3f0ca5994158b93bd8c5745ed5d4ba4d0811d950269` |
+| Model identity | `psm-model-sha256-v20-1583d97b1dd58adcae54b43e8949de8b3eceeb6ba563b7ea909fd172fc6be4ee` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 3 |
-| Relations / fields / type uses / frontiers | 30 / 1 / 21 / 1 |
+| Relations / fields / type uses / frontiers | 30 / 3 / 21 / 1 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -152,6 +152,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O6 / delta 0 |
+| G8 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O2 / actual O4 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -159,7 +161,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x10/4B / R | F0 |
+| S0 | G0, G2, G8 | 1 | yes | +0x10/4B / R | F0, F1, F2 |
 
 ## Object origin evidence
 
@@ -217,12 +219,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| pointer_touching_callee O2 / G0 +0x10 / 4 bytes | — | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
-| pointer_touching_callee O2 / G0 +0x10 / 4 bytes | — | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
+| pointer_touching_callee O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | repeated_callsite_caller / G8 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
+| pointer_touching_callee O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | repeated_callsite_caller / G2 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
 
 ## Typed guard atoms
 

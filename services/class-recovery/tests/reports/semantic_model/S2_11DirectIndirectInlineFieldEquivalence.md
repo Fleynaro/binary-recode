@@ -7,7 +7,7 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v20-aaada861506fd4e96ba97f8667d45b254e0e9fe1497bfdba3a306f03ec2f7a26` |
+| Model identity | `psm-model-sha256-v20-1ab24cf8bd57d777a95d503a2f0f406cf40ad2cf6cc3ba793699d88d0bc4ee7d` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Memory accesses / transparent queries | 5 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 47 / 5 / 39 / 2 |
+| Relations / fields / type uses / frontiers | 47 / 7 / 39 / 2 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -296,6 +296,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O8 / actual O6 / delta 0 |
+| G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #4 / source guard context C2 `true` via call O3 / actual O2 / delta 0 |
 | G2 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
@@ -307,7 +309,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0, G3, G4 | 1 | yes | +0x10/8B / R | F0, F3, F4 |
-| S1 | G1 | 1 | yes | +0x0/8B / R / data pointer | F1 |
+| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x10/8B / R | F1, F5, F6 |
 | S2 | G2 | 1 | yes | +0x0/8B / R / code pointer | F2 |
 
 ## Object origin evidence
@@ -385,12 +387,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| lowering_indirect_body O2 / G0 +0x10 / 8 bytes | — | lowering_sequence O6 -> lowering_indirect_body O4 | C4 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=8) && (true)` |
-| lowering_direct_body O2 / G4 +0x10 / 8 bytes | — | lowering_sequence O2 -> lowering_direct_body O4 | C3 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=3) && (true)` |
+| lowering_indirect_body O2 / G0 +0x10 / 8 bytes / source guard C0 `true` | lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may) | lowering_sequence O6 -> lowering_indirect_body O4 | C4 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=8) && (true)` |
+| lowering_direct_body O2 / G4 +0x10 / 8 bytes / source guard C2 `true` | lowering_sequence / G1 +0x10 / 8 bytes (delta +0x0, may) | lowering_sequence O2 -> lowering_direct_body O4 | C3 / lowering_sequence / `callsite(psm-function-sha256-v1-eb568d15c8bc78d1636ab90797af148d148a8a9b42f173b1291a8fc32db5beb7,op=3) && (true)` |
 
 ## Typed guard atoms
 

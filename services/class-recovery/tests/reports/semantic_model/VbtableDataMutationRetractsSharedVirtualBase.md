@@ -7,7 +7,7 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v20-7a0df7ed82ad3642bf8844693a641925d541674e55865f5ad4ad649d5b81b233` |
+| Model identity | `psm-model-sha256-v20-71366aac42bffa0329ec5e07028acef72a2db3a9ef93275da0b59654e41383d3` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
@@ -16,7 +16,7 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Memory accesses / transparent queries | 11 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 99 / 11 / 74 / 1 |
+| Relations / fields / type uses / frontiers | 99 / 12 / 74 / 1 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -323,6 +323,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #10 / source guard context C1 `true` via call O26 / actual O24 / delta 0 |
 | G3 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G5 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
@@ -336,7 +337,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 4 | yes | +0x0/4B / R<br>+0x8/8B / R / data pointer<br>+0x50/4B / R<br>+0x58/8B / R / data pointer | F0, F1, F4, F5 |
 | S1 | G1, G3 | 1 | yes | +0x4/4B / R | F2, F6 |
-| S2 | G2 | 2 | yes | +0x0/8B / R / data pointer<br>+0x8/4B / R | F3, F8 |
+| S2 | G2 | 2 | yes | +0x0/8B / R / data pointer<br>+0x8/4B / R | F3, F8, F11 |
 | S3 | G4 | 1 | yes | +0x8/4B / W | F7 |
 | S4 | G5 | 1 | yes | +0x0/8B / R / code pointer | F9 |
 | S5 | G6 | 1 | yes | +0x8/4B / R | F10 |
@@ -458,11 +459,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| virtual_base_shared_value O2 / G6 +0x8 / 4 bytes | — | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
+| virtual_base_shared_value O2 / G6 +0x8 / 4 bytes / source guard C1 `true` | vbtable_diamond_shared_virtual_base / G2 +0x8 / 4 bytes (delta +0x0, may) | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
 
 ## Typed guard atoms
 

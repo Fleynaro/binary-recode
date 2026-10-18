@@ -7,7 +7,7 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v20-e1942c643f0d4458ae78e508a6af1e464a52865e973bad8aca0a35071e872b3c` |
+| Model identity | `psm-model-sha256-v20-f525c5a9acab6427dbfb356137f5a28dd9b62e051bbbfb224c038c21f1ac1695` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Memory accesses / transparent queries | 4 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 24 / 4 / 16 / 5 |
+| Relations / fields / type uses / frontiers | 24 / 5 / 16 / 5 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -266,6 +266,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
+| G8 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O6 / actual O4 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -274,7 +275,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x0/8B / W | F0 |
-| S1 | G1 | 1 | yes | +0x20/4B / R | F1 |
+| S1 | G1, G8 | 1 | yes | +0x20/4B / R | F1, F4 |
 | S2 | G2, G3 | 1 | yes | +0x0/8B / R / code pointer | F2, F3 |
 
 ## Object origin evidence
@@ -326,11 +327,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| feedback_field_reader_B O2 / G1 +0x20 / 4 bytes | — | feedback_dispatch_driver O4 -> feedback_field_reader_B O4 | C4 / feedback_dispatch_driver / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` |
+| feedback_field_reader_B O2 / G1 +0x20 / 4 bytes / source guard C1 `true` | feedback_dispatch_driver / G8 +0x20 / 4 bytes (delta +0x0, may) | feedback_dispatch_driver O4 -> feedback_field_reader_B O4 | C4 / feedback_dispatch_driver / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=6) && (true)` |
 
 ## Typed guard atoms
 

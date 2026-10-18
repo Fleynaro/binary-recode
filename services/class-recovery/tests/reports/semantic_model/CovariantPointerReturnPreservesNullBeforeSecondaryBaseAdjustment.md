@@ -273,12 +273,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| covariant_secondary_base_return_caller O3 / G0 +0x8 / 4 bytes | — | covariant_secondary_base_return_thunk O4 -> covariant_secondary_base_return_caller O1 | C2 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` |
-| covariant_secondary_base_return_caller O3 / G0 +0x8 / 4 bytes | — | covariant_derived_implementation O1 -> covariant_secondary_base_return_caller O1 | C3 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` |
+| covariant_secondary_base_return_caller O3 / G0 +0x8 / 4 bytes / source guard C0 `true` | — | covariant_secondary_base_return_thunk O4 -> covariant_secondary_base_return_caller O1 | C2 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` |
+| covariant_secondary_base_return_caller O3 / G0 +0x8 / 4 bytes / source guard C0 `true` | — | covariant_derived_implementation O1 -> covariant_secondary_base_return_caller O1 | C3 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` |
 
 ## Typed guard atoms
 

@@ -7,7 +7,7 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Item | Value |
 |---|---|
 | Program identity | `S1.13_scalar_type_uses_v1` |
-| Model identity | `psm-model-sha256-v20-73fa6c685244406baf134296fded69f27c2d851f770dff86269cf212e4fadf11` |
+| Model identity | `psm-model-sha256-v20-c1d999d859659d0a611fbafcea49e897b8ddd44d7295fa6971c98b487879a93b` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Memory accesses / transparent queries | 7 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 110 / 11 / 81 / 0 |
+| Relations / fields / type uses / frontiers | 110 / 16 / 81 / 0 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -242,6 +242,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 8 | 8 bytes | whole access |  | read | floating point (64 bits, must) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C11: (true && value:v8[unique:slot7:8] != const:0:8))<br/>data pointer (64 bits, must, C1: (true && value:v8[unique:slot7:8] != const:0:8))<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G1 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v8[unique:slot7:8] != const:0:8)` | must | machine observation |
+| G2 | 32 | 16 bytes | whole access |  | read | vector value (128 bits, may, C5: callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))) | `true` | may | field #6 / source guard context C3 `true` via call O3 / actual O9 / delta 0 |
+| G2 | 32 | 16 bytes | [0,32) |  | read | floating point (32 logical bits, must) | `true` | may | field #8 / source guard context C3 `true` via call O3 / actual O9 / delta 0 |
+| G2 | 32 | 16 bytes | [0,32) |  | read | floating point (32 logical bits, must) | `true` | may | field #10 / source guard context C3 `true` via call O3 / actual O9 / delta 0 |
+| G2 | 32 | 16 bytes | [32,64) |  | read | integer (32 logical bits, must) | `true` | may | field #7 / source guard context C3 `true` via call O3 / actual O9 / delta 0 |
+| G2 | 32 | 16 bytes | [32,64) |  | read | integer (32 logical bits, must) | `true` | may | field #9 / source guard context C3 `true` via call O3 / actual O9 / delta 0 |
 | G2 | 48 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G3 | 32 | 16 bytes | whole access |  | read | vector value (128 bits, may, C5: callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))) | `true` | must | machine observation |
 | G3 | 32 | 16 bytes | [0,32) |  | read | floating point (32 logical bits, must) | `true` | may | machine observation |
@@ -257,7 +262,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 4 | yes | +0x0/4B / R / integer<br>+0x4/4B / R / floating point<br>+0x8/8B / R / floating point<br>+0x10/8B / R / data pointer | F0, F1, F2, F3 |
 | S1 | G1 | 1 | yes | +0x4/4B / R / integer | F4 |
-| S2 | G2 | 1 | yes | +0x30/16B / R | F5 |
+| S2 | G2 | 4 | yes | +0x20/16B / R / vector value<br>+0x20/16B bits[0,32) / R / floating point<br>+0x20/16B bits[32,64) / R / integer<br>+0x30/16B / R | F5, F11, F12, F13, F14, F15 |
 | S3 | G3 | 3 | yes | +0x20/16B / R / vector value<br>+0x20/16B bits[0,32) / R / floating point<br>+0x20/16B bits[32,64) / R / integer | F6, F7, F8, F9, F10 |
 
 ## Object origin evidence
@@ -376,15 +381,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| fx_vector_source O2 / G3 +0x20 / 16 bytes | — | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| fx_vector_source O2 / G3 +0x20 / 16 bytes | — | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| fx_vector_source O2 / G3 +0x20 / 16 bytes | — | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| fx_vector_source O2 / G3 +0x20 / 16 bytes | — | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
-| fx_vector_source O2 / G3 +0x20 / 16 bytes | — | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| fx_vector_source O2 / G3 +0x20 / 16 bytes / source guard C3 `true` | fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| fx_vector_source O2 / G3 +0x20 / 16 bytes / source guard C3 `true` | fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| fx_vector_source O2 / G3 +0x20 / 16 bytes / source guard C3 `true` | fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| fx_vector_source O2 / G3 +0x20 / 16 bytes / source guard C3 `true` | fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
+| fx_vector_source O2 / G3 +0x20 / 16 bytes / source guard C3 `true` | fx_numeric_simd / G2 +0x20 / 16 bytes (delta +0x0, may) | fx_numeric_simd O9 -> fx_vector_source O8 | C4 / fx_numeric_simd / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` |
 
 ## Typed guard atoms
 

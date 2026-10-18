@@ -1529,6 +1529,16 @@ metrics/logging, schema migration, and paired semantic/raw-DFG reports. This sup
 but full capability-variance compatibility solving, regular recursive types, polymorphic field-slot projection, and
 the P5 gate remain open.
 
+2026-10-18 continuation: Exact constant-address call bindings now project guarded callee field observations into
+caller object views even when the receiver displacement is zero. The projected row retains the caller invocation
+context while its provenance points to the original field and keeps the callee-local guard context separate. Regular
+type-graph queries attach source-value type-use facts only when their complete typed guard route matches that source
+context; sibling CFG edges with identical display text remain excluded. `ProjectsGuardedSharedHelperFieldsWithSeparateContexts`
+checks two independent callers, the local helper guard, distinct invocation routes, read-pointee evidence, telemetry,
+and paired semantic/raw DFG reports. This is a bounded one-call-boundary exact-route capability, not the complete
+polymorphic field-slot solver; transitive multi-hop field re-projection, computed receiver adjustments, general virtual
+dispatch, recursive constraint solving, and the P5 gate remain open.
+
 ### P6 — Packed/SIMD logical fields
 
 - [ ] Integrate transparent range cursors and multi-consumer demand propagation.

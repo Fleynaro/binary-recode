@@ -7,7 +7,7 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Item | Value |
 |---|---|
 | Program identity | `s1-10-nullable-recursive-links-v1` |
-| Model identity | `psm-model-sha256-v20-5af30e27cb72bbe766ea7a34534c012d97a52af673777c92d3b91aec417d3d2f` |
+| Model identity | `psm-model-sha256-v20-f8936f5bfbc33fa648e17479e436b1b4952c4244b89e9801b2290059737a597a` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Memory accesses / transparent queries | 8 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 91 / 8 / 77 / 7 |
+| Relations / fields / type uses / frontiers | 91 / 10 / 77 / 7 |
 | Source instructions / exact encodings / observed bytes | 19 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -275,6 +275,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G3 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 | G4 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 | G5 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
+| G11 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | field #0 / source guard context C0 `true` via call O4 / actual O2 / delta 0 |
+| G11 | 8 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | field #1 / source guard context C0 `true` via call O4 / actual O3 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -287,6 +289,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S2 | G2 | 2 | yes | +0x0/8B / R<br>+0x8/8B / R | F2, F3 |
 | S3 | G3 | 2 | yes | +0x0/8B / R / data pointer<br>+0x10/8B / R | F4, F5 |
 | S4 | G4, G5 | 1 | yes | +0x10/8B / R | F6, F7 |
+| S5 | G11 | 2 | yes | +0x0/8B / W / data pointer<br>+0x8/8B / W / data pointer | F8, F9 |
 
 ## Object origin evidence
 
@@ -403,12 +406,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| s1_10_link_splice O2 / G0 +0x0 / 8 bytes | — | s1_10_link_self_splice O2 -> s1_10_link_splice O3 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
-| s1_10_link_splice O4 / G1 +0x8 / 8 bytes | — | s1_10_link_self_splice O3 -> s1_10_link_splice O6 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
+| s1_10_link_splice O2 / G0 +0x0 / 8 bytes / source guard C0 `true` | s1_10_link_self_splice / G11 +0x0 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O2 -> s1_10_link_splice O3 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
+| s1_10_link_splice O4 / G1 +0x8 / 8 bytes / source guard C0 `true` | s1_10_link_self_splice / G11 +0x8 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O3 -> s1_10_link_splice O6 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -704,6 +707,6 @@ flowchart LR
 - **field_guard_unresolved** at `s1_10_link_world_walk/O15` / G3 / context C2: The memory access is below an unknown or widened CFG path predicate; its field location is grounded, but execution coverage is not.
 - **field_guard_unresolved** at `s1_10_link_world_walk/O19` / G4 / context C3: The memory access is below an unknown or widened CFG path predicate; its field location is grounded, but execution coverage is not.
 - **field_guard_unresolved** at `s1_10_link_world_walk/O27` / G5 / context C4: The memory access is below an unknown or widened CFG path predicate; its field location is grounded, but execution coverage is not.
-- **no_caller_for_implicit_entry** at `s1_10_link_splice/O2` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
-- **no_caller_for_implicit_entry** at `s1_10_link_splice/O4` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
+- **no_caller_for_implicit_entry** at `s1_10_link_splice/O2`: Backward transparent value flow could not reach a complete source for the stored value.
+- **no_caller_for_implicit_entry** at `s1_10_link_splice/O4`: Backward transparent value flow could not reach a complete source for the stored value.
 - **unclassified_local_discriminator_guard** at `s1_10_link_world_walk/V27` / G3: Same-object discriminator and caller-context analysis returned an open frontier.

@@ -662,10 +662,33 @@ TEST(ClassRecoveryDecoyIntegration, GenericHelperAndPhiKeepAccountCarOriginsSepa
     EXPECT_NE(shared_shape.support_field_indexes.end(),
               std::ranges::find(shared_shape.support_field_indexes,
                                 static_cast<std::uint32_t>(helper_field - model.fields.begin())));
-    EXPECT_EQ(shared_shape.object_groups.size(), 3U)
-        << "The one normalized +0x10/8B shape should have exactly the Account, Car, and generic-helper views.";
-    EXPECT_EQ(shared_shape.support_field_indexes.size(), 3U)
-        << "Each independent machine LOAD must remain represented as supporting shape provenance.";
+    const auto local_support_count = std::ranges::count_if(
+        shared_shape.support_field_indexes, [&](std::uint32_t field_index) {
+            return field_index < model.fields.size() && !model.fields[field_index].projection_source_field;
+        });
+    const auto projected_support_count = std::ranges::count_if(
+        shared_shape.support_field_indexes, [&](std::uint32_t field_index) {
+            return field_index < model.fields.size() && model.fields[field_index].projection_source_field;
+        });
+    EXPECT_EQ(shared_shape.object_groups.size(), 6U)
+        << "The candidate includes three machine-observed views and three distinct callsite-projected views.";
+    EXPECT_EQ(local_support_count, 3U)
+        << "Only the independent Account, Car, and helper LOADs count as source memory observations.";
+    EXPECT_EQ(projected_support_count, 5U)
+        << "The exact helper/caller and PHI routes remain visible as contextual field views.";
+    EXPECT_EQ(shared_shape.support_field_indexes.size(), 8U)
+        << "Projected rows add caller views but retain explicit provenance to the three machine LOADs.";
+    for (const auto field_index : shared_shape.support_field_indexes) {
+        ASSERT_LT(field_index, model.fields.size());
+        const auto& field = model.fields[field_index];
+        if (!field.projection_source_field)
+            continue;
+        ASSERT_LT(*field.projection_source_field, model.fields.size());
+        const auto& source_field = model.fields[*field.projection_source_field];
+        EXPECT_FALSE(source_field.projection_source_field)
+            << "A contextual row must point directly to the original machine observation.";
+        EXPECT_EQ(field.operation_occurrence, source_field.operation_occurrence);
+    }
 
     const auto helper_formal = find_value(helper_graph, GlobalDfgValueKind::local_entry,
                                           storage("register", 0x08U, 8U));
@@ -803,6 +826,7 @@ TEST(ClassRecoveryDecoyIntegration, GenericHelperAndPhiKeepAccountCarOriginsSepa
         {"The independent Account and Car reader bodies each perform an exact eight-byte read at +0x10.",
          "Account and Car retain different owner groups while their equal +0x10/8B observations share one shape candidate.",
          "The same helper body performs one exact eight-byte read at +0x10 for each of three matched invocations.",
+         "The shared shape includes callsite-projected object views while retaining only three distinct source LOADs.",
          "The first and second direct call inputs resolve to the independent RCX Account and RDX Car entries.",
          "The third helper call consumes a real two-edge PHI whose branch-local inputs trace to Account and Car.",
          "Forward traversals from both source pointers and the PHI reach the shared helper LOAD through their own call contexts.",

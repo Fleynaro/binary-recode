@@ -7,7 +7,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-c2bb24a5e67fae9277e5dc1b7087be5afc7d16b38dfb58a053afb0cb43433341` |
+| Model identity | `psm-model-sha256-v20-6a827d07da8621807180262553c1c5c1ff3abbdd5801ab6667dc323c218c4c8e` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Memory accesses / transparent queries | 5 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 37 / 5 / 42 / 2 |
+| Relations / fields / type uses / frontiers | 37 / 6 / 42 / 2 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -257,6 +257,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O6 / actual O5 / delta 0 |
 | G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -267,7 +268,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x20/4B / R | F0 |
 | S1 | G1 | 1 | yes | +0x18/4B / R | F1 |
-| S2 | G2 | 1 | yes | +0x0/8B / RW / data pointer | F2, F3 |
+| S2 | G2 | 2 | yes | +0x0/8B / RW / data pointer<br>+0x20/4B / R | F2, F3, F5 |
 | S3 | G3 | 1 | yes | +0x8/8B / R / code pointer | F4 |
 
 ## Object origin evidence
@@ -344,11 +345,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| constructor_dispatch_method O2 / G0 +0x20 / 4 bytes | — | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
+| constructor_dispatch_method O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
 
 ## Typed guard atoms
 

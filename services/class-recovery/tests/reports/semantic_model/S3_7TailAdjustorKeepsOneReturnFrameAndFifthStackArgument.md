@@ -212,7 +212,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G1 | 64 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
-| G4 | 16 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | field #0 via call O3 / actual O2 / delta -16 |
+| G4 | 16 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O2 / delta -16 |
 
 ## Observed layout-shape candidates
 
@@ -289,11 +289,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| tail_adjustor_method O2 / G0 +0x20 / 8 bytes | tail_adjustor_thunk / G4 +0x10 / 8 bytes (delta -0x10, may) | tail_adjustor_thunk O2 -> tail_adjustor_method O8 | C1 / tail_adjustor_thunk / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` |
+| tail_adjustor_method O2 / G0 +0x20 / 8 bytes / source guard C0 `true` | tail_adjustor_thunk / G4 +0x10 / 8 bytes (delta -0x10, may) | tail_adjustor_thunk O2 -> tail_adjustor_method O8 | C1 / tail_adjustor_thunk / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` |
 
 ## Typed guard atoms
 

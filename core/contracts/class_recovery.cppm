@@ -1143,7 +1143,8 @@ struct SemanticFieldObservation final {
     std::optional<std::uint32_t> projection_call_occurrence;
     /// Exact actual argument occurrence paired with the projected callee formal at this callsite.
     std::optional<std::uint32_t> projection_actual_occurrence;
-    /// Signed caller-side pointer displacement composed with the original field offset.
+    /// Signed caller-side pointer displacement composed with the original field offset; zero is valid for an
+    /// unadjusted receiver and still records an exact callsite projection.
     std::optional<std::int64_t> projection_byte_displacement;
 };
 
@@ -2251,6 +2252,9 @@ struct SemanticRegularTypeGraphEdge final {
     std::optional<std::uint32_t> target_region_id;
     /// Context qualifying this field/target route, or UINT32_MAX when no context was recovered.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Local context of the original callee field when this edge represents a caller-side projection. It stays
+    /// separate from context_id because the two guards belong to different functions and are not one conjunction.
+    std::optional<std::uint32_t> projection_source_context_id;
     /// Conservative route certainty after combining field and points-to evidence.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
     /// True when the points-to target set can include unrepresented regions.

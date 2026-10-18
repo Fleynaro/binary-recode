@@ -1428,7 +1428,18 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << " | ";
         if (field.projection_source_field && field.projection_call_occurrence &&
             field.projection_actual_occurrence && field.projection_byte_displacement) {
-            output << "field #" << *field.projection_source_field << " via call O"
+            output << "field #" << *field.projection_source_field << " / source guard context ";
+            if (*field.projection_source_field < model.fields.size()) {
+                const auto& source_field = model.fields[*field.projection_source_field];
+                if (source_field.context_id == std::numeric_limits<std::uint32_t>::max())
+                    output << "any";
+                else
+                    output << "C" << source_field.context_id;
+                output << " `" << escape_markdown_table_cell(source_field.guard) << "`";
+            } else {
+                output << "invalid field provenance";
+            }
+            output << " via call O"
                    << model.occurrences[*field.projection_call_occurrence].local_id << " / actual O"
                    << model.occurrences[*field.projection_actual_occurrence].local_id << " / delta "
                    << *field.projection_byte_displacement;
@@ -1641,11 +1652,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
     if (!contextual_field_bindings.empty()) {
         // Keep the machine observation visible beside its optional rebased index view; neither row hides provenance.
         output << "\n## Invocation-context field views\n\n"
-                  "Each row keeps the callee's local observation and shows a caller-relative field row only when an "
-                  "exact, unguarded constant address adjustment can be composed through that callsite; certainty "
-                  "never exceeds the call binding. Guarded, "
-                  "computed, or ambiguous routes remain unprojected.\n\n"
-                  "| Callee field observation | Caller field view | Call binding | Invocation context |\n"
+                  "Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative "
+                  "view of the callee's field. The caller invocation context and the callee field's local guard "
+                  "context are printed separately because their function-local predicates are not one conjunction. "
+                  "Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes "
+                  "remain unprojected.\n\n"
+                  "| Callee field observation and local guard | Caller field view | Call binding | Invocation context |\n"
                   "|---|---|---|---|\n";
         const auto function_name = [&](std::uint32_t function_index) {
             if (function_index >= model.functions.size())
@@ -1693,7 +1705,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
             }
             output << "| " << function_name(operation.function_index) << " O" << operation.local_id << " / G"
                    << field.owner_group << " " << signed_offset_text(field.byte_offset) << " / "
-                   << field.access_width_bytes << " bytes | " << caller_view << " | "
+                   << field.access_width_bytes << " bytes / source guard C";
+            if (field.context_id == std::numeric_limits<std::uint32_t>::max())
+                output << "any";
+            else
+                output << field.context_id;
+            output << " `" << escape_markdown_table_cell(field.guard) << "` | " << caller_view << " | "
                    << function_name(source.function_index) << " O"
                    << source.local_id << " -> " << function_name(destination.function_index) << " O"
                    << destination.local_id << " | C" << context.id << " / "

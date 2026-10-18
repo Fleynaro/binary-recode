@@ -7012,7 +7012,12 @@ TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
     ASSERT_TRUE(model.complete) << "A fully installed direct-call relay must not produce an analysis frontier: "
                                 << frontier_summary.str();
     EXPECT_EQ(model.statistics.functions_scanned, function_count);
-    EXPECT_EQ(model.fields.size(), 1U);
+    const auto local_field_count = std::ranges::count_if(
+        model.fields, [](const SemanticFieldObservation& field) { return !field.projection_source_field; });
+    EXPECT_EQ(local_field_count, 1U)
+        << "The relay has one source memory observation; a caller projection is a view of that same operation.";
+    EXPECT_EQ(model.fields.size(), 2U)
+        << "The direct caller receives one exact projected view without fabricating another LOAD.";
     ASSERT_EQ(model.functions.size(), function_count);
 
     const auto root_manifest = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& function) {

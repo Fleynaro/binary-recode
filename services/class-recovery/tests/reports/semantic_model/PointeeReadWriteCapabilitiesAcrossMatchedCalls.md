@@ -7,7 +7,7 @@ One caller passes the same pointer through a read-only helper and a write helper
 | Item | Value |
 |---|---|
 | Program identity | `pointee-read-write-capabilities-v1` |
-| Model identity | `psm-model-sha256-v20-3e557a5439a1494175b05ac82d23cf4275157d1bdf83b8341713d6b12900c920` |
+| Model identity | `psm-model-sha256-v20-bac04a44fb5dcc3bc8e028b32dfbceac36e163e450dcb69a03afc950c02501b4` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ One caller passes the same pointer through a read-only helper and a write helper
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 32 / 2 / 26 / 0 |
+| Relations / fields / type uses / frontiers | 32 / 4 / 26 / 0 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -196,6 +196,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G7 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O2 / delta 0 |
+| G7 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O6 / actual O3 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -205,6 +207,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x8/8B / R | F0 |
 | S1 | G1 | 1 | yes | +0x8/8B / W | F1 |
+| S2 | G7 | 1 | yes | +0x8/8B / RW | F2, F3 |
 
 ## Object origin evidence
 
@@ -264,12 +267,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| read_record_value O2 / G0 +0x8 / 8 bytes | — | use_record_capabilities O2 -> read_record_value O4 | C2 / use_record_capabilities / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` |
-| write_record_value O2 / G1 +0x8 / 8 bytes | — | use_record_capabilities O3 -> write_record_value O2 | C3 / use_record_capabilities / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` |
+| read_record_value O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | use_record_capabilities / G7 +0x8 / 8 bytes (delta +0x0, may) | use_record_capabilities O2 -> read_record_value O4 | C2 / use_record_capabilities / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=3) && (true)` |
+| write_record_value O2 / G1 +0x8 / 8 bytes / source guard C1 `true` | use_record_capabilities / G7 +0x8 / 8 bytes (delta +0x0, may) | use_record_capabilities O3 -> write_record_value O2 | C3 / use_record_capabilities / `callsite(psm-function-sha256-v1-cc7a8c93d04295ee87dc2dc6d49c26acee5b05b651689ed78af662e8c5a04a4d,op=6) && (true)` |
 
 ## Typed guard atoms
 

@@ -7,7 +7,7 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v20-ee1be4a972b50616512e64d2c7c053a99f071253b7d2f850d0e95f3700797510` |
+| Model identity | `psm-model-sha256-v20-403e1e339ac72e500a179df75d2a338337203a700519a37419b31c6fdcb36449` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 25 / 3 / 22 / 1 |
+| Relations / fields / type uses / frontiers | 25 / 4 / 22 / 1 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -215,6 +215,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G1 | 32 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 | G2 | 32 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -224,7 +225,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x20/4B / R / integer | F0 |
-| S1 | G1 | 1 | yes | +0x0/8B / R / data pointer | F1 |
+| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/4B / R / integer | F1, F3 |
 | S2 | G2 | 1 | yes | +0x20/8B / R / code pointer | F2 |
 
 ## Object origin evidence
@@ -279,11 +280,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| table_slot_offset_collision_method O2 / G0 +0x20 / 4 bytes | — | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
+| table_slot_offset_collision_method O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | table_slot_offset_collision_dispatcher / G1 +0x20 / 4 bytes (delta +0x0, may) | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
 
 ## Typed guard atoms
 

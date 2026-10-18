@@ -10,6 +10,10 @@ conversion source and destination interpretations separate. Packed field observa
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
 LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
 callsite alternatives context-qualified and declining to infer nominal type equality.
+Exact constant-address call projections also include zero-adjustment routes and guarded callee fields. Each projected
+field keeps the caller invocation context separate from its source field context, allowing regular type-graph queries
+to attach type-use facts only when their typed helper-local guard route matches. This currently projects one exact
+call boundary at a time; recursive multi-hop field re-projection and computed receiver adjustments remain open.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is

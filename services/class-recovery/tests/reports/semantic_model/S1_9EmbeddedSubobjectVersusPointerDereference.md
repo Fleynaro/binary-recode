@@ -203,7 +203,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 28 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `true` | must | machine observation |
 | G1 | 40 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
 | G2 | 20 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `true` | must | machine observation |
-| G5 | 24 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `true` | may | field #0 via call O3 / actual O2 / delta 8 |
+| G5 | 24 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O2 / delta 8 |
 
 ## Observed layout-shape candidates
 
@@ -299,11 +299,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| s1_9_transform_reader O2 / G0 +0x10 / 4 bytes | s1_9_call_embedded_transform / G5 +0x18 / 4 bytes (delta +0x8, may) | s1_9_call_embedded_transform O2 -> s1_9_transform_reader O4 | C2 / s1_9_call_embedded_transform / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` |
+| s1_9_transform_reader O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | s1_9_call_embedded_transform / G5 +0x18 / 4 bytes (delta +0x8, may) | s1_9_call_embedded_transform O2 -> s1_9_transform_reader O4 | C2 / s1_9_call_embedded_transform / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` |
 
 ## Typed guard atoms
 

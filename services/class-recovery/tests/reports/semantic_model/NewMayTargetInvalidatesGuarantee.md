@@ -384,11 +384,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| late_may_target_mutator_B O2 / G0 +0x0 / 4 bytes | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
+| late_may_target_mutator_B O2 / G0 +0x0 / 4 bytes / source guard C0 `true` | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
 
 ## Typed guard atoms
 

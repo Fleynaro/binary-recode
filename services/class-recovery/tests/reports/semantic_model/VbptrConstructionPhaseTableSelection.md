@@ -7,7 +7,7 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v20-6eeb0f1f7d8bea6922ec92b48d6d9b78a49cdd2a785a063cae3a3401900a4fc7` |
+| Model identity | `psm-model-sha256-v20-4aef3a1e22e1bc0daef7ead5b06906819a851b84b41c0d2f5a87cde6e14564fb` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Memory accesses / transparent queries | 14 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 76 / 14 / 72 / 10 |
+| Relations / fields / type uses / frontiers | 76 / 16 / 72 / 10 |
 | Source instructions / exact encodings / observed bytes | 34 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -412,12 +412,14 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G2 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G4 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O15 / actual O12 / delta 0 |
 | G5 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G6 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
 | G6 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G7 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G8 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G9 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #13 / source guard context C2 `true` via call O27 / actual O21 / delta 0 |
 | G10 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G11 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
@@ -431,7 +433,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S1 | G1, G6 | 1 | no | +0x0/8B / RW / data pointer | F1, F2, F7, F8 |
 | S2 | G2, G7 | 1 | yes | +0x4/4B / R | F3, F9 |
 | S3 | G3, G8 | 1 | no | +0x0/8B / W | F4, F10 |
-| S4 | G4, G9 | 1 | no | +0x0/8B / R / data pointer | F5, F11 |
+| S4 | G4, G9 | 2 | no | +0x0/8B / R / data pointer<br>+0x8/4B / R | F5, F11, F14, F15 |
 | S5 | G5, G10 | 1 | yes | +0x0/8B / R / code pointer | F6, F12 |
 
 ## Object origin evidence
@@ -550,12 +552,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| vbase_base_constructor_query O2 / G0 +0x8 / 4 bytes | — | vbptr_construction_phase_dispatch O12 -> vbase_base_constructor_query O3 | C3 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` |
-| vbase_derived_constructor_query O2 / G11 +0x8 / 4 bytes | — | vbptr_construction_phase_dispatch O21 -> vbase_derived_constructor_query O3 | C4 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` |
+| vbase_base_constructor_query O2 / G0 +0x8 / 4 bytes / source guard C0 `true` | vbptr_construction_phase_dispatch / G4 +0x8 / 4 bytes (delta +0x0, may) | vbptr_construction_phase_dispatch O12 -> vbase_base_constructor_query O3 | C3 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=15) && (true)` |
+| vbase_derived_constructor_query O2 / G11 +0x8 / 4 bytes / source guard C2 `true` | vbptr_construction_phase_dispatch / G9 +0x8 / 4 bytes (delta +0x0, may) | vbptr_construction_phase_dispatch O21 -> vbase_derived_constructor_query O3 | C4 / vbptr_construction_phase_dispatch / `callsite(psm-function-sha256-v1-909dbc2bb3d2d951e12d3b5797c1d72c84323b84ef08e97e5cba45e4a2bef0fd,op=27) && (true)` |
 
 ## Typed guard atoms
 

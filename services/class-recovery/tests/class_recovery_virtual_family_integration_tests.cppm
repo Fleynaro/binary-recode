@@ -1908,7 +1908,8 @@ TEST(ClassRecoveryVirtualFamilyIntegration, EquivalentFieldEvidenceSurvivesDirec
     EXPECT_EQ(actual_call_count, 2U)
         << "The inline LOAD remains in the caller's operation stream without a synthetic CALL or CALLIND.";
     const auto live_field_count = std::ranges::count_if(model.fields, [](const auto& field) {
-        return field.byte_offset == 0x10 && field.access_width_bytes == 8U && !field.is_write;
+        return !field.projection_source_field && field.byte_offset == 0x10 &&
+               field.access_width_bytes == 8U && !field.is_write;
     });
     EXPECT_EQ(live_field_count, 3U)
         << "Each lowering contributes one distinct +0x10 read observation with the same physical layout.";

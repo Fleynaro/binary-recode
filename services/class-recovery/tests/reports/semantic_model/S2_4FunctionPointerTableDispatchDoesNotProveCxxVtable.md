@@ -7,7 +7,7 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v20-bb331e2ba1ea18e90189db837e5d841e28c44f1c88446475c690674c4f5736a7` |
+| Model identity | `psm-model-sha256-v20-6988f162484845ef38154341a98288bb055aa214f333385bfaeb7c3cec2173eb` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 33 / 4 / 25 / 1 |
+| Relations / fields / type uses / frontiers | 33 / 5 / 25 / 1 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -272,6 +272,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
@@ -282,7 +283,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x10/8B / R | F0 |
-| S1 | G1 | 1 | yes | +0x0/8B / R / data pointer | F1 |
+| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x10/8B / R | F1, F4 |
 | S2 | G2 | 1 | yes | +0x8/8B / R / code pointer | F2 |
 | S3 | G3 | 1 | yes | +0x8/8B / R | F3 |
 
@@ -343,11 +344,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| callback_handler_one O2 / G0 +0x10 / 8 bytes | — | callback_registry_consumer O4 -> callback_handler_one O4 | C3 / callback_registry_consumer / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` |
+| callback_handler_one O2 / G0 +0x10 / 8 bytes / source guard C0 `true` | callback_registry_consumer / G1 +0x10 / 8 bytes (delta +0x0, may) | callback_registry_consumer O4 -> callback_handler_one O4 | C3 / callback_registry_consumer / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` |
 
 ## Typed guard atoms
 

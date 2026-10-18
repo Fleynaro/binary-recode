@@ -1,6 +1,6 @@
-// Module purpose: This integration suite checks that object-view and points-to evidence can be queried as a finite
-// recursive type-shape graph. It builds the evidence from Low P-code, verifies a stack-local self-reference remains
-// an explicit graph cycle, and records the result beside the ordinary semantic and Global DFG reports.
+// Module purpose: This suite checks bounded recursive type-shape queries, context-safe caller projections, and
+// source-linked type-use annotations. Machine-backed fixtures verify that recursive references stay finite and that
+// guarded shared helpers remain separate across callsites; paired reports explain each graph beside the raw DFG.
 module;
 
 #include <gtest/gtest.h>
@@ -90,6 +90,80 @@ using recode::services::global_dfg::tests::storage;
         : "context C" + std::to_string(context_id);
 }
 
+/// Builds a helper whose payload read is reachable only when its own receiver tag equals one.
+/// @param entry Function entry address used for Low P-code and unique-space identities.
+/// @return Low-P-code function with a guarded four-byte read through its RCX receiver.
+/// @invariants The helper guard's SSA values are local to this function and must not be merged with caller contexts.
+[[nodiscard]] GlobalDfgFunctionInput guarded_shared_helper_fixture(std::uint64_t entry) {
+    const std::string name{"guarded_shared_helper"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto tag = storage("unique", entry + 0x108U, 4U);
+    const auto condition = storage("unique", entry + 0x110U, 1U);
+    const auto payload_address = storage("unique", entry + 0x118U, 8U);
+    const auto payload = storage("unique", entry + 0x120U, 8U);
+    const auto pointee_address = storage("unique", entry + 0x128U, 8U);
+    const auto pointee_value = storage("unique", entry + 0x130U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, tag_address,
+                      {receiver, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_equal, condition, {tag, storage("const", 1U, 4U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 6U, 8U), condition}),
+            recode::services::global_dfg::tests::conditional_flow("ram", entry + 6U)),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::int_add, payload_address,
+                      {receiver, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::int_add, pointee_address,
+                      {payload, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::load, pointee_value,
+                      {storage("const", 1U, 8U), pointee_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 10U,
+            operation(PcodeOpcode::int_add, storage("register", 0U, 4U),
+                      {pointee_value, storage("const", 1U, 4U)})),
+        one_operation_instruction(name, "ram", entry + 11U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds one caller with a local receiver field read and an unadjusted call to the shared guarded helper.
+/// @param name Stable caller function name for the fixture report.
+/// @param entry Caller code address used for Low P-code identities.
+/// @param helper_entry Direct target address of the guarded helper.
+/// @return Low-P-code caller whose RCX receiver is independently rooted before the call.
+/// @invariants Different caller functions must receive distinct projected field rows and invocation contexts.
+[[nodiscard]] GlobalDfgFunctionInput shared_helper_caller_fixture(
+    std::string name, std::uint64_t entry, std::uint64_t helper_entry) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto marker_address = storage("unique", entry + 0x100U, 8U);
+    const auto marker = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, marker_address,
+                      {receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, marker,
+                      {storage("const", 1U, 8U), marker_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", helper_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Resolves an occurrence handle to its local node kind and ID for visual provenance labels.
 /// @param model Semantic generation owning the occurrence and function manifest.
 /// @param occurrence_index Dense occurrence index, expected to belong to this model generation.
@@ -156,7 +230,10 @@ using recode::services::global_dfg::tests::storage;
               "Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact "
               "memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to "
               "candidate views without merging their identity. Dashed type-use arrows are annotations on a value, "
-              "not value transfers; the connected field route supplies their context and certainty. A cycle is "
+              "not value transfers; the connected field route supplies their context and certainty. Projected "
+              "routes display caller and callee source contexts separately because their predicates belong to "
+              "different function scopes. An annotation may use a different context ID when it duplicates the "
+              "source field's exact local CFG route; it is never joined by display text alone. A cycle is "
               "represented by a reference to an already drawn node, so recursive shapes remain finite.\n\n"
            << "Graph status: **" << (graph.complete ? "complete evidence slice" : "partial evidence slice")
            << "**; nodes: " << graph.nodes.size() << "; field routes: " << graph.edges.size()
@@ -189,6 +266,8 @@ using recode::services::global_dfg::tests::storage;
                    edge.strength == SemanticEvidenceStrength::hypothesis ? "hypothesis" : "unknown");
         if (field.logical_bits)
             output << "<br/>logical bits " << field.logical_bits->begin_bit << ".." << field.logical_bits->end_bit;
+        if (edge.projection_source_context_id)
+            output << "<br/>callee source " << graph_context_label(*edge.projection_source_context_id);
         output << "\"]\n"
                << "  G" << edge.source_node_index << " -->|owns| F" << edge_index << "\n";
         if (edge.content_occurrence) {
@@ -519,6 +598,345 @@ TEST(ClassRecoveryRegularTypeGraph, ReportsNodeAndEdgeBudgetFrontiersAndRejectsZ
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "class_recovery.query_regular_type_graph" && span.outcome == "error";
     })) << "Rejected budgets remain visible in the query span instead of silently changing bounds.";
+}
+
+/// Attaches only type-use facts whose same-function guard formula matches a projected source field.
+/// The synthetic model gives one source context and a sibling context the same display text but distinct CFG-edge
+/// identities. The query must use the source formula to admit the former while rejecting the sibling route.
+TEST(ClassRecoveryRegularTypeGraph, MatchesProjectedSourceGuardFormulaAndRejectsSiblingEdge) {
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-projected-source-context-model";
+    model.complete = true;
+    SemanticObjectGroup group;
+    group.id = 0U;
+    model.object_groups.push_back(group);
+    model.occurrences.resize(2U);
+
+    /// Creates a context whose local guard edge can be varied without changing its display expression.
+    /// @param id Dense model context index.
+    /// @param edge Function-local CFG edge identity used to distinguish sibling branch paths.
+    /// @return Context fact containing one exact typed branch route.
+    const auto make_guard_context = [](std::uint32_t id, std::uint64_t edge) {
+        SemanticGuardPredicate atom;
+        atom.left_occurrence = 0U;
+        atom.right_occurrence = 1U;
+        atom.branch_condition_occurrence = 1U;
+        atom.comparison_operation_occurrence = 1U;
+        atom.alternative_group = 7U;
+        atom.controlling_edge = edge;
+        atom.predicate = recode::core::contracts::GlobalDfgPredicateOperator::equal;
+        atom.strength = SemanticEvidenceStrength::may;
+        atom.left_width_bits = 32U;
+        atom.right_width_bits = 32U;
+        SemanticContextFact context;
+        context.id = id;
+        context.predicate = "tag == 1";
+        context.strength = SemanticEvidenceStrength::may;
+        context.function_index = 1U;
+        context.typed_predicates.push_back(atom);
+        context.guard_alternatives.push_back(SemanticGuardAlternative{{atom}, true});
+        return context;
+    };
+    SemanticContextFact caller_context;
+    caller_context.id = 0U;
+    caller_context.predicate = "true";
+    caller_context.strength = SemanticEvidenceStrength::must;
+    caller_context.function_index = 0U;
+    model.contexts.push_back(caller_context);
+    model.contexts.push_back(make_guard_context(1U, 0x10U));
+    model.contexts.push_back(make_guard_context(2U, 0x11U));
+
+    SemanticFieldObservation source_field;
+    source_field.owner_group = 0U;
+    source_field.byte_offset = 0x10;
+    source_field.access_width_bytes = 8U;
+    source_field.content_occurrence = 0U;
+    source_field.context_id = 1U;
+    source_field.guard = "tag == 1";
+    model.fields.push_back(source_field);
+    auto projected_field = source_field;
+    projected_field.context_id = 0U;
+    projected_field.projection_source_field = 0U;
+    projected_field.projection_call_occurrence = 1U;
+    projected_field.projection_actual_occurrence = 0U;
+    projected_field.projection_byte_displacement = 0;
+    projected_field.guard = "true";
+    model.fields.push_back(projected_field);
+
+    SemanticTypeEvidence compatible_fact;
+    compatible_fact.subject_occurrence = 0U;
+    compatible_fact.kind = SemanticTypeKind::data_pointer;
+    compatible_fact.bound_kind = SemanticTypeBoundKind::upper_requirement;
+    compatible_fact.pointer_capability = SemanticPointerAccessCapability::read_pointee;
+    compatible_fact.provenance_occurrence = 1U;
+    compatible_fact.context_id = 1U;
+    model.type_evidence.push_back(compatible_fact);
+    auto sibling_fact = compatible_fact;
+    sibling_fact.context_id = 2U;
+    model.type_evidence.push_back(sibling_fact);
+    rebuild_semantic_query_index(model);
+
+    const auto queried = service->query_regular_type_graph(
+        model, SemanticRegularTypeGraphQuery{0U, 0U});
+    ASSERT_TRUE(queried) << queried.error().message;
+    const auto projected_route = std::ranges::find_if(queried->edges, [](const auto& edge) {
+        return edge.field_index == 1U;
+    });
+    ASSERT_NE(projected_route, queried->edges.end());
+    EXPECT_EQ(projected_route->context_id, 0U);
+    EXPECT_EQ(projected_route->projection_source_context_id, std::optional<std::uint32_t>{1U});
+    ASSERT_EQ(projected_route->type_evidence_indexes.size(), 1U);
+    EXPECT_EQ(projected_route->type_evidence_indexes.front(), 0U)
+        << "An equivalent local guard formula is visible through the caller view even when context IDs differ.";
+    EXPECT_FALSE(std::ranges::contains(projected_route->type_evidence_indexes, 1U))
+        << "A sibling edge with identical display text is rejected by its distinct CFG-edge identity.";
+}
+
+/// Projects a guarded helper field into two callers while keeping the two function scopes independent.
+/// Both callers pass RCX without a pointer adjustment. The helper compares its own +8 tag and conditionally reads
+/// +16; the test requires each caller route to retain its unique call context and the exact helper-local context.
+TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparateContexts) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t helper_entry = 0x9d1000U;
+    constexpr std::uint64_t first_caller_entry = 0x9d2000U;
+    constexpr std::uint64_t second_caller_entry = 0x9d3000U;
+    auto helper = guarded_shared_helper_fixture(helper_entry);
+    auto first_caller = shared_helper_caller_fixture("first_guarded_helper_caller", first_caller_entry,
+                                                     helper_entry);
+    auto second_caller = shared_helper_caller_fixture("second_guarded_helper_caller", second_caller_entry,
+                                                      helper_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    helper.calling_convention_profile = **profile_result;
+    first_caller.calling_convention_profile = **profile_result;
+    second_caller.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto helper_graph = global_dfg->build_function(helper);
+    ASSERT_TRUE(helper_graph) << helper_graph.error().message;
+    const auto first_graph = global_dfg->build_function(first_caller);
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    const auto second_graph = global_dfg->build_function(second_caller);
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, "guarded-shared-helper-type-views-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves a semantic occurrence to the function identity recorded in the published manifest.
+    /// @param occurrence Index of a model-local value or operation record.
+    /// @param function_key Stable function key expected to own that occurrence.
+    /// @return True only when the occurrence resolves to the requested source function.
+    const auto occurrence_belongs_to = [&](std::uint32_t occurrence, const auto& function_key) {
+        return occurrence < model.occurrences.size() &&
+               model.occurrences[occurrence].function_index < model.functions.size() &&
+               model.functions[model.occurrences[occurrence].function_index].function == function_key;
+    };
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.content_occurrence &&
+               occurrence_belongs_to(field.operation_occurrence, helper.function.key) &&
+               field.context_id < model.contexts.size() && field.guard != "true";
+    });
+    ASSERT_NE(source_field, model.fields.end())
+        << "The helper's guarded +0x10 LOAD must remain a local field observation with its own guard context.";
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+
+    /// Finds caller-side projected rows for one invocation's receiver group without relying on row ordering.
+    /// @param caller_key Stable caller key expected to own the projected receiver group.
+    /// @return Iterator to the unique projected row, or model.fields.end() if none or more than one exists.
+    const auto projected_for = [&](const auto& caller_key) {
+        auto found = model.fields.end();
+        for (auto field = model.fields.begin(); field != model.fields.end(); ++field) {
+            if (field->projection_source_field != std::optional<std::uint32_t>{source_field_index} ||
+                field->byte_offset != 0x10 || field->owner_group >= model.object_groups.size())
+                continue;
+            const bool has_caller_root = std::ranges::any_of(
+                model.object_groups[field->owner_group].root_occurrences,
+                [&](std::uint32_t root) { return occurrence_belongs_to(root, caller_key); });
+            if (!has_caller_root)
+                continue;
+            if (found != model.fields.end())
+                return model.fields.end();
+            found = field;
+        }
+        return found;
+    };
+    const auto first_projected = projected_for(first_caller.function.key);
+    const auto second_projected = projected_for(second_caller.function.key);
+    ASSERT_NE(first_projected, model.fields.end())
+        << "An exact zero-adjustment call must still project the helper's guarded field into caller one.";
+    ASSERT_NE(second_projected, model.fields.end())
+        << "The same helper field must be independently projected into caller two.";
+    ASSERT_LT(first_projected->context_id, model.contexts.size());
+    ASSERT_LT(second_projected->context_id, model.contexts.size());
+    EXPECT_NE(first_projected->context_id, second_projected->context_id)
+        << "Callsite invocation contexts remain alternatives even though both use the same static helper body.";
+    ASSERT_TRUE(first_projected->projection_call_occurrence);
+    ASSERT_TRUE(second_projected->projection_call_occurrence);
+    const auto first_call_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.boundary_occurrence == first_projected->projection_call_occurrence;
+    });
+    const auto second_call_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.boundary_occurrence == second_projected->projection_call_occurrence;
+    });
+    ASSERT_NE(first_call_binding, model.relations.end());
+    ASSERT_NE(second_call_binding, model.relations.end());
+    EXPECT_EQ(first_projected->context_id, first_call_binding->context_id);
+    EXPECT_EQ(second_projected->context_id, second_call_binding->context_id);
+    EXPECT_EQ(first_projected->guard, "true")
+        << "The projected row's guard string belongs to the caller scope; the callee guard stays on its source row.";
+    EXPECT_NE(source_field->context_id, first_projected->context_id)
+        << "A caller invocation context is never substituted for the callee's guarded source context.";
+    EXPECT_EQ(first_projected->projection_source_field, std::optional<std::uint32_t>{source_field_index});
+    EXPECT_EQ(second_projected->projection_source_field, std::optional<std::uint32_t>{source_field_index});
+
+    /// Checks that one caller query preserves both scopes and attaches only the exact source-context use fact.
+    /// @param projected Caller-specific field projection selected above.
+    /// @return `ok` on success, or a bounded diagnostic describing the missing edge or matching evidence.
+    const auto graph_preserves_scopes = [&](const SemanticFieldObservation& projected) {
+        const auto projected_index = static_cast<std::uint32_t>(&projected - model.fields.data());
+        const auto graph_result = semantic_service->query_regular_type_graph(
+            model, SemanticRegularTypeGraphQuery{projected.owner_group, projected.context_id});
+        if (!graph_result)
+            return "graph query failed: " + graph_result.error().message;
+        const auto edge = std::ranges::find_if(graph_result->edges, [&](const SemanticRegularTypeGraphEdge& route) {
+            return route.field_index == projected_index;
+        });
+        if (edge == graph_result->edges.end() || edge->context_id != projected.context_id ||
+            edge->projection_source_context_id != std::optional<std::uint32_t>{source_field->context_id})
+            return std::string{"projected edge did not preserve both scopes"};
+        const bool matching_evidence = std::ranges::any_of(
+            edge->type_evidence_indexes, [&](std::uint32_t evidence_index) {
+                if (evidence_index >= model.type_evidence.size())
+                    return false;
+                const auto& evidence = model.type_evidence[evidence_index];
+                return evidence.subject_occurrence == source_field->content_occurrence &&
+                       evidence.context_id < model.contexts.size() &&
+                       model.contexts[evidence.context_id].function_index ==
+                           model.contexts[source_field->context_id].function_index &&
+                       evidence.kind == SemanticTypeKind::data_pointer &&
+                       evidence.pointer_capability == SemanticPointerAccessCapability::read_pointee;
+            });
+        if (matching_evidence)
+            return std::string{"ok"};
+        std::ostringstream diagnostic;
+        diagnostic << "No compatible pointee-read fact on projected field " << projected_index
+                   << "; source context C" << source_field->context_id << " source content V"
+                   << source_field->content_occurrence.value_or(std::numeric_limits<std::uint32_t>::max())
+                   << "; attached facts:";
+        for (const auto evidence_index : edge->type_evidence_indexes) {
+            if (evidence_index >= model.type_evidence.size())
+                continue;
+            const auto& evidence = model.type_evidence[evidence_index];
+            diagnostic << " [" << evidence_index << ",kind="
+                       << static_cast<unsigned>(std::to_underlying(evidence.kind)) << ",cap="
+                       << static_cast<unsigned>(std::to_underlying(evidence.pointer_capability))
+                       << ",context=" << evidence.context_id << "]";
+        }
+        diagnostic << "; matching source facts:";
+        for (std::uint32_t index = 0U; index < model.type_evidence.size(); ++index) {
+            const auto& evidence = model.type_evidence[index];
+            if (evidence.subject_occurrence != source_field->content_occurrence ||
+                evidence.pointer_capability != SemanticPointerAccessCapability::read_pointee)
+                continue;
+            diagnostic << " [" << index << ",context=" << evidence.context_id;
+            if (evidence.context_id < model.contexts.size()) {
+                const auto& context = model.contexts[evidence.context_id];
+                diagnostic << ",function=" << context.function_index << ",strength="
+                           << static_cast<unsigned>(std::to_underlying(context.strength)) << ",alternatives="
+                           << context.alternative_contexts.size() << ",guard-routes="
+                           << context.guard_alternatives.size() << ",predicate=" << context.predicate;
+                for (const auto& route : context.guard_alternatives) {
+                    diagnostic << ",route(" << route.complete << "):";
+                    for (const auto& atom : route.predicates)
+                        diagnostic << atom.alternative_group << "/" << atom.controlling_edge << "/"
+                                   << atom.left_occurrence << "/" << atom.branch_condition_occurrence << "/"
+                                   << static_cast<unsigned>(std::to_underlying(atom.predicate)) << ";";
+                }
+            }
+            diagnostic << "]";
+        }
+        return diagnostic.str();
+    };
+    const auto first_scope_diagnostic = graph_preserves_scopes(*first_projected);
+    const auto second_scope_diagnostic = graph_preserves_scopes(*second_projected);
+    EXPECT_EQ(first_scope_diagnostic, "ok")
+        << "Caller one's regular-type route must show its invocation context and the helper's guarded type use: "
+        << first_scope_diagnostic;
+    EXPECT_EQ(second_scope_diagnostic, "ok")
+        << "Caller two receives the same helper-local fact through a distinct invocation route: "
+        << second_scope_diagnostic;
+
+    // A zero pointer adjustment is still projection provenance, so it must survive the durable model boundary.
+    const auto encoded_model = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded_model) << encoded_model.error().message;
+    const auto restored_model = semantic_service->decode_snapshot(*encoded_model);
+    ASSERT_TRUE(restored_model) << restored_model.error().message;
+    const auto restored_zero_adjustment_count = std::ranges::count_if(
+        (**restored_model).fields, [source_field_index](const SemanticFieldObservation& field) {
+            return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+                   field.projection_byte_displacement == 0;
+        });
+    EXPECT_EQ(restored_zero_adjustment_count, 2)
+        << "Both unadjusted callsite projections retain explicit zero displacement after snapshot reload.";
+
+    std::string graph_section{"### Caller one view\n\n"};
+    const auto first_type_graph = semantic_service->query_regular_type_graph(
+        model, SemanticRegularTypeGraphQuery{first_projected->owner_group, first_projected->context_id});
+    ASSERT_TRUE(first_type_graph);
+    graph_section += render_regular_type_graph_section(model, *first_type_graph);
+    graph_section += "\n### Caller two view\n\n";
+    const auto second_type_graph = semantic_service->query_regular_type_graph(
+        model, SemanticRegularTypeGraphQuery{second_projected->owner_group, second_projected->context_id});
+    ASSERT_TRUE(second_type_graph);
+    graph_section += render_regular_type_graph_section(model, *second_type_graph);
+    const std::vector<SemanticReportFunction> report_functions{
+        {helper, *helper_graph,
+         "unsigned int guarded_shared_helper(Record *p) {\n"
+         "    if (p->tag == 1) return p->payload->value + 1U;\n"
+         "    return 0;\n"
+         "}"},
+        {first_caller, *first_graph,
+         "void first_caller(Record *p) {\n"
+         "    (void)p->marker;\n"
+         "    (void)guarded_shared_helper(p);\n"
+         "}"},
+        {second_caller, *second_graph,
+         "void second_caller(Record *p) {\n"
+         "    (void)p->marker;\n"
+         "    (void)guarded_shared_helper(p);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphGuardedSharedHelperProjection",
+        "Two independent caller functions pass unadjusted object pointers to one helper. The helper reads +0x10 only "
+        "under its own +0x08 tag-equals-one guard. The semantic index must project that machine field into each caller "
+        "without mixing either caller's invocation context with the helper-local predicate scope.",
+        report_functions, model,
+        {"The guarded helper field is projected at offset +16 into both caller-owned object views, including zero "
+         "pointer adjustment.",
+         "Each projected row retains a distinct callsite context and points to the original guarded helper field.",
+         "The regular type graph displays caller and helper contexts separately and attaches the exact helper-local "
+         "integer use evidence.",
+         "Encoding and reloading the model preserves both zero-displacement projection provenance rows."},
+        {"Both routes reuse the same static helper field and type-use fact, while their caller object groups remain "
+         "independent views."},
+        {"Do not conjoin function-local predicate identities or merge the two caller groups into one nominal type."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, graph_section);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_projection" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.projected_guarded_field_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) >= 2;
+               });
+    })) << "Aggregate projection telemetry reports guarded helper rows without logging per-field details.";
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests

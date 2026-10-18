@@ -282,7 +282,7 @@ flowchart LR
 
 ## Finite recursive type-shape graph
 
-Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
+Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. Projected routes display caller and callee source contexts separately because their predicates belong to different function scopes. An annotation may use a different context ID when it duplicates the source field's exact local CFG route; it is never joined by display text alone. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
 
 Graph status: **partial evidence slice**; nodes: 2; field routes: 12; type-use fact links: 70; recursive components: 1; frontier: source_model_partial.
 

@@ -7,7 +7,7 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v20-9ad72ec19c27c2ca8e406fdc4e271301a3e7d1c903b2cc315f8f226dbe1e5d7d` |
+| Model identity | `psm-model-sha256-v20-c8fa234cd9b09b7f0168a0fd8c2ad49b733ab01a2094e15e2a6dee432e0538ba` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 40 / 4 / 38 / 2 |
+| Relations / fields / type uses / frontiers | 40 / 6 / 38 / 2 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -288,8 +288,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O6 / actual O1 / delta 0 |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
+| G3 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -298,9 +300,9 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x8/8B / R | F0 |
-| S1 | G1 | 1 | yes | +0x0/8B / R / data pointer | F1 |
+| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x8/8B / R | F1, F4 |
 | S2 | G2 | 1 | yes | +0x8/8B / R / code pointer | F2 |
-| S3 | G3 | 1 | yes | +0x0/8B / R / code pointer | F3 |
+| S3 | G3 | 2 | yes | +0x0/8B / R / code pointer<br>+0x8/8B / R | F3, F5 |
 
 ## Object origin evidence
 
@@ -374,12 +376,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| shared_handler_machine O2 / G0 +0x8 / 8 bytes | — | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
-| shared_handler_machine O2 / G0 +0x8 / 8 bytes | — | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
+| shared_handler_machine O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | virtual_slot_dispatch_machine / G1 +0x8 / 8 bytes (delta +0x0, may) | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
+| shared_handler_machine O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | ordinary_callback_dispatch_machine / G3 +0x8 / 8 bytes (delta +0x0, may) | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
 
 ## Typed guard atoms
 

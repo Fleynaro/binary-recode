@@ -7,7 +7,7 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Item | Value |
 |---|---|
 | Program identity | `S3.14_clone_inline_wrapper_provenance` |
-| Model identity | `psm-model-sha256-v20-81b7b30b04448c775cb89baa5dfcc021a956760e9849264a334c1a28541e2a7f` |
+| Model identity | `psm-model-sha256-v20-eb5f75abb8407081a2d1b21f4e9b7505c901cb18a99f5725aadf78bc283c3672` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 45 / 3 / 42 / 0 |
+| Relations / fields / type uses / frontiers | 45 / 5 / 42 / 0 |
 | Source instructions / exact encodings / observed bytes | 21 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -260,7 +260,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O3 / actual O9 / delta 0 |
 | G2 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G11 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O3 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -268,7 +270,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G1, G2 | 1 | yes | +0x10/8B / R | F0, F1, F2 |
+| S0 | G0, G1, G2, G11 | 1 | yes | +0x10/8B / R | F0, F1, F2, F3, F4 |
 
 ## Object origin evidence
 
@@ -348,12 +350,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| s3_14_clone_b O2 / G0 +0x10 / 8 bytes | — | s3_14_dispatch_shapes O3 -> s3_14_clone_b O4 | C4 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` |
-| s3_14_clone_a O2 / G1 +0x10 / 8 bytes | — | s3_14_dispatch_shapes O9 -> s3_14_clone_a O4 | C3 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` |
+| s3_14_clone_b O2 / G0 +0x10 / 8 bytes / source guard C0 `true` | s3_14_dispatch_shapes / G11 +0x10 / 8 bytes (delta +0x0, may) | s3_14_dispatch_shapes O3 -> s3_14_clone_b O4 | C4 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` |
+| s3_14_clone_a O2 / G1 +0x10 / 8 bytes / source guard C1 `true` | s3_14_dispatch_shapes / G2 +0x10 / 8 bytes (delta +0x0, may) | s3_14_dispatch_shapes O9 -> s3_14_clone_a O4 | C3 / s3_14_dispatch_shapes / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` |
 
 ## Typed guard atoms
 

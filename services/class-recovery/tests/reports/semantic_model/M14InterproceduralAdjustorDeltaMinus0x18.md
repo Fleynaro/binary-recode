@@ -141,7 +141,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G4 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 via call O3 / actual O2 / delta -24 |
+| G4 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O2 / delta -24 |
 
 ## Observed layout-shape candidates
 
@@ -194,11 +194,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| m14_adjusted_base_method O2 / G0 +0x20 / 4 bytes | m14_adjustor_thunk / G4 +0x8 / 4 bytes (delta -0x18, may) | m14_adjustor_thunk O2 -> m14_adjusted_base_method O3 | C1 / m14_adjustor_thunk / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` |
+| m14_adjusted_base_method O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | m14_adjustor_thunk / G4 +0x8 / 4 bytes (delta -0x18, may) | m14_adjustor_thunk O2 -> m14_adjusted_base_method O3 | C1 / m14_adjustor_thunk / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` |
 
 ## Typed guard atoms
 

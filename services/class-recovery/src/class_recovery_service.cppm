@@ -10355,8 +10355,10 @@ public:
             }
         }
 
-        // Materialize only exact, unguarded constant-adjustor field views after local discriminator analysis. Keeping
-        // this projection late prevents cross-function rows from contaminating the caller's local address ranges.
+        // Materialize exact constant-adjustor field views after local discriminator analysis. The caller invocation
+        // and callee guard remain separate provenance scopes through projection_source_field; combining their
+        // contexts would mix function-local branch identities and could turn alternatives into conjunctions.
+        // Keeping this projection late also prevents cross-function rows from contaminating caller-local address work.
         telemetry::Span projection_span{"class_recovery.field_projection", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "class_recovery"};
         const auto local_field_count = model->fields.size();
@@ -10369,21 +10371,27 @@ public:
         std::uint64_t field_projection_work_items{};
         bool projection_budget_exhausted{};
         std::uint64_t eligible_callee_field_count{};
+        std::uint64_t eligible_guarded_callee_field_count{};
+        std::uint64_t projected_guarded_field_count{};
+        std::uint64_t projected_zero_adjustor_field_count{};
         for (std::uint32_t field_index = 0U; field_index < local_field_count; ++field_index) {
             const auto& field = model->fields[field_index];
-            if (field.owner_group >= model->object_groups.size() || field.guard != "true" ||
-                !field.address_terms.empty())
+            if (field.owner_group >= model->object_groups.size() || !field.address_terms.empty())
                 continue;
             const auto operation_function = model->occurrences[field.operation_occurrence].function_index;
             for (const auto root : model->object_groups[field.owner_group].root_occurrences) {
                 if (model->occurrences[root].function_index == operation_function) {
                     eligible_fields_by_formal[root].push_back(field_index);
                     ++eligible_callee_field_count;
+                    if (field.guard != "true")
+                        ++eligible_guarded_callee_field_count;
                 }
             }
         }
         projection_span.attribute("class_recovery.eligible_callee_field_count",
                                  static_cast<std::int64_t>(eligible_callee_field_count));
+        projection_span.attribute("class_recovery.eligible_guarded_callee_field_count",
+                                 static_cast<std::int64_t>(eligible_guarded_callee_field_count));
         std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> exact_incoming;
         std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> address_incoming;
         for (const auto& edge : model->relations) {
@@ -10515,8 +10523,6 @@ public:
             if (route_incomplete || roots.size() != 1U)
                 continue;
             const auto [caller_root, caller_displacement] = *roots.begin();
-            if (caller_displacement == 0)
-                continue;
             const auto root_occurrence = model->occurrences[caller_root];
             std::uint32_t call_lifetime_epoch{};
             if (binding.boundary_occurrence && *binding.boundary_occurrence < model->occurrences.size()) {
@@ -10578,15 +10584,23 @@ public:
                 projected.byte_offset = *rebased_offset;
                 projected.context_id = binding.context_id;
                 projected.guard = binding.guard;
-                projected.strength = binding.strength;
+                // The strength enum is ordered strongest-to-weakest, so max prevents a projection from exceeding
+                // either the local memory observation or the callsite's receiver-binding evidence.
+                projected.strength = static_cast<SemanticEvidenceStrength>(std::max(
+                    std::to_underlying(field.strength), std::to_underlying(binding.strength)));
                 projected.projection_source_field = field_index;
                 projected.projection_call_occurrence = *binding.boundary_occurrence;
                 projected.projection_actual_occurrence = binding.source_occurrence;
                 projected.projection_byte_displacement = caller_displacement;
+                const bool source_field_is_guarded = field.guard != "true";
                 const auto projected_index = static_cast<std::uint32_t>(model->fields.size());
                 model->fields.push_back(std::move(projected));
                 model->object_groups[*caller_group_id].field_indexes.push_back(projected_index);
                 ++interprocedural_field_projection_count;
+                if (source_field_is_guarded)
+                    ++projected_guarded_field_count;
+                if (caller_displacement == 0)
+                    ++projected_zero_adjustor_field_count;
             }
         }
         projection_span.attribute("class_recovery.call_binding_count",
@@ -10597,6 +10611,10 @@ public:
                                  static_cast<std::int64_t>(projection_candidate_field_count));
         projection_span.attribute("class_recovery.projected_field_count",
                                  static_cast<std::int64_t>(interprocedural_field_projection_count));
+        projection_span.attribute("class_recovery.projected_guarded_field_count",
+                                 static_cast<std::int64_t>(projected_guarded_field_count));
+        projection_span.attribute("class_recovery.projected_zero_adjustor_field_count",
+                                 static_cast<std::int64_t>(projected_zero_adjustor_field_count));
         projection_span.result(projection_budget_exhausted ? "partial" : "complete");
 
         if (policy.is_cancelled && policy.is_cancelled()) {

@@ -154,7 +154,12 @@ documentation-only oracles and are never passed to the analyzer.
   [RegularRecursiveTypeGraphSelfPointer](reports/semantic_model/RegularRecursiveTypeGraphSelfPointer.md). The graph
   attaches context-compatible scalar and pointee-use facts by model-local provenance handles, and the diagram shows
   these as machine evidence annotations rather than source declarations. A synthetic query independently checks
-  edge-budget and type-evidence-budget frontiers plus zero-budget rejection.
+  edge-budget and type-evidence-budget frontiers plus zero-budget rejection. A second Low-P-code integration invokes
+  one guarded helper from two independent callers, verifies zero-adjustment field projection, and checks that caller
+  and helper contexts remain separate while the graph attaches the helper's exact local pointee-use route. A synthetic
+  sibling-edge case confirms that identical guard display text cannot bypass typed CFG-edge matching; see the paired
+  [semantic-model report](reports/semantic_model/RegularTypeGraphGuardedSharedHelperProjection.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphGuardedSharedHelperProjection.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

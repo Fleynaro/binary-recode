@@ -40,6 +40,65 @@ namespace {
         std::max(std::to_underlying(left), std::to_underlying(right)));
 }
 
+/// Compares branch atoms that name the same function-local predicate and CFG edge.
+/// @param left First typed guard atom.
+/// @param right Second typed guard atom from another context record.
+/// @return True only when both atoms describe the same machine comparison and edge polarity.
+[[nodiscard]] bool same_type_graph_guard_atom(const SemanticGuardPredicate& left,
+                                             const SemanticGuardPredicate& right) {
+    return left.left_occurrence == right.left_occurrence && left.right_occurrence == right.right_occurrence &&
+           left.branch_condition_occurrence == right.branch_condition_occurrence &&
+           left.comparison_operation_occurrence == right.comparison_operation_occurrence &&
+           left.alternative_group == right.alternative_group && left.controlling_edge == right.controlling_edge &&
+           left.predicate == right.predicate && left.strength == right.strength &&
+           left.left_width_bits == right.left_width_bits && left.right_width_bits == right.right_width_bits &&
+           left.left_operand_mask == right.left_operand_mask &&
+           left.right_operand_mask == right.right_operand_mask;
+}
+
+/// Recognizes duplicate context rows for one function-local path without merging caller and callee scopes.
+/// @param left Context row attached to the projected source field.
+/// @param right Context row attached to a source-value type-use fact.
+/// @return True when the same function, caller alternatives, and full guarded path formula are represented.
+[[nodiscard]] bool same_type_graph_guard_formula(const SemanticContextFact& left,
+                                                const SemanticContextFact& right) {
+    if (left.function_index != right.function_index || left.alternative_contexts != right.alternative_contexts ||
+        left.guard_alternatives.size() != right.guard_alternatives.size())
+        return false;
+    if (left.guard_alternatives.empty())
+        return left.predicate == right.predicate;
+    for (std::size_t route_index = 0U; route_index < left.guard_alternatives.size(); ++route_index) {
+        const auto& left_route = left.guard_alternatives[route_index];
+        const auto& right_route = right.guard_alternatives[route_index];
+        if (left_route.complete != right_route.complete ||
+            left_route.predicates.size() != right_route.predicates.size())
+            return false;
+        for (std::size_t atom_index = 0U; atom_index < left_route.predicates.size(); ++atom_index)
+            if (!same_type_graph_guard_atom(left_route.predicates[atom_index],
+                                            right_route.predicates[atom_index]))
+                return false;
+    }
+    return true;
+}
+
+/// Allows type-use facts from a projected helper only when their local guard is the same proven route.
+/// @param model Immutable semantic model owning both context rows.
+/// @param source_context Original callee field context carried separately by the graph edge.
+/// @param evidence_context Context on the type-use fact being considered.
+/// @return True for the same context ID or an equivalent function-local formula; false for sibling routes.
+[[nodiscard]] bool compatible_projected_source_context(const ProgramSemanticModel& model,
+                                                       std::uint32_t source_context,
+                                                       std::uint32_t evidence_context) {
+    if (source_context == evidence_context)
+        return true;
+    if (source_context >= model.contexts.size() || evidence_context >= model.contexts.size())
+        return false;
+    // Context interning can retain separate subject summaries for an identical typed path. Comparing the complete
+    // typed formulas is safe here because their occurrence and CFG-edge IDs are function-local and both rows must
+    // name the same owning function. Raw predicate text alone is never enough to join two routes.
+    return same_type_graph_guard_formula(model.contexts[source_context], model.contexts[evidence_context]);
+}
+
 /// Marks recursive strongly connected components without recursively expanding their member views.
 /// @param graph Mutable query result whose edges already refer to query-local node indexes.
 /// @return No value; assigns component IDs only to nodes in actual directed cycles.
@@ -289,6 +348,15 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                 edge.points_to_fact_index = points_to_index;
                 edge.target_region_id = region;
                 edge.context_id = context;
+                // Caller projections retain their invocation context on the edge. Keep the source field's local
+                // guard context independently so source-operation type evidence can be attached without merging
+                // function-local predicate identities.
+                if (field.projection_source_field && *field.projection_source_field < posting->row_index &&
+                    *field.projection_source_field < model.fields.size()) {
+                    const auto source_context = model.fields[*field.projection_source_field].context_id;
+                    if (source_context != no_context)
+                        edge.projection_source_context_id = source_context;
+                }
                 edge.strength = strength;
                 edge.target_set_open = open;
                 if (!type_evidence_budget_reached && field.content_occurrence &&
@@ -306,8 +374,13 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                         if (evidence->row_index >= model.type_evidence.size())
                             continue;
                         const auto& fact = model.type_evidence[evidence->row_index];
+                        const bool matches_route_context =
+                            compatible_type_graph_context(context, fact.context_id).has_value();
+                        const bool matches_projected_source_context = edge.projection_source_context_id &&
+                            compatible_projected_source_context(model, *edge.projection_source_context_id,
+                                                                fact.context_id);
                         if (fact.subject_occurrence != occurrence ||
-                            !compatible_type_graph_context(context, fact.context_id))
+                            (!matches_route_context && !matches_projected_source_context))
                             continue;
                         // Type-use facts refine interpretation of the value node but do not invent a declared
                         // source type. Exhaustion omits only annotations; the structural field route is retained.

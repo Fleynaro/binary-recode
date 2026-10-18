@@ -7,7 +7,7 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v20-9eef6aa21055f5d237d679b95289f82e358c829d95624020cad34db109393b5b` |
+| Model identity | `psm-model-sha256-v20-897b0567c7bbd5501bce6d72361abdc92fa0f133c7143f59d3f7a57bf62531f8` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Memory accesses / transparent queries | 9 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 72 / 9 / 57 / 3 |
+| Relations / fields / type uses / frontiers | 72 / 12 / 57 / 3 |
 | Source instructions / exact encodings / observed bytes | 31 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -615,12 +615,15 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G1 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: true)<br/>data pointer (unspecified width, must, C3: true) | `true` | must | machine observation |
+| G4 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #6 / source guard context C4 `true` via call O5 / actual O4 / delta 0 |
 | G5 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G6 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G7 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
+| G7 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #3 / source guard context C2 `true` via call O5 / actual O4 / delta 0 |
 | G8 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -630,7 +633,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0, G3, G6 | 1 | yes | +0x20/8B / R | F0, F3, F6 |
-| S1 | G1, G4, G7 | 1 | yes | +0x0/8B / R / data pointer | F1, F4, F7 |
+| S1 | G1, G4, G7 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/8B / R | F1, F4, F7, F9, F10, F11 |
 | S2 | G2, G5, G8 | 1 | yes | +0x8/8B / R / code pointer | F2, F5, F8 |
 
 ## Object origin evidence
@@ -732,13 +735,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| metadata_target_B O2 / G0 +0x20 / 8 bytes | — | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
-| metadata_target_A O2 / G3 +0x20 / 8 bytes | — | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
-| metadata_target_C O2 / G6 +0x20 / 8 bytes | — | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
+| metadata_target_B O2 / G0 +0x20 / 8 bytes / source guard C0 `true` | metadata_dispatch_B / G1 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
+| metadata_target_A O2 / G3 +0x20 / 8 bytes / source guard C2 `true` | metadata_dispatch_A / G7 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
+| metadata_target_C O2 / G6 +0x20 / 8 bytes / source guard C4 `true` | metadata_dispatch_C / G4 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
 
 ## Typed guard atoms
 

@@ -7,7 +7,7 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v20-8433bd32ed147d7f12b6d7a62ec8221eccccb9fca7012c93a1eb665a5007a442` |
+| Model identity | `psm-model-sha256-v20-6dc6ea9f95181d32f37cc2f584152ca99b2125922b00dc5a26a959a7b0c88a36` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 4 |
-| Relations / fields / type uses / frontiers | 89 / 6 / 94 / 5 |
+| Relations / fields / type uses / frontiers | 89 / 8 / 94 / 5 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -381,6 +381,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
 | G5 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
+| G8 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O12 / actual O9 / delta 0 |
+| G9 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O18 / actual O14 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -388,8 +390,8 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x18/4B / R | F0 |
-| S1 | G1 | 1 | yes | +0x10/8B / R | F1 |
+| S0 | G0, G9 | 1 | yes | +0x18/4B / R | F0, F7 |
+| S1 | G1, G8 | 1 | yes | +0x10/8B / R | F1, F6 |
 | S2 | G2, G4 | 1 | yes | +0x0/8B / R / data pointer | F2, F4 |
 | S3 | G3, G5 | 1 | yes | +0x8/8B / R / code pointer | F3, F5 |
 
@@ -535,14 +537,16 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| ped_virtual_update O2 / G0 +0x18 / 4 bytes | — | dispatch_returned_receivers O14 -> ped_virtual_update O4 | C10 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
-| vehicle_virtual_update O2 / G1 +0x10 / 8 bytes | — | dispatch_returned_receivers O9 -> vehicle_virtual_update O4 | C8 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
-| dispatch_returned_receivers O9 / G2 +0x0 / 8 bytes | — | dispatch_returned_receivers O6 -> dispatch_returned_receivers O3 | C7 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` |
-| dispatch_returned_receivers O15 / G4 +0x0 / 8 bytes | — | dispatch_returned_receivers O8 -> dispatch_returned_receivers O4 | C9 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` |
+| ped_virtual_update O2 / G0 +0x18 / 4 bytes / source guard C0 `true` | dispatch_returned_receivers / G9 +0x18 / 4 bytes (delta +0x0, may) | dispatch_returned_receivers O14 -> ped_virtual_update O4 | C10 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
+| vehicle_virtual_update O2 / G1 +0x10 / 8 bytes / source guard C1 `true` | dispatch_returned_receivers / G8 +0x10 / 8 bytes (delta +0x0, may) | dispatch_returned_receivers O9 -> vehicle_virtual_update O4 | C8 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
+| dispatch_returned_receivers O9 / G2 +0x0 / 8 bytes / source guard C2 `true` | — | dispatch_returned_receivers O6 -> dispatch_returned_receivers O3 | C7 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` |
+| dispatch_returned_receivers O15 / G4 +0x0 / 8 bytes / source guard C2 `true` | — | dispatch_returned_receivers O8 -> dispatch_returned_receivers O4 | C9 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` |
+| vehicle_virtual_update O2 / G8 +0x10 / 8 bytes / source guard C8 `true` | — | return_virtual_receiver O1 -> dispatch_returned_receivers O1 | C4 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` |
+| ped_virtual_update O2 / G9 +0x18 / 4 bytes / source guard C10 `true` | — | return_virtual_receiver O1 -> dispatch_returned_receivers O2 | C6 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` |
 
 ## Typed guard atoms
 

@@ -7,7 +7,7 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v20-aeea5d02d7e5d8e930e4f34234ebd69342595436c9342f1096377cad6ba08ff6` |
+| Model identity | `psm-model-sha256-v20-82e73cc0355b1bcd03138a565d67c43e48cc011c676b90662c7c7be300354cac` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Memory accesses / transparent queries | 3 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 74 / 4 / 72 / 0 |
+| Relations / fields / type uses / frontiers | 74 / 5 / 72 / 0 |
 | Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -186,7 +186,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | -16 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | machine observation |
-| G2 | -16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | field #0 via call O5 / actual O5 / delta -24 |
+| G2 | -16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O5 / delta -24 |
+| G12 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -195,7 +196,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x8/4B / W | F0 |
-| S1 | G1 | 1 | yes | +0x20/4B / R | F1 |
+| S1 | G1, G12 | 1 | yes | +0x20/4B / R | F1, F4 |
 | S2 | G2 | 1 | yes | -0x10/4B / RW / integer | F2, F3 |
 
 ## Object origin evidence
@@ -308,12 +309,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| hidden_sret_receiver_callee O2 / G0 +0x8 / 4 bytes | hidden_sret_receiver_caller / G2 -0x10 / 4 bytes (delta -0x18, may) | hidden_sret_receiver_caller O5 -> hidden_sret_receiver_callee O5 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
-| hidden_sret_receiver_callee O4 / G1 +0x20 / 4 bytes | — | hidden_sret_receiver_caller O4 -> hidden_sret_receiver_callee O9 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
+| hidden_sret_receiver_callee O2 / G0 +0x8 / 4 bytes / source guard C0 `true` | hidden_sret_receiver_caller / G2 -0x10 / 4 bytes (delta -0x18, may) | hidden_sret_receiver_caller O5 -> hidden_sret_receiver_callee O5 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
+| hidden_sret_receiver_callee O4 / G1 +0x20 / 4 bytes / source guard C0 `true` | hidden_sret_receiver_caller / G12 +0x20 / 4 bytes (delta +0x0, may) | hidden_sret_receiver_caller O4 -> hidden_sret_receiver_callee O9 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
 
 ## Typed guard atoms
 

@@ -1481,8 +1481,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 *field.projection_source_field >= index ||
                 *field.projection_call_occurrence >= model.occurrences.size() ||
                 *field.projection_actual_occurrence >= model.occurrences.size() ||
-                model.occurrences[*field.projection_call_occurrence].kind != SemanticNodeKind::operation ||
-                *field.projection_byte_displacement == 0) {
+                model.occurrences[*field.projection_call_occurrence].kind != SemanticNodeKind::operation) {
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Projected field provenance is incomplete or invalid"));
             }

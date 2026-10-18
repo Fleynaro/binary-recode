@@ -7,7 +7,7 @@ Distinct same-shaped Account and Car origins each have a typed +0x10 read and al
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_generic_helper_and_phi_keep_origins_separate` |
-| Model identity | `psm-model-sha256-v20-d0416e5e02d07eac45cbe2d10eb62c818b0fca50cf72e10742b00db78d1907b7` |
+| Model identity | `psm-model-sha256-v20-81c9bfcfdc289ac4edf416442c837321a082a81999e8a4a983ebbdb97c562c8f` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ Distinct same-shaped Account and Car origins each have a typed +0x10 read and al
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 5 / 0 |
-| Relations / fields / type uses / frontiers | 60 / 3 / 50 / 0 |
+| Relations / fields / type uses / frontiers | 60 / 8 / 50 / 0 |
 | Source instructions / exact encodings / observed bytes | 27 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -334,6 +334,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G4 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `((true && register:64:8 != const:1:8) &#124;&#124; (true && register:64:8 == const:1:8))` | may | field #2 / source guard context C2 `true` via call O8 / actual O4 / delta 0 |
+| G13 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O6 / delta 0 |
+| G13 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #2 / source guard context C2 `true` via call O7 / actual O4 / delta 0 |
+| G14 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O5 / actual O3 / delta 0 |
+| G14 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #2 / source guard context C2 `true` via call O9 / actual O5 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -341,7 +346,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G1, G2 | 1 | yes | +0x10/8B / R | F0, F1, F2 |
+| S0 | G0, G1, G2, G4, G13, G14 | 1 | yes | +0x10/8B / R | F0, F1, F2, F3, F4, F5, F6, F7 |
 
 ## Object origin evidence
 
@@ -432,15 +437,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each row keeps the callee's local observation and shows a caller-relative field row only when an exact, unguarded constant address adjustment can be composed through that callsite; certainty never exceeds the call binding. Guarded, computed, or ambiguous routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation | Caller field view | Call binding | Invocation context |
+| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| s1_16_account_use O2 / G0 +0x10 / 8 bytes | — | s1_16_two_object_helper_dispatch O6 -> s1_16_account_use O4 | C6 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=3) && (true)` |
-| s1_16_car_use O2 / G1 +0x10 / 8 bytes | — | s1_16_two_object_helper_dispatch O3 -> s1_16_car_use O4 | C7 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=5) && (true)` |
-| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes | — | s1_16_phi_object_helper_dispatch O4 -> s1_16_generic_field_reader O4 | C5 / s1_16_phi_object_helper_dispatch / `callsite(psm-function-sha256-v1-156d0e4ac633874ba8d028f7f5128895f5e7d10ceea19998e57637f29b5ab794,op=8) && (((true && register:64:8 != const:1:8) || (true && register:64:8 == const:1:8)))` |
-| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes | — | s1_16_two_object_helper_dispatch O4 -> s1_16_generic_field_reader O4 | C8 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=7) && (true)` |
-| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes | — | s1_16_two_object_helper_dispatch O5 -> s1_16_generic_field_reader O4 | C9 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=9) && (true)` |
+| s1_16_account_use O2 / G0 +0x10 / 8 bytes / source guard C0 `true` | s1_16_two_object_helper_dispatch / G13 +0x10 / 8 bytes (delta +0x0, may) | s1_16_two_object_helper_dispatch O6 -> s1_16_account_use O4 | C6 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=3) && (true)` |
+| s1_16_car_use O2 / G1 +0x10 / 8 bytes / source guard C1 `true` | s1_16_two_object_helper_dispatch / G14 +0x10 / 8 bytes (delta +0x0, may) | s1_16_two_object_helper_dispatch O3 -> s1_16_car_use O4 | C7 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=5) && (true)` |
+| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes / source guard C2 `true` | s1_16_phi_object_helper_dispatch / G4 +0x10 / 8 bytes (delta +0x0, may) | s1_16_phi_object_helper_dispatch O4 -> s1_16_generic_field_reader O4 | C5 / s1_16_phi_object_helper_dispatch / `callsite(psm-function-sha256-v1-156d0e4ac633874ba8d028f7f5128895f5e7d10ceea19998e57637f29b5ab794,op=8) && (((true && register:64:8 != const:1:8) || (true && register:64:8 == const:1:8)))` |
+| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes / source guard C2 `true` | s1_16_two_object_helper_dispatch / G13 +0x10 / 8 bytes (delta +0x0, may) | s1_16_two_object_helper_dispatch O4 -> s1_16_generic_field_reader O4 | C8 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=7) && (true)` |
+| s1_16_generic_field_reader O2 / G2 +0x10 / 8 bytes / source guard C2 `true` | s1_16_two_object_helper_dispatch / G14 +0x10 / 8 bytes (delta +0x0, may) | s1_16_two_object_helper_dispatch O5 -> s1_16_generic_field_reader O4 | C9 / s1_16_two_object_helper_dispatch / `callsite(psm-function-sha256-v1-ba8095bb33b2f35ef2a9a61f0a1b13f6acb5d589f24e9726791348c965fe7f57,op=9) && (true)` |
 
 ## Typed guard atoms
 
@@ -627,6 +632,7 @@ flowchart LR
 - The independent Account and Car reader bodies each perform an exact eight-byte read at +0x10.
 - Account and Car retain different owner groups while their equal +0x10/8B observations share one shape candidate.
 - The same helper body performs one exact eight-byte read at +0x10 for each of three matched invocations.
+- The shared shape includes callsite-projected object views while retaining only three distinct source LOADs.
 - The first and second direct call inputs resolve to the independent RCX Account and RDX Car entries.
 - The third helper call consumes a real two-edge PHI whose branch-local inputs trace to Account and Car.
 - Forward traversals from both source pointers and the PHI reach the shared helper LOAD through their own call contexts.
