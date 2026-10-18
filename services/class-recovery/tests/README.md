@@ -118,8 +118,22 @@ documentation-only oracles and are never passed to the analyzer.
   `+0x08` while leaving its pointer origin and relation to the complete object unresolved. These cases assert image
   read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
   semantic-model report and a paired raw Global DFG report with backward and forward traversals. The same raw stage
-  also checks the vptr and method-slot relocations and the final LOAD-to-CALLIND operand path. The
-  The same phase fixture now dispatches through the Entity table before the derived Vehicle vptr store and through the
+  also checks the vptr and method-slot relocations and the final LOAD-to-CALLIND operand path.
+  The canonical positive-route test fixes the image layout to the plan's left/right vbptr slots at `+0x08` and `+0x20`,
+  uses signed table entries `+0x38` and `+0x20`, and emits the right-hand route first in Low P-code. It requires both
+  `SubobjectAt(+0x40)` relations to cite their own table LOADs, one shared field owner, and a separate right-base
+  view at `+0x18`. Its paired [semantic-model report](reports/semantic_model/VbtableCanonicalPositiveRoutesConverge.md)
+  and [raw Global DFG report](reports/global_dfg/control_flow/VbtableCanonicalPositiveRoutesConverge.md) show the
+  table bytes, address routes, and backward/forward traversals. The backward raw traversal is explicitly partial at
+  the image-backed memory boundary; exact image bytes are rendered separately and the semantic model is complete.
+  The original negative-offset route, table-only mutation, and unknown-table frontier have their own paired reports:
+  [shared virtual base](reports/semantic_model/VbtableRoutesResolveOneSharedVirtualBase.md),
+  [table mutation](reports/semantic_model/VbtableDataMutationRetractsSharedVirtualBase.md), and
+  [unmapped entry](reports/semantic_model/UnmappedVbtableEntryRemainsUnresolved.md), with raw graphs under
+  [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/).
+  Separate receiver-call paths through both intermediate bases and constructor-time vbptr phase changes remain
+  required before the complete S2.8 variant matrix is closed. The same phase fixture now dispatches through the Entity
+  table before the derived Vehicle vptr store and through the
   Vehicle table after it, pinning base-to-derived chronology without carrying both candidates into one call. This
   covers S2.2 while retaining a residual unknown alternative at every dispatch. The
   `VtableDiscoveryUnlocksMoreDiscovery` scenario separately proves the initial image relocation, initially empty

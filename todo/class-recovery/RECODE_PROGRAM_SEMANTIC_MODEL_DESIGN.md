@@ -1078,6 +1078,30 @@ show the guarded branch, matched return route, caller read, and backward/forward
 Class Recovery VERIFY pass, including Mermaid parsing. This closes the S2.7 fixture gate; S2.8 and later remain
 required.
 
+S2.8's signed-table core now has both the noncanonical negative-displacement route and the canonical positive
+layout. The existing `ResolvesTwoVbtableRoutesToOneVirtualBaseView` fixture reads `+0x38` and sign-extended `-0x18`
+from independently relocated vbtable images, merges only the resolved shared address, preserves the right intermediate
+base, resolves a virtual call from the shared base, and rebuilds after changing only the right entry. Its paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/VbtableRoutesResolveOneSharedVirtualBase.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/VbtableRoutesResolveOneSharedVirtualBase.md)
+show the original route; the [mutation report](../../services/class-recovery/tests/reports/semantic_model/VbtableDataMutationRetractsSharedVirtualBase.md)
+and [unmapped-entry report](../../services/class-recovery/tests/reports/semantic_model/UnmappedVbtableEntryRemainsUnresolved.md)
+show retraction and the unresolved external-table boundary. The new
+`ResolvesCanonicalPositiveVbtableRoutesInReverseOrder` fixture puts the right subobject at `+0x18`, its vbptr at
+`+0x20`, and processes that route before the left route. Exact signed entries `+0x20` and `+0x38` both resolve to
+complete-object `+0x40`; assertions require two must-strength SubobjectAt relations supported by their distinct table
+LOADs, the shared field owner at `+0x08`, and a separate `+0x18` intermediate base. The paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/VbtableCanonicalPositiveRoutesConverge.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/VbtableCanonicalPositiveRoutesConverge.md)
+include backward/forward Mermaid traversals and exact image evidence. The backward raw traversal is partial at its
+unmodeled image-memory dependency; the semantic model itself is complete with no frontiers, and the report explains
+that these are separate boundaries. The focused three-case REWRITE/VERIFY checks and the full Class Recovery VERIFY
+pass, including Mermaid validation.
+
+S2.8 is not closed yet. The stress fixture still requires explicit calls through `VLeft*`, `VRight*`, and `VBase*`
+with distinct receiver addresses that remain tied to one complete object, plus construction-phase vbptr writes. Keep
+the S2.8 matrix open until those receiver and phase cases have paired reports and pass the full focused suite.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
