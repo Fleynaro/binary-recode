@@ -4497,6 +4497,7 @@ public:
         std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
         std::uint64_t pointer_call_input_query_count{};
         std::uint64_t pointer_call_address_root_count{};
+        std::uint64_t vector_return_binding_count{};
         std::uint64_t interprocedural_field_projection_count{};
         std::uint64_t preserved_call_effect_rebase_count{};
 
@@ -7371,6 +7372,37 @@ public:
                                                      ? std::nullopt
                                                      : full_bit_range(source_value->storage);
                         const auto destination_bits = full_bit_range(effect->storage);
+                        // Microsoft x64 returns 128-bit vector values in XMM0 even though its ordinary fast-call
+                        // profile passes such arguments indirectly. Require the callee's explicit vector return
+                        // slot and exact full-width source/effect ranges before attaching vector-use evidence.
+                        const recode::core::AbiRegisterSlot* vector_return_slot{};
+                        if (source_work->graph->calling_convention_profile) {
+                            const auto found_vector_slot = std::ranges::find_if(
+                                source_work->graph->calling_convention_profile->return_register_slots,
+                                [&](const recode::core::AbiRegisterSlot& slot) {
+                                    return slot.value_class == recode::core::AbiValueClass::vector &&
+                                           slot.storage == effect->storage && source_value != source_work->graph->values.end() &&
+                                           source_value->storage == slot.storage;
+                                });
+                            if (found_vector_slot !=
+                                source_work->graph->calling_convention_profile->return_register_slots.end())
+                                vector_return_slot = &*found_vector_slot;
+                        }
+                        if (vector_return_slot && source_bits && destination_bits &&
+                            source_bits->begin_bit == 0U && destination_bits->begin_bit == 0U &&
+                            vector_return_slot->storage.size <= std::numeric_limits<std::uint32_t>::max() / 8U &&
+                            source_bits->end_bit == destination_bits->end_bit &&
+                            source_bits->end_bit == vector_return_slot->storage.size * 8U) {
+                            model->type_evidence.push_back(SemanticTypeEvidence{
+                                source_occurrence->second, SemanticTypeKind::vector_value,
+                                static_cast<std::uint32_t>(source_bits->end_bit), call_operation->second,
+                                strength, context});
+                            model->type_evidence.push_back(SemanticTypeEvidence{
+                                effect_occurrence->second, SemanticTypeKind::vector_value,
+                                static_cast<std::uint32_t>(destination_bits->end_bit), call_operation->second,
+                                strength, context});
+                            ++vector_return_binding_count;
+                        }
                         model->relations.push_back(SemanticRelationFact{
                             SemanticRelationKind::call_return, source_occurrence->second,
                             effect_occurrence->second, source_bits, destination_bits, call_operation->second,
@@ -8236,6 +8268,8 @@ public:
                        static_cast<std::int64_t>(pointer_call_input_query_count));
         span.attribute("class_recovery.pointer_call_address_root_count",
                        static_cast<std::int64_t>(pointer_call_address_root_count));
+        span.attribute("class_recovery.vector_return_binding_count",
+                       static_cast<std::int64_t>(vector_return_binding_count));
         span.attribute("class_recovery.preserved_call_effect_rebase_count",
                        static_cast<std::int64_t>(preserved_call_effect_rebase_count));
         span.attribute("class_recovery.interprocedural_field_projection_count",

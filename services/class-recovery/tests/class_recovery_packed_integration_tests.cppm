@@ -8,6 +8,7 @@ module;
 export module recode.service.class_recovery.packed_integration_tests;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.address_space;
 import recode.core.contracts.class_recovery;
@@ -181,6 +182,154 @@ using recode::services::global_dfg::tests::storage;
         }, return_flow()),
     });
     input.memory_big_endian = false;
+    return input;
+}
+
+/// Builds a numeric record reader whose Low P-code separates scalar uses from an actual nested dereference.
+/// @param entry Stable code entry used for instruction and temporary-storage identities.
+/// @return Machine-only graph reading flags, f32/f64 values, a pointer candidate, and its +4 child field.
+/// @pre RCX contains the record address and the fixture provider uses little-endian memory.
+/// @post The flags value reaches signed and unsigned comparisons, while the loaded payload is dereferenced only
+///       after a non-null branch and the floating-point velocity is never used as an address.
+[[nodiscard]] GlobalDfgFunctionInput numeric_record_type_fixture(std::uint64_t entry) {
+    const std::string name{"fx_numeric_uses"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto flags_address = storage("unique", entry + 0x100U, 8U);
+    const auto flags = storage("unique", entry + 0x108U, 4U);
+    const auto mass_address = storage("unique", entry + 0x110U, 8U);
+    const auto mass = storage("unique", entry + 0x118U, 4U);
+    const auto velocity_address = storage("unique", entry + 0x120U, 8U);
+    const auto velocity = storage("unique", entry + 0x128U, 8U);
+    const auto payload_address = storage("unique", entry + 0x130U, 8U);
+    const auto payload = storage("unique", entry + 0x138U, 8U);
+    const auto scaled_mass = storage("unique", entry + 0x140U, 4U);
+    const auto adjusted_velocity = storage("unique", entry + 0x148U, 8U);
+    const auto velocity_bits_plus_one = storage("unique", entry + 0x150U, 8U);
+    const auto signed_flags_predicate = storage("unique", entry + 0x158U, 1U);
+    const auto unsigned_flags_predicate = storage("unique", entry + 0x160U, 1U);
+    const auto has_payload = storage("unique", entry + 0x168U, 1U);
+    const auto child_address = storage("unique", entry + 0x170U, 8U);
+    const auto child_value = storage("unique", entry + 0x178U, 4U);
+    const auto child_value_plus_one = storage("unique", entry + 0x180U, 4U);
+    const auto child_entry = entry + 2U;
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, flags_address, {receiver, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, flags,
+                      {storage("const", 1U, 8U), flags_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, mass_address, {receiver, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, mass,
+                      {storage("const", 1U, 8U), mass_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, velocity_address, {receiver, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, velocity,
+                      {storage("const", 1U, 8U), velocity_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::float_mult, scaled_mass,
+                      {mass, storage("const", 0x411cf5c3U, 4U)}),
+            operation(PcodeOpcode::float_add,
+                      adjusted_velocity, {velocity, storage("const", 0x3ff8000000000000ULL, 8U)}),
+            // The same floating result is deliberately reinterpreted as integer bits at a separate use site.
+            operation(PcodeOpcode::int_add, velocity_bits_plus_one,
+                      {adjusted_velocity, storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::int_sless, signed_flags_predicate, {flags, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::int_less, unsigned_flags_predicate, {flags, storage("const", 7U, 4U)}),
+            operation(PcodeOpcode::int_not_equal, has_payload, {payload, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", child_entry, 8U), has_payload}),
+        }, conditional_flow("ram", child_entry)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}),
+        }, return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, child_entry}, {
+            operation(PcodeOpcode::int_add, child_address, {payload, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, child_value,
+                      {storage("const", 1U, 8U), child_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, child_value_plus_one,
+                      {child_value, storage("const", 1U, 4U)}),
+            // The child arithmetic result is intentionally not a RETURN operand; RETURN carries the control target.
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    return input;
+}
+
+/// Builds a caller that receives a 128-bit value in XMM0 and also observes an unrelated opaque 16-byte memory span.
+/// @param entry Stable code entry used for instruction and temporary-storage identities.
+/// @param vector_source_entry Direct callee address whose vector-class return slot is XMM0.
+/// @param profile Established ABI profile used to resolve the callee's vector return register.
+/// @return Machine-only graph that reads the returned vector, extracts two scalar lanes, and retains an opaque read.
+/// @pre The callee exists in the same Global DFG service and returns exactly 16 bytes through XMM0.
+/// @post The call effect is a vector return, while the unrelated memory load remains untyped by width alone.
+[[nodiscard]] GlobalDfgFunctionInput simd_scalar_lane_fixture(
+    std::uint64_t entry, std::uint64_t vector_source_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"fx_numeric_simd"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto packed_bytes = storage("unique", entry + 0x108U, 16U);
+    const auto float_lane = storage("unique", entry + 0x118U, 4U);
+    const auto integer_lane = storage("unique", entry + 0x120U, 4U);
+    const auto scaled_float_lane = storage("unique", entry + 0x128U, 4U);
+    const auto incremented_integer_lane = storage("unique", entry + 0x130U, 4U);
+    const auto opaque_address = storage("unique", entry + 0x138U, 8U);
+    const auto opaque_bytes = storage("unique", entry + 0x140U, 16U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, opaque_address, {receiver, storage("const", 0x30U, 8U)}),
+            operation(PcodeOpcode::load, opaque_bytes,
+                      {storage("const", 1U, 8U), opaque_address}, memory_space("ram")),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", vector_source_entry, 8U)}),
+            operation(PcodeOpcode::copy, packed_bytes, {storage("register", 0x100U, 16U)}),
+            operation(PcodeOpcode::subpiece, float_lane, {packed_bytes, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::subpiece, integer_lane, {packed_bytes, storage("const", 4U, 4U)}),
+            operation(PcodeOpcode::float_mult, scaled_float_lane,
+                      {float_lane, storage("const", 0x40000000U, 4U)}),
+            operation(PcodeOpcode::int_add, incremented_integer_lane,
+                      {integer_lane, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a direct callee that returns an exact 128-bit memory payload through the Microsoft x64 vector return slot.
+/// @param entry Stable address of the function body and its temporary-storage identities.
+/// @param profile Established ABI profile whose vector-class return slot is the full XMM0 range.
+/// @return Machine-only graph with a 16-byte load, scalar SUBPIECE uses, and an unchanged XMM0 return.
+/// @pre RCX points to a little-endian byte buffer and the profile resolves a 16-byte vector return in XMM0.
+/// @post Only the ABI result role supplies vector-use evidence; the memory width alone remains insufficient.
+[[nodiscard]] GlobalDfgFunctionInput vector_source_fixture(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"fx_vector_source"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto vector_address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_vector = storage("unique", entry + 0x108U, 16U);
+    const auto float_lane = storage("unique", entry + 0x118U, 4U);
+    const auto integer_lane = storage("unique", entry + 0x120U, 4U);
+    const auto scaled_float_lane = storage("unique", entry + 0x128U, 4U);
+    const auto incremented_integer_lane = storage("unique", entry + 0x130U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, vector_address, {receiver, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, loaded_vector,
+                      {storage("const", 1U, 8U), vector_address}, memory_space("ram")),
+            operation(PcodeOpcode::subpiece, float_lane, {loaded_vector, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::subpiece, integer_lane, {loaded_vector, storage("const", 4U, 4U)}),
+            operation(PcodeOpcode::float_mult, scaled_float_lane,
+                      {float_lane, storage("const", 0x40000000U, 4U)}),
+            operation(PcodeOpcode::int_add, incremented_integer_lane,
+                      {integer_lane, storage("const", 1U, 4U)}),
+            // The vector result is the XMM0 machine state written here; RETURN's input is only a control target.
+            operation(PcodeOpcode::copy, storage("register", 0x100U, 16U), {loaded_vector}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    input.calling_convention_profile = profile;
     return input;
 }
 
@@ -701,6 +850,512 @@ TEST(ClassRecoveryPackedIntegration, PackedUnalignedOverlapRetainsByteSpans) {
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.query.backward_value_flow";
     })) << "Packed extraction and guarded alternative reports must exercise transparent backward traversal.";
+}
+
+/// Verifies scalar interpretations require machine uses, and a pointer role requires a real downstream dereference.
+/// The fixture combines signed and unsigned comparisons over one field, f32/f64 arithmetic, a nested payload read,
+/// and a 128-bit LOAD whose SUBPIECE lanes have different scalar uses before and after an XMM0 vector return. These
+/// assertions prevent width alone from turning numeric bits into pointers or inventing a homogeneous vector type.
+TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEvidence) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t numeric_entry = 0x832000U;
+    constexpr std::uint64_t simd_entry = 0x833000U;
+    constexpr std::uint64_t vector_source_entry = 0x834000U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    const auto numeric_input = numeric_record_type_fixture(numeric_entry);
+    const auto vector_source_input = vector_source_fixture(vector_source_entry, profile);
+    const auto simd_input = simd_scalar_lane_fixture(simd_entry, vector_source_entry, profile);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto numeric_graph_result = global_dfg->build_function(numeric_input);
+    ASSERT_TRUE(numeric_graph_result) << numeric_graph_result.error().message;
+    const auto numeric_graph = *numeric_graph_result;
+    const auto vector_source_graph_result = global_dfg->build_function(vector_source_input);
+    ASSERT_TRUE(vector_source_graph_result) << vector_source_graph_result.error().message;
+    const auto vector_source_graph = *vector_source_graph_result;
+    const auto simd_graph_result = global_dfg->build_function(simd_input);
+    ASSERT_TRUE(simd_graph_result) << simd_graph_result.error().message;
+    const auto simd_graph = *simd_graph_result;
+    EXPECT_EQ(numeric_graph->memory_big_endian, std::optional<bool>{false});
+    EXPECT_EQ(simd_graph->memory_big_endian, std::optional<bool>{false});
+    EXPECT_EQ(vector_source_graph->memory_big_endian, std::optional<bool>{false});
+
+    const auto model_result = class_recovery->build(*global_dfg, "S1.13_scalar_type_uses_v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    std::ostringstream model_frontiers;
+    for (const auto& frontier : model.frontiers)
+        model_frontiers << frontier.reason << ": " << frontier.explanation << '\n';
+    ASSERT_TRUE(model.complete) << model_frontiers.str();
+    ASSERT_EQ(model.functions.size(), 3U);
+    /// Maps one immutable graph function key to this model generation's dense function ordinal.
+    /// @param key Durable function identity from the graph fixture being checked.
+    /// @return Dense function index, or no value if model construction omitted the function.
+    const auto function_index = [&](const auto& key) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& function) {
+            return function.function == key;
+        });
+        if (found == model.functions.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::ranges::distance(model.functions.begin(), found));
+    };
+    const auto numeric_function = function_index(numeric_input.function.key);
+    const auto simd_function = function_index(simd_input.function.key);
+    const auto vector_source_function = function_index(vector_source_input.function.key);
+    ASSERT_TRUE(numeric_function);
+    ASSERT_TRUE(simd_function);
+    ASSERT_TRUE(vector_source_function);
+
+    /// Finds the graph-local value occurrence in the function selected by its durable identity.
+    /// @param key Durable function identity that disambiguates graph-local numeric IDs.
+    /// @param value Graph-local SSA value identity to resolve into the model.
+    /// @return Dense model occurrence index, or no value when the value was not indexed.
+    const auto value_occurrence = [&](const auto& key, GlobalDfgId value) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.kind == SemanticNodeKind::value && occurrence.local_id == value &&
+                   occurrence.function_index < model.functions.size() &&
+                   model.functions[occurrence.function_index].function == key;
+        });
+        if (found == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::ranges::distance(model.occurrences.begin(), found));
+    };
+    /// Resolves an operation ID to its operation occurrence while keeping equal local IDs in separate functions apart.
+    /// @param key Durable function identity that owns the operation.
+    /// @param operation Graph-local Low P-code operation identity.
+    /// @return Dense model operation occurrence index, or no value when it was omitted.
+    const auto operation_occurrence = [&](const auto& key, GlobalDfgId operation) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.kind == SemanticNodeKind::operation && occurrence.local_id == operation &&
+                   occurrence.function_index < model.functions.size() &&
+                   model.functions[occurrence.function_index].function == key;
+        });
+        if (found == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::ranges::distance(model.occurrences.begin(), found));
+    };
+    /// Checks one evidence row at its value, kind, bit width, and establishing machine operation.
+    /// @param subject Model value occurrence receiving the interpretation constraint.
+    /// @param kind Machine-use category supported by the operation.
+    /// @param bit_width Width consumed or produced at that use site.
+    /// @param provenance Operation occurrence that must establish this evidence.
+    /// @return True if a matching must/may type-use row exists for this exact machine use.
+    const auto has_type_use = [&](std::uint32_t subject, SemanticTypeKind kind, std::uint32_t bit_width,
+                                  std::uint32_t provenance) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == subject && evidence.kind == kind &&
+                   evidence.bit_width == bit_width && evidence.provenance_occurrence == provenance &&
+                   evidence.strength != SemanticEvidenceStrength::unknown;
+        });
+    };
+    /// Checks that a value has no evidence for a forbidden interpretation in the whole-program model.
+    /// @param subject Model value occurrence whose use sites are being inspected.
+    /// @param kind Machine-use category that must not be inferred from this value.
+    /// @return True when the type evidence table contains no row of that kind for the value.
+    const auto lacks_type_use = [&](std::uint32_t subject, SemanticTypeKind kind) {
+        return std::ranges::none_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == subject && evidence.kind == kind;
+        });
+    };
+
+    const auto flags_load = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x108U, 4U});
+    const auto mass_load = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x118U, 4U});
+    const auto velocity_load = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x128U, 8U});
+    const auto payload_load = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x138U, 8U});
+    const auto child_load = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::load, StorageLocation{"unique", numeric_entry + 0x178U, 4U});
+    const auto float_multiply = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::float_mult, StorageLocation{"unique", numeric_entry + 0x140U, 4U});
+    const auto float_add = find_local_graph_operation(
+        *numeric_graph, PcodeOpcode::float_add, StorageLocation{"unique", numeric_entry + 0x148U, 8U});
+    const auto signed_compare = find_local_graph_operation(*numeric_graph, PcodeOpcode::int_sless);
+    const auto unsigned_compare = find_local_graph_operation(*numeric_graph, PcodeOpcode::int_less);
+    const auto simd_load = find_local_graph_operation(
+        *vector_source_graph, PcodeOpcode::load, StorageLocation{"unique", vector_source_entry + 0x108U, 16U});
+    const auto opaque_load = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::load, StorageLocation{"unique", simd_entry + 0x140U, 16U});
+    const auto float_extract = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::subpiece, StorageLocation{"unique", simd_entry + 0x118U, 4U});
+    const auto integer_extract = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::subpiece, StorageLocation{"unique", simd_entry + 0x120U, 4U});
+    const auto simd_float_use = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::float_mult, StorageLocation{"unique", simd_entry + 0x128U, 4U});
+    const auto simd_integer_use = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::int_add, StorageLocation{"unique", simd_entry + 0x130U, 4U});
+    const auto vector_register_copy = find_local_graph_operation(
+        *vector_source_graph, PcodeOpcode::copy, StorageLocation{"register", 0x100U, 16U});
+    const auto vector_call_copy = find_local_graph_operation(
+        *simd_graph, PcodeOpcode::copy, StorageLocation{"unique", simd_entry + 0x108U, 16U});
+    const auto vector_call = find_local_graph_operation(*simd_graph, PcodeOpcode::call);
+    ASSERT_NE(flags_load, nullptr);
+    ASSERT_NE(mass_load, nullptr);
+    ASSERT_NE(velocity_load, nullptr);
+    ASSERT_NE(payload_load, nullptr);
+    ASSERT_NE(child_load, nullptr);
+    ASSERT_NE(float_multiply, nullptr);
+    ASSERT_NE(float_add, nullptr);
+    ASSERT_NE(signed_compare, nullptr);
+    ASSERT_NE(unsigned_compare, nullptr);
+    ASSERT_NE(simd_load, nullptr);
+    ASSERT_NE(opaque_load, nullptr);
+    ASSERT_NE(float_extract, nullptr);
+    ASSERT_NE(integer_extract, nullptr);
+    ASSERT_NE(simd_float_use, nullptr);
+    ASSERT_NE(simd_integer_use, nullptr);
+    ASSERT_NE(vector_register_copy, nullptr);
+    ASSERT_NE(vector_call_copy, nullptr);
+    ASSERT_NE(vector_call, nullptr);
+    const auto flags_value = find_local_operation_output(*numeric_graph, flags_load->id);
+    const auto mass_value = find_local_operation_output(*numeric_graph, mass_load->id);
+    const auto velocity_value = find_local_operation_output(*numeric_graph, velocity_load->id);
+    const auto payload_value = find_local_operation_output(*numeric_graph, payload_load->id);
+    const auto child_value = find_local_operation_output(*numeric_graph, child_load->id);
+    const auto simd_value = find_local_operation_output(*vector_source_graph, simd_load->id);
+    const auto opaque_value = find_local_operation_output(*simd_graph, opaque_load->id);
+    const auto float_lane_value = find_local_operation_output(*simd_graph, float_extract->id);
+    const auto integer_lane_value = find_local_operation_output(*simd_graph, integer_extract->id);
+    const auto vector_register_value = find_local_operation_output(*vector_source_graph, vector_register_copy->id);
+    const auto vector_call_copy_value = find_local_operation_output(*simd_graph, vector_call_copy->id);
+    ASSERT_TRUE(flags_value);
+    ASSERT_TRUE(mass_value);
+    ASSERT_TRUE(velocity_value);
+    ASSERT_TRUE(payload_value);
+    ASSERT_TRUE(child_value);
+    ASSERT_TRUE(simd_value);
+    ASSERT_TRUE(opaque_value);
+    ASSERT_TRUE(float_lane_value);
+    ASSERT_TRUE(integer_lane_value);
+    ASSERT_TRUE(vector_register_value);
+    ASSERT_TRUE(vector_call_copy_value);
+    const auto flags_occurrence = value_occurrence(numeric_input.function.key, *flags_value);
+    const auto mass_occurrence = value_occurrence(numeric_input.function.key, *mass_value);
+    const auto velocity_occurrence = value_occurrence(numeric_input.function.key, *velocity_value);
+    const auto payload_occurrence = value_occurrence(numeric_input.function.key, *payload_value);
+    const auto child_occurrence = value_occurrence(numeric_input.function.key, *child_value);
+    const auto simd_occurrence = value_occurrence(vector_source_input.function.key, *simd_value);
+    const auto opaque_occurrence = value_occurrence(simd_input.function.key, *opaque_value);
+    const auto float_lane_occurrence = value_occurrence(simd_input.function.key, *float_lane_value);
+    const auto integer_lane_occurrence = value_occurrence(simd_input.function.key, *integer_lane_value);
+    const auto vector_register_occurrence = value_occurrence(vector_source_input.function.key, *vector_register_value);
+    const auto vector_call_copy_occurrence = value_occurrence(simd_input.function.key, *vector_call_copy_value);
+    const auto vector_return_effect = std::ranges::find_if(simd_graph->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::call_effect &&
+               value.storage == StorageLocation{"register", 0x100U, 16U};
+    });
+    ASSERT_NE(vector_return_effect, simd_graph->values.end());
+    const auto vector_return_effect_occurrence = value_occurrence(simd_input.function.key, vector_return_effect->id);
+    const auto signed_compare_occurrence = operation_occurrence(numeric_input.function.key, signed_compare->id);
+    const auto unsigned_compare_occurrence = operation_occurrence(numeric_input.function.key, unsigned_compare->id);
+    const auto float_multiply_occurrence = operation_occurrence(numeric_input.function.key, float_multiply->id);
+    const auto float_add_occurrence = operation_occurrence(numeric_input.function.key, float_add->id);
+    const auto child_load_occurrence = operation_occurrence(numeric_input.function.key, child_load->id);
+    const auto simd_float_use_occurrence = operation_occurrence(simd_input.function.key, simd_float_use->id);
+    const auto simd_integer_use_occurrence = operation_occurrence(simd_input.function.key, simd_integer_use->id);
+    const auto vector_call_occurrence = operation_occurrence(simd_input.function.key, vector_call->id);
+    ASSERT_TRUE(flags_occurrence);
+    ASSERT_TRUE(mass_occurrence);
+    ASSERT_TRUE(velocity_occurrence);
+    ASSERT_TRUE(payload_occurrence);
+    ASSERT_TRUE(child_occurrence);
+    ASSERT_TRUE(simd_occurrence);
+    ASSERT_TRUE(opaque_occurrence);
+    ASSERT_TRUE(float_lane_occurrence);
+    ASSERT_TRUE(integer_lane_occurrence);
+    ASSERT_TRUE(vector_register_occurrence);
+    ASSERT_TRUE(vector_call_copy_occurrence);
+    ASSERT_TRUE(vector_return_effect_occurrence);
+    ASSERT_TRUE(signed_compare_occurrence);
+    ASSERT_TRUE(unsigned_compare_occurrence);
+    ASSERT_TRUE(float_multiply_occurrence);
+    ASSERT_TRUE(float_add_occurrence);
+    ASSERT_TRUE(child_load_occurrence);
+    ASSERT_TRUE(simd_float_use_occurrence);
+    ASSERT_TRUE(simd_integer_use_occurrence);
+    ASSERT_TRUE(vector_call_occurrence);
+
+    /// Confirms a graph LOAD has an exact machine byte width, independently from any wider semantic lane view.
+    /// @param graph Immutable local graph containing the physical read.
+    /// @param load Low P-code LOAD whose output storage identifies this fixture access.
+    /// @param width Expected physical LOAD size in bytes.
+    /// @return True when the Global DFG preserves that exact operation/access width.
+    const auto has_physical_load = [&](const GlobalDfgLocalGraph& graph, const GlobalDfgOperation* load,
+                                       std::uint32_t width) {
+        return load && std::ranges::any_of(graph.memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.operation == load->id && access.size_bytes == width;
+        });
+    };
+    EXPECT_TRUE(has_physical_load(*numeric_graph, flags_load, 4U));
+    EXPECT_TRUE(has_physical_load(*numeric_graph, mass_load, 4U));
+    EXPECT_TRUE(has_physical_load(*numeric_graph, velocity_load, 8U));
+    EXPECT_TRUE(has_physical_load(*numeric_graph, payload_load, 8U));
+    EXPECT_TRUE(has_physical_load(*numeric_graph, child_load, 4U));
+    EXPECT_TRUE(has_physical_load(*vector_source_graph, simd_load, 16U));
+    EXPECT_TRUE(has_physical_load(*simd_graph, opaque_load, 16U));
+    EXPECT_EQ(model.functions[*numeric_function].memory_big_endian, std::optional<bool>{false});
+    EXPECT_EQ(model.functions[*simd_function].memory_big_endian, std::optional<bool>{false});
+    EXPECT_EQ(model.functions[*vector_source_function].memory_big_endian, std::optional<bool>{false});
+
+    // Both comparison encodings constrain flags as integer bits, without creating a source signedness declaration.
+    EXPECT_TRUE(has_type_use(*flags_occurrence, SemanticTypeKind::integer, 32U, *signed_compare_occurrence));
+    EXPECT_TRUE(has_type_use(*flags_occurrence, SemanticTypeKind::integer, 32U, *unsigned_compare_occurrence));
+    EXPECT_TRUE(lacks_type_use(*flags_occurrence, SemanticTypeKind::data_pointer));
+    EXPECT_TRUE(lacks_type_use(*flags_occurrence, SemanticTypeKind::floating_point));
+    EXPECT_TRUE(has_type_use(*mass_occurrence, SemanticTypeKind::floating_point, 32U,
+                             *float_multiply_occurrence));
+    EXPECT_TRUE(has_type_use(*velocity_occurrence, SemanticTypeKind::floating_point, 64U, *float_add_occurrence));
+    EXPECT_TRUE(lacks_type_use(*velocity_occurrence, SemanticTypeKind::data_pointer))
+        << "The f64 field is not a pointer merely because its physical LOAD is eight bytes wide.";
+
+    /// Matches exact field observations by local function and access site, avoiding offset-only ambiguity.
+    /// @param function Dense function index in this immutable semantic model.
+    /// @param operation Dense occurrence of the observed memory-access operation.
+    /// @param offset Expected byte displacement from that field's object owner.
+    /// @param width Physical machine access width in bytes.
+    /// @param logical_bits Optional lane projected from the physical access.
+    /// @return Pointer to the exact field row, or null when the expected evidence is missing.
+    const auto field_for_access = [&](std::uint32_t function, std::uint32_t operation,
+                                      std::int64_t offset, std::uint32_t width,
+                                      std::optional<SemanticBitRange> logical_bits)
+        -> const SemanticFieldObservation* {
+        const auto found = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.operation_occurrence == operation && field.owner_group < model.object_groups.size() &&
+                   field.byte_offset == offset && field.access_width_bytes == width &&
+                   field.logical_bits == logical_bits && field.operation_occurrence < model.occurrences.size() &&
+                   model.occurrences[field.operation_occurrence].function_index == function;
+        });
+        return found == model.fields.end() ? nullptr : &*found;
+    };
+    const auto flags_load_occurrence = operation_occurrence(numeric_input.function.key, flags_load->id);
+    const auto mass_load_occurrence = operation_occurrence(numeric_input.function.key, mass_load->id);
+    const auto velocity_load_occurrence = operation_occurrence(numeric_input.function.key, velocity_load->id);
+    const auto payload_load_occurrence = operation_occurrence(numeric_input.function.key, payload_load->id);
+    const auto simd_load_occurrence = operation_occurrence(vector_source_input.function.key, simd_load->id);
+    const auto float_extract_occurrence = operation_occurrence(simd_input.function.key, float_extract->id);
+    const auto integer_extract_occurrence = operation_occurrence(simd_input.function.key, integer_extract->id);
+    ASSERT_TRUE(flags_load_occurrence);
+    ASSERT_TRUE(mass_load_occurrence);
+    ASSERT_TRUE(velocity_load_occurrence);
+    ASSERT_TRUE(payload_load_occurrence);
+    ASSERT_TRUE(simd_load_occurrence);
+    ASSERT_TRUE(float_extract_occurrence);
+    ASSERT_TRUE(integer_extract_occurrence);
+    const auto flags_field = field_for_access(*numeric_function, *flags_load_occurrence, 0, 4U, std::nullopt);
+    const auto mass_field = field_for_access(*numeric_function, *mass_load_occurrence, 4, 4U, std::nullopt);
+    const auto velocity_field = field_for_access(*numeric_function, *velocity_load_occurrence, 8, 8U, std::nullopt);
+    const auto payload_field = field_for_access(*numeric_function, *payload_load_occurrence, 0x10, 8U, std::nullopt);
+    ASSERT_NE(flags_field, nullptr);
+    ASSERT_NE(mass_field, nullptr);
+    ASSERT_NE(velocity_field, nullptr);
+    ASSERT_NE(payload_field, nullptr);
+    EXPECT_EQ(flags_field->owner_group, mass_field->owner_group);
+    EXPECT_EQ(flags_field->owner_group, velocity_field->owner_group);
+    EXPECT_EQ(flags_field->owner_group, payload_field->owner_group);
+
+    const auto child_access_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *child_load_occurrence && field.byte_offset == 4 &&
+               field.access_width_bytes == 4U && !field.logical_bits &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == *numeric_function;
+    });
+    ASSERT_NE(child_access_field, model.fields.end());
+    EXPECT_NE(child_access_field->owner_group, payload_field->owner_group)
+        << "The payload's +4 dereference is a child view, not another field of the outer numeric record.";
+    EXPECT_NE(child_access_field->guard, "true")
+        << "The nested field access is reached only after the payload non-null comparison.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *payload_occurrence && evidence.kind == SemanticTypeKind::data_pointer &&
+               evidence.bit_width == 64U && evidence.provenance_occurrence == *child_load_occurrence &&
+               evidence.context_id == child_access_field->context_id &&
+               evidence.strength == SemanticEvidenceStrength::must;
+    })) << "The loaded 64-bit payload becomes a pointer candidate only at its guarded downstream dereference.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *child_occurrence && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bit_width == 32U;
+    })) << "The child field's arithmetic use supplies its independent integer type candidate.";
+
+    const auto simd_physical_field = field_for_access(
+        *vector_source_function, *simd_load_occurrence, 0x20, 16U, std::nullopt);
+    const auto float_lane_field = field_for_access(
+        *vector_source_function, *simd_load_occurrence, 0x20, 16U, SemanticBitRange{0U, 32U});
+    const auto integer_lane_field = field_for_access(
+        *vector_source_function, *simd_load_occurrence, 0x20, 16U, SemanticBitRange{32U, 64U});
+    ASSERT_NE(simd_physical_field, nullptr);
+    ASSERT_NE(float_lane_field, nullptr);
+    ASSERT_NE(integer_lane_field, nullptr);
+    EXPECT_EQ(float_lane_field->content_occurrence, *float_lane_occurrence);
+    EXPECT_EQ(integer_lane_field->content_occurrence, *integer_lane_occurrence);
+    EXPECT_EQ(simd_physical_field->owner_group, float_lane_field->owner_group);
+    EXPECT_EQ(simd_physical_field->owner_group, integer_lane_field->owner_group);
+    EXPECT_TRUE(has_type_use(*float_lane_occurrence, SemanticTypeKind::floating_point, 32U,
+                             *simd_float_use_occurrence));
+    EXPECT_TRUE(has_type_use(*integer_lane_occurrence, SemanticTypeKind::integer, 32U,
+                             *simd_integer_use_occurrence));
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::data_pointer));
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::floating_point));
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::integer));
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::vector_value))
+        << "The 16-byte memory width alone is not vector evidence; the ABI return applies to the exact XMM0 value.";
+    EXPECT_TRUE(lacks_type_use(*opaque_occurrence, SemanticTypeKind::vector_value))
+        << "A standalone 16-byte read with no typed consumer remains an opaque bit container.";
+    EXPECT_TRUE(lacks_type_use(*opaque_occurrence, SemanticTypeKind::data_pointer));
+    const auto vector_slot = std::ranges::find_if(
+        profile.return_register_slots, [](const recode::core::AbiRegisterSlot& slot) {
+            return slot.ordinal == 0U && slot.value_class == recode::core::AbiValueClass::vector &&
+                   slot.storage == StorageLocation{"register", 0x100U, 16U};
+        });
+    ASSERT_NE(vector_slot, profile.return_register_slots.end());
+    EXPECT_EQ(vector_register_copy->output.has_value(), true);
+    ASSERT_TRUE(vector_register_copy->low_pcode.output);
+    EXPECT_EQ(*vector_register_copy->low_pcode.output, vector_slot->storage);
+    const auto vector_actual_use = std::ranges::find_if(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.kind == SemanticTypeKind::vector_value && evidence.bit_width == 128U &&
+               evidence.provenance_occurrence == *vector_call_occurrence &&
+               evidence.subject_occurrence < model.occurrences.size() &&
+               model.occurrences[evidence.subject_occurrence].function_index == *simd_function;
+    });
+    ASSERT_NE(vector_actual_use, model.type_evidence.end())
+        << "An exact vector-class ABI return must mark the caller's call-effect value.";
+    EXPECT_EQ(vector_actual_use->subject_occurrence, *vector_return_effect_occurrence);
+    EXPECT_TRUE(has_type_use(*vector_register_occurrence, SemanticTypeKind::vector_value, 128U,
+                             *vector_call_occurrence));
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_return &&
+               relation.source_occurrence == *vector_register_occurrence &&
+               relation.destination_occurrence == *vector_return_effect_occurrence && relation.source_bits &&
+               relation.destination_bits && relation.source_bits->end_bit == 128U &&
+               relation.destination_bits->end_bit == 128U;
+    })) << "The vector evidence must follow the exact callee-return to caller-effect binding.";
+    EXPECT_TRUE(vector_actual_use->strength == SemanticEvidenceStrength::must ||
+                vector_actual_use->strength == SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *vector_register_occurrence &&
+               relation.destination_occurrence == *vector_return_effect_occurrence &&
+               relation.source_bits == SemanticBitRange{0U, 128U} &&
+               relation.destination_bits == SemanticBitRange{0U, 128U};
+    })) << "The caller must preserve the exact 128-bit vector return in its post-call XMM0 effect.";
+
+    const auto lane_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        simd_input.function.key, *vector_call_copy_value, simd_graph->graph_version, {{0U, 128U}}});
+    EXPECT_FALSE(lane_flow.incomplete) << lane_flow.incomplete_reason;
+    /// Checks one SUBPIECE edge against canonical source and destination bit coordinates.
+    /// @param source Source value at the exact 128-bit caller-side value copy.
+    /// @param destination Four-byte scalar lane produced by SUBPIECE.
+    /// @param source_range Lane bit interval within the original memory-read value.
+    /// @return True when the DFG traversal retains the exact extraction mapping.
+    const auto has_exact_lane_mapping = [&](GlobalDfgId source, GlobalDfgId destination,
+                                           GlobalDfgBitRange source_range) {
+        return std::ranges::any_of(lane_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+            return transition.source && !transition.source->is_operation && transition.source->id == source &&
+                   !transition.destination.is_operation && transition.destination.id == destination &&
+                   transition.operation == PcodeOpcode::subpiece &&
+                   transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
+                   transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+                   transition.source_ranges == std::vector<GlobalDfgBitRange>{source_range} &&
+                   transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 32U}};
+        });
+    };
+    EXPECT_TRUE(has_exact_lane_mapping(*vector_call_copy_value, *float_lane_value, {0U, 32U}));
+    EXPECT_TRUE(has_exact_lane_mapping(*vector_call_copy_value, *integer_lane_value, {32U, 64U}));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {numeric_input, numeric_graph,
+         "struct NumericRecord { unsigned int raw_flags; float mass; double velocity; unsigned long long payload; };\n"
+         "void fx_numeric_uses(NumericRecord *p) {\n"
+         "    unsigned int flags = p->raw_flags;\n"
+         "    float mass = p->mass * 9.81f;\n"
+         "    double adjusted = p->velocity + 1.5;\n"
+         "    unsigned long long bits_plus_one = bit_cast<unsigned long long>(adjusted) + 1;\n"
+         "    (void)((int)flags < 0); (void)(flags < 7);\n"
+          "    if (p->payload != 0) { unsigned int child = *(unsigned int *)(p->payload + 4) + 1; (void)child; }\n"
+         "}"},
+        {simd_input, simd_graph,
+         "void fx_numeric_simd(unsigned char *p) {\n"
+         "    unsigned __int128 opaque = load128(p + 0x30); (void)opaque;\n"
+         "    unsigned __int128 returned = fx_vector_source(p);\n"
+         "    float lane0 = bit_cast<float>((unsigned int)returned) * 2.0f;\n"
+         "    unsigned int lane1 = (unsigned int)(returned >> 32) + 1;\n"
+         "    observe(lane0, lane1);\n"
+         "}"},
+        {vector_source_input, vector_source_graph,
+         "vector_bits_128 fx_vector_source(unsigned char *p) {\n"
+         "    vector_bits_128 raw = load128(p + 0x20);\n"
+         "    float lane0 = bit_cast<float>((unsigned int)raw) * 2.0f;\n"
+         "    unsigned int lane1 = (unsigned int)(raw >> 32) + 1;\n"
+         "    observe(lane0, lane1);\n"
+         "    return raw;\n"
+         "}"},
+    };
+    const std::vector<std::string> must{
+        "The numeric record keeps exact reads at +0/4B, +4/4B, +8/8B, and +0x10/8B.",
+        "FLOAT_MULT constrains the +4 lane as a 32-bit floating use, and FLOAT_ADD constrains the +8 lane as 64-bit floating use.",
+        "Both signed and unsigned comparisons constrain raw_flags as integer bits without selecting a source signedness.",
+        "The +0x10 payload receives a 64-bit pointer candidate at its guarded +4 pointee dereference, whose owner is distinct from the record.",
+        "A 16-byte memory access remains one physical span while its selected SUBPIECE lanes [0,32) and [32,64) have float and integer uses.",
+        "The full XMM0 vector ABI return adds vector-value evidence to the callee result and caller call-effect without choosing lane element types."};
+    const std::vector<std::string> may{
+        "The 128-bit memory region may contain multiple source fields; only the two consumed lane ranges have scalar element-type evidence."};
+    const std::vector<std::string> must_not{
+        "A single INT_SLESS use fixes the source declaration as signed, or INT_LESS fixes it as unsigned.",
+        "Every eight-byte LOAD is a data pointer, including the f64 velocity field.",
+        "A standalone 16-byte LOAD alone proves vector use, or an ABI vector use proves a homogeneous vec4 layout for its unused lanes.",
+        "The nested payload's +4 child access is flattened into the outer record's +0x14 field."};
+    const std::vector<GlobalDfgValueFlowOrigin> flow_origins{
+        GlobalDfgValueFlowOrigin{numeric_input.function.key, *flags_value, numeric_graph->graph_version, {{0U, 32U}}},
+        GlobalDfgValueFlowOrigin{numeric_input.function.key, *mass_value, numeric_graph->graph_version, {{0U, 32U}}},
+        GlobalDfgValueFlowOrigin{numeric_input.function.key, *velocity_value, numeric_graph->graph_version,
+                                {{0U, 64U}}},
+        GlobalDfgValueFlowOrigin{numeric_input.function.key, *payload_value, numeric_graph->graph_version,
+                                {{0U, 64U}}},
+        GlobalDfgValueFlowOrigin{numeric_input.function.key, *child_value, numeric_graph->graph_version,
+                                {{0U, 32U}}},
+        GlobalDfgValueFlowOrigin{vector_source_input.function.key, *simd_value, vector_source_graph->graph_version,
+                                {{0U, 128U}}},
+        GlobalDfgValueFlowOrigin{simd_input.function.key, *opaque_value, simd_graph->graph_version, {{0U, 128U}}},
+        GlobalDfgValueFlowOrigin{vector_source_input.function.key, *vector_register_value,
+                                vector_source_graph->graph_version,
+                                {{0U, 128U}}},
+        GlobalDfgValueFlowOrigin{simd_input.function.key, *vector_call_copy_value, simd_graph->graph_version,
+                                {{0U, 128U}}},
+        GlobalDfgValueFlowOrigin{simd_input.function.key, *float_lane_value, simd_graph->graph_version,
+                                {{0U, 32U}}},
+        GlobalDfgValueFlowOrigin{simd_input.function.key, *integer_lane_value, simd_graph->graph_version,
+                                {{0U, 32U}}},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S1_13NumericTypeUsesRequirePcodeEvidence",
+        "Scalar type candidates come from typed Low P-code uses. Signed and unsigned comparisons keep one integer-bit "
+        "candidate, a loaded payload becomes a pointer only where a guarded downstream access dereferences it, and "
+        "a 128-bit memory container exposes only the scalar lanes actually consumed. A separate exact XMM0 vector "
+        "return supplies vector-value evidence without implying a homogeneous vec4 layout.",
+        report_functions, model, must, may, must_not, flow_origins);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.type_constraints";
+    })) << "The model build must instrument the aggregate type-constraint stage.";
+    const auto build_span = std::ranges::find(spans.spans(), std::string_view{"class_recovery.build"},
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto vector_return_count = std::ranges::find(build_span->attributes,
+                                                       std::string_view{"class_recovery.vector_return_binding_count"},
+                                                       &telemetry::Field::key);
+    ASSERT_NE(vector_return_count, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(vector_return_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(vector_return_count->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.forward_value_flow";
+    })) << "The lane and nested-pointee report routes must exercise transparent forward traversal.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.backward_value_flow";
+    })) << "The scalar-use report routes must exercise transparent backward traversal.";
 }
 
 } // namespace recode::services::class_recovery::packed_integration_tests

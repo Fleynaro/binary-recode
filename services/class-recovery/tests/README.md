@@ -72,6 +72,12 @@ documentation-only oracles and are never passed to the analyzer.
   source-level union/SameType conclusion; see the paired
   [semantic report](reports/semantic_model/PackedUnalignedOverlapRetainsByteSpans.md) and
   [raw graph report](reports/global_dfg/bitfields/PackedUnalignedOverlapRetainsByteSpans.md).
+  Its S1.13 scalar-type case combines signed/unsigned comparisons, f32/f64 uses, a guarded nested pointer read,
+  and 16-byte `SUBPIECE` lanes in a callee that returns the unchanged vector through XMM0. The caller consumes the
+  return lanes, while an unrelated 16-byte read remains untyped; the paired reports show the matched return route,
+  physical field spans, and exact lane mappings in both traversal directions. See the
+  [semantic report](reports/semantic_model/S1_13NumericTypeUsesRequireUseEvidence.md) and
+  [raw graph report](reports/global_dfg/control_flow/S1_13NumericTypeUsesRequireUseEvidence.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
