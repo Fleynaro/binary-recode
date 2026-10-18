@@ -7,8 +7,8 @@ Derive exact known-byte identity and a rebase-comparable complete-module identit
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-identity-v1` |
-| Model identity | `psm-model-sha256-v19-98b5f716eabc3532ebf496bd05d0d2ed2cfc17d2442e74aa7db8bfbd9144632a` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-eea3298d659df76e470caed67ae6408d27b0cce36bc392d078c6925a19d96c41` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -179,14 +179,14 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | must | - | `O1 (counter_update / op2)` |
-| `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | must | - | `O2 (counter_update / op3)` |
-| `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | must | - | `O0 (counter_update / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (counter_update / op2)` |
+| `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (counter_update / op2)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
+| `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | none | must | - | `O0 (counter_update / op1)` |
 
 ## Typed guard atoms
 

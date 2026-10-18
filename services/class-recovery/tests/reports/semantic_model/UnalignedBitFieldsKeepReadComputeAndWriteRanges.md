@@ -7,8 +7,8 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v19-2a23acf94be343727d2c567c354779b01253a36fc2c9bf859df2a901ae2418a3` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-8b283b09e1f2ea9ccbeb9835291c22f7d7638b6191875c3c097ab8b30258b6d7` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 62 / 8 / 22 / 1 |
+| Relations / fields / type uses / frontiers | 62 / 8 / 26 / 1 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -140,32 +140,36 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
-| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | lower alternative | must | - | `O2 (unaligned_bit_fields / op3)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | must | - | `O2 (unaligned_bit_fields / op3)` |
-| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | lower alternative | must | - | `O3 (unaligned_bit_fields / op4)` |
-| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | upper requirement | must | - | `O3 (unaligned_bit_fields / op4)` |
-| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | lower alternative | must | - | `O4 (unaligned_bit_fields / op5)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | must | - | `O4 (unaligned_bit_fields / op5)` |
-| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | lower alternative | must | - | `O5 (unaligned_bit_fields / op6)` |
-| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | upper requirement | must | - | `O5 (unaligned_bit_fields / op6)` |
-| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | lower alternative | must | - | `O6 (unaligned_bit_fields / op7)` |
-| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | upper requirement | must | - | `O6 (unaligned_bit_fields / op7)` |
-| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | lower alternative | must | - | `O7 (unaligned_bit_fields / op8)` |
-| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | must | - | `O7 (unaligned_bit_fields / op8)` |
-| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | lower alternative | must | - | `O8 (unaligned_bit_fields / op9)` |
-| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | upper requirement | must | - | `O8 (unaligned_bit_fields / op9)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | lower alternative | none | must | - | `O2 (unaligned_bit_fields / op3)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O2 (unaligned_bit_fields / op3)` |
+| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | lower alternative | none | must | - | `O3 (unaligned_bit_fields / op4)` |
+| `O16 (unaligned_bit_fields / V3)` | integer | 16 bits | upper requirement | none | must | - | `O3 (unaligned_bit_fields / op4)` |
+| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | lower alternative | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O4 (unaligned_bit_fields / op5)` |
+| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | lower alternative | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O18 (unaligned_bit_fields / V5)` | integer | 16 bits | upper requirement | none | must | - | `O5 (unaligned_bit_fields / op6)` |
+| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | lower alternative | none | must | - | `O6 (unaligned_bit_fields / op7)` |
+| `O19 (unaligned_bit_fields / V6)` | integer | 16 bits | upper requirement | none | must | - | `O6 (unaligned_bit_fields / op7)` |
+| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | lower alternative | none | must | - | `O7 (unaligned_bit_fields / op8)` |
+| `O15 (unaligned_bit_fields / V2)` | integer | 16 bits | upper requirement | none | must | - | `O7 (unaligned_bit_fields / op8)` |
+| `O22 (unaligned_bit_fields / V9)` | integer | 16 bits | lower alternative | none | must | - | `O8 (unaligned_bit_fields / op9)` |
+| `O21 (unaligned_bit_fields / V8)` | integer | 16 bits | upper requirement | none | must | - | `O8 (unaligned_bit_fields / op9)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
 
 ## Typed guard atoms
 

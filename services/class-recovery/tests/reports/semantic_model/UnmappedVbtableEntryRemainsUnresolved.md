@@ -7,8 +7,8 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v19-bc364332a4f2e7713efa8a55e51882919919b485c4678a3c8c3204da5b58c986` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-eda3f5e167bceee6d4ab4d01a97ab31ad8fce3d0f132288a85b63244a70e4b40` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 29 / 3 / 14 / 1 |
+| Relations / fields / type uses / frontiers | 29 / 3 / 21 / 1 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -189,24 +189,31 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O11 (unmapped_vbtable_entry_stays_symbolic / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
-| `O11 (unmapped_vbtable_entry_stays_symbolic / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
-| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
-| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
-| `O13 (unmapped_vbtable_entry_stays_symbolic / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
-| `O13 (unmapped_vbtable_entry_stays_symbolic / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
-| `O16 (unmapped_vbtable_entry_stays_symbolic / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
-| `O16 (unmapped_vbtable_entry_stays_symbolic / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
-| `O17 (unmapped_vbtable_entry_stays_symbolic / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
-| `O17 (unmapped_vbtable_entry_stays_symbolic / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
-| `O10 (unmapped_vbtable_entry_stays_symbolic / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
-| `O19 (unmapped_vbtable_entry_stays_symbolic / V10)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O0 (unmapped_vbtable_entry_stays_symbolic / op1)` |
-| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
-| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O11 (unmapped_vbtable_entry_stays_symbolic / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O11 (unmapped_vbtable_entry_stays_symbolic / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O13 (unmapped_vbtable_entry_stays_symbolic / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O13 (unmapped_vbtable_entry_stays_symbolic / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O16 (unmapped_vbtable_entry_stays_symbolic / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O16 (unmapped_vbtable_entry_stays_symbolic / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O17 (unmapped_vbtable_entry_stays_symbolic / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O17 (unmapped_vbtable_entry_stays_symbolic / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O11 (unmapped_vbtable_entry_stays_symbolic / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O13 (unmapped_vbtable_entry_stays_symbolic / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O17 (unmapped_vbtable_entry_stays_symbolic / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O10 (unmapped_vbtable_entry_stays_symbolic / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O10 (unmapped_vbtable_entry_stays_symbolic / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (unmapped_vbtable_entry_stays_symbolic / op5)` |
+| `O16 (unmapped_vbtable_entry_stays_symbolic / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O8 (unmapped_vbtable_entry_stays_symbolic / op9)` |
+| `O19 (unmapped_vbtable_entry_stays_symbolic / V10)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O0 (unmapped_vbtable_entry_stays_symbolic / op1)` |
+| `O19 (unmapped_vbtable_entry_stays_symbolic / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O0 (unmapped_vbtable_entry_stays_symbolic / op1)` |
+| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
+| `O12 (unmapped_vbtable_entry_stays_symbolic / V3)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O2 (unmapped_vbtable_entry_stays_symbolic / op3)` |
 
 ## Typed guard atoms
 

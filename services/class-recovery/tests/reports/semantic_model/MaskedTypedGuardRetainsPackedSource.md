@@ -7,8 +7,8 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Item | Value |
 |---|---|
 | Program identity | `masked-guard-operand-v1` |
-| Model identity | `psm-model-sha256-v19-8854e3ad39aa43088ec3244e1dd721c4231d8d16aad6db73965f53a9bf749b36` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-465d9488fab7ada1b1207eed18228f77682f223fc1943e5b9f809280d3c4e774` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 30 / 2 / 20 / 1 |
+| Relations / fields / type uses / frontiers | 30 / 2 / 26 / 1 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -137,30 +137,36 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
-| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
-| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
-| `O13 (typed_mask_guard / V3)` | integer | 32 bits | lower alternative | must | - | `O2 (typed_mask_guard / op3)` |
-| `O12 (typed_mask_guard / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (typed_mask_guard / op3)` |
-| `O14 (typed_mask_guard / V4)` | integer | 32 bits | lower alternative | must | - | `O3 (typed_mask_guard / op4)` |
-| `O13 (typed_mask_guard / V3)` | integer | 32 bits | upper requirement | must | - | `O3 (typed_mask_guard / op4)` |
-| `O15 (typed_mask_guard / V5)` | boolean | 8 bits | lower alternative | must | - | `O4 (typed_mask_guard / op5)` |
-| `O14 (typed_mask_guard / V4)` | integer | 32 bits | upper requirement | must | - | `O4 (typed_mask_guard / op5)` |
-| `O15 (typed_mask_guard / V5)` | boolean | 8 bits | upper requirement | must | - | `O5 (typed_mask_guard / op6)` |
-| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O0 (typed_mask_guard / op1)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O13 (typed_mask_guard / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (typed_mask_guard / op3)` |
+| `O12 (typed_mask_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (typed_mask_guard / op3)` |
+| `O14 (typed_mask_guard / V4)` | integer | 32 bits | lower alternative | none | must | - | `O3 (typed_mask_guard / op4)` |
+| `O13 (typed_mask_guard / V3)` | integer | 32 bits | upper requirement | none | must | - | `O3 (typed_mask_guard / op4)` |
+| `O15 (typed_mask_guard / V5)` | boolean | 8 bits | lower alternative | none | must | - | `O4 (typed_mask_guard / op5)` |
+| `O14 (typed_mask_guard / V4)` | integer | 32 bits | upper requirement | none | must | - | `O4 (typed_mask_guard / op5)` |
+| `O15 (typed_mask_guard / V5)` | boolean | 8 bits | upper requirement | none | must | - | `O5 (typed_mask_guard / op6)` |
+| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O0 (typed_mask_guard / op1)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
 
 ## Typed guard atoms
 

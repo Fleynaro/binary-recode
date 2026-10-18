@@ -7,8 +7,8 @@ One function stores an object pointer into an absolute global slot; another load
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-pointer-slot-v1` |
-| Model identity | `psm-model-sha256-v19-a607c408ef4bb367826ce0b5c1201adad2c050392bae025c8df370a881dfb203` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-0a9624dd367c97d384534da40d2961e6af36b92bfef1edcacc0953c1cdf0f0f6` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One function stores an object pointer into an absolute global slot; another load
 | Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 13 / 3 / 7 / 2 |
+| Relations / fields / type uses / frontiers | 13 / 3 / 10 / 2 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -171,17 +171,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O4 (global_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
-| `O4 (global_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
-| `O5 (global_pointer_reader / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
-| `O5 (global_pointer_reader / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
-| `O15 (global_pointer_writer / V3)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O0 (global_pointer_reader / op1)` |
-| `O4 (global_pointer_reader / V1)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O0 (global_pointer_reader / op1)` |
-| `O4 (global_pointer_reader / V1)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O0 (global_pointer_reader / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O4 (global_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O4 (global_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O5 (global_pointer_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O5 (global_pointer_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O5 (global_pointer_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O15 (global_pointer_writer / V3)` | data pointer | 64 bits | upper requirement | none | may | C0 / `true` | `O0 (global_pointer_reader / op1)` |
+| `O4 (global_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (global_pointer_reader / op3)` |
+| `O15 (global_pointer_writer / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C0 / `true` | `O0 (global_pointer_reader / op1)` |
+| `O4 (global_pointer_reader / V1)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O0 (global_pointer_reader / op1)` |
+| `O4 (global_pointer_reader / V1)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O0 (global_pointer_reader / op1)` |
 
 ## Typed guard atoms
 

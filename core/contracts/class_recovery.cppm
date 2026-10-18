@@ -834,6 +834,16 @@ enum class SemanticTypeBoundKind : std::uint8_t {
     upper_requirement,
 };
 
+/// Names the pointee-memory capability demanded when a value is used as an access address.
+enum class SemanticPointerAccessCapability : std::uint8_t {
+    /// This type fact constrains a pointer's data address but does not carry a pointee access effect.
+    none,
+    /// A memory read requires the pointed-to location to be readable along this contextual route.
+    read_pointee,
+    /// A memory write requires the pointed-to location to be writable along this contextual route.
+    write_pointee,
+};
+
 /// Preserves one machine-use constraint and the provenance needed to explain it.
 struct SemanticTypeEvidence final {
     /// Occurrence whose interpretation is constrained.
@@ -850,6 +860,8 @@ struct SemanticTypeEvidence final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Directional constraint polarity; legacy rows preserve the pre-v30 symmetric interpretation.
     SemanticTypeBoundKind bound_kind{SemanticTypeBoundKind::legacy_symmetric};
+    /// Pointee read/write requirement carried by pointer-use evidence, or none for ordinary type observations.
+    SemanticPointerAccessCapability pointer_capability{SemanticPointerAccessCapability::none};
 };
 
 /// Classifies how one source value participates at a machine operation or resolved interprocedural boundary.
@@ -1728,7 +1740,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v20"};
+    std::string rule_set_version{"program-semantic-model.rules.v21"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.

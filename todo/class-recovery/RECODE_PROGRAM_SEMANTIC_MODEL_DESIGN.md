@@ -1518,6 +1518,17 @@ caller contexts, absence of `SameType`, and schema-v29 compatibility. The servic
 propagation counts. This remains a P5 increment only: read/write capability variance, regular recursive types,
 polymorphic field-slot projection, and the remaining P5 gate are still open.
 
+2026-10-18 continuation: Low P-code LOAD/STORE address operands now seed upper-bound data-pointer evidence with
+`read_pointee` or `write_pointee` capability, operation provenance, width, certainty, and the field's local context
+when available. The capability flows backward across exact address calculations and matched call bindings; the same
+actual passed to separate readers and writers retains separate invocation contexts. Capability absence remains
+unknown rather than a negative effect proof. Schema v31 persists this new enum, while schema v30 retains directional
+lower/upper bounds with capabilities defaulted to none and schema v29 migrates to historical symmetric evidence.
+`PropagatesReadAndWriteRequirementsThroughMatchedCalls` validates the two directions, context isolation, OTel aggregate
+metrics/logging, schema migration, and paired semantic/raw-DFG reports. This supplies explicit read/write effect facts,
+but full capability-variance compatibility solving, regular recursive types, polymorphic field-slot projection, and
+the P5 gate remain open.
+
 ### P6 — Packed/SIMD logical fields
 
 - [ ] Integrate transparent range cursors and multi-consumer demand propagation.

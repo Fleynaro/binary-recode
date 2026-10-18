@@ -7,8 +7,8 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-765159d21843a8b3fd2a7eed5a8da6a7f5e44086d7516d044ab2ebd382a41c7a` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-5efb54d82fb0b0f5e7677dff71a7f3bff977a6355e4bba6267d0575337ab7d47` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The same relocation formulas are present in a writable image region. The analyze
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 39 / 6 / 22 / 4 |
+| Relations / fields / type uses / frontiers | 39 / 6 / 30 / 4 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -359,32 +359,40 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
-| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
-| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
-| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
-| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
-| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
-| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
-| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
-| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
-| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
-| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
-| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
-| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
-| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
-| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
-| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
-| `O25 (relocation_virtual_dispatch_caller / V3)` | code pointer | unspecified | upper requirement | must | - | `O21 (relocation_virtual_dispatch_caller / op4)` |
-| `O41 (relative_relocation_virtual_dispatch_caller / V5)` | code pointer | unspecified | upper requirement | must | - | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
-| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
-| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
-| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
-| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O3 (relocation_virtual_method_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O12 (relocation_virtual_method_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O24 (relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O25 (relocation_virtual_dispatch_caller / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (relocation_virtual_dispatch_caller / op4)` |
+| `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O41 (relative_relocation_virtual_dispatch_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
+| `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
+| `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
+| `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
+| `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
 
 ## Typed guard atoms
 

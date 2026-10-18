@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v19-d1a949c8382dcc7848d5d77f6183afb1cf4b84e99956a913fe4083de59cd5721` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-c825fbfd7fe897fc39b453834bf8cfc4520776c0bc96ecc75c1813149ffc64ad` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Two object views use different immutable tables and different physical update sl
 | Memory accesses / transparent queries | 5 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 5 / 28 / 2 |
+| Relations / fields / type uses / frontiers | 42 / 5 / 38 / 2 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -342,38 +342,48 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O6 (dispatch_view_b / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
-| `O6 (dispatch_view_b / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
-| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
-| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
-| `O25 (shared_table_update / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O15 (shared_table_update / op2)` |
-| `O25 (shared_table_update / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O15 (shared_table_update / op2)` |
-| `O20 (shared_table_update / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O15 (shared_table_update / op2)` |
-| `O20 (shared_table_update / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O15 (shared_table_update / op2)` |
-| `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
-| `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
-| `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
-| `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
-| `O8 (dispatch_view_b / V3)` | code pointer | unspecified | upper requirement | must | - | `O4 (dispatch_view_b / op5)` |
-| `O22 (shared_table_update / V3)` | integer | 64 bits | lower alternative | must | - | `O16 (shared_table_update / op3)` |
-| `O28 (shared_table_update / V9)` | integer | 32 bits | upper requirement | must | - | `O16 (shared_table_update / op3)` |
-| `O23 (shared_table_update / V4)` | integer | 64 bits | lower alternative | must | - | `O17 (shared_table_update / op4)` |
-| `O21 (shared_table_update / V2)` | integer | 64 bits | upper requirement | must | - | `O17 (shared_table_update / op4)` |
-| `O22 (shared_table_update / V3)` | integer | 64 bits | upper requirement | must | - | `O17 (shared_table_update / op4)` |
-| `O38 (dispatch_view_a / V3)` | code pointer | unspecified | upper requirement | must | - | `O34 (dispatch_view_a / op5)` |
-| `O9 (dispatch_view_b / V4)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O4 (dispatch_view_b / op5)` |
-| `O39 (dispatch_view_a / V4)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O34 (dispatch_view_a / op5)` |
-| `O11 (dispatch_view_b / V6)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O3 (dispatch_view_b / op4)` |
-| `O41 (dispatch_view_a / V6)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O33 (dispatch_view_a / op4)` |
-| `O24 (shared_table_update / V5)` | integer | 64 bits | lower alternative | must | - | `O18 (shared_table_update / op5)` |
-| `O6 (dispatch_view_b / V1)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O0 (dispatch_view_b / op1)` |
-| `O6 (dispatch_view_b / V1)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O0 (dispatch_view_b / op1)` |
-| `O36 (dispatch_view_a / V1)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O30 (dispatch_view_a / op1)` |
-| `O36 (dispatch_view_a / V1)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O30 (dispatch_view_a / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O6 (dispatch_view_b / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O6 (dispatch_view_b / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O25 (shared_table_update / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O25 (shared_table_update / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O20 (shared_table_update / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O20 (shared_table_update / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O8 (dispatch_view_b / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (dispatch_view_b / op5)` |
+| `O22 (shared_table_update / V3)` | integer | 64 bits | lower alternative | none | must | - | `O16 (shared_table_update / op3)` |
+| `O28 (shared_table_update / V9)` | integer | 32 bits | upper requirement | none | must | - | `O16 (shared_table_update / op3)` |
+| `O23 (shared_table_update / V4)` | integer | 64 bits | lower alternative | none | must | - | `O17 (shared_table_update / op4)` |
+| `O21 (shared_table_update / V2)` | integer | 64 bits | upper requirement | none | must | - | `O17 (shared_table_update / op4)` |
+| `O22 (shared_table_update / V3)` | integer | 64 bits | upper requirement | none | must | - | `O17 (shared_table_update / op4)` |
+| `O20 (shared_table_update / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O38 (dispatch_view_a / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O34 (dispatch_view_a / op5)` |
+| `O9 (dispatch_view_b / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O4 (dispatch_view_b / op5)` |
+| `O39 (dispatch_view_a / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O34 (dispatch_view_a / op5)` |
+| `O6 (dispatch_view_b / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O25 (shared_table_update / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
+| `O11 (dispatch_view_b / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O3 (dispatch_view_b / op4)` |
+| `O41 (dispatch_view_a / V6)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O33 (dispatch_view_a / op4)` |
+| `O9 (dispatch_view_b / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O4 (dispatch_view_b / op5)` |
+| `O39 (dispatch_view_a / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O34 (dispatch_view_a / op5)` |
+| `O11 (dispatch_view_b / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O3 (dispatch_view_b / op4)` |
+| `O41 (dispatch_view_a / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O33 (dispatch_view_a / op4)` |
+| `O24 (shared_table_update / V5)` | integer | 64 bits | lower alternative | none | must | - | `O18 (shared_table_update / op5)` |
+| `O6 (dispatch_view_b / V1)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O0 (dispatch_view_b / op1)` |
+| `O6 (dispatch_view_b / V1)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O0 (dispatch_view_b / op1)` |
+| `O36 (dispatch_view_a / V1)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O30 (dispatch_view_a / op1)` |
+| `O36 (dispatch_view_a / V1)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O30 (dispatch_view_a / op1)` |
 
 ## Invocation-context field views
 

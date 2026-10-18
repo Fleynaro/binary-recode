@@ -7,8 +7,8 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v19-4c26589afcbc111afc7c56e1a09b006820dc4626ed99ca0dc29aad0899fad117` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-a1a60ef58e69f680d73a70216cae39b5f56d016e0b2433f16e2df5725c2aaf88` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Memory accesses / transparent queries | 15 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 171 / 17 / 111 / 2 |
+| Relations / fields / type uses / frontiers | 171 / 17 / 148 / 2 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -472,121 +472,158 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
-| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
-| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O24 (struct_of_arrays_reader / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
-| `O24 (struct_of_arrays_reader / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
-| `O25 (struct_of_arrays_reader / V7)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
-| `O25 (struct_of_arrays_reader / V7)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O28 (struct_of_arrays_reader / V10)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
-| `O28 (struct_of_arrays_reader / V10)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
-| `O29 (struct_of_arrays_reader / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
-| `O29 (struct_of_arrays_reader / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
-| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
-| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
-| `O32 (struct_of_arrays_reader / V14)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
-| `O32 (struct_of_arrays_reader / V14)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
-| `O33 (struct_of_arrays_reader / V15)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
-| `O33 (struct_of_arrays_reader / V15)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
-| `O54 (wrapped_shift_reader / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
-| `O54 (wrapped_shift_reader / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
-| `O55 (wrapped_shift_reader / V5)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
-| `O55 (wrapped_shift_reader / V5)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
-| `O94 (two_dimensional_grid_reader / V18)` | data pointer | 64 bits | lower alternative | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
-| `O94 (two_dimensional_grid_reader / V18)` | data pointer | 64 bits | upper requirement | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
-| `O83 (two_dimensional_grid_reader / V7)` | data pointer | 64 bits | lower alternative | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
-| `O83 (two_dimensional_grid_reader / V7)` | data pointer | 64 bits | upper requirement | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
-| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
-| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
-| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
-| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
-| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O120 (strength_reduced_stride_reader / V10)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O120 (strength_reduced_stride_reader / V10)` | data pointer | 64 bits | upper requirement | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
-| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
-| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O158 (particle_batch_reader / V9)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O158 (particle_batch_reader / V9)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
-| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
-| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
-| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
-| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
-| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
-| `O21 (struct_of_arrays_reader / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (struct_of_arrays_reader / op3)` |
-| `O20 (struct_of_arrays_reader / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (struct_of_arrays_reader / op3)` |
-| `O21 (struct_of_arrays_reader / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (struct_of_arrays_reader / op4)` |
-| `O77 (two_dimensional_grid_reader / V1)` | boolean | 8 bits | lower alternative | must | - | `O64 (two_dimensional_grid_reader / op1)` |
-| `O77 (two_dimensional_grid_reader / V1)` | boolean | 8 bits | upper requirement | must | - | `O65 (two_dimensional_grid_reader / op2)` |
-| `O78 (two_dimensional_grid_reader / V2)` | boolean | 8 bits | lower alternative | must | - | `O67 (two_dimensional_grid_reader / op4)` |
-| `O78 (two_dimensional_grid_reader / V2)` | boolean | 8 bits | upper requirement | must | - | `O68 (two_dimensional_grid_reader / op5)` |
-| `O113 (strength_reduced_stride_reader / V3)` | boolean | 8 bits | lower alternative | must | - | `O99 (strength_reduced_stride_reader / op3)` |
-| `O112 (strength_reduced_stride_reader / V2)` | integer | 32 bits | upper requirement | must | - | `O99 (strength_reduced_stride_reader / op3)` |
-| `O113 (strength_reduced_stride_reader / V3)` | boolean | 8 bits | upper requirement | must | - | `O100 (strength_reduced_stride_reader / op4)` |
-| `O152 (particle_batch_reader / V3)` | boolean | 8 bits | lower alternative | must | - | `O133 (particle_batch_reader / op3)` |
-| `O151 (particle_batch_reader / V2)` | integer | 32 bits | upper requirement | must | - | `O133 (particle_batch_reader / op3)` |
-| `O152 (particle_batch_reader / V3)` | boolean | 8 bits | upper requirement | must | - | `O134 (particle_batch_reader / op4)` |
-| `O153 (particle_batch_reader / V4)` | boolean | 8 bits | lower alternative | must | - | `O136 (particle_batch_reader / op6)` |
-| `O153 (particle_batch_reader / V4)` | boolean | 8 bits | upper requirement | must | - | `O137 (particle_batch_reader / op7)` |
-| `O162 (particle_batch_reader / V13)` | integer | 32 bits | lower alternative | must | - | `O147 (particle_batch_reader / op17)` |
-| `O161 (particle_batch_reader / V12)` | integer | 32 bits | upper requirement | must | - | `O147 (particle_batch_reader / op17)` |
-| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
-| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
-| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
-| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O0 (struct_of_arrays_reader / op1)` |
-| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | must | C10 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
-| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | must | C11 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
-| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | must | C13 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
-| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | must | C14 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
-| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | must | C16 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
-| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | must | C17 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C10 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C11 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C13 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C14 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C16 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
-| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | must | C17 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
-| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | must | C20 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O74 (two_dimensional_grid_reader / op11)` |
-| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O97 (strength_reduced_stride_reader / op1)` |
-| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | must | C23 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O106 (strength_reduced_stride_reader / op10)` |
-| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | must | C24 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O106 (strength_reduced_stride_reader / op10)` |
-| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | must | C26 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O108 (strength_reduced_stride_reader / op12)` |
-| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | lower alternative | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O131 (particle_batch_reader / op1)` |
-| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | must | C29 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O141 (particle_batch_reader / op11)` |
-| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | must | C30 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O141 (particle_batch_reader / op11)` |
-| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | must | C32 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O143 (particle_batch_reader / op13)` |
-| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | must | C34 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O145 (particle_batch_reader / op15)` |
-| `O24 (struct_of_arrays_reader / V6)` | data pointer | unspecified | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O24 (struct_of_arrays_reader / V6)` | data pointer | unspecified | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
-| `O28 (struct_of_arrays_reader / V10)` | data pointer | unspecified | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O28 (struct_of_arrays_reader / V10)` | data pointer | unspecified | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
-| `O32 (struct_of_arrays_reader / V14)` | data pointer | unspecified | lower alternative | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
-| `O32 (struct_of_arrays_reader / V14)` | data pointer | unspecified | upper requirement | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O24 (struct_of_arrays_reader / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
+| `O24 (struct_of_arrays_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
+| `O25 (struct_of_arrays_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
+| `O25 (struct_of_arrays_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O28 (struct_of_arrays_reader / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
+| `O28 (struct_of_arrays_reader / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
+| `O29 (struct_of_arrays_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
+| `O29 (struct_of_arrays_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O32 (struct_of_arrays_reader / V14)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
+| `O32 (struct_of_arrays_reader / V14)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
+| `O33 (struct_of_arrays_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
+| `O33 (struct_of_arrays_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
+| `O54 (wrapped_shift_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O54 (wrapped_shift_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O55 (wrapped_shift_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O55 (wrapped_shift_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O94 (two_dimensional_grid_reader / V18)` | data pointer | 64 bits | lower alternative | none | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O94 (two_dimensional_grid_reader / V18)` | data pointer | 64 bits | upper requirement | none | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O83 (two_dimensional_grid_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O83 (two_dimensional_grid_reader / V7)` | data pointer | 64 bits | upper requirement | none | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O120 (strength_reduced_stride_reader / V10)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O120 (strength_reduced_stride_reader / V10)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O158 (particle_batch_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O158 (particle_batch_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
+| `O21 (struct_of_arrays_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (struct_of_arrays_reader / op3)` |
+| `O20 (struct_of_arrays_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (struct_of_arrays_reader / op3)` |
+| `O21 (struct_of_arrays_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (struct_of_arrays_reader / op4)` |
+| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O25 (struct_of_arrays_reader / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O9 (struct_of_arrays_reader / op10)` |
+| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O29 (struct_of_arrays_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O13 (struct_of_arrays_reader / op14)` |
+| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O33 (struct_of_arrays_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O17 (struct_of_arrays_reader / op18)` |
+| `O55 (wrapped_shift_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O77 (two_dimensional_grid_reader / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O64 (two_dimensional_grid_reader / op1)` |
+| `O77 (two_dimensional_grid_reader / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O65 (two_dimensional_grid_reader / op2)` |
+| `O78 (two_dimensional_grid_reader / V2)` | boolean | 8 bits | lower alternative | none | must | - | `O67 (two_dimensional_grid_reader / op4)` |
+| `O78 (two_dimensional_grid_reader / V2)` | boolean | 8 bits | upper requirement | none | must | - | `O68 (two_dimensional_grid_reader / op5)` |
+| `O83 (two_dimensional_grid_reader / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O113 (strength_reduced_stride_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O99 (strength_reduced_stride_reader / op3)` |
+| `O112 (strength_reduced_stride_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O99 (strength_reduced_stride_reader / op3)` |
+| `O113 (strength_reduced_stride_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O100 (strength_reduced_stride_reader / op4)` |
+| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O120 (strength_reduced_stride_reader / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O152 (particle_batch_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O133 (particle_batch_reader / op3)` |
+| `O151 (particle_batch_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O133 (particle_batch_reader / op3)` |
+| `O152 (particle_batch_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O134 (particle_batch_reader / op4)` |
+| `O153 (particle_batch_reader / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O136 (particle_batch_reader / op6)` |
+| `O153 (particle_batch_reader / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O137 (particle_batch_reader / op7)` |
+| `O162 (particle_batch_reader / V13)` | integer | 32 bits | lower alternative | none | must | - | `O147 (particle_batch_reader / op17)` |
+| `O161 (particle_batch_reader / V12)` | integer | 32 bits | upper requirement | none | must | - | `O147 (particle_batch_reader / op17)` |
+| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O158 (particle_batch_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O160 (particle_batch_reader / V11)` | data pointer | 64 bits | upper requirement | write pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O148 (particle_batch_reader / op18)` |
+| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (struct_of_arrays_reader / op2)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O54 (wrapped_shift_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O49 (wrapped_shift_reader / op6)` |
+| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O75 (two_dimensional_grid_reader / op12)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O98 (strength_reduced_stride_reader / op2)` |
+| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O109 (strength_reduced_stride_reader / op13)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O132 (particle_batch_reader / op2)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O144 (particle_batch_reader / op14)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O146 (particle_batch_reader / op16)` |
+| `O19 (struct_of_arrays_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O0 (struct_of_arrays_reader / op1)` |
+| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C10 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O23 (struct_of_arrays_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C11 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C13 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O27 (struct_of_arrays_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C14 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | none | must | C16 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O31 (struct_of_arrays_reader / V13)` | data pointer | 64 bits | lower alternative | none | must | C17 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C10 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C11 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C13 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C14 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C16 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | none | must | C17 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C20 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O74 (two_dimensional_grid_reader / op11)` |
+| `O111 (strength_reduced_stride_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O97 (strength_reduced_stride_reader / op1)` |
+| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C23 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O106 (strength_reduced_stride_reader / op10)` |
+| `O118 (strength_reduced_stride_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C24 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O106 (strength_reduced_stride_reader / op10)` |
+| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C26 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O108 (strength_reduced_stride_reader / op12)` |
+| `O150 (particle_batch_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O131 (particle_batch_reader / op1)` |
+| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C29 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O141 (particle_batch_reader / op11)` |
+| `O156 (particle_batch_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C30 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O141 (particle_batch_reader / op11)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C32 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O143 (particle_batch_reader / op13)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C34 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O145 (particle_batch_reader / op15)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O6 (struct_of_arrays_reader / op7)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O10 (struct_of_arrays_reader / op11)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O35 (struct_of_arrays_reader / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C17 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O14 (struct_of_arrays_reader / op15)` |
+| `O82 (two_dimensional_grid_reader / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C20 / `((true && register:16:4 <u const:4:4) && register:64:4 <u const:8:4)` | `O74 (two_dimensional_grid_reader / op11)` |
+| `O122 (strength_reduced_stride_reader / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O97 (strength_reduced_stride_reader / op1)` |
+| `O119 (strength_reduced_stride_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C26 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O108 (strength_reduced_stride_reader / op12)` |
+| `O163 (particle_batch_reader / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O131 (particle_batch_reader / op1)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C32 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O143 (particle_batch_reader / op13)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C34 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O145 (particle_batch_reader / op15)` |
+| `O157 (particle_batch_reader / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C34 / `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | `O145 (particle_batch_reader / op15)` |
+| `O24 (struct_of_arrays_reader / V6)` | data pointer | unspecified | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O24 (struct_of_arrays_reader / V6)` | data pointer | unspecified | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O7 (struct_of_arrays_reader / op8)` |
+| `O28 (struct_of_arrays_reader / V10)` | data pointer | unspecified | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O28 (struct_of_arrays_reader / V10)` | data pointer | unspecified | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O11 (struct_of_arrays_reader / op12)` |
+| `O32 (struct_of_arrays_reader / V14)` | data pointer | unspecified | lower alternative | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
+| `O32 (struct_of_arrays_reader / V14)` | data pointer | unspecified | upper requirement | none | must | C1 / `(true && register:16:4 <u value:v2[unique:slot1:4])` | `O15 (struct_of_arrays_reader / op16)` |
 
 ## Typed guard atoms
 

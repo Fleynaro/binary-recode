@@ -7,8 +7,8 @@ The Win64 call interface places a scalar in RCX and the object pointer in RDX. T
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_non_first_pointer_argument` |
-| Model identity | `psm-model-sha256-v19-767d8a580065fa575a7dce6301cea080ce4cbddd27de5bb98801ad4510b905ed` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-41eec5eb1ff6869f1baaed766d83e4ea7530615bd39704fae18c51e45c71672e` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The Win64 call interface places a scalar in RCX and the object pointer in RDX. T
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 9 / 1 / 4 / 0 |
+| Relations / fields / type uses / frontiers | 9 / 1 / 6 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -128,14 +128,16 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (non_first_pointer_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
-| `O7 (non_first_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
-| `O4 (non_first_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
-| `O4 (non_first_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (non_first_pointer_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| `O7 (non_first_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| `O4 (non_first_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| `O4 (non_first_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| `O4 (non_first_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
+| `O7 (non_first_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (non_first_pointer_reader / op2)` |
 
 ## Typed guard atoms
 

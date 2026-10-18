@@ -7,8 +7,8 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Item | Value |
 |---|---|
 | Program identity | `s3-13-external-object-unknown-table-v1` |
-| Model identity | `psm-model-sha256-v19-ed916f143a1831ad06fadc2ac6995da56e8fef09ca4dcafd5d18c9a37ffea420` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-c47d78fb7068a3dbcdf9f22a4989aeb8b0c5453fedabdf942349e3049e0a6881` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 2 / 11 / 1 |
+| Relations / fields / type uses / frontiers | 14 / 2 / 15 / 1 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -141,21 +141,25 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O10 (fx_external_virtual_call / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
-| `O10 (fx_external_virtual_call / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
-| `O6 (fx_external_virtual_call / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
-| `O6 (fx_external_virtual_call / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
-| `O7 (fx_external_virtual_call / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
-| `O7 (fx_external_virtual_call / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
-| `O8 (fx_external_virtual_call / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
-| `O8 (fx_external_virtual_call / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
-| `O9 (fx_external_virtual_call / V4)` | code pointer | unspecified | upper requirement | must | - | `O4 (fx_external_virtual_call / op5)` |
-| `O7 (fx_external_virtual_call / V2)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
-| `O7 (fx_external_virtual_call / V2)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O10 (fx_external_virtual_call / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O10 (fx_external_virtual_call / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O6 (fx_external_virtual_call / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O6 (fx_external_virtual_call / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O7 (fx_external_virtual_call / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O7 (fx_external_virtual_call / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O8 (fx_external_virtual_call / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O8 (fx_external_virtual_call / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O6 (fx_external_virtual_call / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O8 (fx_external_virtual_call / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O9 (fx_external_virtual_call / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (fx_external_virtual_call / op5)` |
+| `O10 (fx_external_virtual_call / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O7 (fx_external_virtual_call / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_external_virtual_call / op4)` |
+| `O7 (fx_external_virtual_call / V2)` | data pointer | unspecified | lower alternative | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
+| `O7 (fx_external_virtual_call / V2)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O1 (fx_external_virtual_call / op2)` |
 
 ## Typed guard atoms
 

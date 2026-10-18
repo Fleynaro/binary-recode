@@ -7,8 +7,8 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v19-7d1e8531948a218fccb194396fec4f68f213a0b7547d6e381654b424c3aa48bc` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-aeea5d02d7e5d8e930e4f34234ebd69342595436c9342f1096377cad6ba08ff6` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Memory accesses / transparent queries | 3 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 74 / 4 / 49 / 0 |
+| Relations / fields / type uses / frontiers | 74 / 4 / 72 / 0 |
 | Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -229,59 +229,82 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O14 (hidden_sret_receiver_callee / V9)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
-| `O14 (hidden_sret_receiver_callee / V9)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
-| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
-| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
-| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O34 (hidden_sret_receiver_caller / V8)` | integer | 64 bits | lower alternative | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
-| `O33 (hidden_sret_receiver_caller / V7)` | integer | 32 bits | upper requirement | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
-| `O35 (hidden_sret_receiver_caller / V9)` | integer | 64 bits | lower alternative | must | - | `O25 (hidden_sret_receiver_caller / op9)` |
-| `O40 (hidden_sret_receiver_caller / V14)` | code pointer | unspecified | upper requirement | must | - | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O9 (hidden_sret_receiver_callee / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (hidden_sret_receiver_callee / op5)` |
-| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O30 (hidden_sret_receiver_caller / V4)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O20 (hidden_sret_receiver_caller / op4)` |
-| `O39 (hidden_sret_receiver_caller / V13)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O19 (hidden_sret_receiver_caller / op3)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O20 (hidden_sret_receiver_caller / op4)` |
-| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
-| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O9 (hidden_sret_receiver_callee / V4)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O4 (hidden_sret_receiver_callee / op5)` |
-| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O0 (hidden_sret_receiver_callee / op1)` |
-| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O0 (hidden_sret_receiver_callee / op1)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O22 (hidden_sret_receiver_caller / op6)` |
-| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O22 (hidden_sret_receiver_caller / op6)` |
-| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O18 (hidden_sret_receiver_caller / op2)` |
-| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O18 (hidden_sret_receiver_caller / op2)` |
-| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O22 (hidden_sret_receiver_caller / op6)` |
-| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O22 (hidden_sret_receiver_caller / op6)` |
-| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O25 (hidden_sret_receiver_caller / op9)` |
-| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O25 (hidden_sret_receiver_caller / op9)` |
-| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O25 (hidden_sret_receiver_caller / op9)` |
-| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O20 (hidden_sret_receiver_caller / op4)` |
-| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O20 (hidden_sret_receiver_caller / op4)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O14 (hidden_sret_receiver_callee / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O14 (hidden_sret_receiver_callee / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O34 (hidden_sret_receiver_caller / V8)` | integer | 64 bits | lower alternative | none | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
+| `O33 (hidden_sret_receiver_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
+| `O35 (hidden_sret_receiver_caller / V9)` | integer | 64 bits | lower alternative | none | must | - | `O25 (hidden_sret_receiver_caller / op9)` |
+| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O40 (hidden_sret_receiver_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O9 (hidden_sret_receiver_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (hidden_sret_receiver_callee / op5)` |
+| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O30 (hidden_sret_receiver_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O14 (hidden_sret_receiver_callee / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O20 (hidden_sret_receiver_caller / op4)` |
+| `O39 (hidden_sret_receiver_caller / V13)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O19 (hidden_sret_receiver_caller / op3)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O30 (hidden_sret_receiver_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O20 (hidden_sret_receiver_caller / op4)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O20 (hidden_sret_receiver_caller / op4)` |
+| `O39 (hidden_sret_receiver_caller / V13)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O19 (hidden_sret_receiver_caller / op3)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O9 (hidden_sret_receiver_callee / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O4 (hidden_sret_receiver_callee / op5)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
+| `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O0 (hidden_sret_receiver_callee / op1)` |
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O0 (hidden_sret_receiver_callee / op1)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O10 (hidden_sret_receiver_callee / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O0 (hidden_sret_receiver_callee / op1)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O27 (hidden_sret_receiver_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O18 (hidden_sret_receiver_caller / op2)` |
+| `O29 (hidden_sret_receiver_caller / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O18 (hidden_sret_receiver_caller / op2)` |
+| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O22 (hidden_sret_receiver_caller / op6)` |
+| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O25 (hidden_sret_receiver_caller / op9)` |
+| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O25 (hidden_sret_receiver_caller / op9)` |
+| `O35 (hidden_sret_receiver_caller / V9)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O25 (hidden_sret_receiver_caller / op9)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C1 / `true` | `O18 (hidden_sret_receiver_caller / op2)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O18 (hidden_sret_receiver_caller / op2)` |
+| `O28 (hidden_sret_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` | `O21 (hidden_sret_receiver_caller / op5)` |
+| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O20 (hidden_sret_receiver_caller / op4)` |
+| `O31 (hidden_sret_receiver_caller / V5)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (target(hidden_sret_receiver_callee@ram:10772736) && true)` | `O20 (hidden_sret_receiver_caller / op4)` |
 
 ## Invocation-context field views
 

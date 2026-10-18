@@ -282,13 +282,14 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     }
 
     std::set<std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
-                        SemanticEvidenceStrength, std::uint32_t, SemanticTypeBoundKind>> evidence_identities;
+                        SemanticEvidenceStrength, std::uint32_t, SemanticTypeBoundKind,
+                        SemanticPointerAccessCapability>> evidence_identities;
     std::vector<SemanticTypeEvidence> unique_evidence;
     unique_evidence.reserve(model.type_evidence.size());
     for (const auto& evidence : model.type_evidence) {
         const auto identity = std::tuple{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
                                          evidence.provenance_occurrence, evidence.strength, evidence.context_id,
-                                         evidence.bound_kind};
+                                         evidence.bound_kind, evidence.pointer_capability};
         if (evidence_identities.insert(identity).second)
             unique_evidence.push_back(evidence);
     }
@@ -1640,7 +1641,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_directional_type_contract = model.rule_set_version == "program-semantic-model.rules.v20";
+    const bool has_pointer_capability_contract = model.rule_set_version == "program-semantic-model.rules.v21";
+    const bool has_directional_type_contract = has_pointer_capability_contract ||
+                                               model.rule_set_version == "program-semantic-model.rules.v20";
     const bool has_type_flow_contract = has_directional_type_contract ||
                                         model.rule_set_version == "program-semantic-model.rules.v19";
     const bool has_region_displacement_contract = has_type_flow_contract ||
@@ -1656,7 +1659,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
+    identity.component(has_pointer_capability_contract ? "recode.program_semantic_model.identity.v19"
+                       : has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
                        : has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
                        : has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
                        : has_abstract_memory_contract ? "recode.program_semantic_model.identity.v15"
@@ -2172,6 +2176,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(evidence.context_id);
         if (has_directional_type_contract)
             identity.integer(std::to_underlying(evidence.bound_kind));
+        if (has_pointer_capability_contract)
+            identity.integer(std::to_underlying(evidence.pointer_capability));
     }
     if (has_use_observation_contract) {
         identity.component("semantic-use-observation-table.v1");
@@ -2263,7 +2269,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_region_displacement_contract ? "psm-model-sha256-v19-"
+    const auto model_id_prefix = has_pointer_capability_contract ? "psm-model-sha256-v20-"
+                                : has_region_displacement_contract ? "psm-model-sha256-v19-"
                                 : has_abstract_memory_contract ? "psm-model-sha256-v18-"
                                 : has_use_observation_contract
                                      ? (has_derived_image_set_identity ? "psm-model-sha256-v17-"
@@ -5178,7 +5185,8 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     const auto initial_type_evidence = model.type_evidence.size();
     const auto initial_object_groups = model.object_groups.size();
     using PointerState = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t,
-                                   SemanticEvidenceStrength, SemanticTypeBoundKind>;
+                                   SemanticEvidenceStrength, SemanticTypeBoundKind,
+                                   SemanticPointerAccessCapability>;
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
@@ -5210,7 +5218,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
         if (evidence.strength == SemanticEvidenceStrength::unknown)
             continue;
         const PointerState state{evidence.subject_occurrence, evidence.bit_width, evidence.context_id,
-                                 evidence.strength, evidence.bound_kind};
+                                 evidence.strength, evidence.bound_kind, evidence.pointer_capability};
         if (known_pointer_states.insert(state).second) {
             propagation_depths.emplace(state, 0U);
             pending.push_back(state);
@@ -5220,7 +5228,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     std::vector<SemanticTypeEvidence> derived_evidence;
     std::set<std::uint32_t> depth_limited_occurrences;
     while (!pending.empty()) {
-        const auto [source, width, source_context, source_strength, bound_kind] = pending.front();
+        const auto [source, width, source_context, source_strength, bound_kind, pointer_capability] = pending.front();
         pending.pop_front();
         const auto adjacency = transfer_adjacency.find(source);
         if (adjacency == transfer_adjacency.end())
@@ -5245,11 +5253,11 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
             const auto context = relation.context_id == no_context ? source_context : relation.context_id;
             const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
                 std::to_underlying(source_strength), std::to_underlying(relation.strength)));
-            const PointerState state{destination, width, context, strength, bound_kind};
+            const PointerState state{destination, width, context, strength, bound_kind, pointer_capability};
             if (known_pointer_states.contains(state))
                 continue;
             const auto source_depth = propagation_depths.find(
-                PointerState{source, width, source_context, source_strength, bound_kind});
+                PointerState{source, width, source_context, source_strength, bound_kind, pointer_capability});
             const auto next_depth = source_depth == propagation_depths.end() ? 1U : source_depth->second + 1U;
             if (next_depth > maximum_transfer_depth) {
                 if (depth_limited_occurrences.insert(destination).second) {
@@ -5268,7 +5276,8 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
             const auto provenance = relation.boundary_occurrence.value_or(
                 relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
             derived_evidence.push_back(SemanticTypeEvidence{
-                destination, SemanticTypeKind::data_pointer, width, provenance, strength, context, bound_kind});
+                destination, SemanticTypeKind::data_pointer, width, provenance, strength, context, bound_kind,
+                pointer_capability});
         }
     }
     model.type_evidence.insert(model.type_evidence.end(), derived_evidence.begin(), derived_evidence.end());
@@ -5418,7 +5427,30 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                    static_cast<std::int64_t>(subobject_views.size()));
     span.attribute("class_recovery.pointer_transfer_depth_frontiers",
                    static_cast<std::int64_t>(depth_limited_occurrences.size()));
+    const auto read_pointee_requirement_count = std::ranges::count_if(
+        known_pointer_states, [](const PointerState& state) {
+            return std::get<4>(state) == SemanticTypeBoundKind::upper_requirement &&
+                   std::get<5>(state) == SemanticPointerAccessCapability::read_pointee;
+        });
+    const auto write_pointee_requirement_count = std::ranges::count_if(
+        known_pointer_states, [](const PointerState& state) {
+            return std::get<4>(state) == SemanticTypeBoundKind::upper_requirement &&
+                   std::get<5>(state) == SemanticPointerAccessCapability::write_pointee;
+        });
+    span.attribute("class_recovery.pointer_read_pointee_requirement_state_count",
+                   static_cast<std::int64_t>(read_pointee_requirement_count));
+    span.attribute("class_recovery.pointer_write_pointee_requirement_state_count",
+                   static_cast<std::int64_t>(write_pointee_requirement_count));
     span.result(depth_limited_occurrences.empty() ? "ok" : "partial");
+    if (read_pointee_requirement_count != 0U || write_pointee_requirement_count != 0U)
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Propagated pointer pointee-access requirements",
+            std::array{telemetry::Field{"read_pointee_requirement_state_count",
+                                        static_cast<std::int64_t>(read_pointee_requirement_count)},
+                       telemetry::Field{"write_pointee_requirement_state_count",
+                                        static_cast<std::int64_t>(write_pointee_requirement_count)},
+                       telemetry::Field{"pointer_transfer_depth_frontier_count",
+                                        static_cast<std::int64_t>(depth_limited_occurrences.size())}});
 }
 
 /// Creates a whole-program analyzer whose only source truth is the immutable Global DFG contract.
@@ -7928,7 +7960,7 @@ public:
                                            : 0U;
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         value_occurrence->second, kind, width, operation_occurrence->second,
-                        SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(), bound_kind});
+                SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(), bound_kind});
                 };
                 if (operation.output && type_kinds.output_kind)
                     add_type(*operation.output, *type_kinds.output_kind,
@@ -7943,6 +7975,9 @@ public:
                     }
                 }
             }
+            // Keep memory-effect seeding outside this already large builder module so the compiler's object-format
+            // section limit remains independent of the number of semantic evidence rules.
+            seed_pointer_access_requirements(*model, graph, item.value_occurrences, item.operation_occurrences);
             for (const auto& call : graph.call_boundaries) {
                 if (!call.target_value)
                     continue;

@@ -7,8 +7,8 @@ The complete client hypothesis set is removed from the immutable projection. The
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v19-1bfcaf6673f9718adb44e3a31e3f59431fe0066f235e0adc5b0598d849063687` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-60138b031f53a23ee86fb6845c1b546c03db06b40d40aa6ca5b5b7167c80a882` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The complete client hypothesis set is removed from the immutable projection. The
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 18 / 2 / 8 / 0 |
+| Relations / fields / type uses / frontiers | 18 / 2 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -164,18 +164,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
-| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
-| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
-| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
 
 ## Typed guard atoms
 

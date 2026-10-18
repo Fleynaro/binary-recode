@@ -7,8 +7,8 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-pointer-call-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-e890660aed4d7e0b61f00a288d468d0fe9c80b2abac362e51b3129dbf14b3826` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-f6dba8f29b9c456518b0d3f0ca5994158b93bd8c5745ed5d4ba4d0811d950269` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 3 |
-| Relations / fields / type uses / frontiers | 30 / 1 / 15 / 1 |
+| Relations / fields / type uses / frontiers | 30 / 1 / 21 / 1 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -189,25 +189,31 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O21 (pointer_touching_callee / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
-| `O21 (pointer_touching_callee / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
-| `O18 (pointer_touching_callee / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
-| `O18 (pointer_touching_callee / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
-| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | must | - | `O1 (repeated_callsite_caller / op2)` |
-| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | must | - | `O4 (repeated_callsite_caller / op5)` |
-| `O20 (pointer_touching_callee / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O17 (pointer_touching_callee / op3)` |
-| `O9 (repeated_callsite_caller / V4)` | data pointer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O1 (repeated_callsite_caller / op2)` |
-| `O11 (repeated_callsite_caller / V6)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O4 (repeated_callsite_caller / op5)` |
-| `O6 (repeated_callsite_caller / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (target(pointer_touching_callee@ram:8651008))` | `O1 (repeated_callsite_caller / op2)` |
-| `O8 (repeated_callsite_caller / V3)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (target(pointer_touching_callee@ram:8651008))` | `O4 (repeated_callsite_caller / op5)` |
-| `O13 (repeated_callsite_caller / V8)` | data pointer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O0 (repeated_callsite_caller / op1)` |
-| `O7 (repeated_callsite_caller / V2)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O3 (repeated_callsite_caller / op4)` |
-| `O10 (repeated_callsite_caller / V5)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (target(pointer_touching_callee@ram:8651008))` | `O2 (repeated_callsite_caller / op3)` |
-| `O12 (repeated_callsite_caller / V7)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (target(pointer_touching_callee@ram:8651008))` | `O5 (repeated_callsite_caller / op6)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O21 (pointer_touching_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O21 (pointer_touching_callee / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O18 (pointer_touching_callee / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O18 (pointer_touching_callee / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (repeated_callsite_caller / op2)` |
+| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (repeated_callsite_caller / op5)` |
+| `O18 (pointer_touching_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O20 (pointer_touching_callee / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O17 (pointer_touching_callee / op3)` |
+| `O9 (repeated_callsite_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O1 (repeated_callsite_caller / op2)` |
+| `O11 (repeated_callsite_caller / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O4 (repeated_callsite_caller / op5)` |
+| `O21 (pointer_touching_callee / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O16 (pointer_touching_callee / op2)` |
+| `O6 (repeated_callsite_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (target(pointer_touching_callee@ram:8651008))` | `O1 (repeated_callsite_caller / op2)` |
+| `O8 (repeated_callsite_caller / V3)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (target(pointer_touching_callee@ram:8651008))` | `O4 (repeated_callsite_caller / op5)` |
+| `O13 (repeated_callsite_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O0 (repeated_callsite_caller / op1)` |
+| `O7 (repeated_callsite_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O3 (repeated_callsite_caller / op4)` |
+| `O9 (repeated_callsite_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O1 (repeated_callsite_caller / op2)` |
+| `O11 (repeated_callsite_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O4 (repeated_callsite_caller / op5)` |
+| `O10 (repeated_callsite_caller / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (target(pointer_touching_callee@ram:8651008))` | `O2 (repeated_callsite_caller / op3)` |
+| `O12 (repeated_callsite_caller / V7)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (target(pointer_touching_callee@ram:8651008))` | `O5 (repeated_callsite_caller / op6)` |
+| `O13 (repeated_callsite_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` | `O0 (repeated_callsite_caller / op1)` |
+| `O7 (repeated_callsite_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` | `O3 (repeated_callsite_caller / op4)` |
 
 ## Invocation-context field views
 

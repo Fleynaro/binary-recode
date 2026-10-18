@@ -7,8 +7,8 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-47e70f3d2d8251103212b0a0b2301b65a6e483d0cd561b93cf731a670d1c6fe8` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-c2bb24a5e67fae9277e5dc1b7087be5afc7d16b38dfb58a053afb0cb43433341` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Memory accesses / transparent queries | 5 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 37 / 5 / 29 / 2 |
+| Relations / fields / type uses / frontiers | 37 / 5 / 42 / 2 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -295,39 +295,52 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
-| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
-| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
-| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
-| `O14 (initial_image_virtual_method / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
-| `O14 (initial_image_virtual_method / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
-| `O12 (initial_image_virtual_method / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
-| `O12 (initial_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
-| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
-| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
-| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
-| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
-| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
-| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
-| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
-| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
-| `O26 (constructor_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
-| `O26 (constructor_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
-| `O27 (constructor_dispatch_caller / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
-| `O27 (constructor_dispatch_caller / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
-| `O28 (constructor_dispatch_caller / V4)` | code pointer | unspecified | upper requirement | must | - | `O23 (constructor_dispatch_caller / op6)` |
-| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O23 (constructor_dispatch_caller / op6)` |
-| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O23 (constructor_dispatch_caller / op6)` |
-| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
-| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O0 (constructor_dispatch_method / op1)` |
-| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O0 (constructor_dispatch_method / op1)` |
-| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O18 (constructor_dispatch_caller / op1)` |
-| `O26 (constructor_dispatch_caller / V2)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
-| `O26 (constructor_dispatch_caller / V2)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O14 (initial_image_virtual_method / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O14 (initial_image_virtual_method / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O12 (initial_image_virtual_method / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O12 (initial_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O26 (constructor_dispatch_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O26 (constructor_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O27 (constructor_dispatch_caller / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O27 (constructor_dispatch_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O12 (initial_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O27 (constructor_dispatch_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O28 (constructor_dispatch_caller / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (constructor_dispatch_caller / op6)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O23 (constructor_dispatch_caller / op6)` |
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O23 (constructor_dispatch_caller / op6)` |
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O14 (initial_image_virtual_method / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (initial_image_virtual_method / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O19 (constructor_dispatch_caller / op2)` |
+| `O26 (constructor_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O22 (constructor_dispatch_caller / op5)` |
+| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (constructor_dispatch_method / op2)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O23 (constructor_dispatch_caller / op6)` |
+| `O3 (constructor_dispatch_method / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O0 (constructor_dispatch_method / op1)` |
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O0 (constructor_dispatch_method / op1)` |
+| `O25 (constructor_dispatch_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O18 (constructor_dispatch_caller / op1)` |
+| `O5 (constructor_dispatch_method / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O0 (constructor_dispatch_method / op1)` |
+| `O29 (constructor_dispatch_caller / V5)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` | `O18 (constructor_dispatch_caller / op1)` |
+| `O26 (constructor_dispatch_caller / V2)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
+| `O26 (constructor_dispatch_caller / V2)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O20 (constructor_dispatch_caller / op3)` |
 
 ## Invocation-context field views
 

@@ -7,8 +7,8 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v19-68eb1a21032208cfa4f8f7b85880898d756e851490f9f46639bbeb5ed98a3c43` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-8433bd32ed147d7f12b6d7a62ec8221eccccb9fca7012c93a1eb665a5007a442` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 4 |
-| Relations / fields / type uses / frontiers | 89 / 6 / 62 / 5 |
+| Relations / fields / type uses / frontiers | 89 / 6 / 94 / 5 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -434,72 +434,104 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
-| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
-| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
-| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
-| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
-| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
-| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
-| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
-| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O51 (dispatch_returned_receivers / V11)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
-| `O51 (dispatch_returned_receivers / V11)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
-| `O52 (dispatch_returned_receivers / V12)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
-| `O52 (dispatch_returned_receivers / V12)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
-| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O56 (dispatch_returned_receivers / V16)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
-| `O56 (dispatch_returned_receivers / V16)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
-| `O57 (dispatch_returned_receivers / V17)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
-| `O57 (dispatch_returned_receivers / V17)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
-| `O60 (dispatch_returned_receivers / V20)` | code pointer | unspecified | upper requirement | must | - | `O23 (dispatch_returned_receivers / op2)` |
-| `O60 (dispatch_returned_receivers / V20)` | code pointer | unspecified | upper requirement | must | - | `O26 (dispatch_returned_receivers / op5)` |
-| `O53 (dispatch_returned_receivers / V13)` | code pointer | unspecified | upper requirement | must | - | `O33 (dispatch_returned_receivers / op12)` |
-| `O58 (dispatch_returned_receivers / V18)` | code pointer | unspecified | upper requirement | must | - | `O39 (dispatch_returned_receivers / op18)` |
-| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O39 (dispatch_returned_receivers / op18)` |
-| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O33 (dispatch_returned_receivers / op12)` |
-| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O28 (dispatch_returned_receivers / op7)` |
-| `O46 (dispatch_returned_receivers / V6)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O26 (dispatch_returned_receivers / op5)` |
-| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O34 (dispatch_returned_receivers / op13)` |
-| `O48 (dispatch_returned_receivers / V8)` | data pointer | 64 bits | upper requirement | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O33 (dispatch_returned_receivers / op12)` |
-| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O34 (dispatch_returned_receivers / op13)` |
-| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O28 (dispatch_returned_receivers / op7)` |
-| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | lower alternative | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O33 (dispatch_returned_receivers / op12)` |
-| `O41 (dispatch_returned_receivers / V1)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O24 (dispatch_returned_receivers / op3)` |
-| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | lower alternative | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O39 (dispatch_returned_receivers / op18)` |
-| `O42 (dispatch_returned_receivers / V2)` | data pointer | 64 bits | upper requirement | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O27 (dispatch_returned_receivers / op6)` |
-| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
-| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O23 (dispatch_returned_receivers / op2)` |
-| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O1 (ped_virtual_update / op2)` |
-| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O26 (dispatch_returned_receivers / op5)` |
-| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
-| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
-| `O45 (dispatch_returned_receivers / V5)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O23 (dispatch_returned_receivers / op2)` |
-| `O47 (dispatch_returned_receivers / V7)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O26 (dispatch_returned_receivers / op5)` |
-| `O59 (dispatch_returned_receivers / V19)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O22 (dispatch_returned_receivers / op1)` |
-| `O61 (dispatch_returned_receivers / V21)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O25 (dispatch_returned_receivers / op4)` |
-| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O0 (ped_virtual_update / op1)` |
-| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O0 (ped_virtual_update / op1)` |
-| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O11 (vehicle_virtual_update / op1)` |
-| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O11 (vehicle_virtual_update / op1)` |
-| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | lower alternative | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O29 (dispatch_returned_receivers / op8)` |
-| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | lower alternative | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O35 (dispatch_returned_receivers / op14)` |
-| `O51 (dispatch_returned_receivers / V11)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O51 (dispatch_returned_receivers / V11)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
-| `O56 (dispatch_returned_receivers / V16)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
-| `O56 (dispatch_returned_receivers / V16)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O51 (dispatch_returned_receivers / V11)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O51 (dispatch_returned_receivers / V11)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O52 (dispatch_returned_receivers / V12)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O52 (dispatch_returned_receivers / V12)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O56 (dispatch_returned_receivers / V16)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O56 (dispatch_returned_receivers / V16)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O57 (dispatch_returned_receivers / V17)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O57 (dispatch_returned_receivers / V17)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O52 (dispatch_returned_receivers / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O57 (dispatch_returned_receivers / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O60 (dispatch_returned_receivers / V20)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (dispatch_returned_receivers / op2)` |
+| `O60 (dispatch_returned_receivers / V20)` | code pointer | unspecified | upper requirement | none | must | - | `O26 (dispatch_returned_receivers / op5)` |
+| `O53 (dispatch_returned_receivers / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O33 (dispatch_returned_receivers / op12)` |
+| `O58 (dispatch_returned_receivers / V18)` | code pointer | unspecified | upper requirement | none | must | - | `O39 (dispatch_returned_receivers / op18)` |
+| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O39 (dispatch_returned_receivers / op18)` |
+| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O33 (dispatch_returned_receivers / op12)` |
+| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (dispatch_returned_receivers / op7)` |
+| `O46 (dispatch_returned_receivers / V6)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O26 (dispatch_returned_receivers / op5)` |
+| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O34 (dispatch_returned_receivers / op13)` |
+| `O48 (dispatch_returned_receivers / V8)` | data pointer | 64 bits | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O33 (dispatch_returned_receivers / op12)` |
+| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O51 (dispatch_returned_receivers / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O32 (dispatch_returned_receivers / op11)` |
+| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O56 (dispatch_returned_receivers / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O38 (dispatch_returned_receivers / op17)` |
+| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O34 (dispatch_returned_receivers / op13)` |
+| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O28 (dispatch_returned_receivers / op7)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | lower alternative | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O33 (dispatch_returned_receivers / op12)` |
+| `O41 (dispatch_returned_receivers / V1)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O24 (dispatch_returned_receivers / op3)` |
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | lower alternative | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O39 (dispatch_returned_receivers / op18)` |
+| `O42 (dispatch_returned_receivers / V2)` | data pointer | 64 bits | upper requirement | none | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O27 (dispatch_returned_receivers / op6)` |
+| `O54 (dispatch_returned_receivers / V14)` | data pointer | 64 bits | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O39 (dispatch_returned_receivers / op18)` |
+| `O49 (dispatch_returned_receivers / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O33 (dispatch_returned_receivers / op12)` |
+| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O28 (dispatch_returned_receivers / op7)` |
+| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O34 (dispatch_returned_receivers / op13)` |
+| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O12 (vehicle_virtual_update / op2)` |
+| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O23 (dispatch_returned_receivers / op2)` |
+| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (ped_virtual_update / op2)` |
+| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O26 (dispatch_returned_receivers / op5)` |
+| `O44 (dispatch_returned_receivers / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O34 (dispatch_returned_receivers / op13)` |
+| `O43 (dispatch_returned_receivers / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O28 (dispatch_returned_receivers / op7)` |
+| `O46 (dispatch_returned_receivers / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O26 (dispatch_returned_receivers / op5)` |
+| `O48 (dispatch_returned_receivers / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O33 (dispatch_returned_receivers / op12)` |
+| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
+| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
+| `O41 (dispatch_returned_receivers / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` | `O24 (dispatch_returned_receivers / op3)` |
+| `O42 (dispatch_returned_receivers / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` | `O27 (dispatch_returned_receivers / op6)` |
+| `O45 (dispatch_returned_receivers / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O23 (dispatch_returned_receivers / op2)` |
+| `O47 (dispatch_returned_receivers / V7)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O26 (dispatch_returned_receivers / op5)` |
+| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O23 (dispatch_returned_receivers / op2)` |
+| `O67 (return_virtual_receiver / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O26 (dispatch_returned_receivers / op5)` |
+| `O59 (dispatch_returned_receivers / V19)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O22 (dispatch_returned_receivers / op1)` |
+| `O61 (dispatch_returned_receivers / V21)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O25 (dispatch_returned_receivers / op4)` |
+| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
+| `O68 (return_virtual_receiver / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` | `O65 (return_virtual_receiver / op1)` |
+| `O45 (dispatch_returned_receivers / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O23 (dispatch_returned_receivers / op2)` |
+| `O47 (dispatch_returned_receivers / V7)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O26 (dispatch_returned_receivers / op5)` |
+| `O59 (dispatch_returned_receivers / V19)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (true)` | `O22 (dispatch_returned_receivers / op1)` |
+| `O61 (dispatch_returned_receivers / V21)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (true)` | `O25 (dispatch_returned_receivers / op4)` |
+| `O4 (ped_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O0 (ped_virtual_update / op1)` |
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O0 (ped_virtual_update / op1)` |
+| `O15 (vehicle_virtual_update / V1)` | data pointer | 64 bits | lower alternative | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O11 (vehicle_virtual_update / op1)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O11 (vehicle_virtual_update / op1)` |
+| `O7 (ped_virtual_update / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O0 (ped_virtual_update / op1)` |
+| `O18 (vehicle_virtual_update / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O11 (vehicle_virtual_update / op1)` |
+| `O50 (dispatch_returned_receivers / V10)` | data pointer | 64 bits | lower alternative | none | may | C8 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` | `O29 (dispatch_returned_receivers / op8)` |
+| `O55 (dispatch_returned_receivers / V15)` | data pointer | 64 bits | lower alternative | none | may | C10 / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` | `O35 (dispatch_returned_receivers / op14)` |
+| `O51 (dispatch_returned_receivers / V11)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O51 (dispatch_returned_receivers / V11)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O30 (dispatch_returned_receivers / op9)` |
+| `O56 (dispatch_returned_receivers / V16)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
+| `O56 (dispatch_returned_receivers / V16)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O36 (dispatch_returned_receivers / op15)` |
 
 ## Invocation-context field views
 

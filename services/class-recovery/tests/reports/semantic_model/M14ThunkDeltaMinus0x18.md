@@ -7,8 +7,8 @@ Replacing the receiver adjustment with -0x18 changes the net field offset to +0x
 | Item | Value |
 |---|---|
 | Program identity | `m14-thunk-delta-mutation-v1` |
-| Model identity | `psm-model-sha256-v19-7e690c483af95eacbb3153a738061c2e246d63ae5427bdfcb69488b57e698c4e` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-236b36971ec06820ebab3129440927ed5de07762264b4672a2a2d3ac390a0ecc` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Replacing the receiver adjustment with -0x18 changes the net field offset to +0x
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 15 / 1 / 6 / 0 |
+| Relations / fields / type uses / frontiers | 15 / 1 / 9 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -122,16 +122,19 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O9 (m14_adjusted_receiver_reader / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
-| `O9 (m14_adjusted_receiver_reader / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
-| `O6 (m14_adjusted_receiver_reader / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
-| `O6 (m14_adjusted_receiver_reader / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
-| `O5 (m14_adjusted_receiver_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
-| `O5 (m14_adjusted_receiver_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O9 (m14_adjusted_receiver_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O9 (m14_adjusted_receiver_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O6 (m14_adjusted_receiver_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O6 (m14_adjusted_receiver_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O6 (m14_adjusted_receiver_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O5 (m14_adjusted_receiver_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O5 (m14_adjusted_receiver_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O5 (m14_adjusted_receiver_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
+| `O9 (m14_adjusted_receiver_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (m14_adjusted_receiver_reader / op3)` |
 
 ## Typed guard atoms
 

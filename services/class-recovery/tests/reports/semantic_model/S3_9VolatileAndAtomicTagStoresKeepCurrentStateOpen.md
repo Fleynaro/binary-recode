@@ -7,8 +7,8 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v19-aa924828228c5eb84534d68e2106b33899330867709225cbdf0759e842bb6901` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-c6d64e08e65a632e680accc2a883b18cda24ff48a8514ae654b1efabd7137ccf` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Memory accesses / transparent queries | 10 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 80 / 10 / 78 / 2 |
+| Relations / fields / type uses / frontiers | 80 / 10 / 112 / 2 |
 | Source instructions / exact encodings / observed bytes | 10 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -239,88 +239,122 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
-| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
-| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
-| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
-| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | upper requirement | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
-| `O17 (atomic_tag_store / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (atomic_tag_store / op3)` |
-| `O16 (atomic_tag_store / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (atomic_tag_store / op3)` |
-| `O17 (atomic_tag_store / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (atomic_tag_store / op4)` |
-| `O21 (atomic_tag_store / V7)` | boolean | 8 bits | lower alternative | must | - | `O9 (atomic_tag_store / op10)` |
-| `O20 (atomic_tag_store / V6)` | integer | 32 bits | upper requirement | must | - | `O9 (atomic_tag_store / op10)` |
-| `O21 (atomic_tag_store / V7)` | boolean | 8 bits | upper requirement | must | - | `O10 (atomic_tag_store / op11)` |
-| `O50 (volatile_tag_store / V3)` | boolean | 8 bits | lower alternative | must | - | `O35 (volatile_tag_store / op3)` |
-| `O49 (volatile_tag_store / V2)` | integer | 32 bits | upper requirement | must | - | `O35 (volatile_tag_store / op3)` |
-| `O50 (volatile_tag_store / V3)` | boolean | 8 bits | upper requirement | must | - | `O36 (volatile_tag_store / op4)` |
-| `O54 (volatile_tag_store / V7)` | boolean | 8 bits | lower alternative | must | - | `O42 (volatile_tag_store / op10)` |
-| `O53 (volatile_tag_store / V6)` | integer | 32 bits | upper requirement | must | - | `O42 (volatile_tag_store / op10)` |
-| `O54 (volatile_tag_store / V7)` | boolean | 8 bits | upper requirement | must | - | `O43 (volatile_tag_store / op11)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O0 (atomic_tag_store / op1)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C8 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C9 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O6 (atomic_tag_store / op7)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C12 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C13 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O12 (atomic_tag_store / op13)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C14 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C8 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C9 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O6 (atomic_tag_store / op7)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C12 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C13 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O12 (atomic_tag_store / op13)` |
-| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C14 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
-| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O33 (volatile_tag_store / op1)` |
-| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C17 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
-| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C18 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
-| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | must | C19 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O39 (volatile_tag_store / op7)` |
-| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
-| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C22 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O45 (volatile_tag_store / op13)` |
-| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | must | C23 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C17 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C18 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C19 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O39 (volatile_tag_store / op7)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C22 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O45 (volatile_tag_store / op13)` |
-| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | must | C23 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | lower alternative | none | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | upper requirement | none | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O17 (atomic_tag_store / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (atomic_tag_store / op3)` |
+| `O16 (atomic_tag_store / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (atomic_tag_store / op3)` |
+| `O17 (atomic_tag_store / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (atomic_tag_store / op4)` |
+| `O21 (atomic_tag_store / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O9 (atomic_tag_store / op10)` |
+| `O20 (atomic_tag_store / V6)` | integer | 32 bits | upper requirement | none | must | - | `O9 (atomic_tag_store / op10)` |
+| `O21 (atomic_tag_store / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O10 (atomic_tag_store / op11)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O50 (volatile_tag_store / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O35 (volatile_tag_store / op3)` |
+| `O49 (volatile_tag_store / V2)` | integer | 32 bits | upper requirement | none | must | - | `O35 (volatile_tag_store / op3)` |
+| `O50 (volatile_tag_store / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O36 (volatile_tag_store / op4)` |
+| `O54 (volatile_tag_store / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O42 (volatile_tag_store / op10)` |
+| `O53 (volatile_tag_store / V6)` | integer | 32 bits | upper requirement | none | must | - | `O42 (volatile_tag_store / op10)` |
+| `O54 (volatile_tag_store / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O43 (volatile_tag_store / op11)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (volatile_tag_store / op9)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O46 (volatile_tag_store / op14)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O0 (atomic_tag_store / op1)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C8 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C9 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O6 (atomic_tag_store / op7)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C12 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C13 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O12 (atomic_tag_store / op13)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C14 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C8 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C9 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C12 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C13 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O12 (atomic_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C14 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O33 (volatile_tag_store / op1)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C17 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C18 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | lower alternative | none | must | C19 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O39 (volatile_tag_store / op7)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C22 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O45 (volatile_tag_store / op13)` |
+| `O55 (volatile_tag_store / V8)` | data pointer | 64 bits | lower alternative | none | must | C23 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C17 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C18 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C19 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C22 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O45 (volatile_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | none | must | C23 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O0 (atomic_tag_store / op1)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O6 (atomic_tag_store / op7)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O12 (atomic_tag_store / op13)` |
+| `O24 (atomic_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O12 (atomic_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | write pointee | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O33 (volatile_tag_store / op1)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C17 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C18 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C19 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O39 (volatile_tag_store / op7)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C22 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4))` | `O45 (volatile_tag_store / op13)` |
+| `O57 (volatile_tag_store / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C23 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O45 (volatile_tag_store / op13)` |
 
 ## Typed guard atoms
 

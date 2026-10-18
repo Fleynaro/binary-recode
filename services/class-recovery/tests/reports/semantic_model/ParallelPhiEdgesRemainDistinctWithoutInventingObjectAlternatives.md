@@ -7,8 +7,8 @@ A conditional branch has taken and fallthrough edges to the same join. The SSA v
 | Item | Value |
 |---|---|
 | Program identity | `stress-parallel-phi-edges-v1` |
-| Model identity | `psm-model-sha256-v19-18768340ac3a67d7a70e498607a2fbfc29dbf48a5b3f6ba5e8a572247e4ad5ce` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-381bdbdc3e4ab2a325b2f6e029663384a19b28b091015b55c0539cbb9f9b1504` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A conditional branch has taken and fallthrough edges to the same join. The SSA v
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 13 / 1 / 9 / 0 |
+| Relations / fields / type uses / frontiers | 13 / 1 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -136,19 +136,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | lower alternative | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
-| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
-| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
-| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
-| `O7 (parallel_edge_owner / V2)` | boolean | 8 bits | lower alternative | must | - | `O1 (parallel_edge_owner / op2)` |
-| `O11 (parallel_edge_owner / V6)` | integer | 64 bits | upper requirement | must | - | `O1 (parallel_edge_owner / op2)` |
-| `O7 (parallel_edge_owner / V2)` | boolean | 8 bits | upper requirement | must | - | `O2 (parallel_edge_owner / op3)` |
-| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | lower alternative | must | C4 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O3 (parallel_edge_owner / op4)` |
-| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | must | C4 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O3 (parallel_edge_owner / op4)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O7 (parallel_edge_owner / V2)` | boolean | 8 bits | lower alternative | none | must | - | `O1 (parallel_edge_owner / op2)` |
+| `O11 (parallel_edge_owner / V6)` | integer | 64 bits | upper requirement | none | must | - | `O1 (parallel_edge_owner / op2)` |
+| `O7 (parallel_edge_owner / V2)` | boolean | 8 bits | upper requirement | none | must | - | `O2 (parallel_edge_owner / op3)` |
+| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O4 (parallel_edge_owner / op5)` |
+| `O8 (parallel_edge_owner / V3)` | data pointer | 64 bits | lower alternative | none | must | C4 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O3 (parallel_edge_owner / op4)` |
+| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | none | must | C4 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O3 (parallel_edge_owner / op4)` |
+| `O14 (parallel_edge_owner / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | `O3 (parallel_edge_owner / op4)` |
 
 ## Typed guard atoms
 

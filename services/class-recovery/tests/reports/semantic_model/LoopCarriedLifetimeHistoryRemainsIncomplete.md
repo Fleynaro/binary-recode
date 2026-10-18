@@ -7,8 +7,8 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v19-67663f95c2bc56c08a7814784e0c9a61927d6f4bd1595544d7deaa6b8e694622` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-fa5715ea1a7650cf8643ec0e6472977bbaeeca560f7974ff30f5c33d6e5a6a92` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 24 / 2 / 13 / 3 |
+| Relations / fields / type uses / frontiers | 24 / 2 / 17 / 3 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -153,23 +153,27 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
-| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
-| `O13 (loop_carried_lifetime_history / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
-| `O13 (loop_carried_lifetime_history / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
-| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
-| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
-| `O16 (loop_carried_lifetime_history / V6)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
-| `O16 (loop_carried_lifetime_history / V6)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
-| `O19 (loop_carried_lifetime_history / V9)` | boolean | 8 bits | lower alternative | must | - | `O8 (loop_carried_lifetime_history / op9)` |
-| `O19 (loop_carried_lifetime_history / V9)` | boolean | 8 bits | upper requirement | must | - | `O9 (loop_carried_lifetime_history / op10)` |
-| `O24 (loop_carried_lifetime_history / V14)` | code pointer | unspecified | upper requirement | must | - | `O4 (loop_carried_lifetime_history / op5)` |
-| `O12 (loop_carried_lifetime_history / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O0 (loop_carried_lifetime_history / op1)` |
-| `O12 (loop_carried_lifetime_history / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O13 (loop_carried_lifetime_history / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O13 (loop_carried_lifetime_history / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
+| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
+| `O16 (loop_carried_lifetime_history / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
+| `O16 (loop_carried_lifetime_history / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
+| `O19 (loop_carried_lifetime_history / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O8 (loop_carried_lifetime_history / op9)` |
+| `O19 (loop_carried_lifetime_history / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O9 (loop_carried_lifetime_history / op10)` |
+| `O13 (loop_carried_lifetime_history / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O16 (loop_carried_lifetime_history / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (loop_carried_lifetime_history / op7)` |
+| `O24 (loop_carried_lifetime_history / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (loop_carried_lifetime_history / op5)` |
+| `O12 (loop_carried_lifetime_history / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (loop_carried_lifetime_history / op1)` |
+| `O12 (loop_carried_lifetime_history / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O12 (loop_carried_lifetime_history / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (loop_carried_lifetime_history / op3)` |
+| `O20 (loop_carried_lifetime_history / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O0 (loop_carried_lifetime_history / op1)` |
 
 ## Typed guard atoms
 

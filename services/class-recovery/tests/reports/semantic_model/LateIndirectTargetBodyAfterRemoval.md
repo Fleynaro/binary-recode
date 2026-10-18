@@ -7,8 +7,8 @@ The target body was removed while the caller still names its entry. That address
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v19-95dd9d6c110bf39a8d8aa306691d2e8f5a3c5770c38e6c3bab8767121b422b32` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-4823f31b1ba352d23c3c2c6c5fa642134f046432e9a7eea56664b7959a3ef36f` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -147,11 +147,11 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
 
 ## Typed guard atoms
 

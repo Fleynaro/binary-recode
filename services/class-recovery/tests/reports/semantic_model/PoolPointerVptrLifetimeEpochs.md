@@ -7,8 +7,8 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v19-e0ee8c19ac3d2d40459235d1d950c3d00c1fd7060900bebebb59a8b557a13103` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-ed83c05480f2aed702434419b7953fb4c0f737fcd6a97727c57d2cb4b6faed95` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Memory accesses / transparent queries | 10 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 82 / 10 / 69 / 8 |
+| Relations / fields / type uses / frontiers | 82 / 10 / 89 / 8 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -395,79 +395,99 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
-| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
-| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
-| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
-| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
-| `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
-| `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
-| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
-| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
-| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
-| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
-| `O40 (pool_slot_lifetime_dispatcher / V9)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
-| `O40 (pool_slot_lifetime_dispatcher / V9)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
-| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
-| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
-| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
-| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O45 (pool_slot_lifetime_dispatcher / V14)` | integer | 32 bits | lower alternative | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
-| `O38 (pool_slot_lifetime_dispatcher / V7)` | integer | 32 bits | upper requirement | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
-| `O44 (pool_slot_lifetime_dispatcher / V13)` | integer | 32 bits | upper requirement | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
-| `O35 (pool_slot_lifetime_dispatcher / V4)` | code pointer | unspecified | upper requirement | must | - | `O17 (pool_slot_lifetime_dispatcher / op7)` |
-| `O54 (pool_slot_lifetime_dispatcher / V23)` | code pointer | unspecified | upper requirement | must | - | `O20 (pool_slot_lifetime_dispatcher / op10)` |
-| `O41 (pool_slot_lifetime_dispatcher / V10)` | code pointer | unspecified | upper requirement | must | - | `O26 (pool_slot_lifetime_dispatcher / op16)` |
-| `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O26 (pool_slot_lifetime_dispatcher / op16)` |
-| `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
-| `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
-| `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O17 (pool_slot_lifetime_dispatcher / op7)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
-| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O17 (pool_slot_lifetime_dispatcher / op7)` |
-| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O26 (pool_slot_lifetime_dispatcher / op16)` |
-| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
-| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
-| `O46 (pool_slot_lifetime_dispatcher / V15)` | integer | 32 bits | lower alternative | must | - | `O30 (pool_slot_lifetime_dispatcher / op20)` |
-| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
-| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
-| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |
-| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |
-| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O27 (pool_slot_lifetime_dispatcher / op17)` |
-| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O27 (pool_slot_lifetime_dispatcher / op17)` |
-| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O58 (vehicle_pool_slot_reader / op1)` |
-| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O58 (vehicle_pool_slot_reader / op1)` |
-| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
-| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
-| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
+| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
+| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O40 (pool_slot_lifetime_dispatcher / V9)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O40 (pool_slot_lifetime_dispatcher / V9)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
+| `O47 (pool_slot_lifetime_dispatcher / V16)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
+| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
+| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O45 (pool_slot_lifetime_dispatcher / V14)` | integer | 32 bits | lower alternative | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
+| `O38 (pool_slot_lifetime_dispatcher / V7)` | integer | 32 bits | upper requirement | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
+| `O44 (pool_slot_lifetime_dispatcher / V13)` | integer | 32 bits | upper requirement | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O19 (pool_slot_lifetime_dispatcher / op9)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O21 (pool_slot_lifetime_dispatcher / op11)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O40 (pool_slot_lifetime_dispatcher / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O28 (pool_slot_lifetime_dispatcher / op18)` |
+| `O35 (pool_slot_lifetime_dispatcher / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O17 (pool_slot_lifetime_dispatcher / op7)` |
+| `O54 (pool_slot_lifetime_dispatcher / V23)` | code pointer | unspecified | upper requirement | none | must | - | `O20 (pool_slot_lifetime_dispatcher / op10)` |
+| `O41 (pool_slot_lifetime_dispatcher / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O26 (pool_slot_lifetime_dispatcher / op16)` |
+| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O26 (pool_slot_lifetime_dispatcher / op16)` |
+| `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
+| `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
+| `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O17 (pool_slot_lifetime_dispatcher / op7)` |
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |
+| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (pool_slot_lifetime_dispatcher / op14)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O17 (pool_slot_lifetime_dispatcher / op7)` |
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O26 (pool_slot_lifetime_dispatcher / op16)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
+| `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O26 (pool_slot_lifetime_dispatcher / op16)` |
+| `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O17 (pool_slot_lifetime_dispatcher / op7)` |
+| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
+| `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
+| `O46 (pool_slot_lifetime_dispatcher / V15)` | integer | 32 bits | lower alternative | none | must | - | `O30 (pool_slot_lifetime_dispatcher / op20)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
+| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |
+| `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |
+| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O27 (pool_slot_lifetime_dispatcher / op17)` |
+| `O43 (pool_slot_lifetime_dispatcher / V12)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O27 (pool_slot_lifetime_dispatcher / op17)` |
+| `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O58 (vehicle_pool_slot_reader / op1)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O58 (vehicle_pool_slot_reader / op1)` |
+| `O7 (ped_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
+| `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O58 (vehicle_pool_slot_reader / op1)` |
+| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O33 (pool_slot_lifetime_dispatcher / V2)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
+| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
+| `O39 (pool_slot_lifetime_dispatcher / V8)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O22 (pool_slot_lifetime_dispatcher / op12)` |
 
 ## Invocation-context field views
 

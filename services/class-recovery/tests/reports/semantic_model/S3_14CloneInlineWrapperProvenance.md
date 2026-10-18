@@ -7,8 +7,8 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Item | Value |
 |---|---|
 | Program identity | `S3.14_clone_inline_wrapper_provenance` |
-| Model identity | `psm-model-sha256-v19-0c4f3b1eebbb707cbf0f22724d3952e149bea64bfe6616798b0fb23f94d8067d` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-81b7b30b04448c775cb89baa5dfcc021a956760e9849264a334c1a28541e2a7f` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 45 / 3 / 29 / 0 |
+| Relations / fields / type uses / frontiers | 45 / 3 / 42 / 0 |
 | Source instructions / exact encodings / observed bytes | 21 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -299,39 +299,52 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O11 (s3_14_clone_b / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
-| `O11 (s3_14_clone_b / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
-| `O8 (s3_14_clone_b / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
-| `O8 (s3_14_clone_b / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
-| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
-| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
-| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
-| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
-| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
-| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
-| `O43 (s3_14_dispatch_shapes / V6)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
-| `O43 (s3_14_dispatch_shapes / V6)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
-| `O2 (s3_14_forwarding_wrapper / V1)` | code pointer | unspecified | upper requirement | must | - | `O0 (s3_14_forwarding_wrapper / op1)` |
-| `O48 (s3_14_dispatch_shapes / V11)` | code pointer | unspecified | upper requirement | must | - | `O28 (s3_14_dispatch_shapes / op3)` |
-| `O49 (s3_14_dispatch_shapes / V12)` | code pointer | unspecified | upper requirement | must | - | `O30 (s3_14_dispatch_shapes / op5)` |
-| `O50 (s3_14_dispatch_shapes / V13)` | code pointer | unspecified | upper requirement | must | - | `O32 (s3_14_dispatch_shapes / op7)` |
-| `O40 (s3_14_dispatch_shapes / V3)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O30 (s3_14_dispatch_shapes / op5)` |
-| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O28 (s3_14_dispatch_shapes / op3)` |
-| `O38 (s3_14_dispatch_shapes / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O26 (s3_14_dispatch_shapes / op1)` |
-| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O28 (s3_14_dispatch_shapes / op3)` |
-| `O42 (s3_14_dispatch_shapes / V5)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
-| `O39 (s3_14_dispatch_shapes / V2)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O29 (s3_14_dispatch_shapes / op4)` |
-| `O41 (s3_14_dispatch_shapes / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O31 (s3_14_dispatch_shapes / op6)` |
-| `O42 (s3_14_dispatch_shapes / V5)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O33 (s3_14_dispatch_shapes / op8)` |
-| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
-| `O38 (s3_14_dispatch_shapes / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O33 (s3_14_dispatch_shapes / op8)` |
-| `O47 (s3_14_dispatch_shapes / V10)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O27 (s3_14_dispatch_shapes / op2)` |
-| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O15 (s3_14_clone_a / op1)` |
-| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O15 (s3_14_clone_a / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O11 (s3_14_clone_b / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O11 (s3_14_clone_b / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O8 (s3_14_clone_b / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O8 (s3_14_clone_b / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O43 (s3_14_dispatch_shapes / V6)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O43 (s3_14_dispatch_shapes / V6)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O2 (s3_14_forwarding_wrapper / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (s3_14_forwarding_wrapper / op1)` |
+| `O8 (s3_14_clone_b / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O43 (s3_14_dispatch_shapes / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O48 (s3_14_dispatch_shapes / V11)` | code pointer | unspecified | upper requirement | none | must | - | `O28 (s3_14_dispatch_shapes / op3)` |
+| `O49 (s3_14_dispatch_shapes / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O30 (s3_14_dispatch_shapes / op5)` |
+| `O50 (s3_14_dispatch_shapes / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O32 (s3_14_dispatch_shapes / op7)` |
+| `O40 (s3_14_dispatch_shapes / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O30 (s3_14_dispatch_shapes / op5)` |
+| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O28 (s3_14_dispatch_shapes / op3)` |
+| `O38 (s3_14_dispatch_shapes / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O26 (s3_14_dispatch_shapes / op1)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O28 (s3_14_dispatch_shapes / op3)` |
+| `O42 (s3_14_dispatch_shapes / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O11 (s3_14_clone_b / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (s3_14_clone_b / op2)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O42 (s3_14_dispatch_shapes / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O35 (s3_14_dispatch_shapes / op10)` |
+| `O39 (s3_14_dispatch_shapes / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O29 (s3_14_dispatch_shapes / op4)` |
+| `O41 (s3_14_dispatch_shapes / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O31 (s3_14_dispatch_shapes / op6)` |
+| `O42 (s3_14_dispatch_shapes / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O33 (s3_14_dispatch_shapes / op8)` |
+| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O16 (s3_14_clone_a / op2)` |
+| `O38 (s3_14_dispatch_shapes / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O33 (s3_14_dispatch_shapes / op8)` |
+| `O40 (s3_14_dispatch_shapes / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O30 (s3_14_dispatch_shapes / op5)` |
+| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O28 (s3_14_dispatch_shapes / op3)` |
+| `O38 (s3_14_dispatch_shapes / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O33 (s3_14_dispatch_shapes / op8)` |
+| `O47 (s3_14_dispatch_shapes / V10)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O27 (s3_14_dispatch_shapes / op2)` |
+| `O39 (s3_14_dispatch_shapes / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O29 (s3_14_dispatch_shapes / op4)` |
+| `O46 (s3_14_dispatch_shapes / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O26 (s3_14_dispatch_shapes / op1)` |
+| `O47 (s3_14_dispatch_shapes / V10)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=5) && (true)` | `O27 (s3_14_dispatch_shapes / op2)` |
+| `O19 (s3_14_clone_a / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O15 (s3_14_clone_a / op1)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O15 (s3_14_clone_a / op1)` |
+| `O22 (s3_14_clone_a / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-e4db0e53dd9c1db8d4b07f765d285a6dea30c41b234d56dbf9298429d92f2421,op=3) && (true)` | `O15 (s3_14_clone_a / op1)` |
 
 ## Invocation-context field views
 

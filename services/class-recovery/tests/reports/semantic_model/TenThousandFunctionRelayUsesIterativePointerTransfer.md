@@ -7,8 +7,8 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v19-96fef9865611e298b65d5939cb8d52d7b381e9f4f0e49dbe00c8806ba0b00b6e` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-c4b8cab4c3bfb123776774e072a52ead657aa036b3d4595fd60378b5be7da742` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 9999 / 0 |
-| Relations / fields / type uses / frontiers | 40005 / 1 / 20002 / 0 |
+| Relations / fields / type uses / frontiers | 40005 / 1 / 30003 / 0 |
 | Source instructions / exact encodings / observed bytes | 29998 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 | Detail rows per section | Up to 128; oversized sections are evenly sampled |
@@ -848,140 +848,140 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O61117 (relay_9999 / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O61111 (relay_9999 / op2)` |
-| `O1076 (F153 / V3)` | code pointer | unspecified | upper requirement | must | - | `O1072 (F153 / op2)` |
-| `O2175 (F310 / V3)` | code pointer | unspecified | upper requirement | must | - | `O2171 (F310 / op2)` |
-| `O3281 (F468 / V3)` | code pointer | unspecified | upper requirement | must | - | `O3277 (F468 / op2)` |
-| `O4380 (F625 / V3)` | code pointer | unspecified | upper requirement | must | - | `O4376 (F625 / op2)` |
-| `O5486 (F783 / V3)` | code pointer | unspecified | upper requirement | must | - | `O5482 (F783 / op2)` |
-| `O6585 (F940 / V3)` | code pointer | unspecified | upper requirement | must | - | `O6581 (F940 / op2)` |
-| `O7691 (F1098 / V3)` | code pointer | unspecified | upper requirement | must | - | `O7687 (F1098 / op2)` |
-| `O8790 (F1255 / V3)` | code pointer | unspecified | upper requirement | must | - | `O8786 (F1255 / op2)` |
-| `O9896 (F1413 / V3)` | code pointer | unspecified | upper requirement | must | - | `O9892 (F1413 / op2)` |
-| `O10995 (F1570 / V3)` | code pointer | unspecified | upper requirement | must | - | `O10991 (F1570 / op2)` |
-| `O12101 (F1728 / V3)` | code pointer | unspecified | upper requirement | must | - | `O12097 (F1728 / op2)` |
-| `O13200 (F1885 / V3)` | code pointer | unspecified | upper requirement | must | - | `O13196 (F1885 / op2)` |
-| `O14306 (F2043 / V3)` | code pointer | unspecified | upper requirement | must | - | `O14302 (F2043 / op2)` |
-| `O15405 (F2200 / V3)` | code pointer | unspecified | upper requirement | must | - | `O15401 (F2200 / op2)` |
-| `O16511 (F2358 / V3)` | code pointer | unspecified | upper requirement | must | - | `O16507 (F2358 / op2)` |
-| `O17610 (F2515 / V3)` | code pointer | unspecified | upper requirement | must | - | `O17606 (F2515 / op2)` |
-| `O18716 (F2673 / V3)` | code pointer | unspecified | upper requirement | must | - | `O18712 (F2673 / op2)` |
-| `O19815 (F2830 / V3)` | code pointer | unspecified | upper requirement | must | - | `O19811 (F2830 / op2)` |
-| `O20921 (F2988 / V3)` | code pointer | unspecified | upper requirement | must | - | `O20917 (F2988 / op2)` |
-| `O22020 (F3145 / V3)` | code pointer | unspecified | upper requirement | must | - | `O22016 (F3145 / op2)` |
-| `O23126 (F3303 / V3)` | code pointer | unspecified | upper requirement | must | - | `O23122 (F3303 / op2)` |
-| `O24225 (F3460 / V3)` | code pointer | unspecified | upper requirement | must | - | `O24221 (F3460 / op2)` |
-| `O25331 (F3618 / V3)` | code pointer | unspecified | upper requirement | must | - | `O25327 (F3618 / op2)` |
-| `O26430 (F3775 / V3)` | code pointer | unspecified | upper requirement | must | - | `O26426 (F3775 / op2)` |
-| `O27536 (F3933 / V3)` | code pointer | unspecified | upper requirement | must | - | `O27532 (F3933 / op2)` |
-| `O28635 (F4090 / V3)` | code pointer | unspecified | upper requirement | must | - | `O28631 (F4090 / op2)` |
-| `O29741 (F4248 / V3)` | code pointer | unspecified | upper requirement | must | - | `O29737 (F4248 / op2)` |
-| `O30840 (F4405 / V3)` | code pointer | unspecified | upper requirement | must | - | `O30836 (F4405 / op2)` |
-| `O31946 (F4563 / V3)` | code pointer | unspecified | upper requirement | must | - | `O31942 (F4563 / op2)` |
-| `O33045 (F4720 / V3)` | code pointer | unspecified | upper requirement | must | - | `O33041 (F4720 / op2)` |
-| `O34151 (F4878 / V3)` | code pointer | unspecified | upper requirement | must | - | `O34147 (F4878 / op2)` |
-| `O35250 (F5035 / V3)` | code pointer | unspecified | upper requirement | must | - | `O35246 (F5035 / op2)` |
-| `O36356 (F5193 / V3)` | code pointer | unspecified | upper requirement | must | - | `O36352 (F5193 / op2)` |
-| `O37455 (F5350 / V3)` | code pointer | unspecified | upper requirement | must | - | `O37451 (F5350 / op2)` |
-| `O38561 (F5508 / V3)` | code pointer | unspecified | upper requirement | must | - | `O38557 (F5508 / op2)` |
-| `O39660 (F5665 / V3)` | code pointer | unspecified | upper requirement | must | - | `O39656 (F5665 / op2)` |
-| `O40766 (F5823 / V3)` | code pointer | unspecified | upper requirement | must | - | `O40762 (F5823 / op2)` |
-| `O41865 (F5980 / V3)` | code pointer | unspecified | upper requirement | must | - | `O41861 (F5980 / op2)` |
-| `O42971 (F6138 / V3)` | code pointer | unspecified | upper requirement | must | - | `O42967 (F6138 / op2)` |
-| `O44070 (F6295 / V3)` | code pointer | unspecified | upper requirement | must | - | `O44066 (F6295 / op2)` |
-| `O45176 (F6453 / V3)` | code pointer | unspecified | upper requirement | must | - | `O45172 (F6453 / op2)` |
-| `O46275 (F6610 / V3)` | code pointer | unspecified | upper requirement | must | - | `O46271 (F6610 / op2)` |
-| `O47374 (F6767 / V3)` | code pointer | unspecified | upper requirement | must | - | `O47370 (F6767 / op2)` |
-| `O48480 (F6925 / V3)` | code pointer | unspecified | upper requirement | must | - | `O48476 (F6925 / op2)` |
-| `O49579 (F7082 / V3)` | code pointer | unspecified | upper requirement | must | - | `O49575 (F7082 / op2)` |
-| `O50685 (F7240 / V3)` | code pointer | unspecified | upper requirement | must | - | `O50681 (F7240 / op2)` |
-| `O51784 (F7397 / V3)` | code pointer | unspecified | upper requirement | must | - | `O51780 (F7397 / op2)` |
-| `O52890 (F7555 / V3)` | code pointer | unspecified | upper requirement | must | - | `O52886 (F7555 / op2)` |
-| `O53989 (F7712 / V3)` | code pointer | unspecified | upper requirement | must | - | `O53985 (F7712 / op2)` |
-| `O55095 (F7870 / V3)` | code pointer | unspecified | upper requirement | must | - | `O55091 (F7870 / op2)` |
-| `O56194 (F8027 / V3)` | code pointer | unspecified | upper requirement | must | - | `O56190 (F8027 / op2)` |
-| `O57300 (F8185 / V3)` | code pointer | unspecified | upper requirement | must | - | `O57296 (F8185 / op2)` |
-| `O58399 (F8342 / V3)` | code pointer | unspecified | upper requirement | must | - | `O58395 (F8342 / op2)` |
-| `O59505 (F8500 / V3)` | code pointer | unspecified | upper requirement | must | - | `O59501 (F8500 / op2)` |
-| `O60604 (F8657 / V3)` | code pointer | unspecified | upper requirement | must | - | `O60600 (F8657 / op2)` |
-| `O61721 (F8816 / V3)` | code pointer | unspecified | upper requirement | must | - | `O61717 (F8816 / op2)` |
-| `O62820 (F8973 / V3)` | code pointer | unspecified | upper requirement | must | - | `O62816 (F8973 / op2)` |
-| `O63926 (F9131 / V3)` | code pointer | unspecified | upper requirement | must | - | `O63922 (F9131 / op2)` |
-| `O65025 (F9288 / V3)` | code pointer | unspecified | upper requirement | must | - | `O65021 (F9288 / op2)` |
-| `O66131 (F9446 / V3)` | code pointer | unspecified | upper requirement | must | - | `O66127 (F9446 / op2)` |
-| `O67230 (F9603 / V3)` | code pointer | unspecified | upper requirement | must | - | `O67226 (F9603 / op2)` |
-| `O68336 (F9761 / V3)` | code pointer | unspecified | upper requirement | must | - | `O68332 (F9761 / op2)` |
-| `O69435 (F9918 / V3)` | code pointer | unspecified | upper requirement | must | - | `O69431 (F9918 / op2)` |
-| `O45861 (F6551 / V2)` | data pointer | 64 bits | upper requirement | may | C6552 / `callsite(psm-function-sha256-v1-a7a9fdba88ed973c127b3c554798507fbb50354bc4a0f327fa8a55ed7dbd35e3,op=2) && (true)` | `O45858 (F6551 / op2)` |
-| `O45672 (F6524 / V2)` | data pointer | 64 bits | upper requirement | may | C6525 / `callsite(psm-function-sha256-v1-a6ec8850c573bdbd453a83bf6c332bbcc5bcfa29a205165be65e4ef1644a9c10,op=2) && (true)` | `O45669 (F6524 / op2)` |
-| `O45798 (F6542 / V2)` | data pointer | 64 bits | upper requirement | may | C6543 / `callsite(psm-function-sha256-v1-a77554fd5d14c234239edbe8448515134eb7caa71b2c6eb51984af2dd5803ea8,op=2) && (true)` | `O45795 (F6542 / op2)` |
-| `O52161 (F7451 / V2)` | data pointer | 64 bits | upper requirement | may | C7452 / `callsite(psm-function-sha256-v1-be914d1ff8494e0aa36808b803d73532f2381786e6f57203aed9918c68ebe817,op=2) && (true)` | `O52158 (F7451 / op2)` |
-| `O60232 (F8604 / V2)` | data pointer | 64 bits | upper requirement | may | C8605 / `callsite(psm-function-sha256-v1-dd5585e6377a90427c79e355408a391a3cffb2ad87d595215d0b538264d9bb8f,op=2) && (true)` | `O60229 (F8604 / op2)` |
-| `O53645 (F7663 / V2)` | data pointer | 64 bits | upper requirement | may | C7664 / `callsite(psm-function-sha256-v1-c3ee10fcb274fae9fd98fb1b12c036684b65f46c91edaf283c865403ada7099a,op=2) && (true)` | `O53642 (F7663 / op2)` |
-| `O13850 (F1978 / V2)` | data pointer | 64 bits | upper requirement | may | C1979 / `callsite(psm-function-sha256-v1-33ea196bcbb74499681a9501774f3d02bf82703d9a84f02000fdaee51ab68d2d,op=2) && (true)` | `O13847 (F1978 / op2)` |
-| `O1404 (F200 / V2)` | data pointer | 64 bits | upper requirement | may | C201 / `callsite(psm-function-sha256-v1-04e7a17c9fe274b77502b88363aa7ca520bba6ab747545565978dad0573d0f6a,op=2) && (true)` | `O1401 (F200 / op2)` |
-| `O48871 (F6981 / V2)` | data pointer | 64 bits | upper requirement | may | C6982 / `callsite(psm-function-sha256-v1-b271bbbe61d20456fb3ebb1417099447875bf24a6a2fc46f43b10972d4a78f2c,op=2) && (true)` | `O48868 (F6981 / op2)` |
-| `O58545 (F8363 / V2)` | data pointer | 64 bits | upper requirement | may | C8364 / `callsite(psm-function-sha256-v1-d6c4016a7dd70d376ed7593c44e616ae2af141b254967e205051ea1a5eb814f3,op=2) && (true)` | `O58542 (F8363 / op2)` |
-| `O58083 (F8297 / V2)` | data pointer | 64 bits | upper requirement | may | C8298 / `callsite(psm-function-sha256-v1-d4d965f3efb5322fa29709d3c6dd9578e1e0409dc598bded368b60915ab8f925,op=2) && (true)` | `O58080 (F8297 / op2)` |
-| `O37727 (F5389 / V2)` | data pointer | 64 bits | upper requirement | may | C5390 / `callsite(psm-function-sha256-v1-89fc7f4a9cf1b75ca8f31e1a0ca8a99e6fd2dd1f4abacfcad6014b8c2690668f,op=2) && (true)` | `O37724 (F5389 / op2)` |
-| `O52483 (F7497 / V2)` | data pointer | 64 bits | upper requirement | may | C7498 / `callsite(psm-function-sha256-v1-bfb5de919b2d48d81ecb0e6355cae69290f44549024df9d1a9974adc3f0291ad,op=2) && (true)` | `O52480 (F7497 / op2)` |
-| `O49445 (F7063 / V2)` | data pointer | 64 bits | upper requirement | may | C7064 / `callsite(psm-function-sha256-v1-b496aa236042da6e881a513dc0b00aade79a067aba42aa39f95973d917f9dbef,op=2) && (true)` | `O49442 (F7063 / op2)` |
-| `O56060 (F8008 / V2)` | data pointer | 64 bits | upper requirement | may | C8009 / `callsite(psm-function-sha256-v1-cd29de4980206ba32f70a788a4e2812b5ead252ad2a03673d1b4f53c3b4ac56b,op=2) && (true)` | `O56057 (F8008 / op2)` |
-| `O44734 (F6390 / V2)` | data pointer | 64 bits | upper requirement | may | C6391 / `callsite(psm-function-sha256-v1-a3a8587742359607963a0f71334caa694320ced7775023cfdd8aa4cc81031a03,op=2) && (true)` | `O44731 (F6390 / op2)` |
-| `O8033 (F1147 / V2)` | data pointer | 64 bits | upper requirement | may | C1148 / `callsite(psm-function-sha256-v1-1e61628e74023ccc600912753ab814c814b94bae5107910fee30b7c8ec594ac3,op=2) && (true)` | `O8030 (F1147 / op2)` |
-| `O25267 (F3609 / V2)` | data pointer | 64 bits | upper requirement | may | C3610 / `callsite(psm-function-sha256-v1-5c408c0767e4f124acc69005ce86dbf14a00ebd136fd1986452cc836da11eb1f,op=2) && (true)` | `O25264 (F3609 / op2)` |
-| `O26506 (F3786 / V2)` | data pointer | 64 bits | upper requirement | may | C3787 / `callsite(psm-function-sha256-v1-60d7ef7b2e96d3bb281099651dc52a427f2214c17e3280d41345b47371178e40,op=2) && (true)` | `O26503 (F3786 / op2)` |
-| `O4211 (F601 / V2)` | data pointer | 64 bits | upper requirement | may | C602 / `callsite(psm-function-sha256-v1-0f5c9ba39e980681883fb88387ab3514e7e2b20bf4de21783e70f9bddb64bcb7,op=2) && (true)` | `O4208 (F601 / op2)` |
-| `O25295 (F3613 / V2)` | data pointer | 64 bits | upper requirement | may | C3614 / `callsite(psm-function-sha256-v1-5c44e3638c374feff25976859324a44cdf57e4bd44830e9bd12927c72a8f88a6,op=2) && (true)` | `O25292 (F3613 / op2)` |
-| `O32855 (F4693 / V2)` | data pointer | 64 bits | upper requirement | may | C4694 / `callsite(psm-function-sha256-v1-77fbbea0e35f6c64d5c78b8f4144cc094610cd12dcbeb50f6b41b56de4cc0783,op=2) && (true)` | `O32852 (F4693 / op2)` |
-| `O52259 (F7465 / V2)` | data pointer | 64 bits | upper requirement | may | C7466 / `callsite(psm-function-sha256-v1-bf05a0733b1f39cefed1a2222323f7c8feaa6725b84f22dfbafe0d3b6de677c7,op=2) && (true)` | `O52256 (F7465 / op2)` |
-| `O31875 (F4553 / V2)` | data pointer | 64 bits | upper requirement | may | C4554 / `callsite(psm-function-sha256-v1-7422edaf04ae97168db56ead265f92a3840f97c8e5c887ac9ced347433b53056,op=2) && (true)` | `O31872 (F4553 / op2)` |
-| `O24497 (F3499 / V2)` | data pointer | 64 bits | upper requirement | may | C3500 / `callsite(psm-function-sha256-v1-593d288b814e72290b597fec96f82b2133b41ce4d2c80051409e2892acaa1433,op=2) && (true)` | `O24494 (F3499 / op2)` |
-| `O11708 (F1672 / V2)` | data pointer | 64 bits | upper requirement | may | C1673 / `callsite(psm-function-sha256-v1-2c3a9c07badbf5a88990afc12e8e1e925bd05056d679c84d1bb3975c7a429de7,op=2) && (true)` | `O11705 (F1672 / op2)` |
-| `O57411 (F8201 / V2)` | data pointer | 64 bits | upper requirement | may | C8202 / `callsite(psm-function-sha256-v1-d28662bbeeb518db3a7e7948d887ed0a8b9d1ea6e18b7e7ac8d18727b99da987,op=2) && (true)` | `O57408 (F8201 / op2)` |
-| `O18036 (F2576 / V2)` | data pointer | 64 bits | upper requirement | may | C2577 / `callsite(psm-function-sha256-v1-43478970313028f54c70761804970ddea4dec9823402107502778e3a2ef383eb,op=2) && (true)` | `O18033 (F2576 / op2)` |
-| `O10651 (F1521 / V2)` | data pointer | 64 bits | upper requirement | may | C1522 / `callsite(psm-function-sha256-v1-28978175f148c4dd9077a6f81a0183a8aa1fccde8b2b4fbdd240cdb20bceaef1,op=2) && (true)` | `O10648 (F1521 / op2)` |
-| `O62497 (F8927 / V2)` | data pointer | 64 bits | upper requirement | may | C8927 / `callsite(psm-function-sha256-v1-e503ef3dd21fe3e3d894f1ebc2b48317091a64e8ae56e0166a85f5c4972e7a4f,op=2) && (true)` | `O62494 (F8927 / op2)` |
-| `O18806 (F2686 / V2)` | data pointer | 64 bits | upper requirement | may | C2687 / `callsite(psm-function-sha256-v1-458f929e7a6d9231ae432cda513d82b936530c95b9d264a4e46302e8ed75ed96,op=2) && (true)` | `O18803 (F2686 / op2)` |
-| `O16174 (F2310 / V2)` | data pointer | 64 bits | upper requirement | may | C2311 / `callsite(psm-function-sha256-v1-3c99ec42a6d10c546f1c8f50f28a050a05d9086050433118fdab25d67b4efcd2,op=2) && (true)` | `O16171 (F2310 / op2)` |
-| `O51979 (F7425 / V2)` | data pointer | 64 bits | upper requirement | may | C7426 / `callsite(psm-function-sha256-v1-bdf9eddde4b12e8e337bd4c63de66748b907d980d7c4824a4e8534299fba793f,op=2) && (true)` | `O51976 (F7425 / op2)` |
-| `O2937 (F419 / V2)` | data pointer | 64 bits | upper requirement | may | C420 / `callsite(psm-function-sha256-v1-0a88bc05af8591ecf44145631a2b1b3dc989304d54c046b06e6eb4395eb4bb7b,op=2) && (true)` | `O2934 (F419 / op2)` |
-| `O368 (F52 / V2)` | data pointer | 64 bits | upper requirement | may | C53 / `callsite(psm-function-sha256-v1-017e256049392543b6f50ee768fedfa6cf29d5a238021030619bd113d4c01355,op=2) && (true)` | `O365 (F52 / op2)` |
-| `O10574 (F1510 / V2)` | data pointer | 64 bits | upper requirement | may | C1511 / `callsite(psm-function-sha256-v1-2857226d2aebc1d9cd5468d6cec12177f1299a9fc7d49e0d21e08aa7431d7a5f,op=2) && (true)` | `O10571 (F1510 / op2)` |
-| `O22320 (F3188 / V2)` | data pointer | 64 bits | upper requirement | may | C3189 / `callsite(psm-function-sha256-v1-50a5c7cac7d4856f679023306f3f2e1580ccd0e8ea34bb230af3f7338c810eac,op=2) && (true)` | `O22317 (F3188 / op2)` |
-| `O67432 (F9632 / V2)` | data pointer | 64 bits | upper requirement | may | C9632 / `callsite(psm-function-sha256-v1-f7007e4840ba90017b4e1545a882733eb585a8b13a2b4d87c41511b817a97e9e,op=2) && (true)` | `O67429 (F9632 / op2)` |
-| `O16888 (F2412 / V2)` | data pointer | 64 bits | upper requirement | may | C2413 / `callsite(psm-function-sha256-v1-3f65ddb2ce4b9926e5e9240c438112172e8a4a59699c2a7a343f7354231505ac,op=2) && (true)` | `O16885 (F2412 / op2)` |
-| `O33135 (F4733 / V2)` | data pointer | 64 bits | upper requirement | may | C4734 / `callsite(psm-function-sha256-v1-791130cdfedbe70f4ea8b2891fead1ccbfec804e2e02ae412cf035784eef9e19,op=2) && (true)` | `O33132 (F4733 / op2)` |
-| `O8313 (F1187 / V2)` | data pointer | 64 bits | upper requirement | may | C1188 / `callsite(psm-function-sha256-v1-1f9ab4e64365e4b20fc794d59770aeab79917f7e6feb5a30edda15dbf4231795,op=2) && (true)` | `O8310 (F1187 / op2)` |
-| `O4029 (F575 / V2)` | data pointer | 64 bits | upper requirement | may | C576 / `callsite(psm-function-sha256-v1-0ea30d4f934c785206a16328a5fc0bd629b0e5cb9705559f7d4319cfe2a4badd,op=2) && (true)` | `O4026 (F575 / op2)` |
-| `O55367 (F7909 / V2)` | data pointer | 64 bits | upper requirement | may | C7910 / `callsite(psm-function-sha256-v1-cacbfdd74a0e04cf9a06a093d0b46622e8b793c0d01aee8d4d746b29cbb15022,op=2) && (true)` | `O55364 (F7909 / op2)` |
-| `O22012 (F3144 / V2)` | data pointer | 64 bits | upper requirement | may | C3145 / `callsite(psm-function-sha256-v1-4f8112dcc8f6f0e4a44104ecf291c3b09af4e83aed5ef5d259ddea9ad643262b,op=2) && (true)` | `O22009 (F3144 / op2)` |
-| `O57810 (F8258 / V2)` | data pointer | 64 bits | upper requirement | may | C8259 / `callsite(psm-function-sha256-v1-d3cf4b2e57ec7f9d2d7c07be0b5af1454b3be130ef1a31cc2ddec704082db1a1,op=2) && (true)` | `O57807 (F8258 / op2)` |
-| `O26562 (F3794 / V2)` | data pointer | 64 bits | upper requirement | may | C3795 / `callsite(psm-function-sha256-v1-611bfdd665de6113a2aff8abcc13e6813a591576fb11b3073622becbd12a2ecd,op=2) && (true)` | `O26559 (F3794 / op2)` |
-| `O60218 (F8602 / V2)` | data pointer | 64 bits | upper requirement | may | C8603 / `callsite(psm-function-sha256-v1-dd4aac31ea82ea98e049517b33efdd51dc051a6ebadafd936e83024aed175922,op=2) && (true)` | `O60215 (F8602 / op2)` |
-| `O6745 (F963 / V2)` | data pointer | 64 bits | upper requirement | may | C964 / `callsite(psm-function-sha256-v1-19c606ab67bdd1c35da88e60be1149a582764d56dc1088bf7c745a1577ba2ef0,op=2) && (true)` | `O6742 (F963 / op2)` |
-| `O41206 (F5886 / V2)` | data pointer | 64 bits | upper requirement | may | C5887 / `callsite(psm-function-sha256-v1-96b968f85b4682101f1d3d140350a0f5d1185570125ddd4c1d0f0a6aaf4bd6c0,op=2) && (true)` | `O41203 (F5886 / op2)` |
-| `O7802 (F1114 / V2)` | data pointer | 64 bits | upper requirement | may | C1115 / `callsite(psm-function-sha256-v1-1d84d1bec5d4d6b176e55e2bae10e99ab5429335aa5e1fd5a0f18a7aa2f984b1,op=2) && (true)` | `O7799 (F1114 / op2)` |
-| `O65388 (F9340 / V2)` | data pointer | 64 bits | upper requirement | may | C9340 / `callsite(psm-function-sha256-v1-eff120e5aa313bb74e20516fb149d82aa886334c98e156ff7e9996c0686d2b78,op=2) && (true)` | `O65385 (F9340 / op2)` |
-| `O13157 (F1879 / V2)` | data pointer | 64 bits | upper requirement | may | C1880 / `callsite(psm-function-sha256-v1-3113b12632df6a0ecc8ceb1e0aaea9b9a94ca368a5c9683aff2d5bd972f507e0,op=2) && (true)` | `O13154 (F1879 / op2)` |
-| `O55612 (F7944 / V2)` | data pointer | 64 bits | upper requirement | may | C7945 / `callsite(psm-function-sha256-v1-cba7e1d8b426b413c008d21c7963e9a343f109f56362d46a7de230888dab1b56,op=2) && (true)` | `O55609 (F7944 / op2)` |
-| `O37216 (F5316 / V2)` | data pointer | 64 bits | upper requirement | may | C5317 / `callsite(psm-function-sha256-v1-881f0f17850785062f600c05d3f8f26e097ae12047de7484dd0751a6ddf0bb7d,op=2) && (true)` | `O37213 (F5316 / op2)` |
-| `O13241 (F1891 / V2)` | data pointer | 64 bits | upper requirement | may | C1892 / `callsite(psm-function-sha256-v1-315725392834bf7a45721e8b437c919156a59bd1adce80a68c4f532817268dab,op=2) && (true)` | `O13238 (F1891 / op2)` |
-| `O41871 (F5981 / V2)` | data pointer | 64 bits | upper requirement | may | C5982 / `callsite(psm-function-sha256-v1-9931e276ba40c63dad1cb7d4ce50071a2033a6d3329a64adeb82deae241d0f4d,op=2) && (true)` | `O41868 (F5981 / op2)` |
-| `O48052 (F6864 / V2)` | data pointer | 64 bits | upper requirement | may | C6865 / `callsite(psm-function-sha256-v1-af33afabbb8eb2399b48968562895fef9ddd1a70aa012713d0b39ae827059582,op=2) && (true)` | `O48049 (F6864 / op2)` |
-| `O9202 (F1314 / V2)` | data pointer | 64 bits | upper requirement | may | C1315 / `callsite(psm-function-sha256-v1-22fd5b9cf22ae589a3d2a5d0abe5d84a018aedd539383576da1dd973840965bc,op=2) && (true)` | `O9199 (F1314 / op2)` |
-| `O32001 (F4571 / V2)` | data pointer | 64 bits | upper requirement | may | C4572 / `callsite(psm-function-sha256-v1-74bd036fd07e74a9c67c50ab76f4c62267c6a73d1bd1e51f2eae6c58a6ad3d11,op=2) && (true)` | `O31998 (F4571 / op2)` |
-| `O57712 (F8244 / V2)` | data pointer | 64 bits | upper requirement | may | C8245 / `callsite(psm-function-sha256-v1-d370b9dc6f88846a6b7dfac1ff4b39523b4d60e15c31ba67df3a3a7ae309a19b,op=2) && (true)` | `O57709 (F8244 / op2)` |
-| `O63946 (F9134 / V2)` | data pointer | 64 bits | upper requirement | may | C9134 / `callsite(psm-function-sha256-v1-ea89ef57523d631b3a9687db64257859f703aee81b6c86568c08dd3e2fa4a39c,op=2) && (true)` | `O63943 (F9134 / op2)` |
-| `O31196 (F4456 / V2)` | data pointer | 64 bits | upper requirement | may | C4457 / `callsite(psm-function-sha256-v1-71e231f1a6dd75d47df392129a07f88507d85094076cfb3f1dede28d4b259e10,op=2) && (true)` | `O31193 (F4456 / op2)` |
-| `O21081 (F3011 / V2)` | data pointer | 64 bits | upper requirement | may | C3012 / `callsite(psm-function-sha256-v1-4c8a8d098f073355e35b372e90b6ba9b9064aa5f7cf5ca44219f2e85447cc494,op=2) && (true)` | `O21078 (F3011 / op2)` |
-| `O20339 (relay_0 / V2)` | data pointer | 64 bits | upper requirement | may | C2906 / `callsite(psm-function-sha256-v1-4a3a6d915269d8af25e423724907c09975264b295c6b8bdb8ba1370e89814c0c,op=2) && (true)` | `O20336 (relay_0 / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O61117 (relay_9999 / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O61111 (relay_9999 / op2)` |
+| `O1629 (F232 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O1625 (F232 / op2)` |
+| `O3281 (F468 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O3277 (F468 / op2)` |
+| `O4933 (F704 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4929 (F704 / op2)` |
+| `O6585 (F940 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O6581 (F940 / op2)` |
+| `O8244 (F1177 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O8240 (F1177 / op2)` |
+| `O9896 (F1413 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O9892 (F1413 / op2)` |
+| `O11548 (F1649 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O11544 (F1649 / op2)` |
+| `O13200 (F1885 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O13196 (F1885 / op2)` |
+| `O14859 (F2122 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O14855 (F2122 / op2)` |
+| `O16511 (F2358 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O16507 (F2358 / op2)` |
+| `O18163 (F2594 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O18159 (F2594 / op2)` |
+| `O19815 (F2830 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O19811 (F2830 / op2)` |
+| `O21474 (F3067 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O21470 (F3067 / op2)` |
+| `O23126 (F3303 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O23122 (F3303 / op2)` |
+| `O24778 (F3539 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O24774 (F3539 / op2)` |
+| `O26430 (F3775 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O26426 (F3775 / op2)` |
+| `O28089 (F4012 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O28085 (F4012 / op2)` |
+| `O29741 (F4248 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O29737 (F4248 / op2)` |
+| `O31393 (F4484 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O31389 (F4484 / op2)` |
+| `O33045 (F4720 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O33041 (F4720 / op2)` |
+| `O34697 (F4956 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O34693 (F4956 / op2)` |
+| `O36356 (F5193 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O36352 (F5193 / op2)` |
+| `O38008 (F5429 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O38004 (F5429 / op2)` |
+| `O39660 (F5665 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O39656 (F5665 / op2)` |
+| `O41312 (F5901 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O41308 (F5901 / op2)` |
+| `O42971 (F6138 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O42967 (F6138 / op2)` |
+| `O44623 (F6374 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O44619 (F6374 / op2)` |
+| `O46275 (F6610 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O46271 (F6610 / op2)` |
+| `O47927 (F6846 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O47923 (F6846 / op2)` |
+| `O49586 (F7083 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O49582 (F7083 / op2)` |
+| `O51238 (F7319 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O51234 (F7319 / op2)` |
+| `O52890 (F7555 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O52886 (F7555 / op2)` |
+| `O54542 (F7791 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O54538 (F7791 / op2)` |
+| `O56201 (F8028 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O56197 (F8028 / op2)` |
+| `O57853 (F8264 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O57849 (F8264 / op2)` |
+| `O59505 (F8500 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O59501 (F8500 / op2)` |
+| `O61161 (F8736 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O61157 (F8736 / op2)` |
+| `O62813 (F8972 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O62809 (F8972 / op2)` |
+| `O64472 (F9209 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O64468 (F9209 / op2)` |
+| `O66124 (F9445 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O66120 (F9445 / op2)` |
+| `O67776 (F9681 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O67772 (F9681 / op2)` |
+| `O69428 (F9917 / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O69424 (F9917 / op2)` |
+| `O5583 (F797 / V2)` | data pointer | 64 bits | upper requirement | none | may | C798 / `callsite(psm-function-sha256-v1-1553a50ae2069de99ee79f75a74daa736af15d3a9b454f89e4184df9623e0db3,op=2) && (true)` | `O5580 (F797 / op2)` |
+| `O12352 (F1764 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1765 / `callsite(psm-function-sha256-v1-2e2618c95e2987a7fdb5c3f4819131a6d7ea97e893fe42034f771d9fa54cd8e8,op=2) && (true)` | `O12349 (F1764 / op2)` |
+| `O11827 (F1689 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1690 / `callsite(psm-function-sha256-v1-2c8eea970b8ee855795273c7ec2dd43059988753c2c6b12e271a4fe9b7e26703,op=2) && (true)` | `O11824 (F1689 / op2)` |
+| `O18386 (F2626 / V2)` | data pointer | 64 bits | upper requirement | none | may | C2627 / `callsite(psm-function-sha256-v1-44452a3657041c34db8c2189cc79e7b1785eb86dd9793f6b30fbf83f62da547e,op=2) && (true)` | `O18383 (F2626 / op2)` |
+| `O52161 (F7451 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C7452 / `callsite(psm-function-sha256-v1-be914d1ff8494e0aa36808b803d73532f2381786e6f57203aed9918c68ebe817,op=2) && (true)` | `O52158 (F7451 / op2)` |
+| `O34003 (F4857 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4858 / `callsite(psm-function-sha256-v1-7cf8f9c78820a73d65020eec8f8a41bd36d49d47faec51ea287b67c98ca1525e,op=2) && (true)` | `O34000 (F4857 / op2)` |
+| `O6696 (F956 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C957 / `callsite(psm-function-sha256-v1-199c6e999d878d286a598e9689a25ededc2b8ffd3ce3ba7faab3c6504617571a,op=2) && (true)` | `O6693 (F956 / op2)` |
+| `O48675 (F6953 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6954 / `callsite(psm-function-sha256-v1-b1750285198ffa25de73e33b8df43133ed2ac3370614f1aec247f0dcfba222d8,op=2) && (true)` | `O48672 (F6953 / op2)` |
+| `O42053 (F6007 / V2)` | data pointer | 64 bits | upper requirement | none | may | C6008 / `callsite(psm-function-sha256-v1-99c3d3c7a92feea9497e3c253c20bcbaa6c1e971b6a5596b3b317a77b7426d06,op=2) && (true)` | `O42050 (F6007 / op2)` |
+| `O32204 (F4600 / V2)` | data pointer | 64 bits | upper requirement | none | may | C4601 / `callsite(psm-function-sha256-v1-757224429be590f3583f8d546fdfad98b101d7f684481c8ac85fdfcf7a344b1e,op=2) && (true)` | `O32201 (F4600 / op2)` |
+| `O2636 (F376 / V2)` | data pointer | 64 bits | upper requirement | none | may | C377 / `callsite(psm-function-sha256-v1-0951bbf517a4f6f8ecf8e3cef564c402d10d87cd7d92019abd61d044b2a52cea,op=2) && (true)` | `O2633 (F376 / op2)` |
+| `O47534 (F6790 / V2)` | data pointer | 64 bits | upper requirement | none | may | C6791 / `callsite(psm-function-sha256-v1-ad6fece1fbcb4e2f6bd10d65e2509fbd63f099e5e28304e2507901d3276d8a6a,op=2) && (true)` | `O47531 (F6790 / op2)` |
+| `O18967 (F2709 / V2)` | data pointer | 64 bits | upper requirement | none | may | C2710 / `callsite(psm-function-sha256-v1-4610ee1984bd937a85aa70ea39cead34a901820fe578dcec2769a8deb48f3b65,op=2) && (true)` | `O18964 (F2709 / op2)` |
+| `O7515 (F1073 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1074 / `callsite(psm-function-sha256-v1-1cab35b3c3823863c8886e6561ac98ba873933cb12ad79f62fc124d6e6389eb4,op=2) && (true)` | `O7512 (F1073 / op2)` |
+| `O63421 (F9059 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9059 / `callsite(psm-function-sha256-v1-e86b41de8f21b5b38378dde875b7a03d96bc6f3302763b36255145d746e4c260,op=2) && (true)` | `O63418 (F9059 / op2)` |
+| `O4407 (F629 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C630 / `callsite(psm-function-sha256-v1-1039f520c86386696b351871de3760181eeea6f12d1feb2040e89f80cd9ed97a,op=2) && (true)` | `O4404 (F629 / op2)` |
+| `O35676 (F5096 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C5097 / `callsite(psm-function-sha256-v1-82aeaf57e0412a7acf24b66643af540710eb608754b04ced345272e0efd96e7e,op=2) && (true)` | `O35673 (F5096 / op2)` |
+| `O3245 (F463 / V2)` | data pointer | 64 bits | upper requirement | none | may | C464 / `callsite(psm-function-sha256-v1-0b768ad805f333ae9915a6556cfb38af336dc7d2d6aff043eab74b1ec11308a0,op=2) && (true)` | `O3242 (F463 / op2)` |
+| `O55206 (F7886 / V2)` | data pointer | 64 bits | upper requirement | none | may | C7887 / `callsite(psm-function-sha256-v1-ca1a756be7f1b281a0cf7176ee911475eca07890c32c0d67316356101a62c441,op=2) && (true)` | `O55203 (F7886 / op2)` |
+| `O64443 (F9205 / V2)` | data pointer | 64 bits | upper requirement | none | may | C9205 / `callsite(psm-function-sha256-v1-ec7452d7486db657163f25474ec6ff2e9f21b0b218253822935e9639bbfcaa0a,op=2) && (true)` | `O64440 (F9205 / op2)` |
+| `O12807 (F1829 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1830 / `callsite(psm-function-sha256-v1-2fb6e36963e47acb729ed4f70acbc32e839928b8c51c61209302987a1036f22b,op=2) && (true)` | `O12804 (F1829 / op2)` |
+| `O69189 (F9883 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9883 / `callsite(psm-function-sha256-v1-fcf7530fba0f418d3bc7a41ac665fa5bb283ebf53d5d0002330bd649b14251c0,op=2) && (true)` | `O69186 (F9883 / op2)` |
+| `O46617 (F6659 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6660 / `callsite(psm-function-sha256-v1-aaa605e8704c09a6240d495912b17646bccf1925aab26fd60b4ce21f8f5b5606,op=2) && (true)` | `O46614 (F6659 / op2)` |
+| `O64030 (F9146 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9146 / `callsite(psm-function-sha256-v1-eae9078687be13b7150f94d3e0ed3f27c8577bf18b26bbb14e8b3db358fb567c,op=2) && (true)` | `O64027 (F9146 / op2)` |
+| `O33121 (F4731 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4732 / `callsite(psm-function-sha256-v1-790510e81dec51f380046aab7807a79bdfa6852c83a447f677ec9d860cd73aa1,op=2) && (true)` | `O33118 (F4731 / op2)` |
+| `O30314 (F4330 / V2)` | data pointer | 64 bits | upper requirement | none | may | C4331 / `callsite(psm-function-sha256-v1-6ebda58b5f60727950cd3c66fb1cc3335085eb73c46282affd48818392d2ee11,op=2) && (true)` | `O30311 (F4330 / op2)` |
+| `O64009 (F9143 / V2)` | data pointer | 64 bits | upper requirement | none | may | C9143 / `callsite(psm-function-sha256-v1-ead3b8a7b01cdb404af6fff5bea7c2b295aa5742e87171461d0c4c15b8671650,op=2) && (true)` | `O64006 (F9143 / op2)` |
+| `O10770 (F1538 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1539 / `callsite(psm-function-sha256-v1-29043a8f9f094f08b38169d78dca2b82e9980c5207c77b6c8f6708d05cdbb162,op=2) && (true)` | `O10767 (F1538 / op2)` |
+| `O59077 (F8439 / V2)` | data pointer | 64 bits | upper requirement | none | may | C8440 / `callsite(psm-function-sha256-v1-d89b4cb35c69143ec42ea088ca20915f141ce347589d474c911907a9c0f3de33,op=2) && (true)` | `O59074 (F8439 / op2)` |
+| `O13206 (F1886 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1887 / `callsite(psm-function-sha256-v1-3142bba87dac6808ae5d1062a8f4659e2edf8be455dca3c1ad3d72b89d3c45b8,op=2) && (true)` | `O13203 (F1886 / op2)` |
+| `O56277 (F8039 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8040 / `callsite(psm-function-sha256-v1-ce2b787f469eee076467973162c47c38df0cbee71a213ca3722d9bc658d2843f,op=2) && (true)` | `O56274 (F8039 / op2)` |
+| `O22425 (F3203 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3204 / `callsite(psm-function-sha256-v1-511c21ce5946a3e30b39ce93738abfcb408c6bf12adf27ad143a596b6a1b9dde,op=2) && (true)` | `O22422 (F3203 / op2)` |
+| `O24497 (F3499 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3500 / `callsite(psm-function-sha256-v1-593d288b814e72290b597fec96f82b2133b41ce4d2c80051409e2892acaa1433,op=2) && (true)` | `O24494 (F3499 / op2)` |
+| `O31378 (F4482 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4483 / `callsite(psm-function-sha256-v1-7290aa872bd17de3c2ff6f0e29c02677197f8439ba8c311d46e7af985b2cdfbd,op=2) && (true)` | `O31375 (F4482 / op2)` |
+| `O68027 (F9717 / V2)` | data pointer | 64 bits | upper requirement | none | may | C9717 / `callsite(psm-function-sha256-v1-f88f5df2cd3a2ebc7daaff9f772a6b2ff198955c891baffb95fe54a5255d1daf,op=2) && (true)` | `O68024 (F9717 / op2)` |
+| `O58251 (F8321 / V2)` | data pointer | 64 bits | upper requirement | none | may | C8322 / `callsite(psm-function-sha256-v1-d58564e4e99aed768a8816e86c208b03d79355ffaad7cbac1d79741de9596b1d,op=2) && (true)` | `O58248 (F8321 / op2)` |
+| `O25491 (F3641 / V2)` | data pointer | 64 bits | upper requirement | none | may | C3642 / `callsite(psm-function-sha256-v1-5d20ca4a8ca97275e1b53d7babc55f376c2024eb725a88ef1138d8e86cf6d0b6,op=2) && (true)` | `O25488 (F3641 / op2)` |
+| `O39043 (F5577 / V2)` | data pointer | 64 bits | upper requirement | none | may | C5578 / `callsite(psm-function-sha256-v1-8ebc0eeb7d1025a446df9ea0018684891b72846096475f2d8efdb9f5ff8ae4fa,op=2) && (true)` | `O39040 (F5577 / op2)` |
+| `O49109 (F7015 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C7016 / `callsite(psm-function-sha256-v1-b38cbe41f893fec64f8d7656cf0319496f8e67a4871cc0e29d8da4e74c0e9ec9,op=2) && (true)` | `O49106 (F7015 / op2)` |
+| `O45259 (F6465 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6466 / `callsite(psm-function-sha256-v1-a54044d87bd8f88559272fb4c007c80483d71ffbe677bcdff8b4791c30c8d815,op=2) && (true)` | `O45256 (F6465 / op2)` |
+| `O18806 (F2686 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2687 / `callsite(psm-function-sha256-v1-458f929e7a6d9231ae432cda513d82b936530c95b9d264a4e46302e8ed75ed96,op=2) && (true)` | `O18803 (F2686 / op2)` |
+| `O43061 (F6151 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6152 / `callsite(psm-function-sha256-v1-9dae0ae69993e599ffef3a0fa165bb72321d43de5bef6f930ff8a8ef1069e6e7,op=2) && (true)` | `O43058 (F6151 / op2)` |
+| `O25680 (F3668 / V2)` | data pointer | 64 bits | upper requirement | none | may | C3669 / `callsite(psm-function-sha256-v1-5de4ecd5e7b8ac0c90d652e7662c7e0e6df8adde8d4e7d731d01fe5f0c48bc26,op=2) && (true)` | `O25677 (F3668 / op2)` |
+| `O39183 (F5597 / V2)` | data pointer | 64 bits | upper requirement | none | may | C5598 / `callsite(psm-function-sha256-v1-8f65de2b9c29ff6e2a3f4afc78b01e48a558b8df2feb5b4922e941aba7077f9c,op=2) && (true)` | `O39180 (F5597 / op2)` |
+| `O44839 (F6405 / V2)` | data pointer | 64 bits | upper requirement | none | may | C6406 / `callsite(psm-function-sha256-v1-a402b6aad5f3e48bc0adb05b77cabc10726ef877630ee1ce045a4023e8a177e4,op=2) && (true)` | `O44836 (F6405 / op2)` |
+| `O68685 (F9811 / V2)` | data pointer | 64 bits | upper requirement | none | may | C9811 / `callsite(psm-function-sha256-v1-fabf3d2b430f03cbce2a2e53c53361799521093eaee4bd3e0acd44bb7bb520a8,op=2) && (true)` | `O68682 (F9811 / op2)` |
+| `O66669 (F9523 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9523 / `callsite(psm-function-sha256-v1-f44b1b0352cc8b535f855b6f87f7c69ae451907abeb729d0095628111562c874,op=2) && (true)` | `O66666 (F9523 / op2)` |
+| `O39463 (F5637 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C5638 / `callsite(psm-function-sha256-v1-9065a64805c72059c0dd9f62f951f5e0ff52a3cb3c80f380a2db49a689870bfe,op=2) && (true)` | `O39460 (F5637 / op2)` |
+| `O22320 (F3188 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3189 / `callsite(psm-function-sha256-v1-50a5c7cac7d4856f679023306f3f2e1580ccd0e8ea34bb230af3f7338c810eac,op=2) && (true)` | `O22317 (F3188 / op2)` |
+| `O42746 (F6106 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6107 / `callsite(psm-function-sha256-v1-9c57e599eb57c354723ea2e16efdd57a3edab0a44b9f909478f4dd9fba72367a,op=2) && (true)` | `O42743 (F6106 / op2)` |
+| `O13521 (F1931 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1932 / `callsite(psm-function-sha256-v1-324f1752689ad81f161d34c5a967555068df334bc4137b490ba1840972a017ef,op=2) && (true)` | `O13518 (F1931 / op2)` |
+| `O49452 (F7064 / V2)` | data pointer | 64 bits | upper requirement | none | may | C7065 / `callsite(psm-function-sha256-v1-b498b8dd4d6aeec1d638b7a9b1138609b9e53af60a12f365085233b30d22bbab,op=2) && (true)` | `O49449 (F7064 / op2)` |
+| `O67600 (F9656 / V2)` | data pointer | 64 bits | upper requirement | none | may | C9656 / `callsite(psm-function-sha256-v1-f77e09e579a6619cdbf3d1b29e35cba2cdaa339230e6f97fac4850926f3e86f1,op=2) && (true)` | `O67597 (F9656 / op2)` |
+| `O7718 (F1102 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1103 / `callsite(psm-function-sha256-v1-1d5026f41b6018f281d142bb976b381fd5e04895d353da65e5f05857fa841449,op=2) && (true)` | `O7715 (F1102 / op2)` |
+| `O49774 (F7110 / V2)` | data pointer | 64 bits | upper requirement | none | may | C7111 / `callsite(psm-function-sha256-v1-b5ce77227b4c269f1db599047e9751fe0c39ad743b8da1d5b562bcddce430261,op=2) && (true)` | `O49771 (F7110 / op2)` |
+| `O58790 (F8398 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8399 / `callsite(psm-function-sha256-v1-d7846a1bbd741701ffba0bdd7a633fc74bc90822a80ecfbef5c4e991f993bc88,op=2) && (true)` | `O58787 (F8398 / op2)` |
+| `O55367 (F7909 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C7910 / `callsite(psm-function-sha256-v1-cacbfdd74a0e04cf9a06a093d0b46622e8b793c0d01aee8d4d746b29cbb15022,op=2) && (true)` | `O55364 (F7909 / op2)` |
+| `O8467 (F1209 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1210 / `callsite(psm-function-sha256-v1-20386f3e40e7c23cdf37af1f8e551f04fc4890bb159dde85c5a0656bf1f88271,op=2) && (true)` | `O8464 (F1209 / op2)` |
+| `O62581 (F8939 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8939 / `callsite(psm-function-sha256-v1-e54cbc276e71467f18b6139fbba3a2f16da05dc292c60d22c1dc3bd9ba115bbc,op=2) && (true)` | `O62578 (F8939 / op2)` |
+| `O25631 (F3661 / V2)` | data pointer | 64 bits | upper requirement | none | may | C3662 / `callsite(psm-function-sha256-v1-5daf84ee9938baa2839e627d827445f5a4f832dbb9e312ea1b580212bd03abe6,op=2) && (true)` | `O25628 (F3661 / op2)` |
+| `O5912 (F844 / V2)` | data pointer | 64 bits | upper requirement | none | may | C845 / `callsite(psm-function-sha256-v1-16b098d2d3a63b78b39a24d4efe9bfac7a64ce29a77add93efe803b23a6eee49,op=2) && (true)` | `O5909 (F844 / op2)` |
+| `O36663 (F5237 / V2)` | data pointer | 64 bits | upper requirement | none | may | C5238 / `callsite(psm-function-sha256-v1-85ca7af668e3729431107407557650b1125f576a53dedcfdc117fbf7cef7a208,op=2) && (true)` | `O36660 (F5237 / op2)` |
+| `O49872 (F7124 / V2)` | data pointer | 64 bits | upper requirement | none | may | C7125 / `callsite(psm-function-sha256-v1-b62ec36e3227916504536e252fb791c86ad5e2a15618e5bb0314cf64eb417a0f,op=2) && (true)` | `O49869 (F7124 / op2)` |
+| `O3224 (F460 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C461 / `callsite(psm-function-sha256-v1-0b6858f3392b235a50483b8e346c103a5992c28d93fb98c284cd5e640647d094,op=2) && (true)` | `O3221 (F460 / op2)` |
+| `O41206 (F5886 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C5887 / `callsite(psm-function-sha256-v1-96b968f85b4682101f1d3d140350a0f5d1185570125ddd4c1d0f0a6aaf4bd6c0,op=2) && (true)` | `O41203 (F5886 / op2)` |
+| `O12709 (F1815 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1816 / `callsite(psm-function-sha256-v1-2f3657540a77d3aa940e794a50ab556c70740db61589214c3e85bb2ab340777d,op=2) && (true)` | `O12706 (F1815 / op2)` |
+| `O62763 (F8965 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8965 / `callsite(psm-function-sha256-v1-e5fec6fabb289612208158d73bf7fd2eb52b8658c332399bc9a0fcbb1735bb8c,op=2) && (true)` | `O62760 (F8965 / op2)` |
+| `O62798 (F8970 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8970 / `callsite(psm-function-sha256-v1-e626a3fe4849240f359a3ac809dc08a2e9fa8d1c061f40222a8c5b641a2e6c15,op=2) && (true)` | `O62795 (F8970 / op2)` |
+| `O33177 (F4739 / V2)` | data pointer | 64 bits | upper requirement | none | may | C4740 / `callsite(psm-function-sha256-v1-792839ee2bbb46a2556803d9385beb9c57705e375309118c220c39ec85bccede,op=2) && (true)` | `O33174 (F4739 / op2)` |
+| `O44783 (F6397 / V2)` | data pointer | 64 bits | upper requirement | none | may | C6398 / `callsite(psm-function-sha256-v1-a3dacc966c7b6441ac9c00f7d77843b2966ddbbdf1dbe87790e83401e465de39,op=2) && (true)` | `O44780 (F6397 / op2)` |
+| `O57523 (F8217 / V2)` | data pointer | 64 bits | upper requirement | none | may | C8218 / `callsite(psm-function-sha256-v1-d2dc9d9b11f5e045e449c182a9b3f1ed06529014746aac027a835e00ffc8d4a9,op=2) && (true)` | `O57520 (F8217 / op2)` |
+| `O13647 (F1949 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1950 / `callsite(psm-function-sha256-v1-32fa8fa356a61f4a4be91170e0ab39013b507d3142462b04c4f4deea175b812f,op=2) && (true)` | `O13644 (F1949 / op2)` |
+| `O13241 (F1891 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1892 / `callsite(psm-function-sha256-v1-315725392834bf7a45721e8b437c919156a59bd1adce80a68c4f532817268dab,op=2) && (true)` | `O13238 (F1891 / op2)` |
+| `O44832 (F6404 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6405 / `callsite(psm-function-sha256-v1-a3fd4bb1dc3c64c1b757679556934a4ed7d04bd88a92bff2cd4d9886f4480575,op=2) && (true)` | `O44829 (F6404 / op2)` |
+| `O2482 (F354 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C355 / `callsite(psm-function-sha256-v1-08da8bac91380daf558cef13c66812242b3b1ffeeec558ae9929f2db08dde406,op=2) && (true)` | `O2479 (F354 / op2)` |
+| `O2958 (F422 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C423 / `callsite(psm-function-sha256-v1-0ab3d632f4c7d2e6909525962609caafa7a3c05d1e9c95141bdcc9b352056907,op=2) && (true)` | `O2955 (F422 / op2)` |
+| `O7452 (F1064 / V2)` | data pointer | 64 bits | upper requirement | none | may | C1065 / `callsite(psm-function-sha256-v1-1c659e65494aee85fe319030cf4423ec1eb2d296968349c117c1de0d77a4b880,op=2) && (true)` | `O7449 (F1064 / op2)` |
+| `O60463 (F8637 / V2)` | data pointer | 64 bits | upper requirement | none | may | C8638 / `callsite(psm-function-sha256-v1-de1556f422320dbaf1c2f8078731b9176cd5b31191df1aafd02163b042761247,op=2) && (true)` | `O60460 (F8637 / op2)` |
+| `O36775 (F5253 / V2)` | data pointer | 64 bits | upper requirement | none | may | C5254 / `callsite(psm-function-sha256-v1-86383560d60966edc6b671946a4f8c1c23ff579c31e6ab43531256fb365aa621,op=2) && (true)` | `O36772 (F5253 / op2)` |
+| `O24616 (F3516 / V2)` | data pointer | 64 bits | upper requirement | none | may | C3517 / `callsite(psm-function-sha256-v1-59976f906eea9d7295a7325585832885bfa5ebe7eefd6c4a0452d31ff82239d3,op=2) && (true)` | `O24613 (F3516 / op2)` |
+| `O63946 (F9134 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9134 / `callsite(psm-function-sha256-v1-ea89ef57523d631b3a9687db64257859f703aee81b6c86568c08dd3e2fa4a39c,op=2) && (true)` | `O63943 (F9134 / op2)` |
+| `O8019 (F1145 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1146 / `callsite(psm-function-sha256-v1-1e573e903de1568e6ac688aa5fcb652601d88bfff6a4753c54437e0bc4ce3e94,op=2) && (true)` | `O8016 (F1145 / op2)` |
+| `O64702 (F9242 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C9242 / `callsite(psm-function-sha256-v1-ed388f773033fb5e743de545478e679aa07cbd4e05632760483da185104d310f,op=2) && (true)` | `O64699 (F9242 / op2)` |
+| `O42949 (F6135 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6136 / `callsite(psm-function-sha256-v1-9d69bc72f481f1625056dba67fe9936d5923db2461ace920294f5d3ce8af2cc0,op=2) && (true)` | `O42946 (F6135 / op2)` |
+| `O20339 (relay_0 / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2906 / `callsite(psm-function-sha256-v1-4a3a6d915269d8af25e423724907c09975264b295c6b8bdb8ba1370e89814c0c,op=2) && (true)` | `O20336 (relay_0 / op2)` |
 
-_Showing 128 evenly sampled rows out of 20002; model counts and test assertions cover the complete result._
+_Showing 128 evenly sampled rows out of 30003; model counts and test assertions cover the complete result._
 
 ## Invocation-context field views
 

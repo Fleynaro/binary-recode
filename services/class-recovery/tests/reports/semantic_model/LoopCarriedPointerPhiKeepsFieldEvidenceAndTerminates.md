@@ -7,8 +7,8 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Item | Value |
 |---|---|
 | Program identity | `stress-loop-carried-pointer-v1` |
-| Model identity | `psm-model-sha256-v19-9b36cb2063cc39ae6eed4d0e055b08fae8a4607ba2eca551e6554215330b7b46` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-0b21acbe2da69063897cf7f9581d4e00aadd27d94c39d88713fdd04acb2274cb` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 17 / 1 / 11 / 1 |
+| Relations / fields / type uses / frontiers | 17 / 1 / 12 / 1 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -149,21 +149,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
-| `O10 (loop_carried_object / V1)` | boolean | 8 bits | lower alternative | must | - | `O1 (loop_carried_object / op2)` |
-| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | must | - | `O1 (loop_carried_object / op2)` |
-| `O10 (loop_carried_object / V1)` | boolean | 8 bits | upper requirement | must | - | `O2 (loop_carried_object / op3)` |
-| `O13 (loop_carried_object / V4)` | integer | 64 bits | lower alternative | must | - | `O5 (loop_carried_object / op6)` |
-| `O15 (loop_carried_object / V6)` | integer | 64 bits | lower alternative | must | - | `O7 (loop_carried_object / op8)` |
-| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | must | - | `O7 (loop_carried_object / op8)` |
-| `O14 (loop_carried_object / V5)` | integer | 64 bits | lower alternative | must | - | `O6 (loop_carried_object / op7)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O21 (loop_carried_object / V12)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O10 (loop_carried_object / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O1 (loop_carried_object / op2)` |
+| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | none | must | - | `O1 (loop_carried_object / op2)` |
+| `O10 (loop_carried_object / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O2 (loop_carried_object / op3)` |
+| `O13 (loop_carried_object / V4)` | integer | 64 bits | lower alternative | none | must | - | `O5 (loop_carried_object / op6)` |
+| `O15 (loop_carried_object / V6)` | integer | 64 bits | lower alternative | none | must | - | `O7 (loop_carried_object / op8)` |
+| `O17 (loop_carried_object / V8)` | integer | 64 bits | upper requirement | none | must | - | `O7 (loop_carried_object / op8)` |
+| `O11 (loop_carried_object / V2)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O4 (loop_carried_object / op5)` |
+| `O14 (loop_carried_object / V5)` | integer | 64 bits | lower alternative | none | must | - | `O6 (loop_carried_object / op7)` |
 
 ## Typed guard atoms
 

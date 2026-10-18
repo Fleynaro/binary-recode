@@ -7,8 +7,8 @@ Two unrelated machine entry values have identical four-byte read layouts. The mo
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_same_layout_different_types` |
-| Model identity | `psm-model-sha256-v19-9299b2d08f55af880e28cdcb1bde0bcc29fb14be735667de38c81adb3898d3c3` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-db97368c0b20ebd075e25854435ccade9adc89962febc5443da3b8dd211db473` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Two unrelated machine entry values have identical four-byte read layouts. The mo
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 18 / 2 / 8 / 0 |
+| Relations / fields / type uses / frontiers | 18 / 2 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -172,18 +172,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (same_shape_left_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
-| `O7 (same_shape_left_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
-| `O4 (same_shape_left_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
-| `O4 (same_shape_left_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
-| `O18 (same_shape_right_reader / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
-| `O18 (same_shape_right_reader / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
-| `O15 (same_shape_right_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
-| `O15 (same_shape_right_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (same_shape_left_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O7 (same_shape_left_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O4 (same_shape_left_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O4 (same_shape_left_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O18 (same_shape_right_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| `O18 (same_shape_right_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| `O15 (same_shape_right_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| `O15 (same_shape_right_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| `O4 (same_shape_left_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O15 (same_shape_right_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
+| `O7 (same_shape_left_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (same_shape_left_reader / op2)` |
+| `O18 (same_shape_right_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (same_shape_right_reader / op2)` |
 
 ## Typed guard atoms
 

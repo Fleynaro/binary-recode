@@ -7,8 +7,8 @@ Two callers transfer integer and floating-point bit patterns through one helper 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-scalar-type-alternatives-v1` |
-| Model identity | `psm-model-sha256-v19-0cd292ef03384fe65452a1326df4cc64abab947a20d45eeca7eb1a0146138bb7` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-a37cc58a6c212ea30d629e6ddd0c2d581118fb145ad54b5482b85e8852af1378` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -209,28 +209,28 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O3 (integer_type_caller / V1)` | integer | 64 bits | lower alternative | must | - | `O0 (integer_type_caller / op1)` |
-| `O5 (integer_type_caller / V3)` | integer | 64 bits | upper requirement | must | - | `O0 (integer_type_caller / op1)` |
-| `O7 (integer_type_caller / V5)` | code pointer | unspecified | upper requirement | must | - | `O2 (integer_type_caller / op3)` |
-| `O11 (typed_requirement_relay / V2)` | integer | 64 bits | lower alternative | must | - | `O9 (typed_requirement_relay / op2)` |
-| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | upper requirement | must | - | `O9 (typed_requirement_relay / op2)` |
-| `O17 (floating_type_caller / V1)` | floating point | 64 bits | lower alternative | must | - | `O14 (floating_type_caller / op1)` |
-| `O19 (floating_type_caller / V3)` | floating point | 64 bits | upper requirement | must | - | `O14 (floating_type_caller / op1)` |
-| `O20 (floating_type_caller / V4)` | code pointer | unspecified | upper requirement | must | - | `O16 (floating_type_caller / op3)` |
-| `O4 (integer_type_caller / V2)` | integer | 64 bits | lower alternative | must | - | `O1 (integer_type_caller / op2)` |
-| `O4 (integer_type_caller / V2)` | integer | 64 bits | upper requirement | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
-| `O18 (floating_type_caller / V2)` | integer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
-| `O18 (floating_type_caller / V2)` | floating point | 64 bits | lower alternative | must | - | `O15 (floating_type_caller / op2)` |
-| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | lower alternative | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
-| `O3 (integer_type_caller / V1)` | integer | 64 bits | upper requirement | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O1 (integer_type_caller / op2)` |
-| `O17 (floating_type_caller / V1)` | integer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O15 (floating_type_caller / op2)` |
-| `O12 (typed_requirement_relay / V3)` | floating point | 64 bits | lower alternative | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
-| `O10 (typed_requirement_relay / V1)` | integer | 64 bits | lower alternative | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
-| `O10 (typed_requirement_relay / V1)` | floating point | 64 bits | lower alternative | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O3 (integer_type_caller / V1)` | integer | 64 bits | lower alternative | none | must | - | `O0 (integer_type_caller / op1)` |
+| `O5 (integer_type_caller / V3)` | integer | 64 bits | upper requirement | none | must | - | `O0 (integer_type_caller / op1)` |
+| `O7 (integer_type_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (integer_type_caller / op3)` |
+| `O11 (typed_requirement_relay / V2)` | integer | 64 bits | lower alternative | none | must | - | `O9 (typed_requirement_relay / op2)` |
+| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | upper requirement | none | must | - | `O9 (typed_requirement_relay / op2)` |
+| `O17 (floating_type_caller / V1)` | floating point | 64 bits | lower alternative | none | must | - | `O14 (floating_type_caller / op1)` |
+| `O19 (floating_type_caller / V3)` | floating point | 64 bits | upper requirement | none | must | - | `O14 (floating_type_caller / op1)` |
+| `O20 (floating_type_caller / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O16 (floating_type_caller / op3)` |
+| `O4 (integer_type_caller / V2)` | integer | 64 bits | lower alternative | none | must | - | `O1 (integer_type_caller / op2)` |
+| `O4 (integer_type_caller / V2)` | integer | 64 bits | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
+| `O18 (floating_type_caller / V2)` | integer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
+| `O18 (floating_type_caller / V2)` | floating point | 64 bits | lower alternative | none | must | - | `O15 (floating_type_caller / op2)` |
+| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | lower alternative | none | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
+| `O3 (integer_type_caller / V1)` | integer | 64 bits | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O1 (integer_type_caller / op2)` |
+| `O17 (floating_type_caller / V1)` | integer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O15 (floating_type_caller / op2)` |
+| `O12 (typed_requirement_relay / V3)` | floating point | 64 bits | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
+| `O10 (typed_requirement_relay / V1)` | integer | 64 bits | lower alternative | none | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
+| `O10 (typed_requirement_relay / V1)` | floating point | 64 bits | lower alternative | none | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
 
 ## Typed guard atoms
 

@@ -7,8 +7,8 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v19-995c2c2ceb861ea0126efd44d8a70df0f1a56182d24fa2a71f331f61d7d6d1ec` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-9eef6aa21055f5d237d679b95289f82e358c829d95624020cad34db109393b5b` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Memory accesses / transparent queries | 9 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 72 / 9 / 39 / 3 |
+| Relations / fields / type uses / frontiers | 72 / 9 / 57 / 3 |
 | Source instructions / exact encodings / observed bytes | 31 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -668,49 +668,67 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O7 (metadata_target_B / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
-| `O7 (metadata_target_B / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
-| `O4 (metadata_target_B / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
-| `O4 (metadata_target_B / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
-| `O17 (metadata_dispatch_B / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
-| `O17 (metadata_dispatch_B / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
-| `O18 (metadata_dispatch_B / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
-| `O18 (metadata_dispatch_B / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
-| `O34 (metadata_target_A / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
-| `O34 (metadata_target_A / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
-| `O31 (metadata_target_A / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
-| `O31 (metadata_target_A / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
-| `O44 (metadata_dispatch_C / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
-| `O44 (metadata_dispatch_C / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
-| `O45 (metadata_dispatch_C / V2)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
-| `O45 (metadata_dispatch_C / V2)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
-| `O59 (metadata_target_C / V4)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
-| `O59 (metadata_target_C / V4)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
-| `O56 (metadata_target_C / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
-| `O56 (metadata_target_C / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
-| `O69 (metadata_dispatch_A / V1)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
-| `O69 (metadata_dispatch_A / V1)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
-| `O70 (metadata_dispatch_A / V2)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
-| `O70 (metadata_dispatch_A / V2)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
-| `O19 (metadata_dispatch_B / V3)` | code pointer | unspecified | upper requirement | must | - | `O15 (metadata_dispatch_B / op5)` |
-| `O46 (metadata_dispatch_C / V3)` | code pointer | unspecified | upper requirement | must | - | `O42 (metadata_dispatch_C / op5)` |
-| `O71 (metadata_dispatch_A / V3)` | code pointer | unspecified | upper requirement | must | - | `O67 (metadata_dispatch_A / op5)` |
-| `O20 (metadata_dispatch_B / V4)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O15 (metadata_dispatch_B / op5)` |
-| `O72 (metadata_dispatch_A / V4)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O67 (metadata_dispatch_A / op5)` |
-| `O47 (metadata_dispatch_C / V4)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O42 (metadata_dispatch_C / op5)` |
-| `O22 (metadata_dispatch_B / V6)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O14 (metadata_dispatch_B / op4)` |
-| `O74 (metadata_dispatch_A / V6)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O66 (metadata_dispatch_A / op4)` |
-| `O49 (metadata_dispatch_C / V6)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O41 (metadata_dispatch_C / op4)` |
-| `O17 (metadata_dispatch_B / V1)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O11 (metadata_dispatch_B / op1)` |
-| `O17 (metadata_dispatch_B / V1)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O11 (metadata_dispatch_B / op1)` |
-| `O44 (metadata_dispatch_C / V1)` | data pointer | unspecified | lower alternative | must | C3 / `true` | `O38 (metadata_dispatch_C / op1)` |
-| `O44 (metadata_dispatch_C / V1)` | data pointer | unspecified | upper requirement | must | C3 / `true` | `O38 (metadata_dispatch_C / op1)` |
-| `O69 (metadata_dispatch_A / V1)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O63 (metadata_dispatch_A / op1)` |
-| `O69 (metadata_dispatch_A / V1)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O63 (metadata_dispatch_A / op1)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O7 (metadata_target_B / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O7 (metadata_target_B / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O4 (metadata_target_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O4 (metadata_target_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O17 (metadata_dispatch_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O17 (metadata_dispatch_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O18 (metadata_dispatch_B / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O18 (metadata_dispatch_B / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O34 (metadata_target_A / V4)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O34 (metadata_target_A / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O31 (metadata_target_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O31 (metadata_target_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O44 (metadata_dispatch_C / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O44 (metadata_dispatch_C / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O45 (metadata_dispatch_C / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O45 (metadata_dispatch_C / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O59 (metadata_target_C / V4)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O59 (metadata_target_C / V4)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O56 (metadata_target_C / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O56 (metadata_target_C / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O69 (metadata_dispatch_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O69 (metadata_dispatch_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O70 (metadata_dispatch_A / V2)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O70 (metadata_dispatch_A / V2)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O4 (metadata_target_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O18 (metadata_dispatch_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O19 (metadata_dispatch_B / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O15 (metadata_dispatch_B / op5)` |
+| `O31 (metadata_target_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O45 (metadata_dispatch_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O46 (metadata_dispatch_C / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O42 (metadata_dispatch_C / op5)` |
+| `O56 (metadata_target_C / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O70 (metadata_dispatch_A / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O71 (metadata_dispatch_A / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O67 (metadata_dispatch_A / op5)` |
+| `O20 (metadata_dispatch_B / V4)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O15 (metadata_dispatch_B / op5)` |
+| `O72 (metadata_dispatch_A / V4)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O67 (metadata_dispatch_A / op5)` |
+| `O47 (metadata_dispatch_C / V4)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O42 (metadata_dispatch_C / op5)` |
+| `O7 (metadata_target_B / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (metadata_target_B / op2)` |
+| `O17 (metadata_dispatch_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (metadata_dispatch_B / op3)` |
+| `O34 (metadata_target_A / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O28 (metadata_target_A / op2)` |
+| `O44 (metadata_dispatch_C / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O40 (metadata_dispatch_C / op3)` |
+| `O59 (metadata_target_C / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O53 (metadata_target_C / op2)` |
+| `O69 (metadata_dispatch_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O65 (metadata_dispatch_A / op3)` |
+| `O22 (metadata_dispatch_B / V6)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O14 (metadata_dispatch_B / op4)` |
+| `O74 (metadata_dispatch_A / V6)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O66 (metadata_dispatch_A / op4)` |
+| `O49 (metadata_dispatch_C / V6)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O41 (metadata_dispatch_C / op4)` |
+| `O20 (metadata_dispatch_B / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O15 (metadata_dispatch_B / op5)` |
+| `O72 (metadata_dispatch_A / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O67 (metadata_dispatch_A / op5)` |
+| `O47 (metadata_dispatch_C / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O42 (metadata_dispatch_C / op5)` |
+| `O22 (metadata_dispatch_B / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` | `O14 (metadata_dispatch_B / op4)` |
+| `O74 (metadata_dispatch_A / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` | `O66 (metadata_dispatch_A / op4)` |
+| `O49 (metadata_dispatch_C / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` | `O41 (metadata_dispatch_C / op4)` |
+| `O17 (metadata_dispatch_B / V1)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O11 (metadata_dispatch_B / op1)` |
+| `O17 (metadata_dispatch_B / V1)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O11 (metadata_dispatch_B / op1)` |
+| `O44 (metadata_dispatch_C / V1)` | data pointer | unspecified | lower alternative | none | must | C3 / `true` | `O38 (metadata_dispatch_C / op1)` |
+| `O44 (metadata_dispatch_C / V1)` | data pointer | unspecified | upper requirement | none | must | C3 / `true` | `O38 (metadata_dispatch_C / op1)` |
+| `O69 (metadata_dispatch_A / V1)` | data pointer | unspecified | lower alternative | none | must | C5 / `true` | `O63 (metadata_dispatch_A / op1)` |
+| `O69 (metadata_dispatch_A / V1)` | data pointer | unspecified | upper requirement | none | must | C5 / `true` | `O63 (metadata_dispatch_A / op1)` |
 
 ## Invocation-context field views
 

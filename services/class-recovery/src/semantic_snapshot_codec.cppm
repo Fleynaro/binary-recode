@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 30U},
+    Json root{{"schema", 31U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -782,7 +782,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                              {"provenance", evidence.provenance_occurrence},
                              {"strength", std::to_underlying(evidence.strength)},
                              {"context", evidence.context_id},
-                             {"bound", std::to_underlying(evidence.bound_kind)}});
+                             {"bound", std::to_underlying(evidence.bound_kind)},
+                             {"pointer_capability", std::to_underlying(evidence.pointer_capability)}});
 
     auto& uses = root["use_observations"] = Json::array();
     for (const auto& use : model.use_observations)
@@ -1797,10 +1798,15 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             evidence.provenance_occurrence >= model.occurrences.size() ||
             std::to_underlying(evidence.bound_kind) >
                 std::to_underlying(SemanticTypeBoundKind::upper_requirement) ||
+            std::to_underlying(evidence.pointer_capability) >
+                std::to_underlying(SemanticPointerAccessCapability::write_pointee) ||
+            (evidence.pointer_capability != SemanticPointerAccessCapability::none &&
+             (evidence.kind != SemanticTypeKind::data_pointer ||
+              evidence.bound_kind != SemanticTypeBoundKind::upper_requirement)) ||
             (evidence.context_id != std::numeric_limits<std::uint32_t>::max() &&
              evidence.context_id >= model.contexts.size()))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic type evidence contains an invalid handle or bound kind"));
+                                               "Semantic type evidence contains an invalid handle or constraint"));
     }
     for (const auto& use : model.use_observations) {
         const auto valid_context = use.context_id == std::numeric_limits<std::uint32_t>::max() ||
@@ -1940,7 +1946,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
                                   root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
-                                  root.value("schema", 0U) != 30U))
+                                  root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2700,16 +2706,24 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             const auto bound = schema >= 30U
                                    ? row.at("bound").get<std::uint8_t>()
                                    : std::to_underlying(SemanticTypeBoundKind::legacy_symmetric);
+            const auto pointer_capability = schema >= 31U
+                ? row.at("pointer_capability").get<std::uint8_t>()
+                : std::to_underlying(SemanticPointerAccessCapability::none);
             if (kind > std::to_underlying(SemanticTypeKind::boolean_value) ||
                 strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
-                bound > std::to_underlying(SemanticTypeBoundKind::upper_requirement))
+                bound > std::to_underlying(SemanticTypeBoundKind::upper_requirement) ||
+                pointer_capability > std::to_underlying(SemanticPointerAccessCapability::write_pointee) ||
+                (pointer_capability != std::to_underlying(SemanticPointerAccessCapability::none) &&
+                 (kind != std::to_underlying(SemanticTypeKind::data_pointer) ||
+                  bound != std::to_underlying(SemanticTypeBoundKind::upper_requirement))))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic type evidence contains an unknown enum value"));
             model.type_evidence.push_back(SemanticTypeEvidence{
                 row.at("subject").get<std::uint32_t>(), static_cast<SemanticTypeKind>(kind),
                 row.at("width").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
-                static_cast<SemanticTypeBoundKind>(bound)});
+                static_cast<SemanticTypeBoundKind>(bound),
+                static_cast<SemanticPointerAccessCapability>(pointer_capability)});
         }
         if (schema >= 27U) {
             for (const auto& row : root.at("use_observations")) {

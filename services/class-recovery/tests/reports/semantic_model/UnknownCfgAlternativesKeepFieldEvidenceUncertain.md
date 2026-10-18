@@ -7,8 +7,8 @@ An unresolved indirect branch reaches either a field reader or a return path. Th
 | Item | Value |
 |---|---|
 | Program identity | `unknown-cfg-field-evidence-v1` |
-| Model identity | `psm-model-sha256-v19-b62b027c11cc7725d4580ee8255bc7702e67a27929aa79731238b97900695108` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-6d55dde82dbaf9652fb9159ddc4ae41c0c1054b37f06ef048b8f4dc13a45851a` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ An unresolved indirect branch reaches either a field reader or a return path. Th
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 5 / 1 / 4 / 2 |
+| Relations / fields / type uses / frontiers | 5 / 1 / 5 / 2 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -132,14 +132,15 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O8 (unknown_guard_field / V4)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
-| `O8 (unknown_guard_field / V4)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
-| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
-| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O8 (unknown_guard_field / V4)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| `O8 (unknown_guard_field / V4)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | lower alternative | none | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | upper requirement | none | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
 
 ## Typed guard atoms
 

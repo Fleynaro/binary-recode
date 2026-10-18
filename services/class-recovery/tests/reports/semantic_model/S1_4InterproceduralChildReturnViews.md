@@ -7,8 +7,8 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v19-2f1ee049cdca79f9b4ac7a7aaef66c00b04e830f6782f7c6affdc73c7e59d81e` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-9db9c57500b99fb8646ab0a6074eed20eaabcffcc0691c5ce0c054e3f569d013` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 4 |
-| Relations / fields / type uses / frontiers | 65 / 4 / 43 / 1 |
+| Relations / fields / type uses / frontiers | 65 / 4 / 65 / 1 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -276,53 +276,75 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O11 (s1_4_child_return_caller / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
-| `O11 (s1_4_child_return_caller / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
-| `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
-| `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
-| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
-| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
-| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
-| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
-| `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
-| `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
-| `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
-| `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
-| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | lower alternative | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
-| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
-| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
-| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
-| `O25 (s1_4_child_return_caller / V15)` | code pointer | unspecified | upper requirement | must | - | `O2 (s1_4_child_return_caller / op3)` |
-| `O28 (s1_4_child_return_caller / V18)` | code pointer | unspecified | upper requirement | must | - | `O7 (s1_4_child_return_caller / op8)` |
-| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | lower alternative | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
-| `O54 (s1_4_choose_next_or_self / V6)` | integer | 32 bits | upper requirement | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
-| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | upper requirement | must | - | `O41 (s1_4_choose_next_or_self / op2)` |
-| `O36 (s1_4_get_next / V3)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
-| `O53 (s1_4_choose_next_or_self / V5)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
-| `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
-| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` | `O2 (s1_4_child_return_caller / op3)` |
-| `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `(true && register:16:4 == const:1:4)` | `O42 (s1_4_choose_next_or_self / op3)` |
-| `O19 (s1_4_child_return_caller / V9)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
-| `O35 (s1_4_get_next / V2)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O32 (s1_4_get_next / op3)` |
-| `O52 (s1_4_choose_next_or_self / V4)` | data pointer | 64 bits | upper requirement | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O46 (s1_4_choose_next_or_self / op7)` |
-| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O42 (s1_4_choose_next_or_self / op3)` |
-| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | lower alternative | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
-| `O12 (s1_4_child_return_caller / V2)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O5 (s1_4_child_return_caller / op6)` |
-| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
-| `O15 (s1_4_child_return_caller / V5)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O2 (s1_4_child_return_caller / op3)` |
-| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O0 (s1_4_child_return_caller / op1)` |
-| `O20 (s1_4_child_return_caller / V10)` | integer | 32 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
-| `O13 (s1_4_child_return_caller / V3)` | integer | 32 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O6 (s1_4_child_return_caller / op7)` |
-| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
-| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
-| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
-| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
-| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
-| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O11 (s1_4_child_return_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O11 (s1_4_child_return_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O25 (s1_4_child_return_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (s1_4_child_return_caller / op3)` |
+| `O28 (s1_4_child_return_caller / V18)` | code pointer | unspecified | upper requirement | none | must | - | `O7 (s1_4_child_return_caller / op8)` |
+| `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
+| `O54 (s1_4_choose_next_or_self / V6)` | integer | 32 bits | upper requirement | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
+| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (s1_4_choose_next_or_self / op2)` |
+| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O36 (s1_4_get_next / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
+| `O53 (s1_4_choose_next_or_self / V5)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
+| `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
+| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` | `O2 (s1_4_child_return_caller / op3)` |
+| `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O42 (s1_4_choose_next_or_self / op3)` |
+| `O19 (s1_4_child_return_caller / V9)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
+| `O11 (s1_4_child_return_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O35 (s1_4_get_next / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O32 (s1_4_get_next / op3)` |
+| `O52 (s1_4_choose_next_or_self / V4)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O46 (s1_4_choose_next_or_self / op7)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O42 (s1_4_choose_next_or_self / op3)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | lower alternative | none | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
+| `O12 (s1_4_child_return_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O5 (s1_4_child_return_caller / op6)` |
+| `O36 (s1_4_get_next / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
+| `O53 (s1_4_choose_next_or_self / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
+| `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |
+| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (true)` | `O2 (s1_4_child_return_caller / op3)` |
+| `O19 (s1_4_child_return_caller / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
+| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
+| `O15 (s1_4_child_return_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O2 (s1_4_child_return_caller / op3)` |
+| `O35 (s1_4_get_next / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O32 (s1_4_get_next / op3)` |
+| `O52 (s1_4_choose_next_or_self / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O46 (s1_4_choose_next_or_self / op7)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O42 (s1_4_choose_next_or_self / op3)` |
+| `O12 (s1_4_child_return_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O5 (s1_4_child_return_caller / op6)` |
+| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O0 (s1_4_child_return_caller / op1)` |
+| `O15 (s1_4_child_return_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O2 (s1_4_child_return_caller / op3)` |
+| `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O0 (s1_4_child_return_caller / op1)` |
+| `O20 (s1_4_child_return_caller / V10)` | integer | 32 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
+| `O13 (s1_4_child_return_caller / V3)` | integer | 32 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O6 (s1_4_child_return_caller / op7)` |
+| `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | lower alternative | none | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
+| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | none | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
+| `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | none | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | none | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | none | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
+| `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
+| `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
 
 ## Invocation-context field views
 

@@ -5,12 +5,56 @@ export module recode.service.class_recovery.type_constraints;
 
 import std;
 import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
 import recode.runtime.telemetry;
 
 export namespace recode::services::class_recovery::detail {
 
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Seeds conservative pointee-access requirements from the authoritative memory-access inventory of one function.
+/// @param model Mutable staging model that owns the value and operation occurrence tables and recovered field facts.
+/// @param graph Immutable Low P-code-derived graph whose LOAD and STORE accesses are authoritative.
+/// @param value_occurrences Map from this graph's SSA value IDs to durable model occurrence handles.
+/// @param operation_occurrences Map from this graph's operation IDs to durable model occurrence handles.
+/// @return No value; appends pointer upper requirements with operation provenance and any resolved guard context.
+/// @sideeffects Adds data-pointer evidence; does not claim absent read/write capabilities are forbidden.
+/// @invariants Constant addresses are not treated as object pointers, and access width comes from the address value.
+void seed_pointer_access_requirements(
+    ProgramSemanticModel& model, const GlobalDfgLocalGraph& graph,
+    const std::map<GlobalDfgId, std::uint32_t>& value_occurrences,
+    const std::map<GlobalDfgId, std::uint32_t>& operation_occurrences) {
+    // Field rows retain branch certainty when pointer ownership was resolved; otherwise the exact machine access
+    // still proves the pointer role but has no inferred guard context to attach.
+    for (const auto& access : graph.memory_accesses) {
+        if (!access.address_value)
+            continue;
+        const auto address = value_occurrences.find(*access.address_value);
+        const auto operation = operation_occurrences.find(access.operation);
+        const auto value = std::ranges::find(graph.values, *access.address_value, &GlobalDfgValue::id);
+        if (address == value_occurrences.end() || operation == operation_occurrences.end() ||
+            value == graph.values.end() || value->kind == GlobalDfgValueKind::constant || !value->storage ||
+            value->storage->size == 0U ||
+            value->storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+            continue;
+
+        const auto capability = access.is_write ? SemanticPointerAccessCapability::write_pointee
+                                                : SemanticPointerAccessCapability::read_pointee;
+        std::set<std::pair<std::uint32_t, SemanticEvidenceStrength>> access_contexts;
+        for (const auto& field : model.fields) {
+            if (field.operation_occurrence == operation->second && field.is_write == access.is_write)
+                access_contexts.emplace(field.context_id, field.strength);
+        }
+        if (access_contexts.empty())
+            access_contexts.emplace(std::numeric_limits<std::uint32_t>::max(), SemanticEvidenceStrength::must);
+        for (const auto& [context, strength] : access_contexts)
+            model.type_evidence.push_back(SemanticTypeEvidence{
+                address->second, SemanticTypeKind::data_pointer,
+                static_cast<std::uint32_t>(value->storage->size * 8U), operation->second, strength, context,
+                SemanticTypeBoundKind::upper_requirement, capability});
+    }
+}
 
 /// Propagates machine-use interpretations across exact value and matched boundary alternatives.
 /// @param model Mutable staging model whose local type uses and semantic transfer relations are available.
@@ -27,7 +71,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     span.attribute("class_recovery.maximum_type_transfer_depth",
                    static_cast<std::int64_t>(maximum_transfer_depth));
     using TypeState = std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
-                                 SemanticEvidenceStrength, SemanticTypeBoundKind>;
+                                 SemanticEvidenceStrength, SemanticTypeBoundKind,
+                                 SemanticPointerAccessCapability>;
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     std::uint64_t transfer_relation_count{};
@@ -73,7 +118,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             model.occurrences[evidence.subject_occurrence].kind != SemanticNodeKind::value)
             continue;
         const TypeState state{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
-                              evidence.context_id, evidence.strength, evidence.bound_kind};
+                              evidence.context_id, evidence.strength, evidence.bound_kind,
+                              evidence.pointer_capability};
         if (visited.insert(state).second) {
             depths.emplace(state, 0U);
             pending.push_back(state);
@@ -86,10 +132,12 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     std::uint64_t lower_alternative_evidence_count{};
     std::uint64_t upper_requirement_evidence_count{};
     std::uint64_t legacy_symmetric_evidence_count{};
+    std::uint64_t read_pointee_capability_count{};
+    std::uint64_t write_pointee_capability_count{};
     while (!pending.empty()) {
         const auto state = pending.front();
         pending.pop_front();
-        const auto [source, kind, width, source_context, source_strength, bound_kind] = state;
+        const auto [source, kind, width, source_context, source_strength, bound_kind, pointer_capability] = state;
         const auto adjacency = transfer_adjacency.find(source);
         if (adjacency == transfer_adjacency.end())
             continue;
@@ -122,7 +170,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                 strength = static_cast<SemanticEvidenceStrength>(std::max(
                     std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
 
-            const TypeState destination_state{destination, kind, width, context, strength, bound_kind};
+            const TypeState destination_state{destination, kind, width, context, strength, bound_kind,
+                                              pointer_capability};
             if (visited.contains(destination_state))
                 continue;
             const auto depth = depths.find(state);
@@ -141,7 +190,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             const auto provenance = relation.boundary_occurrence.value_or(
                 relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
             derived.push_back(
-                SemanticTypeEvidence{destination, kind, width, provenance, strength, context, bound_kind});
+                SemanticTypeEvidence{destination, kind, width, provenance, strength, context, bound_kind,
+                                     pointer_capability});
             switch (bound_kind) {
                 case SemanticTypeBoundKind::lower_alternative:
                     ++lower_alternative_evidence_count;
@@ -153,6 +203,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                     ++legacy_symmetric_evidence_count;
                     break;
             }
+            if (pointer_capability == SemanticPointerAccessCapability::read_pointee)
+                ++read_pointee_capability_count;
+            else if (pointer_capability == SemanticPointerAccessCapability::write_pointee)
+                ++write_pointee_capability_count;
             pending.push_back(destination_state);
         }
     }
@@ -168,6 +222,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                    static_cast<std::int64_t>(upper_requirement_evidence_count));
     span.attribute("class_recovery.type_transfer_legacy_symmetric_count",
                    static_cast<std::int64_t>(legacy_symmetric_evidence_count));
+    span.attribute("class_recovery.type_transfer_read_pointee_capability_count",
+                   static_cast<std::int64_t>(read_pointee_capability_count));
+    span.attribute("class_recovery.type_transfer_write_pointee_capability_count",
+                   static_cast<std::int64_t>(write_pointee_capability_count));
     span.attribute("class_recovery.type_transfer_depth_frontier_count",
                    static_cast<std::int64_t>(depth_limited.size()));
     span.result(depth_limited.empty() ? "ok" : "partial");
@@ -181,6 +239,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                                         static_cast<std::int64_t>(lower_alternative_evidence_count)},
                        telemetry::Field{"upper_requirement_count",
                                         static_cast<std::int64_t>(upper_requirement_evidence_count)},
+                       telemetry::Field{"read_pointee_capability_count",
+                                        static_cast<std::int64_t>(read_pointee_capability_count)},
+                       telemetry::Field{"write_pointee_capability_count",
+                                        static_cast<std::int64_t>(write_pointee_capability_count)},
                        telemetry::Field{"depth_frontier_count", static_cast<std::int64_t>(depth_limited.size())}});
     }
 }

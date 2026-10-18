@@ -7,8 +7,8 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Item | Value |
 |---|---|
 | Program identity | `xmm-field-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-21f46dd2631169290204e5ee08063e6b0529a0178556af43f2bacabfc91d9293` |
-| Rule set | `program-semantic-model.rules.v20` |
+| Model identity | `psm-model-sha256-v20-943e1a972983393eeff6d1fc344bafb1ebe81aa8660d258f03145651ce85cfe5` |
+| Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 31 / 8 / 11 / 0 |
+| Relations / fields / type uses / frontiers | 31 / 8 / 15 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -143,21 +143,25 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|---|
-| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
-| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
-| `O8 (xmm_lane_round_trip / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
-| `O8 (xmm_lane_round_trip / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
-| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
-| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
-| `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
-| `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
-| `O11 (xmm_lane_round_trip / V4)` | floating point | 32 bits | lower alternative | must | - | `O3 (xmm_lane_round_trip / op4)` |
-| `O10 (xmm_lane_round_trip / V3)` | floating point | 32 bits | upper requirement | must | - | `O3 (xmm_lane_round_trip / op4)` |
-| `O14 (xmm_lane_round_trip / V7)` | floating point | 32 bits | lower alternative | must | - | `O7 (xmm_lane_round_trip / op8)` |
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O8 (xmm_lane_round_trip / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O8 (xmm_lane_round_trip / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O11 (xmm_lane_round_trip / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O3 (xmm_lane_round_trip / op4)` |
+| `O10 (xmm_lane_round_trip / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O3 (xmm_lane_round_trip / op4)` |
+| `O8 (xmm_lane_round_trip / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (xmm_lane_round_trip / op2)` |
+| `O15 (xmm_lane_round_trip / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
+| `O14 (xmm_lane_round_trip / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O7 (xmm_lane_round_trip / op8)` |
 
 ## Typed guard atoms
 
