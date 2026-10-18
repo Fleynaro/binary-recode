@@ -7,8 +7,8 @@ An RSP-relative slot is reused after an unknown-effect call, a local object's ad
 | Item | Value |
 |---|---|
 | Program identity | `s1-15-stack-origin-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v17-311fa4f7f78a5f88c69b030c571d5d6ac61ebd766d2a4db3d9e4696da52f6abc` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-dd99e005b1318e4a87969cccaee12425043ae599ddab7471bdee69d1b8020db4` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

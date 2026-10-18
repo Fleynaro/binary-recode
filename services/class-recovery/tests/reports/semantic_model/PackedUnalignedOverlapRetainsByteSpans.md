@@ -7,8 +7,8 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Item | Value |
 |---|---|
 | Program identity | `S1.12_packed_wire_and_overlap_views_v1` |
-| Model identity | `psm-model-sha256-v17-d4b09e5e0cfce28a9ad5e2a458ada96695d05531bc5374a7ebfbc5a2bb667874` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-1289393c2c236412e12708c6587f1bd727cb018e61aad2c7e1b273e3720cf017` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

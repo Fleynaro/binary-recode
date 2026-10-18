@@ -7,8 +7,8 @@ The same function identity first read offset +0x08, then its Low P-code body was
 | Item | Value |
 |---|---|
 | Program identity | `body-replacement-v1` |
-| Model identity | `psm-model-sha256-v17-e20c1586b009c7943b9bd2eff78cd6bec22d525ba4df6afcc71cc8dac204552d` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-5236255a8206a0327fdf9d4136ba960e0343d7d10a10f1de669f7aea00bb0c3f` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

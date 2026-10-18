@@ -36,7 +36,7 @@ documentation-only oracles and are never passed to the analyzer.
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
-  schema-v27 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
+  schema-v29 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
   replace the detailed field/range or interprocedural relation tables.
   `ClassRecoveryValueIntegration.PreservesExactCopyCastChainAndSeparatesComputedResult` verifies that a same-width
   CAST joins the raw exact-bit component without merging semantic domains, while a subsequent arithmetic result
@@ -45,7 +45,7 @@ documentation-only oracles and are never passed to the analyzer.
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
   relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
-  unmapped fallback ranges, current schema-v27 persistence, conservative schema-v25 migration, schema-v22 migration, and a
+  unmapped fallback ranges, current schema-v29 persistence, conservative schema-v25 migration, schema-v22 migration, and a
   paired detailed semantic/Global DFG report.
   `DerivesImageSetIdentityAcrossRelocationFormulaKinds` checks absolute cross-module, place-relative, and image-relative
   formulas across rebased complete modules whose runtime address order can reverse, confirms formula and architecture
@@ -219,20 +219,27 @@ documentation-only oracles and are never passed to the analyzer.
   `MarksLoopCarriedLifetimeHistoryIncomplete` sends an opaque call around a self-loop while the same stable pointer is
   read on both sides of the call. The finite static boundary set converges without unrolling iterations, and the
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
+  `ClassRecoveryLifetimeIntegration.StackEscapePointerSlotReuseAndReceiverSpillRemainDistinct` now checks explicit
+  PointsTo and Escape facts: the global pointer slot has an absolute-storage region, the published pointer reaches
+  the publisher's stack-frame region at entry-RSP-0x20, and the escape row retains that coordinate. Its snapshot
+  round-trip preserves the coordinate; the schema-v28 compatibility path leaves the unavailable offset unknown.
+  Aggregate spans report coordinate-bearing PointsTo counts. See the paired
+  [semantic report](reports/semantic_model/S1_15StackEscapePointerSlotReuse.md) and
+  [raw Global DFG report](reports/global_dfg/memory/S1_15StackEscapePointerSlotReuse.md).
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v27 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v29 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
   callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
   applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,
   captured context and event-value source ranges, the guarded callback field read, hypothesis strength, exact callsite
-  provenance, schema-v27 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
+  provenance, schema-v29 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
   asynchronous context/event relations separate from synchronous call edges.
   `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
   starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
   method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
-  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v27 persistence and schema-v23
+  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v29 persistence and schema-v23
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).

@@ -7,8 +7,8 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v17-e2ace9453fff134e527053e3054f0bdf0d42bba9e8dbf76d2aceb512fff45638` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-d6d2bb951b03a9b3944b018768bdfb636ece8cc7ce71fb4ac98d66e2fc18b540` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

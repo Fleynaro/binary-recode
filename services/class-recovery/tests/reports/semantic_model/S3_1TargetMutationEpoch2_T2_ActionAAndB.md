@@ -7,8 +7,8 @@ S3.1 stage T2_ActionAAndB: T2 adds action_B while preserving action_A support an
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v17-15e78455d1815f04c757ffd4807e851ad108841ea0bc5a03b554c60483b1ea48` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-d7dbff1d58db9aadf211f5261486b435417a4b5f9fa00c0083e9cc9801bc8b75` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

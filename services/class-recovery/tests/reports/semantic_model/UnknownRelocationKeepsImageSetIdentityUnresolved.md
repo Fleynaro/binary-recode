@@ -7,8 +7,8 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Item | Value |
 |---|---|
 | Program identity | `unknown-relocation-image-set-v1` |
-| Model identity | `psm-model-sha256-v17-fc04e6365e682036cf66302df5e405a8934ae78db66ccebe67da68c4b9fd4fbe` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-6a193c012e51174aaee74421e2ff5d0000ac707ed2a8b4d134ea33d181e9aa8b` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

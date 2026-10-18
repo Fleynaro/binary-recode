@@ -7,8 +7,8 @@ The complete client hypothesis set is removed from the immutable projection. The
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v17-ca45ec16aab2afdd8c3afd67392c7773d8e41bf0ee5fe1a51298dbc78d57f5de` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-923b025b0568b98b2e6851085bb617601e060ac4abcca92cf722183a10e86376` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

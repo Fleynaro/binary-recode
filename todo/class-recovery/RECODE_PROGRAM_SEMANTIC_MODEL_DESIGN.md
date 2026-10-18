@@ -1470,11 +1470,20 @@ and Mermaid validator pass. Full VERIFY then passed all 127 Class Recovery Googl
 
 ### P4 — Context and symbolic memory
 
-- [ ] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.
+- [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.
 - [ ] Add typed guard projection, epoch/lifetime state, strong/weak update and clobber logic G07.
 - [ ] Cover nested versus inline objects, arrays, globals/TLS/stack and unknown calls.
 
 **Gate:** S1.3-S1.12/S1.15 and S3.4/S3.9/S3.12 positive/negative machine contracts pass with explicit uncertainty where required.
+
+2026-10-18 continuation: P4 now interns origin-qualified abstract regions separately from object views and emits queryable
+PointsTo/Escape rows with source provenance, context, certainty, and open-target state. Exact address-expression edges
+propagate signed byte coordinates from entry-SP/global/TLS region roots; overflow removes the coordinate and records a
+frontier, while unknown external targets keep a shared open region and no invented offset. S1.15 asserts that its
+published local pointer targets the publisher activation at entry-RSP-0x20, that the global pointer slot is a distinct
+absolute region, and that escape/snapshot round-trips preserve the target coordinate. Schema 29 persists region
+coordinates; schema 28 migrates them as explicitly unknown. This closes only the explicit region/points-to/escape
+contract item. G07 symbolic alias, strong/weak update and clobber behavior and broader P4 coverage remain open.
 
 ### P5 — Scalar, pointer and recursive type constraints
 

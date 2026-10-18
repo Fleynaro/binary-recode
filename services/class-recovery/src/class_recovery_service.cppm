@@ -1077,6 +1077,411 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     return identity.finish();
 }
 
+/// Derives conservative region membership and lifetime escape facts from the completed object and use tables.
+/// @param model Staging model with final object origins, field routes, type evidence, relations, and use roles.
+/// @param work Function graph leases used only to inspect exact call-boundary openness; no graph pointer is retained.
+/// @param maximum_work_items Bound shared with the semantic builder's existing global work policy.
+/// @return True when the points-to propagation bound was reached and an unresolved frontier was recorded.
+/// @sideeffects Interns abstract regions, assigns object-view region handles, and publishes points-to/escape rows.
+[[nodiscard]] bool derive_abstract_memory_facts(
+    ProgramSemanticModel& model, std::span<const FunctionWork> work, std::uint64_t maximum_work_items) {
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    model.abstract_regions.clear();
+    model.points_to_facts.clear();
+    model.escape_facts.clear();
+    /// Adds signed region coordinates without turning overflow into a wrapped, falsely precise address.
+    /// @param left Existing pointer coordinate within its region.
+    /// @param right Exact byte adjustment from one normalized address expression.
+    /// @return The exact sum, or no value when the coordinate cannot be represented safely.
+    const auto checked_region_displacement = [](std::int64_t left,
+                                                std::int64_t right) -> std::optional<std::int64_t> {
+        if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) ||
+            (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right))
+            return std::nullopt;
+        return left + right;
+    };
+
+    /// Builds the canonical interning key for a memory region without confusing a view with its allocation.
+    /// @param group Candidate object interpretation whose machine-supported origin supplies the region category.
+    /// @return A versioned stable digest; all unsupported origins map to the shared open external region.
+    const auto region_for_group = [&](const SemanticObjectGroup& group) {
+        StableIdentityAccumulator identity;
+        identity.component("recode.program_semantic_model.abstract_region.v1");
+        SemanticAbstractRegion region;
+        if (!group.origin || group.origin->kind == SemanticObjectOriginKind::unknown) {
+            region.kind = SemanticAbstractRegionKind::unknown_external;
+            region.open_world = true;
+            identity.component("unknown-external");
+        } else if (group.origin->kind == SemanticObjectOriginKind::absolute_storage && group.origin->address) {
+            region.kind = SemanticAbstractRegionKind::absolute_storage;
+            region.address = group.origin->address;
+            region.open_world = true;
+            identity.component("absolute-storage");
+            append_source_address_identity(identity, model.source_manifest, *region.address);
+        } else if (group.origin->kind == SemanticObjectOriginKind::thread_local_storage && group.origin->address) {
+            region.kind = SemanticAbstractRegionKind::thread_local_template;
+            region.address = group.origin->address;
+            region.open_world = true;
+            identity.component("thread-local-template");
+            append_source_address_identity(identity, model.source_manifest, *region.address);
+        } else if (group.origin->kind == SemanticObjectOriginKind::stack_frame && group.origin->function_scope &&
+                   *group.origin->function_scope < model.functions.size()) {
+            region.kind = SemanticAbstractRegionKind::stack_frame;
+            region.function_scope = group.origin->function_scope;
+            region.lifetime_epoch = group.lifetime_epoch;
+            region.open_world = false;
+            identity.component("stack-frame");
+            identity.component(model.functions[*region.function_scope].function_anchor);
+            identity.integer(region.lifetime_epoch);
+        } else {
+            // Malformed or partial origins do not acquire a fabricated unique region; they join Unknown.
+            region.kind = SemanticAbstractRegionKind::unknown_external;
+            region.open_world = true;
+            identity.component("unknown-external");
+        }
+        region.stable_identity = "psm-region-sha256-v1-" + identity.finish();
+        return region;
+    };
+
+    // Sort region identities before assigning dense IDs so client handles are independent of object discovery order.
+    std::map<std::string, SemanticAbstractRegion, std::less<>> regions_by_identity;
+    std::vector<std::string> group_region_identities(model.object_groups.size());
+    // Keep one shared Unknown region even when no current object group has an unknown origin; pointer-valued
+    // operation inputs can still need a conservative target after the group scan.
+    regions_by_identity.try_emplace(region_for_group(SemanticObjectGroup{}).stable_identity,
+                                    region_for_group(SemanticObjectGroup{}));
+    for (std::size_t group_index = 0U; group_index < model.object_groups.size(); ++group_index) {
+        auto region = region_for_group(model.object_groups[group_index]);
+        group_region_identities[group_index] = region.stable_identity;
+        regions_by_identity.try_emplace(region.stable_identity, std::move(region));
+    }
+    std::map<std::string, std::uint32_t, std::less<>> region_ids;
+    model.abstract_regions.reserve(regions_by_identity.size());
+    for (auto& [identity, region] : regions_by_identity) {
+        region.id = static_cast<std::uint32_t>(model.abstract_regions.size());
+        region_ids.emplace(identity, region.id);
+        model.abstract_regions.push_back(std::move(region));
+    }
+    for (std::size_t group_index = 0U; group_index < model.object_groups.size(); ++group_index)
+        model.object_groups[group_index].abstract_region = region_ids.at(group_region_identities[group_index]);
+
+    /// Tests whether an occurrence is used or modeled as a data pointer, without inferring pointerhood from layout.
+    /// @param occurrence Dense semantic value occurrence to inspect.
+    /// @return True for explicit data-pointer evidence or membership as an object-view root.
+    const auto is_pointer_occurrence = [&](std::uint32_t occurrence) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+                   return evidence.subject_occurrence == occurrence && evidence.kind == SemanticTypeKind::data_pointer;
+               }) || std::ranges::any_of(model.object_groups, [&](const SemanticObjectGroup& group) {
+                   return std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end();
+               });
+    };
+
+    using PointsToKey = std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                                   SemanticEvidenceStrength, bool, std::optional<std::int64_t>>;
+    std::map<PointsToKey, std::size_t> points_to_index;
+
+    /// Adds one points-to row while unioning local provenance for duplicate inclusion constraints.
+    /// @param fact Candidate pointer-to-region fact with a generation-local target view when available.
+    /// @return True only when a new semantic membership key was inserted; provenance-only union does not requeue it.
+    const auto add_points_to = [&](SemanticPointsToFact fact) {
+        std::ranges::sort(fact.support_occurrences);
+        fact.support_occurrences.erase(
+            std::unique(fact.support_occurrences.begin(), fact.support_occurrences.end()),
+            fact.support_occurrences.end());
+        const PointsToKey key{fact.pointer_occurrence, fact.region_id, fact.target_object_group, fact.context_id,
+                              fact.strength, fact.target_set_open, fact.byte_displacement};
+        if (const auto existing = points_to_index.find(key); existing != points_to_index.end()) {
+            auto& prior = model.points_to_facts[existing->second];
+            prior.support_occurrences.insert(prior.support_occurrences.end(),
+                                            fact.support_occurrences.begin(), fact.support_occurrences.end());
+            std::ranges::sort(prior.support_occurrences);
+            prior.support_occurrences.erase(
+                std::unique(prior.support_occurrences.begin(), prior.support_occurrences.end()),
+                prior.support_occurrences.end());
+            // Parent occurrences let clients follow derivation chains without copying every ancestor into each row.
+            return false;
+        }
+        points_to_index.emplace(key, model.points_to_facts.size());
+        model.points_to_facts.push_back(std::move(fact));
+        return true;
+    };
+
+    // Every object-view root denotes a pointer to that view's region; unknown origins remain open and shared.
+    for (const auto& group : model.object_groups) {
+        if (!group.abstract_region || *group.abstract_region >= model.abstract_regions.size())
+            continue;
+        const auto& region = model.abstract_regions[*group.abstract_region];
+        // Membership in the shared open-world region is never promoted to a must-target assertion, even if an
+        // incomplete origin descriptor carried a stronger confidence for a different origin component.
+        const auto strength = region.kind == SemanticAbstractRegionKind::unknown_external || !group.origin
+                                  ? SemanticEvidenceStrength::unknown : group.origin->strength;
+        const auto root_displacement = region.kind == SemanticAbstractRegionKind::unknown_external
+                                           ? std::optional<std::int64_t>{}
+                                           : std::optional<std::int64_t>{0};
+        for (const auto root : group.root_occurrences)
+            add_points_to(SemanticPointsToFact{root, region.id,
+                                               region.kind == SemanticAbstractRegionKind::unknown_external
+                                                   ? std::optional<std::uint32_t>{} : std::optional{group.id},
+                                               no_context, {root}, strength,
+                                               region.kind == SemanticAbstractRegionKind::unknown_external,
+                                               root_displacement});
+    }
+
+    // A LOAD result used as another group's root denotes the pointee; the parent slot remains a separate region.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> groups_by_root;
+    for (const auto& group : model.object_groups)
+        for (const auto root : group.root_occurrences)
+            groups_by_root[root].push_back(group.id);
+    for (const auto& field : model.fields) {
+        if (!field.content_occurrence || field.owner_group >= model.object_groups.size())
+            continue;
+        const auto nested = groups_by_root.find(*field.content_occurrence);
+        if (nested != groups_by_root.end()) {
+            for (const auto target_group : nested->second) {
+                if (target_group >= model.object_groups.size() ||
+                    !model.object_groups[target_group].abstract_region)
+                    continue;
+                const auto& target_region = model.abstract_regions[*model.object_groups[target_group].abstract_region];
+                add_points_to(SemanticPointsToFact{
+                    *field.content_occurrence, target_region.id,
+                    target_region.kind == SemanticAbstractRegionKind::unknown_external
+                        ? std::optional<std::uint32_t>{} : std::optional{target_group},
+                    field.context_id,
+                    {field.operation_occurrence, *field.content_occurrence},
+                    target_region.kind == SemanticAbstractRegionKind::unknown_external
+                        ? SemanticEvidenceStrength::unknown : field.strength,
+                    target_region.kind == SemanticAbstractRegionKind::unknown_external,
+                    target_region.kind == SemanticAbstractRegionKind::unknown_external
+                        ? std::optional<std::int64_t>{} : std::optional<std::int64_t>{0}});
+            }
+        } else if (is_pointer_occurrence(*field.content_occurrence)) {
+            const auto unknown_region = std::ranges::find(model.abstract_regions,
+                SemanticAbstractRegionKind::unknown_external, &SemanticAbstractRegion::kind);
+            if (unknown_region != model.abstract_regions.end())
+                add_points_to(SemanticPointsToFact{
+                    *field.content_occurrence, unknown_region->id, std::nullopt, field.context_id,
+                    {field.operation_occurrence}, SemanticEvidenceStrength::unknown, true});
+        }
+    }
+
+    /// Carries one exact or call-boundary pointer target through an authorized inclusion relation.
+    struct PointerTransfer final {
+        /// Pointer destination receiving the possible target.
+        std::uint32_t destination{};
+        /// Relation-table row that supplies direction, context, strength, and boundary support.
+        std::uint32_t relation_index{};
+    };
+    std::map<std::uint32_t, std::vector<PointerTransfer>> transfers_by_source;
+    for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
+        const auto& relation = model.relations[relation_index];
+        if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement &&
+            relation.source_occurrence < model.occurrences.size() &&
+            relation.destination_occurrence < model.occurrences.size() &&
+            model.occurrences[relation.source_occurrence].kind == SemanticNodeKind::value &&
+            model.occurrences[relation.destination_occurrence].kind == SemanticNodeKind::value) {
+            // These relations are emitted only for normalized pointer adjustments used by memory or call sites.
+            // Keeping them directed preserves the machine's source-to-result address calculation.
+            transfers_by_source[relation.source_occurrence].push_back(
+                PointerTransfer{relation.destination_occurrence, relation_index});
+            continue;
+        }
+        const bool inclusion_relation = relation.kind == SemanticRelationKind::exact_bits ||
+                                        relation.kind == SemanticRelationKind::call_argument ||
+                                        relation.kind == SemanticRelationKind::call_return ||
+                                        relation.kind == SemanticRelationKind::memory_value;
+        if (!inclusion_relation || !relation.source_bits || !relation.destination_bits ||
+            relation.source_bits->begin_bit != 0U || relation.destination_bits->begin_bit != 0U ||
+            relation.source_bits->end_bit == 0U ||
+            relation.source_bits->end_bit != relation.destination_bits->end_bit ||
+            !is_pointer_occurrence(relation.source_occurrence) ||
+            !is_pointer_occurrence(relation.destination_occurrence))
+            continue;
+        transfers_by_source[relation.source_occurrence].push_back(
+            PointerTransfer{relation.destination_occurrence, relation_index});
+        // Exact bits are symmetric. Call, memory, and return relations keep their machine-defined direction.
+        if (relation.kind == SemanticRelationKind::exact_bits)
+            transfers_by_source[relation.destination_occurrence].push_back(
+                PointerTransfer{relation.source_occurrence, relation_index});
+    }
+    std::deque<SemanticPointsToFact> pending_points_to(model.points_to_facts.begin(), model.points_to_facts.end());
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                        SemanticEvidenceStrength, std::optional<std::int64_t>, bool>> visited_transfers;
+    std::uint64_t propagation_work{};
+    bool propagation_budget_exhausted{};
+    std::set<std::uint32_t> displacement_overflow_frontiers;
+    while (!pending_points_to.empty() && !propagation_budget_exhausted) {
+        auto source_fact = std::move(pending_points_to.front());
+        pending_points_to.pop_front();
+        const auto outgoing = transfers_by_source.find(source_fact.pointer_occurrence);
+        if (outgoing == transfers_by_source.end())
+            continue;
+        for (const auto& transfer : outgoing->second) {
+            if (++propagation_work > maximum_work_items) {
+                propagation_budget_exhausted = true;
+                break;
+            }
+            const auto& relation = model.relations[transfer.relation_index];
+            if (source_fact.context_id != no_context && relation.context_id != no_context &&
+                source_fact.context_id != relation.context_id)
+                continue;
+            const auto context = source_fact.context_id == no_context ? relation.context_id : source_fact.context_id;
+            auto byte_displacement = source_fact.byte_displacement;
+            if (relation.kind == SemanticRelationKind::address_expression) {
+                if (byte_displacement) {
+                    const auto exact_sum = checked_region_displacement(*byte_displacement,
+                                                                        *relation.byte_displacement);
+                    if (!exact_sum && displacement_overflow_frontiers.insert(transfer.relation_index).second) {
+                        model.complete = false;
+                        model.frontiers.push_back(SemanticFrontier{
+                            "points_to_coordinate_overflow", relation.boundary_occurrence,
+                            source_fact.target_object_group,
+                            "A signed address adjustment exceeds the stored region-coordinate range; the possible "
+                            "region remains visible with an unknown byte coordinate."});
+                    }
+                    byte_displacement = exact_sum;
+                }
+            }
+            const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(source_fact.strength), std::to_underlying(relation.strength)));
+            const auto state_key = std::tuple{transfer.destination, source_fact.region_id,
+                                              source_fact.target_object_group, context, strength,
+                                              byte_displacement,
+                                              source_fact.target_set_open ||
+                                                  relation.strength != SemanticEvidenceStrength::must};
+            if (!visited_transfers.insert(state_key).second)
+                continue;
+            // Keep each row locally explainable and compact; the source occurrence links to the parent membership,
+            // so copying the complete path here would make a long call relay quadratic in storage.
+            std::vector<std::uint32_t> supports{source_fact.pointer_occurrence};
+            supports.insert(supports.end(), relation.support_occurrences.begin(), relation.support_occurrences.end());
+            if (relation.boundary_occurrence)
+                supports.push_back(*relation.boundary_occurrence);
+            auto propagated = SemanticPointsToFact{
+                transfer.destination, source_fact.region_id, source_fact.target_object_group, context,
+                std::move(supports), strength,
+                source_fact.target_set_open || relation.strength != SemanticEvidenceStrength::must,
+                byte_displacement};
+            if (add_points_to(propagated))
+                pending_points_to.push_back(std::move(propagated));
+        }
+    }
+    if (propagation_budget_exhausted) {
+        model.complete = false;
+        model.frontiers.push_back(SemanticFrontier{
+            "points_to_propagation_budget", std::nullopt, std::nullopt,
+            "The bounded inclusion work budget ended before every exact and call-boundary pointer route was propagated."});
+    }
+
+    /// Adds one escape row for every possible region reached by the published pointer value.
+    /// @param pointer Pointer-valued occurrence that crosses a lifetime or effect boundary.
+    /// @param sink Publication boundary category.
+    /// @param boundary STORE, RETURN, CALL, or callback operation that supports this escape.
+    /// @param context Context qualifying this route, or UINT32_MAX when unavailable.
+    /// @param strength Certainty of the observed escape route.
+    const auto add_escapes_for_pointer = [&](std::uint32_t pointer, SemanticEscapeSink sink,
+                                              std::optional<std::uint32_t> boundary, std::uint32_t context,
+                                              SemanticEvidenceStrength strength) {
+        bool emitted{};
+        for (const auto& points_to : model.points_to_facts) {
+            if (points_to.pointer_occurrence != pointer ||
+                (context != no_context && points_to.context_id != no_context &&
+                 context != points_to.context_id))
+                continue;
+            const auto route_strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(strength), std::to_underlying(points_to.strength)));
+            model.escape_facts.push_back(SemanticEscapeFact{
+                points_to.region_id, pointer, sink, boundary,
+                context == no_context ? points_to.context_id : context, route_strength,
+                points_to.target_set_open || route_strength != SemanticEvidenceStrength::must,
+                points_to.byte_displacement});
+            emitted = true;
+        }
+        if (!emitted && is_pointer_occurrence(pointer)) {
+            const auto unknown_region = std::ranges::find(model.abstract_regions,
+                SemanticAbstractRegionKind::unknown_external, &SemanticAbstractRegion::kind);
+            if (unknown_region != model.abstract_regions.end())
+                model.escape_facts.push_back(SemanticEscapeFact{
+                    unknown_region->id, pointer, sink, boundary, context,
+                    SemanticEvidenceStrength::unknown, true, std::nullopt});
+        }
+    };
+
+    // Global and TLS pointer slots publish the pointee, not the storage region that owns the slot.
+    for (const auto& field : model.fields) {
+        if (!field.is_write || !field.content_occurrence || field.owner_group >= model.object_groups.size())
+            continue;
+        const auto region_id = model.object_groups[field.owner_group].abstract_region;
+        if (!region_id || *region_id >= model.abstract_regions.size())
+            continue;
+        const auto kind = model.abstract_regions[*region_id].kind;
+        if (kind != SemanticAbstractRegionKind::absolute_storage &&
+            kind != SemanticAbstractRegionKind::thread_local_template)
+            continue;
+        if (!is_pointer_occurrence(*field.content_occurrence))
+            continue;
+        const auto sink = kind == SemanticAbstractRegionKind::thread_local_template
+                              ? SemanticEscapeSink::thread_local_storage
+                              : SemanticEscapeSink::global_storage;
+        add_escapes_for_pointer(*field.content_occurrence, sink, field.operation_occurrence,
+                                field.context_id, field.strength);
+    }
+
+    // Returning a data pointer extends its possible region beyond the current function activation.
+    for (const auto& use : model.use_observations)
+        if (use.role == SemanticUseRole::returned_value && is_pointer_occurrence(use.subject_occurrence))
+            add_escapes_for_pointer(use.subject_occurrence, SemanticEscapeSink::function_return,
+                                    use.provenance_occurrence, use.context_id, use.strength);
+
+    // Opaque call effects may retain pointer arguments; residual target uncertainty stays visible on each row.
+    std::set<std::pair<std::uint32_t, std::uint32_t>> opaque_call_sites;
+    for (const auto& item : work) {
+        for (const auto& boundary : item.graph->call_boundaries) {
+            if (!boundary.residual_unknown_target)
+                continue;
+            const auto operation = item.operation_occurrences.find(boundary.operation);
+            if (operation != item.operation_occurrences.end())
+                opaque_call_sites.emplace(item.function_index, operation->second);
+        }
+    }
+    for (const auto& use : model.use_observations) {
+        if (use.provenance_occurrence >= model.occurrences.size() ||
+            use.role != SemanticUseRole::operation_operand || !use.operation_input_ordinal ||
+            *use.operation_input_ordinal == 0U ||
+            !opaque_call_sites.contains({model.occurrences[use.provenance_occurrence].function_index,
+                                         use.provenance_occurrence}) ||
+            !is_pointer_occurrence(use.subject_occurrence))
+            continue;
+        add_escapes_for_pointer(use.subject_occurrence, SemanticEscapeSink::unknown_call_argument,
+                                use.provenance_occurrence, use.context_id, SemanticEvidenceStrength::may);
+    }
+
+    // Explicit asynchronous capture contracts describe retention even though their dispatch is deferred.
+    for (const auto& relation : model.relations)
+        if (relation.kind == SemanticRelationKind::external_callback_capture &&
+            is_pointer_occurrence(relation.source_occurrence))
+            add_escapes_for_pointer(relation.source_occurrence, SemanticEscapeSink::callback_capture,
+                                    relation.boundary_occurrence, relation.context_id, relation.strength);
+
+    std::ranges::sort(model.points_to_facts, [](const SemanticPointsToFact& left,
+                                                const SemanticPointsToFact& right) {
+        return std::tie(left.pointer_occurrence, left.region_id, left.target_object_group, left.context_id,
+                        left.strength, left.target_set_open, left.byte_displacement, left.support_occurrences) <
+               std::tie(right.pointer_occurrence, right.region_id, right.target_object_group, right.context_id,
+                        right.strength, right.target_set_open, right.byte_displacement, right.support_occurrences);
+    });
+    model.points_to_facts.erase(std::unique(model.points_to_facts.begin(), model.points_to_facts.end()),
+                                model.points_to_facts.end());
+    std::ranges::sort(model.escape_facts, [](const SemanticEscapeFact& left, const SemanticEscapeFact& right) {
+        return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
+                        left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
+               std::tie(right.region_id, right.pointer_occurrence, right.sink, right.boundary_occurrence,
+                        right.context_id, right.strength, right.target_set_open, right.byte_displacement);
+    });
+    model.escape_facts.erase(std::unique(model.escape_facts.begin(), model.escape_facts.end()),
+                             model.escape_facts.end());
+    return propagation_budget_exhausted;
+}
+
 /// Computes content provenance for one bounded image read without retaining its bytes in the semantic model.
 /// @param read Exact revision-pinned chunks and relocation records returned by Global DFG.
 /// @param source_manifest Validated mappings that allow image reads and relocation expressions to survive ASLR.
@@ -1233,7 +1638,11 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_use_observation_contract =
+    const bool has_region_displacement_contract =
+        model.rule_set_version == "program-semantic-model.rules.v18";
+    const bool has_abstract_memory_contract = has_region_displacement_contract ||
+        model.rule_set_version == "program-semantic-model.rules.v17";
+    const bool has_use_observation_contract = has_abstract_memory_contract ||
         model.rule_set_version == "program-semantic-model.rules.v16";
     const bool has_source_data_manifest = model.data_manifest.manifest_version >= 1U &&
                                           model.data_manifest.manifest_version <= 3U;
@@ -1242,7 +1651,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_use_observation_contract ? "recode.program_semantic_model.identity.v14"
+    identity.component(has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
+                       : has_abstract_memory_contract ? "recode.program_semantic_model.identity.v15"
+                       : has_use_observation_contract ? "recode.program_semantic_model.identity.v14"
                        : has_derived_image_set_identity ? "recode.program_semantic_model.identity.v13"
                        : has_source_data_manifest ? "recode.program_semantic_model.identity.v11"
                        : has_source_body_manifest ? "recode.program_semantic_model.identity.v10"
@@ -1584,6 +1995,59 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(group.memory_state_fact_indexes.size());
         for (const auto fact : group.memory_state_fact_indexes)
             identity.integer(fact);
+        if (has_abstract_memory_contract) {
+            identity.integer(group.abstract_region ? static_cast<std::uint64_t>(*group.abstract_region) + 1U : 0U);
+            identity.integer(group.lifetime_epoch);
+        }
+    }
+    if (has_abstract_memory_contract) {
+        identity.component("abstract-memory-region-table.v1");
+        identity.integer(model.abstract_regions.size());
+        for (const auto& region : model.abstract_regions) {
+            identity.integer(region.id);
+            identity.integer(std::to_underlying(region.kind));
+            identity.component(region.stable_identity);
+            identity.integer(region.address.has_value());
+            if (region.address)
+                append_source_address_identity(identity, model.source_manifest, *region.address);
+            identity.integer(region.function_scope
+                                 ? static_cast<std::uint64_t>(*region.function_scope) + 1U : 0U);
+            identity.integer(region.lifetime_epoch);
+            identity.integer(region.open_world);
+        }
+        identity.integer(model.points_to_facts.size());
+        for (const auto& fact : model.points_to_facts) {
+            identity.integer(fact.pointer_occurrence);
+            identity.integer(fact.region_id);
+            identity.integer(fact.target_object_group
+                                 ? static_cast<std::uint64_t>(*fact.target_object_group) + 1U : 0U);
+            identity.integer(fact.context_id);
+            identity.integer(fact.support_occurrences.size());
+            for (const auto support : fact.support_occurrences)
+                identity.integer(support);
+            identity.integer(std::to_underlying(fact.strength));
+            identity.integer(fact.target_set_open);
+            if (has_region_displacement_contract) {
+                identity.integer(fact.byte_displacement.has_value());
+                if (fact.byte_displacement)
+                    identity.integer(std::bit_cast<std::uint64_t>(*fact.byte_displacement));
+            }
+        }
+        identity.integer(model.escape_facts.size());
+        for (const auto& fact : model.escape_facts) {
+            identity.integer(fact.region_id);
+            identity.integer(fact.pointer_occurrence);
+            identity.integer(std::to_underlying(fact.sink));
+            append_optional_occurrence(fact.boundary_occurrence);
+            identity.integer(fact.context_id);
+            identity.integer(std::to_underlying(fact.strength));
+            identity.integer(fact.target_set_open);
+            if (has_region_displacement_contract) {
+                identity.integer(fact.byte_displacement.has_value());
+                if (fact.byte_displacement)
+                    identity.integer(std::bit_cast<std::uint64_t>(*fact.byte_displacement));
+            }
+        }
     }
     identity.integer(model.observed_layout_shapes.size());
     for (const auto& shape : model.observed_layout_shapes) {
@@ -1790,7 +2254,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_use_observation_contract
+    const auto model_id_prefix = has_region_displacement_contract ? "psm-model-sha256-v19-"
+                                : has_abstract_memory_contract ? "psm-model-sha256-v18-"
+                                : has_use_observation_contract
                                      ? (has_derived_image_set_identity ? "psm-model-sha256-v17-"
                                         : has_source_data_manifest ? "psm-model-sha256-v15-"
                                         : has_source_body_manifest ? "psm-model-sha256-v14-"
@@ -7023,8 +7489,9 @@ public:
                                 group.root_occurrences.push_back(root_occurrence->second);
                         } else {
                             const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
-                            model->object_groups.push_back(
-                                SemanticObjectGroup{object_id, {root_occurrence->second}});
+                            SemanticObjectGroup resolved_group{object_id, {root_occurrence->second}};
+                            resolved_group.lifetime_epoch = lifetime_epoch;
+                            model->object_groups.push_back(std::move(resolved_group));
                             resolved_runtime_address_groups.emplace(resolved_key, object_id);
                             object = object_groups_by_root.emplace(root_key, object_id).first;
                         }
@@ -7195,6 +7662,7 @@ public:
                         } else {
                             const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
                             SemanticObjectGroup static_group{object_id, {root_occurrence->second}};
+                            static_group.lifetime_epoch = lifetime_epoch;
                             // Preserve exact address-space identity on the durable view. The explicit `tls` space
                             // describes a per-thread template, while other absolute spaces name process-wide slots.
                             const auto origin_kind = access.memory_space->name() == "tls"
@@ -7215,6 +7683,7 @@ public:
                     } else {
                         const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
                         SemanticObjectGroup local_group{object_id, {root_occurrence->second}};
+                        local_group.lifetime_epoch = lifetime_epoch;
                         // Entry-SP-relative fields share a symbolic activation frame. Recording the function scope
                         // keeps that frame separate from equal-shaped frames in other functions and from heap views.
                         if (entry_stack_pointer != graph.values.end() &&
@@ -10037,6 +10506,10 @@ public:
         // relation-table indexes that must remain stable in snapshots and offline client queries.
         const auto use_observation_budget_exhausted = derive_semantic_use_observations(
             *model, work, std::min(policy.maximum_work_items, policy.maximum_occurrences));
+        // Region and escape rows are derived after context-qualified memory and call roles are final, so the index
+        // preserves the difference between a published pointer value and the global/TLS slot that stores it.
+        const auto points_to_budget_exhausted = derive_abstract_memory_facts(
+            *model, work, policy.maximum_work_items);
         derive_observed_layout_shapes(*model);
         // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
         // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.
@@ -10135,6 +10608,19 @@ public:
         span.attribute("class_recovery.object_group_count", static_cast<std::int64_t>(model->object_groups.size()));
         span.attribute("class_recovery.memory_state_fact_count",
                        static_cast<std::int64_t>(model->memory_state_facts.size()));
+        span.attribute("class_recovery.abstract_region_count",
+                       static_cast<std::int64_t>(model->abstract_regions.size()));
+        span.attribute("class_recovery.points_to_fact_count",
+                       static_cast<std::int64_t>(model->points_to_facts.size()));
+        const auto points_to_coordinate_count = std::ranges::count_if(
+            model->points_to_facts, [](const SemanticPointsToFact& fact) {
+                return fact.byte_displacement.has_value();
+            });
+        span.attribute("class_recovery.points_to_coordinate_count",
+                       static_cast<std::int64_t>(points_to_coordinate_count));
+        span.attribute("class_recovery.escape_fact_count",
+                       static_cast<std::int64_t>(model->escape_facts.size()));
+        span.attribute("class_recovery.points_to_budget_exhausted", points_to_budget_exhausted);
         span.attribute("class_recovery.observed_layout_shape_count",
                        static_cast<std::int64_t>(model->observed_layout_shapes.size()));
         span.attribute("class_recovery.frontier_count", static_cast<std::int64_t>(model->frontiers.size()));
@@ -10183,7 +10669,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 42>{
+            std::array<telemetry::Field, 47>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -10213,6 +10699,15 @@ public:
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
                                  static_cast<std::int64_t>(model->memory_state_facts.size())},
+                telemetry::Field{"abstract_region_count",
+                                 static_cast<std::int64_t>(model->abstract_regions.size())},
+                telemetry::Field{"points_to_fact_count",
+                                 static_cast<std::int64_t>(model->points_to_facts.size())},
+                telemetry::Field{"points_to_coordinate_count",
+                                 static_cast<std::int64_t>(points_to_coordinate_count)},
+                telemetry::Field{"escape_fact_count",
+                                 static_cast<std::int64_t>(model->escape_facts.size())},
+                telemetry::Field{"points_to_budget_exhausted", points_to_budget_exhausted},
                 telemetry::Field{"observed_layout_shape_count",
                                  static_cast<std::int64_t>(model->observed_layout_shapes.size())},
                 telemetry::Field{"frontier_count", static_cast<std::int64_t>(model->frontiers.size())},
@@ -10444,6 +10939,7 @@ public:
 
         const auto occurrence_index = found->occurrence_index;
         const auto& occurrence = model.occurrences[occurrence_index];
+        constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
         std::set<std::uint32_t> context_ids_for_node;
         bool has_unconditional_evidence = false;
         for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
@@ -10571,6 +11067,24 @@ public:
                         view.object_groups.push_back(state.owner_group);
                 }
             }
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.points_to_facts_by_occurrence, occurrence_index)) {
+                if (posting.row_index >= model.points_to_facts.size())
+                    continue;
+                const auto& fact = model.points_to_facts[posting.row_index];
+                if (fact.context_id != no_context && context_id != no_context && fact.context_id != context_id)
+                    continue;
+                view.points_to_fact_indexes.push_back(posting.row_index);
+            }
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.escape_facts_by_occurrence, occurrence_index)) {
+                if (posting.row_index >= model.escape_facts.size())
+                    continue;
+                const auto& fact = model.escape_facts[posting.row_index];
+                if (fact.context_id != no_context && context_id != no_context && fact.context_id != context_id)
+                    continue;
+                view.escape_fact_indexes.push_back(posting.row_index);
+            }
             view.contexts.assign(view_contexts.begin(), view_contexts.end());
             for (const auto& posting : postings_for_occurrence(model.query_index.type_evidence_by_occurrence,
                                                                occurrence_index)) {
@@ -10609,6 +11123,7 @@ public:
             view.explicitly_unknown = !view.exact_value_group && !view.semantic_domain &&
                                       view.object_groups.empty() && view.relation_indexes.empty() &&
                                       view.memory_state_fact_indexes.empty() &&
+                                      view.points_to_fact_indexes.empty() && view.escape_fact_indexes.empty() &&
                                       view.type_evidence_indexes.empty() && view.use_observation_indexes.empty() &&
                                       view.frontier_indexes.empty();
             views.push_back(std::move(view));
@@ -10652,6 +11167,7 @@ public:
         view.incomplete = group.incomplete;
         view.observed_layout_shape = group.observed_layout_shape;
         view.origin = group.origin;
+        view.abstract_region = group.abstract_region;
         std::set<std::uint32_t> group_occurrences(group.root_occurrences.begin(), group.root_occurrences.end());
         std::vector<SemanticFieldObservation> fields;
         std::vector<SemanticMemoryStateFact> memory_state_facts;
@@ -10701,6 +11217,8 @@ public:
         std::set<std::uint32_t> relation_indexes;
         std::set<std::uint32_t> type_indexes;
         std::set<std::uint32_t> frontier_indexes;
+        std::set<std::uint32_t> points_to_indexes;
+        std::set<std::uint32_t> escape_indexes;
         for (const auto occurrence : group_occurrences) {
             for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
                                                                occurrence))
@@ -10711,6 +11229,12 @@ public:
             for (const auto& posting : postings_for_occurrence(model.query_index.frontiers_by_occurrence,
                                                                occurrence))
                 frontier_indexes.insert(posting.row_index);
+            for (const auto& posting : postings_for_occurrence(model.query_index.points_to_facts_by_occurrence,
+                                                               occurrence))
+                points_to_indexes.insert(posting.row_index);
+            for (const auto& posting : postings_for_occurrence(model.query_index.escape_facts_by_occurrence,
+                                                               occurrence))
+                escape_indexes.insert(posting.row_index);
         }
         std::vector<SemanticRelationFact> relations;
         for (const auto index : relation_indexes) {
@@ -10731,8 +11255,19 @@ public:
         for (const auto index : frontier_indexes)
             if (index < model.frontiers.size() && model.frontiers[index].object_group != group_id)
                 frontiers.push_back(model.frontiers[index]);
+        std::vector<SemanticPointsToFact> points_to_facts;
+        for (const auto index : points_to_indexes)
+            if (index < model.points_to_facts.size())
+                points_to_facts.push_back(model.points_to_facts[index]);
+        std::vector<SemanticEscapeFact> escape_facts;
+        for (const auto index : escape_indexes)
+            if (index < model.escape_facts.size() && group.abstract_region &&
+                model.escape_facts[index].region_id == *group.abstract_region)
+                escape_facts.push_back(model.escape_facts[index]);
         view.fields = make_fact_page(std::move(fields), page);
         view.memory_state_facts = make_fact_page(std::move(memory_state_facts), page);
+        view.points_to_facts = make_fact_page(std::move(points_to_facts), page);
+        view.escape_facts = make_fact_page(std::move(escape_facts), page);
         view.relations = make_fact_page(std::move(relations), page);
         view.type_evidence = make_fact_page(std::move(type_evidence), page);
         view.frontiers = make_fact_page(std::move(frontiers), page);
@@ -10740,6 +11275,10 @@ public:
         span.attribute("class_recovery.group_field_count", static_cast<std::int64_t>(view.fields.total_count));
         span.attribute("class_recovery.group_memory_state_fact_count",
                        static_cast<std::int64_t>(view.memory_state_facts.total_count));
+        span.attribute("class_recovery.group_points_to_fact_count",
+                       static_cast<std::int64_t>(view.points_to_facts.total_count));
+        span.attribute("class_recovery.group_escape_fact_count",
+                       static_cast<std::int64_t>(view.escape_facts.total_count));
         span.attribute("class_recovery.group_relation_count", static_cast<std::int64_t>(view.relations.total_count));
         span.result("ok");
         return view;
@@ -10907,6 +11446,84 @@ public:
                        static_cast<std::int64_t>(result.total_count));
         span.attribute("class_recovery.memory_state_page_count",
                        static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Returns possible pointer-target memberships using occurrence postings rather than a full model scan.
+    /// @param model Immutable semantic generation whose inclusion facts are queried.
+    /// @param occurrence Optional pointer or provenance occurrence restriction.
+    /// @param page Offset and maximum result count for the deterministic filtered facts.
+    /// @return Bounded points-to page and its complete pre-pagination match count.
+    /// @errors Returns invalid_argument for an invalid page, occurrence, or stale model query index.
+    [[nodiscard]] Result<SemanticFactPage<SemanticPointsToFact>> query_points_to_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_points_to_facts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Points-to query has an invalid page or occurrence handle");
+            span.fail(error, "validate_points_to_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticPointsToFact> matches;
+        if (occurrence) {
+            std::set<std::uint32_t> indexes;
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.points_to_facts_by_occurrence, *occurrence))
+                if (posting.row_index < model.points_to_facts.size() && indexes.insert(posting.row_index).second)
+                    matches.push_back(model.points_to_facts[posting.row_index]);
+        } else {
+            matches = model.points_to_facts;
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.points_to_match_count", static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.points_to_page_count", static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Returns region lifetime escapes filtered by an optional region and/or provenance occurrence.
+    /// @param model Immutable semantic generation whose escape facts are queried.
+    /// @param region_id Optional abstract-region restriction.
+    /// @param occurrence Optional pointer or publishing-boundary occurrence restriction.
+    /// @param page Offset and maximum result count for the deterministic filtered facts.
+    /// @return Bounded escape page and its complete pre-pagination match count.
+    /// @errors Returns invalid_argument for an invalid page, region, or occurrence handle.
+    [[nodiscard]] Result<SemanticFactPage<SemanticEscapeFact>> query_escape_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> region_id,
+        std::optional<std::uint32_t> occurrence, SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_escape_facts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (region_id && *region_id >= model.abstract_regions.size()) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Escape query has an invalid page or filter handle");
+            span.fail(error, "validate_escape_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticEscapeFact> matches;
+        if (occurrence) {
+            std::set<std::uint32_t> indexes;
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.escape_facts_by_occurrence, *occurrence)) {
+                if (posting.row_index >= model.escape_facts.size() || !indexes.insert(posting.row_index).second)
+                    continue;
+                const auto& fact = model.escape_facts[posting.row_index];
+                if (!region_id || fact.region_id == *region_id)
+                    matches.push_back(fact);
+            }
+        } else {
+            for (const auto& fact : model.escape_facts)
+                if (!region_id || fact.region_id == *region_id)
+                    matches.push_back(fact);
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.escape_match_count", static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.escape_page_count", static_cast<std::int64_t>(result.rows.size()));
         span.result("ok");
         return result;
     }

@@ -87,9 +87,10 @@ report graphs include each relation's boundary occurrence in the edge label so t
 values remain visually distinguishable.
 
 The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`,
-`query_use_observations`, and `explain` for bounded client access to contexts, storage origins, candidate fields,
-explicit machine-use roles, type evidence, provenance relations, and unresolved frontiers. Object-group queries return
-the persisted address-space or activation-scoped origin directly.
+`query_use_observations`, `query_points_to_facts`, `query_escape_facts`, and `explain` for bounded client access to
+contexts, storage origins, candidate fields, explicit machine-use roles, possible target regions and byte coordinates,
+lifetime escape routes, type evidence, provenance relations, and unresolved frontiers. Object-group queries return the
+persisted address-space or activation-scoped origin directly.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future

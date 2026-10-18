@@ -7,8 +7,8 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v17-7217436b55c5b5518e4ef9cc9a97796b5cf625725f4d2515245b018f255057cf` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-33399b8b8a6392ef02e62352e180348cc59af991fff6e1c70847a4a5b03c6776` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

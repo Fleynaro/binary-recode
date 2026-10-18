@@ -16,7 +16,10 @@ semantic model.
   machine-use roles. Model identities use source-manifest-qualified version prefixes and a bounded-memory digest chain
   over canonical semantic rows while excluding
   process-local snapshot counters. Published models pin machine-data image revisions alongside
-  graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
+  graph and call-target revisions. Rule set v18 adds interned abstract regions and point-to/escape facts with optional
+  signed byte coordinates. Exact address-expression relations carry frame-base coordinates through normalized pointer
+  arithmetic; unknown external values remain in a shared open region with no fabricated displacement. A bounded
+  static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
   relocations, then iterates immutable producer-owned candidate overlays while preserving residual unknown
   alternatives. A resolved callee's interprocedural memory effects can therefore expose another target in a later
@@ -51,9 +54,11 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v27 value-only model
-  generations and reads schemas v2-v27 independently of source graph residency. Schema v27 persists explicit machine-use
-  roles with range/context/certainty provenance and relation indexes; schemas v2-v26 reload with no fabricated role rows.
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v29 value-only model
+  generations and reads schemas v2-v29 independently of source graph residency. Schema v29 persists region-relative
+  pointer coordinates and escape coordinates; schema v28 rows migrate with their unavailable byte offsets left unknown.
+  Schema v27 persists explicit machine-use roles with range/context/certainty provenance and relation indexes; schemas
+  v2-v26 reload with no fabricated role rows.
   The optional source manifest retains
   target architecture, whole-image-set identity, exhaustive-module attestation, and canonically ordered module content/mapping facts; mapped function
   manifests record module identity and RVA. Durable node and CFG-edge anchors store only node/edge-local descriptors;
@@ -72,7 +77,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v27 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v29 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

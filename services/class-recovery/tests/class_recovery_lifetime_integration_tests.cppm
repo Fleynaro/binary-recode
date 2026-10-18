@@ -408,6 +408,78 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
             << "If the escaped pointer retains a stack origin, that origin belongs to the publisher activation.";
     }
 
+    /// Resolves the publisher's exact stack-base value to its durable semantic occurrence.
+    /// @return Value occurrence used by both the global pointer STORE and its PointsTo/Escape rows.
+    const auto publisher_index = function_index_for(inputs[1].function.key);
+    ASSERT_TRUE(publisher_index);
+    const auto stack_base_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+        return item.kind == SemanticNodeKind::value && item.function_index == *publisher_index &&
+               item.local_id == stack_base->id;
+    });
+    ASSERT_NE(stack_base_occurrence, model.occurrences.end());
+    const auto stack_base_index = static_cast<std::uint32_t>(stack_base_occurrence - model.occurrences.begin());
+    ASSERT_EQ(pointer_slot_write_field->content_occurrence, stack_base_index)
+        << "The escape fact must retain the exact pointer bits written into the process-global slot.";
+
+    const auto pointer_targets = semantic_service->query_points_to_facts(model, stack_base_index);
+    ASSERT_TRUE(pointer_targets) << pointer_targets.error().message;
+    const auto publisher_frame_target = std::ranges::find_if(pointer_targets->rows, [&](const auto& fact) {
+        return fact.region_id < model.abstract_regions.size() &&
+               model.abstract_regions[fact.region_id].kind == SemanticAbstractRegionKind::stack_frame &&
+               model.abstract_regions[fact.region_id].function_scope == publisher_index &&
+               fact.target_object_group.has_value();
+    });
+    ASSERT_NE(publisher_frame_target, pointer_targets->rows.end())
+        << "A stack pointer value must point to the publisher's activation region, not the global slot region.";
+    EXPECT_EQ(publisher_frame_target->byte_displacement, -0x20)
+        << "The abstract frame region uses entry RSP as zero, so RSP-0x40+0x20 resolves to -0x20.";
+    EXPECT_FALSE(model.abstract_regions[publisher_frame_target->region_id].open_world)
+        << "The activation identity and lifetime epoch are exact even though field contents remain separate facts.";
+
+    const auto escaped_regions = semantic_service->query_escape_facts(model, std::nullopt, stack_base_index);
+    ASSERT_TRUE(escaped_regions) << escaped_regions.error().message;
+    EXPECT_TRUE(std::ranges::any_of(escaped_regions->rows, [&](const auto& fact) {
+        return fact.sink == SemanticEscapeSink::global_storage &&
+               fact.region_id == publisher_frame_target->region_id &&
+               fact.boundary_occurrence == pointer_slot_write_field->operation_occurrence &&
+               fact.strength == SemanticEvidenceStrength::must &&
+               fact.byte_displacement == std::optional<std::int64_t>{-0x20};
+    })) << "Publishing a concrete stack address in RAM escapes that activation's region, while later dereference "
+           "certainty remains a separate question.";
+    const auto global_slot_region = model.object_groups[pointer_slot_write_field->owner_group].abstract_region;
+    ASSERT_TRUE(global_slot_region);
+    EXPECT_NE(*global_slot_region, publisher_frame_target->region_id)
+        << "The pointer container and its pointee must remain separate abstract regions.";
+    EXPECT_EQ(model.abstract_regions[*global_slot_region].kind, SemanticAbstractRegionKind::absolute_storage);
+
+    // Durable snapshots must retain the region-relative coordinate so clients can distinguish a frame base from
+    // another address within the same activation after the source Global DFG has been released.
+    const auto encoded_model = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded_model) << encoded_model.error().message;
+    EXPECT_NE(encoded_model->find("\"region_displacement\":-32"), std::string::npos);
+    const auto decoded_model = semantic_service->decode_snapshot(*encoded_model);
+    ASSERT_TRUE(decoded_model) << decoded_model.error().message;
+    const auto decoded_targets = semantic_service->query_points_to_facts(**decoded_model, stack_base_index);
+    ASSERT_TRUE(decoded_targets) << decoded_targets.error().message;
+    EXPECT_TRUE(std::ranges::any_of(decoded_targets->rows, [&](const auto& fact) {
+        return fact.region_id == publisher_frame_target->region_id && fact.byte_displacement == -0x20;
+    })) << "The durable query index must reconstruct the same field-sensitive pointer target.";
+    const auto schema_v28 = recode::services::class_recovery::tests::schema_v28_snapshot_from_v29(*encoded_model);
+    ASSERT_TRUE(schema_v28);
+    const auto decoded_v28 = semantic_service->decode_snapshot(*schema_v28);
+    ASSERT_TRUE(decoded_v28) << decoded_v28.error().message;
+    const auto legacy_targets = semantic_service->query_points_to_facts(**decoded_v28, stack_base_index);
+    ASSERT_TRUE(legacy_targets) << legacy_targets.error().message;
+    EXPECT_TRUE(std::ranges::any_of(legacy_targets->rows, [&](const auto& fact) {
+        return fact.region_id == publisher_frame_target->region_id && !fact.byte_displacement;
+    })) << "Schema v28 did not store region coordinates; migration must leave the offset explicitly unknown.";
+
+    const auto global_slot_view = semantic_service->get_group(model, pointer_slot_write_field->owner_group);
+    ASSERT_TRUE(global_slot_view) << global_slot_view.error().message;
+    EXPECT_EQ(global_slot_view->abstract_region, global_slot_region);
+    EXPECT_GT(global_slot_view->points_to_facts.total_count, 0U)
+        << "Object-group queries expose region-level pointer-flow evidence beside the slot's own fields.";
+
     EXPECT_EQ(spill_field->byte_offset, -0x18);
     EXPECT_EQ(object_field->byte_offset, 0x20);
     EXPECT_NE(spill_field->owner_group, object_field->owner_group)
@@ -507,6 +579,20 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) > 0;
     })) << "The aggregate span must report that a possible lifetime boundary was analyzed.";
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.abstract_region_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "The build span records how many distinct conservative memory regions were interned.";
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.points_to_coordinate_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "Aggregate telemetry distinguishes byte-addressed pointer facts from region-only targets.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return (span.name == "class_recovery.query_points_to_facts" ||
+                span.name == "class_recovery.query_escape_facts") && span.outcome == "ok";
+    })) << "Both public PointsTo and Escape queries are observable service boundaries.";
 }
 
 } // namespace recode::services::class_recovery::lifetime_integration_tests

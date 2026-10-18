@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 27U},
+    Json root{{"schema", 29U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -557,6 +557,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         Json encoded{{"id", object.id}, {"roots", object.root_occurrences},
                      {"fields", object.field_indexes}, {"related", object.related_object_groups},
                      {"memory_state_facts", object.memory_state_fact_indexes},
+                     {"abstract_region", object.abstract_region ? Json(*object.abstract_region) : Json(nullptr)},
+                     {"lifetime_epoch", object.lifetime_epoch},
                      {"incomplete", object.incomplete},
                      {"observed_layout_shape", object.observed_layout_shape
                           ? Json(*object.observed_layout_shape) : Json(nullptr)},
@@ -574,6 +576,20 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         }
         objects.push_back(std::move(encoded));
     }
+
+    auto& abstract_regions = root["abstract_regions"] = Json::array();
+    for (const auto& region : model.abstract_regions)
+        abstract_regions.push_back(Json{{"id", region.id},
+                                        {"kind", std::to_underlying(region.kind)},
+                                        {"stable_identity", region.stable_identity},
+                                        {"address", region.address
+                                             ? Json{{"space", region.address->space.name()},
+                                                    {"offset", region.address->offset}}
+                                             : Json(nullptr)},
+                                        {"function_scope", region.function_scope
+                                             ? Json(*region.function_scope) : Json(nullptr)},
+                                        {"lifetime_epoch", region.lifetime_epoch},
+                                        {"open_world", region.open_world}});
 
     auto& layout_shapes = root["observed_layout_shapes"] = Json::array();
     for (const auto& shape : model.observed_layout_shapes) {
@@ -642,6 +658,32 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                           {"complete", fact.complete},
                                           {"strength", std::to_underlying(fact.strength)}});
     }
+
+    auto& points_to_facts = root["points_to_facts"] = Json::array();
+    for (const auto& fact : model.points_to_facts)
+        points_to_facts.push_back(Json{{"pointer", fact.pointer_occurrence},
+                                       {"region", fact.region_id},
+                                       {"target_group", fact.target_object_group
+                                            ? Json(*fact.target_object_group) : Json(nullptr)},
+                                       {"context", fact.context_id},
+                                       {"supports", fact.support_occurrences},
+                                       {"strength", std::to_underlying(fact.strength)},
+                                       {"target_set_open", fact.target_set_open},
+                                       {"region_displacement", fact.byte_displacement
+                                            ? Json(*fact.byte_displacement) : Json(nullptr)}});
+
+    auto& escape_facts = root["escape_facts"] = Json::array();
+    for (const auto& fact : model.escape_facts)
+        escape_facts.push_back(Json{{"region", fact.region_id},
+                                    {"pointer", fact.pointer_occurrence},
+                                    {"sink", std::to_underlying(fact.sink)},
+                                    {"boundary", fact.boundary_occurrence
+                                         ? Json(*fact.boundary_occurrence) : Json(nullptr)},
+                                    {"context", fact.context_id},
+                                    {"strength", std::to_underlying(fact.strength)},
+                                    {"target_set_open", fact.target_set_open},
+                                    {"region_displacement", fact.byte_displacement
+                                         ? Json(*fact.byte_displacement) : Json(nullptr)}});
 
     auto& relations = root["relations"] = Json::array();
     for (const auto& relation : model.relations) {
@@ -1196,6 +1238,26 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Semantic domain contains an invalid member"));
         }
     }
+    std::set<std::string, std::less<>> abstract_region_identities;
+    for (std::size_t index = 0; index < model.abstract_regions.size(); ++index) {
+        const auto& region = model.abstract_regions[index];
+        const bool addressed = region.kind == SemanticAbstractRegionKind::absolute_storage ||
+                               region.kind == SemanticAbstractRegionKind::thread_local_template;
+        const bool scoped_frame = region.kind == SemanticAbstractRegionKind::stack_frame;
+        const bool valid_coordinates =
+            (region.kind == SemanticAbstractRegionKind::unknown_external && !region.address &&
+             !region.function_scope && region.open_world) ||
+            (addressed && region.address && !region.address->space.name().empty() &&
+             !region.function_scope && region.open_world && region.lifetime_epoch == 0U) ||
+            (scoped_frame && !region.address && region.function_scope &&
+             *region.function_scope < model.functions.size() && !region.open_world);
+        if (region.id != index ||
+            !valid_digest_label(region.stable_identity, "psm-region-sha256-v1-") || !valid_coordinates ||
+            std::to_underlying(region.kind) > std::to_underlying(SemanticAbstractRegionKind::stack_frame) ||
+            !abstract_region_identities.insert(region.stable_identity).second)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Abstract-region identity or origin coordinates are invalid"));
+    }
     for (std::size_t index = 0; index < model.object_groups.size(); ++index) {
         const auto& object = model.object_groups[index];
         if (object.id != index)
@@ -1225,6 +1287,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         if (object.observed_layout_shape && *object.observed_layout_shape >= model.observed_layout_shapes.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Object group references a missing observed-layout shape"));
+        if (object.abstract_region && *object.abstract_region >= model.abstract_regions.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Object group references a missing abstract memory region"));
         if (object.origin) {
             const auto& origin = *object.origin;
             const bool addressed = origin.kind == SemanticObjectOriginKind::absolute_storage ||
@@ -1240,6 +1305,46 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid storage origin"));
         }
+    }
+    for (const auto& fact : model.points_to_facts) {
+        if (fact.pointer_occurrence >= model.occurrences.size() ||
+            model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
+            fact.region_id >= model.abstract_regions.size() ||
+            (fact.target_object_group &&
+             (*fact.target_object_group >= model.object_groups.size() ||
+              model.object_groups[*fact.target_object_group].abstract_region != fact.region_id)) ||
+            (fact.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             fact.context_id >= model.contexts.size()) ||
+            std::to_underlying(fact.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            !std::ranges::is_sorted(fact.support_occurrences) ||
+            std::ranges::adjacent_find(fact.support_occurrences) != fact.support_occurrences.end() ||
+            std::ranges::any_of(fact.support_occurrences, [&](std::uint32_t support) {
+                return support >= model.occurrences.size();
+            }) ||
+            (model.abstract_regions[fact.region_id].kind == SemanticAbstractRegionKind::unknown_external &&
+             (!fact.target_set_open || fact.strength == SemanticEvidenceStrength::must)))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Points-to fact has an invalid pointer, target, context, or certainty"));
+    }
+    for (const auto& fact : model.escape_facts) {
+        if (fact.region_id >= model.abstract_regions.size() ||
+            fact.pointer_occurrence >= model.occurrences.size() ||
+            model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
+            (fact.boundary_occurrence && *fact.boundary_occurrence >= model.occurrences.size()) ||
+            (fact.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             fact.context_id >= model.contexts.size()) ||
+            std::to_underlying(fact.sink) > std::to_underlying(SemanticEscapeSink::callback_capture) ||
+            std::to_underlying(fact.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            ((fact.sink == SemanticEscapeSink::global_storage ||
+              fact.sink == SemanticEscapeSink::thread_local_storage ||
+              fact.sink == SemanticEscapeSink::function_return ||
+              fact.sink == SemanticEscapeSink::unknown_call_argument) && !fact.boundary_occurrence))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Escape fact has an invalid region, pointer, sink, or context"));
+        if (fact.boundary_occurrence &&
+            model.occurrences[*fact.boundary_occurrence].kind != SemanticNodeKind::operation)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Escape boundary does not reference an operation occurrence"));
     }
     /// Orders shape fields with the same coordinate tuple used by the producer's canonical slot map.
     /// @param field Descriptor to reduce to its stable byte/bit/stride slot identity.
@@ -1830,7 +1935,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
                                   root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
                                   root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
-                                  root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U))
+                                  root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
+                                  root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1974,6 +2080,36 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 if (!policy)
                     return std::unexpected(policy.error());
                 model.build_policy_manifest = std::move(*policy);
+            }
+        }
+
+        if (schema >= 28U) {
+            if (!root.contains("abstract_regions") || !root.at("abstract_regions").is_array() ||
+                !root.contains("points_to_facts") || !root.at("points_to_facts").is_array() ||
+                !root.contains("escape_facts") || !root.at("escape_facts").is_array())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v28 semantic snapshots require explicit regions, points-to, and escape tables"));
+            for (const auto& row : root.at("abstract_regions")) {
+                const auto kind = row.at("kind").get<std::uint8_t>();
+                if (kind > std::to_underlying(SemanticAbstractRegionKind::stack_frame))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Abstract region has an unknown storage kind"));
+                SemanticAbstractRegion region;
+                region.id = row.at("id").get<std::uint32_t>();
+                region.kind = static_cast<SemanticAbstractRegionKind>(kind);
+                region.stable_identity = row.at("stable_identity").get<std::string>();
+                if (!row.at("address").is_null()) {
+                    const auto& address = row.at("address");
+                    region.address = recode::core::Address{
+                        recode::core::AddressSpaceId{address.at("space").get<std::string>()},
+                        address.at("offset").get<std::uint64_t>()};
+                }
+                if (!row.at("function_scope").is_null())
+                    region.function_scope = row.at("function_scope").get<std::uint32_t>();
+                region.lifetime_epoch = row.at("lifetime_epoch").get<std::uint32_t>();
+                region.open_world = row.at("open_world").get<bool>();
+                model.abstract_regions.push_back(std::move(region));
             }
         }
 
@@ -2202,6 +2338,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             if (schema >= 14U)
                 object.memory_state_fact_indexes =
                     row.at("memory_state_facts").get<std::vector<std::uint32_t>>();
+            if (schema >= 28U) {
+                const auto region = optional_handle(row.at("abstract_region"), "abstract region");
+                if (!region)
+                    return std::unexpected(region.error());
+                object.abstract_region = *region;
+                object.lifetime_epoch = row.at("lifetime_epoch").get<std::uint32_t>();
+            }
             model.object_groups.push_back(std::move(object));
         }
         for (const auto& row : root.at("fields")) {
@@ -2287,6 +2430,43 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         static_cast<SemanticEvidenceStrength>(alternative_strength)});
                 }
                 model.memory_state_facts.push_back(std::move(fact));
+            }
+        }
+        if (schema >= 28U) {
+            for (const auto& row : root.at("points_to_facts")) {
+                const auto target_group = optional_handle(row.at("target_group"), "points-to target object group");
+                if (!target_group)
+                    return std::unexpected(target_group.error());
+                const auto strength = row.at("strength").get<std::uint8_t>();
+                if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Points-to fact has an unknown evidence strength"));
+                model.points_to_facts.push_back(SemanticPointsToFact{
+                    row.at("pointer").get<std::uint32_t>(), row.at("region").get<std::uint32_t>(),
+                    *target_group, row.at("context").get<std::uint32_t>(),
+                    row.at("supports").get<std::vector<std::uint32_t>>(),
+                    static_cast<SemanticEvidenceStrength>(strength), row.at("target_set_open").get<bool>(),
+                    schema >= 29U && !row.at("region_displacement").is_null()
+                        ? std::optional<std::int64_t>{row.at("region_displacement").get<std::int64_t>()}
+                        : std::nullopt});
+            }
+            for (const auto& row : root.at("escape_facts")) {
+                const auto sink = row.at("sink").get<std::uint8_t>();
+                const auto strength = row.at("strength").get<std::uint8_t>();
+                if (sink > std::to_underlying(SemanticEscapeSink::callback_capture) ||
+                    strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Escape fact has an unknown sink or evidence strength"));
+                const auto boundary = optional_handle(row.at("boundary"), "escape boundary occurrence");
+                if (!boundary)
+                    return std::unexpected(boundary.error());
+                model.escape_facts.push_back(SemanticEscapeFact{
+                    row.at("region").get<std::uint32_t>(), row.at("pointer").get<std::uint32_t>(),
+                    static_cast<SemanticEscapeSink>(sink), *boundary, row.at("context").get<std::uint32_t>(),
+                    static_cast<SemanticEvidenceStrength>(strength), row.at("target_set_open").get<bool>(),
+                    schema >= 29U && !row.at("region_displacement").is_null()
+                        ? std::optional<std::int64_t>{row.at("region_displacement").get<std::int64_t>()}
+                        : std::nullopt});
             }
         }
         if (schema >= 12U) {

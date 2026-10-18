@@ -7,8 +7,8 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v17-4d1e45c4485e6bd4cde79563f5bb5366df555ce08a7973e845d6709cb13bb2cf` |
-| Rule set | `program-semantic-model.rules.v16` |
+| Model identity | `psm-model-sha256-v19-a17b029ceafe85192cee60c5497a57a703a928c73a4a777a2e480a3413be66b9` |
+| Rule set | `program-semantic-model.rules.v18` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

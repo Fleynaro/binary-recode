@@ -2810,11 +2810,64 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Removes the schema-v27 use-role table to recreate the schema-v26 compatibility boundary.
-/// @param snapshot Deterministic schema-v27 JSON emitted by the current semantic snapshot encoder, or an older
+/// Removes schema-v29 region coordinates to recreate the schema-v28 compatibility boundary.
+/// @param snapshot Deterministic schema-v29 JSON emitted by the current semantic snapshot encoder, or an older
 ///        snapshot passed through by a chained migration helper.
-/// @return Schema-v26 bytes with no fabricated use-role observations, or no value for a malformed v27 payload.
+/// @return Schema-v28 bytes with no fabricated byte coordinates, or no value for a malformed v29 payload.
+export [[nodiscard]] std::optional<std::string> schema_v28_snapshot_from_v29(std::string snapshot) {
+    constexpr std::string_view schema_marker{"\"schema\":29"};
+    if (snapshot.find(schema_marker) == std::string::npos)
+        return snapshot;
+    if (!erase_json_property(snapshot, "region_displacement"))
+        return std::nullopt;
+    const auto rules_marker = snapshot.find("\"rule_set_version\":\"program-semantic-model.rules.v18\"");
+    if (rules_marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(rules_marker,
+                     std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v18\""}.size(),
+                     "\"rule_set_version\":\"program-semantic-model.rules.v17\"");
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":28");
+    return snapshot;
+}
+
+/// Removes the schema-v28 region and pointer-flow tables to recreate the schema-v27 compatibility boundary.
+/// @param snapshot Deterministic schema-v28-or-newer JSON emitted by the current semantic snapshot encoder, or an
+///        older snapshot passed through by a chained migration helper.
+/// @return Schema-v27 bytes with no fabricated abstract-memory facts, or no value for a malformed v28 payload.
+export [[nodiscard]] std::optional<std::string> schema_v27_snapshot_from_v28(std::string snapshot) {
+    auto schema_v28 = schema_v28_snapshot_from_v29(std::move(snapshot));
+    if (!schema_v28)
+        return std::nullopt;
+    snapshot = std::move(*schema_v28);
+    constexpr std::string_view schema_marker{"\"schema\":28"};
+    if (snapshot.find(schema_marker) == std::string::npos)
+        return snapshot;
+    if (!erase_json_property(snapshot, "abstract_regions") ||
+        !erase_json_property(snapshot, "abstract_region") ||
+        !erase_json_property(snapshot, "lifetime_epoch") ||
+        !erase_json_property(snapshot, "points_to_facts") ||
+        !erase_json_property(snapshot, "escape_facts"))
+        return std::nullopt;
+    const auto rules_marker = snapshot.find("\"rule_set_version\":\"program-semantic-model.rules.v17\"");
+    if (rules_marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(rules_marker,
+                     std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v17\""}.size(),
+                     "\"rule_set_version\":\"program-semantic-model.rules.v16\"");
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":27");
+    return snapshot;
+}
+
+/// Removes the schema-v27 use-role table to recreate the schema-v26 compatibility boundary.
+/// @param snapshot Deterministic schema-v27-or-newer JSON emitted by the current semantic snapshot encoder.
+/// @return Schema-v26 bytes with no fabricated use-role observations, or no value for a malformed newer payload.
 export [[nodiscard]] std::optional<std::string> schema_v26_snapshot_from_v27(std::string snapshot) {
+    auto schema_v27 = schema_v27_snapshot_from_v28(std::move(snapshot));
+    if (!schema_v27)
+        return std::nullopt;
+    snapshot = std::move(*schema_v27);
     constexpr std::string_view schema_marker{"\"schema\":27"};
     if (snapshot.find(schema_marker) == std::string::npos)
         return snapshot;
@@ -3620,10 +3673,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v16\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v18\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v16\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v18\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -3753,7 +3806,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4043,7 +4096,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4192,7 +4245,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4381,7 +4434,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -4661,7 +4714,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -5227,7 +5280,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -5323,7 +5376,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -5853,7 +5906,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -6103,7 +6156,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -6238,7 +6291,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":29"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -6544,7 +6597,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":27"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":29"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

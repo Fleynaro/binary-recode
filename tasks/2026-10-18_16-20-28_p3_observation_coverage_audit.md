@@ -39,4 +39,4 @@ P3 remains partially complete. The explicit role contract is committed in `6cf43
 
 ## Final Outcome
 
-The explicit use-role checkpoint is committed as `6cf433d3`; the validated same-width CAST follow-up is ready for a follow-up commit. The overall Program Semantic Model goal remains active because P3's pending-dependency worklist and later P4–P9 design stages still need implementation and validation.
+The explicit use-role checkpoint is committed as `6cf433d3`, and its same-width CAST exact-bit correction is committed as `532969cd`. The overall Program Semantic Model goal remains active because P3's pending-dependency worklist and later P4–P9 design stages still need implementation and validation.

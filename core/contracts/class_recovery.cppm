@@ -944,6 +944,100 @@ enum class SemanticObjectOriginKind : std::uint8_t {
     stack_frame,
 };
 
+/// Names conservative memory regions independently from object-view and source-type candidates.
+enum class SemanticAbstractRegionKind : std::uint8_t {
+    /// Unresolved pointer values share one open external region so distinct SSA names are never assumed disjoint.
+    unknown_external,
+    /// One process-wide address-space-qualified static storage coordinate, with extent left open unless proven.
+    absolute_storage,
+    /// One TLS template coordinate whose runtime instance is selected per thread.
+    thread_local_template,
+    /// One function activation's stack frame for a particular inferred lifetime epoch.
+    stack_frame,
+};
+
+/// Records one point-to-set membership without claiming object-view equality or a source-language pointer type.
+struct SemanticPointsToFact final {
+    /// Pointer-valued occurrence whose possible target set contains the selected abstract region.
+    std::uint32_t pointer_occurrence{};
+    /// Abstract region selected by this inclusion fact.
+    std::uint32_t region_id{};
+    /// Candidate view that supplied the target interpretation, absent for the shared unknown region.
+    std::optional<std::uint32_t> target_object_group;
+    /// Context qualifying this possible target, or UINT32_MAX for an unconditional route.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Local field or transfer evidence that introduced this membership, including the parent value occurrence when
+    /// propagated; clients can follow that parent row to reconstruct a route without storing every ancestor here.
+    std::vector<std::uint32_t> support_occurrences;
+    /// Certainty of this one target membership, independent of other targets in the set.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// True while the set can contain targets that are not represented by explicit region rows.
+    bool target_set_open{true};
+    /// Signed byte coordinate within the selected region, absent when only region membership is known.
+    std::optional<std::int64_t> byte_displacement;
+
+    /// Compares the pointer, target, context, provenance, and openness of one inclusion constraint.
+    friend bool operator==(const SemanticPointsToFact&, const SemanticPointsToFact&) = default;
+};
+
+/// Identifies how a represented region becomes observable outside its current local analysis boundary.
+enum class SemanticEscapeSink : std::uint8_t {
+    /// Pointer is written into process-wide absolute storage.
+    global_storage,
+    /// Pointer is written into a thread-local storage template.
+    thread_local_storage,
+    /// Pointer is returned from its defining function.
+    function_return,
+    /// Pointer is passed to a call with an unresolved or externally modeled effect.
+    unknown_call_argument,
+    /// Pointer is retained by an explicitly modeled asynchronous callback capture.
+    callback_capture,
+};
+
+/// Preserves one possible lifetime escape with the exact pointer and sink provenance that supports it.
+struct SemanticEscapeFact final {
+    /// Abstract region whose lifetime may be observed beyond its current local boundary.
+    std::uint32_t region_id{};
+    /// Pointer value occurrence that is published, returned, or supplied to an opaque boundary.
+    std::uint32_t pointer_occurrence{};
+    /// Sink category that makes the region reachable outside its current local scope.
+    SemanticEscapeSink sink{SemanticEscapeSink::unknown_call_argument};
+    /// STORE, RETURN, CALL, or callback relation that establishes the publication route, when available.
+    std::optional<std::uint32_t> boundary_occurrence;
+    /// Context qualifying the route, or UINT32_MAX when path context is unavailable.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Evidence strength of this escape possibility; it does not prove the pointer is dereferenced later.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// True when the current target/effect set is open and other escaped regions may exist.
+    bool target_set_open{true};
+    /// Signed target coordinate within region, absent when the escaped address is not field-sensitive.
+    std::optional<std::int64_t> byte_displacement;
+
+    /// Compares the region, publishing value, sink, context, and uncertainty of this escape route.
+    friend bool operator==(const SemanticEscapeFact&, const SemanticEscapeFact&) = default;
+};
+
+/// Stores one interned memory region independently from contextual object and type views.
+struct SemanticAbstractRegion final {
+    /// Dense generation-local region identity referenced by points-to and escape rows.
+    std::uint32_t id{};
+    /// Region storage class grounded by machine origin facts.
+    SemanticAbstractRegionKind kind{SemanticAbstractRegionKind::unknown_external};
+    /// Stable canonical identity material used to make region interning independent of process memory addresses.
+    std::string stable_identity;
+    /// Address-space-qualified location for static/TLS regions; absent for unknown and activation-local frames.
+    std::optional<Address> address;
+    /// Function manifest ordinal for stack-frame regions; absent for process-visible locations.
+    std::optional<std::uint32_t> function_scope;
+    /// Inferred stack lifetime epoch; zero is the initial activation view and later epochs remain distinct.
+    std::uint32_t lifetime_epoch{};
+    /// True when the region's represented target set or extent is deliberately open to unmodeled memory.
+    bool open_world{true};
+
+    /// Compares every stable region coordinate and uncertainty marker.
+    friend bool operator==(const SemanticAbstractRegion&, const SemanticAbstractRegion&) = default;
+};
+
 /// Gives a candidate object view a durable, evidence-qualified storage origin.
 struct SemanticObjectOrigin final {
     /// Machine-derived origin category; it never names a source type or proves a heap allocation.
@@ -975,6 +1069,10 @@ struct SemanticObjectGroup final {
     std::optional<std::uint32_t> observed_layout_shape;
     /// Explicit storage origin when its address space or frame root is supported by machine facts.
     std::optional<SemanticObjectOrigin> origin;
+    /// Abstract memory region containing this view; the region does not imply SameObject or SameType.
+    std::optional<std::uint32_t> abstract_region;
+    /// Stack-view epoch used to avoid merging reused frame slots into one allocation lifetime.
+    std::uint32_t lifetime_epoch{};
     /// Indices into ProgramSemanticModel::memory_state_facts owned by this object view.
     std::vector<std::uint32_t> memory_state_fact_indexes;
 };
@@ -1357,6 +1455,10 @@ struct SemanticModelQueryIndex final {
     std::vector<SemanticOccurrencePosting> fields_by_occurrence;
     /// Memory-state rows grouped by access point, reaching STORE, or stored-value occurrence.
     std::vector<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
+    /// Points-to memberships grouped by their pointer value and retained transfer support.
+    std::vector<SemanticOccurrencePosting> points_to_facts_by_occurrence;
+    /// Escape facts grouped by pointer value and optional publication/call boundary.
+    std::vector<SemanticOccurrencePosting> escape_facts_by_occurrence;
     /// Type-use rows grouped by constrained occurrence.
     std::vector<SemanticOccurrencePosting> type_evidence_by_occurrence;
     /// Machine-use role rows grouped by subject, operation/boundary, and related value occurrence.
@@ -1527,12 +1629,18 @@ struct ProgramSemanticModel final {
     std::vector<SemanticTagAssignment> tag_assignments;
     /// Candidate object and type views with field evidence.
     std::vector<SemanticObjectGroup> object_groups;
+    /// Interned addressable regions shared by contextual object views when machine coordinates justify sharing.
+    std::vector<SemanticAbstractRegion> abstract_regions;
     /// Deduplicated observed layout signatures for downstream type and class projections.
     std::vector<SemanticObservedLayoutShape> observed_layout_shapes;
     /// Machine-grounded field and packed-range observations.
     std::vector<SemanticFieldObservation> fields;
     /// Current memory values at selected access points, with separate reaching STORE alternatives.
     std::vector<SemanticMemoryStateFact> memory_state_facts;
+    /// Inclusion constraints from pointer values to possible memory regions.
+    std::vector<SemanticPointsToFact> points_to_facts;
+    /// Possible region publication, return, unknown-call, and callback escape routes.
+    std::vector<SemanticEscapeFact> escape_facts;
     /// Context-qualified argument/return, PHI, memory, and derived object relations.
     std::vector<SemanticRelationFact> relations;
     /// Read-only image facts used to evaluate static indirect-call target expressions; raw bytes are never stored.
@@ -1560,7 +1668,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v16"};
+    std::string rule_set_version{"program-semantic-model.rules.v18"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
@@ -1639,6 +1747,22 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
             index.memory_state_facts_by_occurrence.push_back(
                 SemanticOccurrencePosting{occurrence, state_index});
     }
+    for (std::uint32_t points_to_index = 0; points_to_index < model.points_to_facts.size(); ++points_to_index) {
+        const auto& fact = model.points_to_facts[points_to_index];
+        std::set<std::uint32_t> occurrences{fact.pointer_occurrence};
+        occurrences.insert(fact.support_occurrences.begin(), fact.support_occurrences.end());
+        for (const auto occurrence : occurrences)
+            index.points_to_facts_by_occurrence.push_back(
+                SemanticOccurrencePosting{occurrence, points_to_index});
+    }
+    for (std::uint32_t escape_index = 0; escape_index < model.escape_facts.size(); ++escape_index) {
+        const auto& fact = model.escape_facts[escape_index];
+        std::set<std::uint32_t> occurrences{fact.pointer_occurrence};
+        if (fact.boundary_occurrence)
+            occurrences.insert(*fact.boundary_occurrence);
+        for (const auto occurrence : occurrences)
+            index.escape_facts_by_occurrence.push_back(SemanticOccurrencePosting{occurrence, escape_index});
+    }
     for (std::uint32_t type_index = 0; type_index < model.type_evidence.size(); ++type_index)
         index.type_evidence_by_occurrence.push_back(
             SemanticOccurrencePosting{model.type_evidence[type_index].subject_occurrence, type_index});
@@ -1669,6 +1793,8 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     order_postings(index.relations_by_occurrence);
     order_postings(index.fields_by_occurrence);
     order_postings(index.memory_state_facts_by_occurrence);
+    order_postings(index.points_to_facts_by_occurrence);
+    order_postings(index.escape_facts_by_occurrence);
     order_postings(index.type_evidence_by_occurrence);
     for (std::uint32_t use_index = 0; use_index < model.use_observations.size(); ++use_index) {
         const auto& use = model.use_observations[use_index];
@@ -1909,6 +2035,10 @@ struct SemanticNodeViews final {
     std::vector<std::uint32_t> field_indexes;
     /// Current memory-state rows whose access point, reaching STORE, or value is this occurrence.
     std::vector<std::uint32_t> memory_state_fact_indexes;
+    /// Points-to constraints touching this node as a pointer or supporting route.
+    std::vector<std::uint32_t> points_to_fact_indexes;
+    /// Escape constraints naming this node as a pointer or publishing boundary.
+    std::vector<std::uint32_t> escape_fact_indexes;
     /// Type-use evidence rows directly constraining this source occurrence.
     std::vector<std::uint32_t> type_evidence_indexes;
     /// Explicit machine-use role rows whose subject or provenance is this source occurrence.
@@ -1953,10 +2083,16 @@ struct SemanticObjectGroupView final {
     std::optional<std::uint32_t> observed_layout_shape;
     /// Machine-supported storage origin; absent when the root region or lifetime is not established.
     std::optional<SemanticObjectOrigin> origin;
+    /// Interned region containing this object view, if the builder has machine-supported address evidence.
+    std::optional<std::uint32_t> abstract_region;
     /// Page of actual field observations owned by this view.
     SemanticFactPage<SemanticFieldObservation> fields;
     /// Page of current memory-state facts applying at this object's field-access points.
     SemanticFactPage<SemanticMemoryStateFact> memory_state_facts;
+    /// Points-to memberships introduced by this group's roots and pointer-valued fields.
+    SemanticFactPage<SemanticPointsToFact> points_to_facts;
+    /// Escape routes that publish or return pointers into this group's region.
+    SemanticFactPage<SemanticEscapeFact> escape_facts;
     /// Page of relations touching this view's roots or fields.
     SemanticFactPage<SemanticRelationFact> relations;
     /// Page of type-use constraints attached to this view's roots or fields.
@@ -2097,6 +2233,28 @@ public:
     /// @errors Returns invalid_argument for an invalid page, group, or occurrence handle.
     [[nodiscard]] virtual Result<SemanticFactPage<SemanticMemoryStateFact>> query_memory_state_facts(
         const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
+        std::optional<std::uint32_t> occurrence = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries possible pointer targets globally or for a particular pointer occurrence.
+    /// @param model Immutable semantic generation whose inclusion facts are queried.
+    /// @param occurrence Optional pointer or provenance occurrence restriction.
+    /// @param page Offset and maximum row count for the deterministic filtered sequence.
+    /// @return Matching points-to rows with a complete pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page, occurrence, or stale query index.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticPointsToFact>> query_points_to_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries possible region escapes globally or by region, pointer value, or boundary occurrence.
+    /// @param model Immutable semantic generation whose escape facts are queried.
+    /// @param region_id Optional abstract region restriction.
+    /// @param occurrence Optional pointer or publishing boundary occurrence restriction.
+    /// @param page Offset and maximum row count for the deterministic filtered sequence.
+    /// @return Matching escape rows with a complete pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page or filter handle.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticEscapeFact>> query_escape_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> region_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
