@@ -2646,9 +2646,10 @@ public:
         };
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
         std::string exception_stage{"request_setup"};
+        std::shared_ptr<const core::contracts::IProjectQuery> provider_project;
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
-            auto result = fallback(request, std::move(diagnostic));
+            auto result = fallback(request, provider_project, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
@@ -2708,7 +2709,20 @@ public:
                                                          "Decompiler requires an IMemoryProvider contract"));
             }
             const auto address_space = request.function.key.entry.space;
-            const auto provider_project = request.providers.project ? request.providers.project : query_;
+            const auto source_project = request.providers.project ? request.providers.project : query_;
+            // Decompiler helpers issue many semantic queries; sharing one pinned view prevents each lookup from
+            // reopening SQLite and ensures symbols, types, functions, and instructions describe one revision.
+            provider_project = source_project ? source_project->pinned_snapshot() : nullptr;
+            if (source_project && !provider_project) {
+                const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project query could not pin an immutable decompiler view");
+                span.fail(error, "provider_project_snapshot");
+                log_failure("project_query_snapshot_unavailable");
+                return std::unexpected(error);
+            }
+            if (provider_project)
+                span.attribute("recode.decompiler.provider.project_revision",
+                               static_cast<std::int64_t>(provider_project->current_revision().value));
             const auto architecture =
                 request.providers.architecture && !request.providers.architecture->registers.empty()
                     ? make_native_architecture(*request.providers.architecture)
@@ -2845,7 +2859,7 @@ public:
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
             exception_stage = "project_type_snapshot";
-            const auto project_types = project_type_snapshot();
+            const auto project_types = project_type_snapshot(provider_project);
             native_context.types = std::make_shared<QueryTypeProvider>(project_types);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
@@ -3421,19 +3435,23 @@ public:
     }
 
 private:
-    /// Builds or reuses the immutable type index matching the current project revision.
-    [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot() const {
+    /// Builds or reuses the immutable type index matching the supplied pinned project revision.
+    /// @param project_query Immutable project view shared by all queries in this decompilation, or null when no
+    /// project metadata provider is available.
+    /// @return Immutable type index for the pinned revision, or an empty pointer when project metadata is unavailable.
+    [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) const {
         telemetry::Span snapshot_span{"decompiler.provider.types.snapshot", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "decompiler"};
-        snapshot_span.attribute("recode.decompiler.provider.types.available", query_ != nullptr);
-        if (!query_) {
+        snapshot_span.attribute("recode.decompiler.provider.types.available", project_query != nullptr);
+        if (!project_query) {
             snapshot_span.result("provider_unavailable");
             return {};
         }
         std::scoped_lock lock(type_snapshot_mutex_);
         std::uint64_t revision_retry_count{};
         for (;;) {
-            const auto revision = query_->current_revision().value;
+            const auto revision = project_query->current_revision().value;
             if (type_snapshot_ && type_snapshot_revision_ == revision) {
                 snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
                 snapshot_span.attribute("recode.decompiler.provider.types.type_count",
@@ -3443,8 +3461,8 @@ private:
                 snapshot_span.result("cache_hit");
                 return type_snapshot_;
             }
-            const auto descriptors = query_->data_types();
-            if (query_->current_revision().value != revision) {
+            const auto descriptors = project_query->data_types();
+            if (project_query->current_revision().value != revision) {
                 ++revision_retry_count;
                 continue;
             }
@@ -3504,17 +3522,21 @@ private:
 
     /// Produces a revision-stamped listing-backed C artifact when native flow discovers an unbounded target.
     /// This preserves a usable decompilation result for loader entry stubs while retaining the native diagnostic.
-    [[nodiscard]] core::Result<core::Decompilation> fallback(const core::contracts::DecompileRequest& request,
-                                                             std::string diagnostic) const {
+    /// @param request Exact function snapshot and revision captured for the decompilation.
+    /// @param project_query Immutable query view shared by the failed native path, or null when no project view exists.
+    /// @param diagnostic User-facing explanation retained with the listing fallback.
+    /// @return A failed-status decompilation containing bounded listing text and the diagnostic.
+    [[nodiscard]] core::Result<core::Decompilation> fallback(
+        const core::contracts::DecompileRequest& request,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query, std::string diagnostic) const {
         core::Decompilation result;
         result.function = request.function.key;
         result.read_revision = request.read_revision;
         result.status = core::DecompilationStatus::failed;
         result.c_source =
             "void " + (request.function.name.empty() ? std::string("entry") : request.function.name) + "() {\n";
-        const auto provider_project = request.providers.project ? request.providers.project : query_;
-        if (provider_project) {
-            for (const auto& instruction : provider_project->instructions()) {
+        if (project_query) {
+            for (const auto& instruction : project_query->instructions()) {
                 const auto ranges = request.function.body.ranges();
                 if (ranges.empty() || instruction.key.address.offset < request.function.key.entry.offset ||
                     instruction.key.address.offset > ranges.front().end.offset)

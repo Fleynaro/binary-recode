@@ -942,14 +942,24 @@ private:
             if (operation == core::events::InstructionOverrideOperation::alternative &&
                 (edit.candidate_identity.empty() || edit.candidate_identity == edit.base_candidate_identity))
                 edit.candidate_identity = edit.override_identity + "-candidate";
-            for (const auto& function : project_query->functions()) {
-                if (function.key.entry.space != edited_address.space)
-                    continue;
-                const bool affected = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
-                    return range.contains(edited_address);
-                });
-                if (affected)
+            const auto affected_functions = project_query->function_candidates_containing(edited_address);
+            if (affected_functions) {
+                for (const auto& function : *affected_functions)
                     affected_function_ids.push_back(function.key.entity.value());
+            } else if (affected_functions.error().code == core::DiagnosticCode::unsupported) {
+                // Custom non-SQLite providers can retain the prior compatibility scan until they add indexed lookup.
+                for (const auto& function : project_query->functions()) {
+                    if (function.key.entry.space != edited_address.space)
+                        continue;
+                    const bool affected = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
+                        return range.contains(edited_address);
+                    });
+                    if (affected)
+                        affected_function_ids.push_back(function.key.entity.value());
+                }
+            } else {
+                throw RpcError{-32001, "Could not identify functions affected by the instruction edit: " +
+                                            affected_functions.error().message};
             }
         }
         if (edit.override_identity.empty())

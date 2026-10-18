@@ -1,5 +1,6 @@
-// Module purpose: This test module verifies that canonical function signatures and exact import-tail evidence are
-// projected into native decompiler providers without losing ABI storage order or call-target identity.
+// Module purpose: This test module verifies that project, memory, and decoder contracts are adapted into the native
+// decompiler without losing ABI storage order or call-target identity. It also checks that each production service
+// request shares one revision-pinned project query across metadata providers, preventing per-lookup snapshot churn.
 module;
 
 #include <gtest/gtest.h>
@@ -11,6 +12,7 @@ import recode.core;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
 import recode.observability.telemetry;
+import recode.runtime.projections.software_model;
 import recode.runtime.workers.pool;
 import recode.service.decompiler;
 
@@ -69,6 +71,32 @@ public:
         return {};
     }
 };
+
+/// Verifies one decompiler operation reuses its pinned project revision across symbol and type provider reads.
+TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
+    telemetry::SpanCaptureScope spans;
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        core::ProjectId{"decompiler-pinned-query"});
+    core::contracts::DecompileRequest request;
+    request.function.key.entity = core::EntityId{"decompiler-pinned-function"};
+    request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
+    request.function.name = "empty_pinned_function";
+    request.providers.pcode = std::make_shared<SetupFailurePcodeDecoder>();
+    request.providers.memory = std::make_shared<SetupFailureMemoryProvider>();
+    request.providers.project = query;
+    DecompilerService service({}, query, request.providers.memory, nullptr);
+
+    // Empty body exits after the symbol and type providers run, avoiding unrelated native decode setup.
+    const auto result = service.decompile_now(request);
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    const auto projection_snapshot_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "projection.query_snapshot";
+    });
+    EXPECT_EQ(projection_snapshot_count, 1U);
+    EXPECT_EQ(spans.truncated_span_count(), 0U);
+}
 
 /// Falls back to a failed listing when invalid provider architecture metadata aborts native initialization.
 TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutcomeAndError) {

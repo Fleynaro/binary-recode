@@ -20,7 +20,7 @@ export namespace recode::core::contracts {
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
 enum class ProjectModelPartitionKind : std::uint8_t {
-    /// One function as returned by `IProjectQuery::function_at` for its exact entry address.
+    /// One deterministic function selection returned by `IProjectQuery::function_at` for its exact entry address.
     function_entry,
     /// One instruction as returned by `IProjectQuery::instruction_at` for its exact address.
     instruction_address,
@@ -78,6 +78,71 @@ inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
 
 /// Maximum rows a scoped instruction/reference fingerprint may traverse.
 inline constexpr std::size_t maximum_project_model_partition_rows{4096U};
+
+/// Selects an exact-name search family backed by the project's indexed current entities.
+enum class ProjectModelNameSearchKind : std::uint8_t {
+    /// Functions whose decoded name and namespace exactly match the request.
+    functions,
+    /// Symbols whose decoded name and namespace exactly match the request.
+    symbols
+};
+
+/// Defines one exact name-and-namespace lookup without exposing a storage query language.
+struct ProjectModelNameSearch final {
+    /// Entity family whose current names are searched.
+    ProjectModelNameSearchKind kind{ProjectModelNameSearchKind::functions};
+    /// Case-sensitive complete name to match.
+    std::string name;
+    /// Complete namespace path compared exactly; empty selects the global namespace.
+    std::string namespace_name;
+};
+
+/// Holds one bounded, stable-identity page from a name-and-namespace search.
+struct ProjectModelNameSearchPage final {
+    /// Search family that selected these results.
+    ProjectModelNameSearchKind kind{ProjectModelNameSearchKind::functions};
+    /// Zero-based result position represented by the first row.
+    std::size_t offset{};
+    /// Total exact-name matches in the query's pinned revision.
+    std::size_t total_count{};
+    /// Typed matching entities in increasing stable-ID order.
+    std::variant<std::vector<FunctionSnapshot>, std::vector<Symbol>> rows{std::vector<FunctionSnapshot>{}};
+};
+
+/// Validates page identity, typed row family, and exact match coverage.
+/// @param page Provider result whose identity and row count are checked.
+/// @param expected_kind Search family requested by the caller.
+/// @param expected_offset Zero-based position requested from the provider.
+/// @param requested_limit Maximum rows requested, capped by the shared page size.
+/// @param expected_total Optional stable count returned by an earlier page from the same snapshot.
+/// @return Success for a complete bounded page, or an argument/corruption diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_name_search_page(
+    const ProjectModelNameSearchPage& page, ProjectModelNameSearchKind expected_kind, std::size_t expected_offset,
+    std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A project-model name-search page limit must be from 1 through 64"));
+    if (page.kind != expected_kind || page.offset != expected_offset || page.offset > page.total_count ||
+        (expected_total && page.total_count != *expected_total))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page identity or total is inconsistent"));
+    const auto row_count = std::visit(
+        [&](const auto& values) -> std::optional<std::size_t> {
+            using Rows = std::remove_cvref_t<decltype(values)>;
+            const bool matches = expected_kind == ProjectModelNameSearchKind::functions
+                                     ? std::is_same_v<Rows, std::vector<FunctionSnapshot>>
+                                     : std::is_same_v<Rows, std::vector<Symbol>>;
+            return matches ? std::optional<std::size_t>{values.size()} : std::nullopt;
+        },
+        page.rows);
+    if (!row_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page returned the wrong row family"));
+    if (*row_count != std::min(requested_limit, page.total_count - page.offset))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page is incomplete or exceeds its limit"));
+    return {};
+}
 
 /// Maximum number of instruction candidates a lazy listing query may return in one page.
 inline constexpr std::size_t maximum_listing_query_page_size{512U};
@@ -645,6 +710,21 @@ public:
                         "Implement stable provider-backed paging before using whole-collection currentness."));
     }
 
+    /// Returns one bounded page from an exact function or symbol name-and-namespace search.
+    /// @param search Exact case-sensitive name and namespace selection.
+    /// @param offset Zero-based position in stable entity-ID order.
+    /// @param limit Maximum result count, capped by the shared 64-row page limit.
+    /// @return Stable total and typed matching rows from this query revision, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelNameSearchPage>
+    project_model_name_search_page(const ProjectModelNameSearch& search, std::size_t offset,
+                                   std::size_t limit) const {
+        static_cast<void>(search);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page exact-name searches"));
+    }
+
     /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] virtual std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const = 0;
@@ -705,7 +785,26 @@ public:
                                            "This project query provider cannot resolve chunk-backed listing addresses"));
     }
 
-    /// Returns one function at an entry address.
+    /// Returns every active function candidate at one exact entry in stable entity-ID order.
+    /// @param address Entry address whose candidates are requested.
+    /// @return All supported candidates, or an unsupported/storage/resource diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>> function_candidates_at(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot enumerate entry candidates"));
+    }
+
+    /// Returns every active function candidate whose indexed body contains an address.
+    /// @param address Address whose overlapping function bodies are requested.
+    /// @return Up to 4,096 candidates in stable entry/entity order, or a storage/resource diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>>
+    function_candidates_containing(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot enumerate body candidates"));
+    }
+
+    /// Returns one deterministic function selection at an entry address; paged enumeration preserves distinct candidates.
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 

@@ -128,6 +128,15 @@ public:
     [[nodiscard]] virtual Result<std::optional<events::EventEnvelope>>
     read_event(const ProjectId& project, const EventId& event_id) const = 0;
 
+    /// Loads a bounded set of committed events by stable identity under one read operation.
+    /// Missing identities, identities owned by another project, or corrupted frames fail the whole batch because
+    /// callers use this contract to materialize rows already selected by an authoritative projection index.
+    /// @param project Project identity that scopes every requested record.
+    /// @param event_ids Stable event identities selected from a bounded index page, in the required result order.
+    /// @return Fully hydrated events in the same order, or an argument, history, payload, or integrity diagnostic.
+    [[nodiscard]] virtual Result<std::vector<events::EventEnvelope>>
+    read_events(const ProjectId& project, std::span<const EventId> event_ids) const = 0;
+
     /// Visits committed events from a revision in bounded, sequence-ordered batches.
     /// @param project Project identity that scopes this operation.
     /// @param from Inclusive global sequence from which to begin traversal.

@@ -18,6 +18,7 @@ target_sources(decompiler_tests
 target_link_libraries(decompiler_tests PRIVATE
     ReCode::DecompilerService
     ReCode::DecompilerFrontend
+    ReCode::Runtime
     ReCode::TestReportSnapshots
     GTest::gtest_main
 )

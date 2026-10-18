@@ -1280,6 +1280,266 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies SQLite-backed pages preserve typed rows, same-entry function candidates, and pinned results after commits.
+TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjectRows) {
+    const auto directory = temporary_project_path("sqlite-entity-query-pages");
+    const core::ProjectId project{"sqlite-entity-query-pages-project"};
+    const core::CorrelationId correlation{"sqlite-entity-query-pages-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    constexpr std::size_t symbol_count{130U};
+    std::vector<core::events::EventDraft> initial_events;
+    initial_events.reserve(symbol_count + 6U);
+    for (std::size_t index = 0U; index < symbol_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"indexed-symbol-" + std::to_string(index)};
+        symbol.name = index == 1U || index == 2U || index == 3U
+                          ? "shared-name"
+                          : "indexed-name-" + std::to_string(index);
+        symbol.namespace_name = index == 3U ? "different" : index == 1U || index == 2U ? "shared" : "indexed";
+        symbol.source = core::SymbolSource::analysis;
+        initial_events.push_back(core::events::symbol_state_changed(project, symbol, correlation));
+    }
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"indexed-function"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x7200U}};
+    function.name = "indexed_function";
+    function.namespace_name = "runtime";
+    function.body.add(core::AddressRange{function.key.entry,
+                                         core::Address{function.key.entry.space, function.key.entry.offset + 3U}});
+    initial_events.push_back(core::events::function_state_changed(project, function, correlation, "runtime-test"));
+
+    core::FunctionSnapshot overloaded_function;
+    overloaded_function.key = core::FunctionKey{core::EntityId{"indexed-function-overload"},
+                                                 function.key.entry};
+    overloaded_function.name = function.name;
+    overloaded_function.namespace_name = function.namespace_name;
+    overloaded_function.body.add(core::AddressRange{
+        overloaded_function.key.entry,
+        core::Address{overloaded_function.key.entry.space, overloaded_function.key.entry.offset + 1U}});
+    initial_events.push_back(
+        core::events::function_state_changed(project, overloaded_function, correlation, "runtime-test"));
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"indexed-instruction"},
+                                           core::Address{core::AddressSpaceId{"ram"}, 0x7201U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "runtime-test";
+    initial_events.push_back(core::events::listing_state_changed(project, instruction, correlation));
+
+    core::DataTypeDescriptor type;
+    type.id = "indexed-type";
+    type.name = "indexed_type";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 8U;
+    type.alignment = 8U;
+    initial_events.push_back(core::events::type_state_changed(project, type, correlation));
+    core::DataTypeDescriptor removed_type;
+    removed_type.id = "indexed-type-removed";
+    removed_type.name = "indexed_type_removed";
+    removed_type.kind = core::DataTypeKind::structure;
+    removed_type.size = 4U;
+    removed_type.alignment = 4U;
+    initial_events.push_back(core::events::type_state_changed(project, removed_type, correlation));
+    core::DataTypeFileBinding type_file;
+    type_file.id = "indexed-type-file";
+    type_file.relative_path = "types/indexed.h";
+    type_file.type_ids = {type.id, removed_type.id};
+    type_file.revision = 9U;
+    initial_events.push_back(core::events::type_file_state_changed(project, type_file, correlation));
+    const auto initial_commit = coordinator.commit(project, initial_events);
+    ASSERT_TRUE(initial_commit) << (initial_commit ? "" : initial_commit.error().message);
+
+    std::shared_ptr<const core::contracts::IProjectQuery> pinned;
+    std::size_t query_snapshot_span_count{};
+    {
+        // A live query creates one measured SQLite snapshot, while asking that immutable view for a nested snapshot
+        // only shares its existing readers and must not emit another per-item operation span.
+        telemetry::SpanCaptureScope captured_spans;
+        pinned = projection->pinned_snapshot();
+        ASSERT_NE(pinned, nullptr);
+        ASSERT_NE(pinned->pinned_snapshot(), nullptr);
+        for (const auto& span : captured_spans.spans())
+            if (span.name == "projection.query_snapshot")
+                ++query_snapshot_span_count;
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(query_snapshot_span_count, 1U);
+    ASSERT_EQ(pinned->current_revision(), initial_commit->committed_revision);
+    std::size_t repeated_type_lookup_snapshot_count{};
+    {
+        // Type and candidate resolution can perform many indexed lookups inside one RPC; the pinned reader must
+        // serve them without reopening or re-instrumenting the same SQLite snapshot for every requested identity.
+        telemetry::SpanCaptureScope captured_spans;
+        for (std::size_t index = 0U; index < 32U; ++index)
+            ASSERT_TRUE(pinned->data_type(type.id));
+        for (const auto& span : captured_spans.spans())
+            if (span.name == "storage.sqlite_projection.query_snapshot")
+                ++repeated_type_lookup_snapshot_count;
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(repeated_type_lookup_snapshot_count, 0U);
+    const core::contracts::ProjectModelEnumeration symbol_enumeration{
+        core::contracts::ProjectModelEnumerationKind::symbols};
+    std::size_t indexed_page_span_count{};
+    std::size_t row_projection_span_count{};
+    {
+        // One page-level span must cover all typed row hydration without emitting a trace span for every event.
+        telemetry::SpanCaptureScope captured_spans;
+        const auto middle_page = pinned->project_model_enumeration_page(symbol_enumeration, 64U, 64U);
+        ASSERT_TRUE(middle_page) << (middle_page ? "" : middle_page.error().message);
+        ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+            *middle_page, symbol_enumeration.kind, 64U, 64U, symbol_count));
+        ASSERT_EQ(std::get<std::vector<core::Symbol>>(middle_page->rows).size(), 64U);
+        for (const auto& span : captured_spans.spans()) {
+            if (span.name == "storage.sqlite_entity_query.page")
+                ++indexed_page_span_count;
+            if (span.name == "projection.apply_batch")
+                ++row_projection_span_count;
+        }
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(indexed_page_span_count, 1U);
+    EXPECT_EQ(row_projection_span_count, 0U);
+    EXPECT_EQ(pinned->symbols().size(), symbol_count);
+    const core::contracts::ProjectModelNameSearch shared_symbols{
+        core::contracts::ProjectModelNameSearchKind::symbols, "shared-name", "shared"};
+    const auto first_named_symbol = pinned->project_model_name_search_page(shared_symbols, 0U, 1U);
+    ASSERT_TRUE(first_named_symbol) << (first_named_symbol ? "" : first_named_symbol.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_name_search_page(
+        *first_named_symbol, shared_symbols.kind, 0U, 1U));
+    ASSERT_EQ(first_named_symbol->total_count, 2U);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).size(), 1U);
+    EXPECT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).front().id,
+              core::EntityId{"indexed-symbol-1"});
+    const auto second_named_symbol = pinned->project_model_name_search_page(shared_symbols, 1U, 1U);
+    ASSERT_TRUE(second_named_symbol) << (second_named_symbol ? "" : second_named_symbol.error().message);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(second_named_symbol->rows).front().id,
+              core::EntityId{"indexed-symbol-2"});
+    const core::contracts::ProjectModelNameSearch named_functions{
+        core::contracts::ProjectModelNameSearchKind::functions, function.name, function.namespace_name};
+    const auto function_candidates = pinned->project_model_name_search_page(named_functions, 0U, 64U);
+    ASSERT_TRUE(function_candidates) << (function_candidates ? "" : function_candidates.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_name_search_page(
+        *function_candidates, named_functions.kind, 0U, 64U));
+    ASSERT_EQ(function_candidates->total_count, 2U);
+    EXPECT_EQ(std::get<std::vector<core::FunctionSnapshot>>(function_candidates->rows).size(), 2U);
+    const core::contracts::ProjectModelEnumeration function_enumeration{
+        core::contracts::ProjectModelEnumerationKind::functions};
+    const auto first_function_page = pinned->project_model_enumeration_page(function_enumeration, 0U, 1U);
+    ASSERT_TRUE(first_function_page) << (first_function_page ? "" : first_function_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+        *first_function_page, function_enumeration.kind, 0U, 1U, 2U));
+    const auto& first_function_rows = std::get<std::vector<core::FunctionSnapshot>>(first_function_page->rows);
+    ASSERT_EQ(first_function_rows.size(), 1U);
+    EXPECT_EQ(first_function_rows.front().key.entity, function.key.entity);
+    const auto pinned_function = pinned->function_at(function.key.entry);
+    ASSERT_TRUE(pinned_function);
+    EXPECT_EQ(pinned_function->key.entity, function.key.entity);
+    EXPECT_EQ(pinned_function->name, function.name);
+    const auto entry_candidates = pinned->function_candidates_at(function.key.entry);
+    ASSERT_TRUE(entry_candidates) << (entry_candidates ? "" : entry_candidates.error().message);
+    ASSERT_EQ(entry_candidates->size(), 2U);
+    EXPECT_EQ(entry_candidates->front().key.entity, function.key.entity);
+    const auto containing_candidates = pinned->function_candidates_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 2U});
+    ASSERT_TRUE(containing_candidates) << (containing_candidates ? "" : containing_candidates.error().message);
+    ASSERT_EQ(containing_candidates->size(), 1U);
+    EXPECT_EQ(containing_candidates->front().key.entity, function.key.entity);
+    const auto containing_function = pinned->function_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 2U});
+    ASSERT_TRUE(containing_function);
+    EXPECT_EQ(containing_function->key.entity, function.key.entity);
+    const auto pinned_type = pinned->data_type(type.id);
+    ASSERT_TRUE(pinned_type);
+    EXPECT_EQ(pinned_type->name, type.name);
+    const auto pinned_type_files = pinned->data_type_files();
+    ASSERT_EQ(pinned_type_files.size(), 1U);
+    ASSERT_EQ(pinned_type_files.front().type_ids.size(), 2U);
+    EXPECT_EQ(pinned->instruction_at(instruction.key.address)->mnemonic, instruction.mnemonic);
+
+    const core::contracts::ProjectModelPartition instruction_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{},
+        {core::AddressRange{instruction.key.address, instruction.key.address}}};
+    const auto instruction_page = pinned->project_model_partition_page(instruction_scope, 0U, 64U);
+    ASSERT_TRUE(instruction_page) << (instruction_page ? "" : instruction_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_partition_page(
+        *instruction_page, instruction_scope.kind, 0U, 64U));
+    ASSERT_EQ(std::get<std::vector<core::Instruction>>(instruction_page->rows).size(), 1U);
+
+    core::Symbol changed_symbol;
+    changed_symbol.id = core::EntityId{"indexed-symbol-0"};
+    changed_symbol.name = "updated-indexed-name";
+    changed_symbol.namespace_name = "indexed";
+    changed_symbol.source = core::SymbolSource::analysis;
+    auto changed_event = core::events::symbol_state_changed(
+        project, changed_symbol, core::CorrelationId{"sqlite-entity-query-pages-update"});
+    changed_event.idempotency_key = "symbol-indexed-symbol-0-update";
+    const auto type_removal = core::events::type_removed(
+        project, removed_type.id, core::CorrelationId{"sqlite-entity-query-pages-type-removal"});
+    const auto changed_events = std::array{changed_event, type_removal};
+
+    std::atomic_bool stop_reader{};
+    std::atomic_bool inconsistent_page{};
+    std::atomic_size_t reader_page_count{};
+    std::latch reader_ready{1U};
+    std::thread reader([&] {
+        reader_ready.count_down();
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            const auto page = pinned->project_model_name_search_page(shared_symbols, 0U, 1U);
+            if (!page || page->total_count != 2U ||
+                std::get<std::vector<core::Symbol>>(page->rows).front().id != core::EntityId{"indexed-symbol-1"})
+                inconsistent_page.store(true, std::memory_order_release);
+            reader_page_count.fetch_add(1U, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    reader_ready.wait();
+    while (reader_page_count.load(std::memory_order_relaxed) == 0U)
+        std::this_thread::yield();
+    const auto changed_commit = coordinator.commit(project, changed_events);
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+    ASSERT_TRUE(changed_commit) << (changed_commit ? "" : changed_commit.error().message);
+    EXPECT_FALSE(inconsistent_page.load(std::memory_order_acquire));
+
+    EXPECT_EQ(pinned->current_revision(), initial_commit->committed_revision);
+    const auto stable_symbols = pinned->symbols();
+    const auto original_symbol = std::ranges::find_if(stable_symbols, [](const auto& value) {
+        return value.id == core::EntityId{"indexed-symbol-0"};
+    });
+    ASSERT_NE(original_symbol, stable_symbols.end());
+    EXPECT_EQ(original_symbol->name, "indexed-name-0");
+    const auto current_symbols = projection->symbols();
+    const auto updated_symbol = std::ranges::find_if(current_symbols, [](const auto& value) {
+        return value.id == core::EntityId{"indexed-symbol-0"};
+    });
+    ASSERT_NE(updated_symbol, current_symbols.end());
+    EXPECT_EQ(updated_symbol->name, "updated-indexed-name");
+    EXPECT_TRUE(pinned->data_type(removed_type.id));
+    EXPECT_FALSE(projection->data_type(removed_type.id));
+    const auto stable_type_files = pinned->data_type_files();
+    ASSERT_EQ(stable_type_files.size(), 1U);
+    EXPECT_EQ(stable_type_files.front().type_ids.size(), 2U);
+    const auto current_type_files = projection->data_type_files();
+    ASSERT_EQ(current_type_files.size(), 1U);
+    EXPECT_EQ(current_type_files.front().type_ids, std::vector<std::string>{type.id});
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies a current checkpoint writes no history, a one-event tail writes one row, and an ahead checkpoint rebuilds.
 TEST(RuntimeInfrastructureTest, ProjectionRecoveryReusesCurrentCheckpointAndReplaysOnlyMissingTail) {
     const auto directory = temporary_project_path("projection-fast-open");

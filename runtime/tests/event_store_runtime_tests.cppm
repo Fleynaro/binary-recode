@@ -35,6 +35,8 @@ import std;
 namespace recode::runtime::tests {
 namespace {
 
+namespace telemetry = recode::observability::telemetry;
+
 /// Verifies prepared statements check parameter binding, report execution errors, and finalize on every path.
 TEST(RuntimeInfrastructureTest, SqliteStatementChecksBindingSteppingAndFinalization) {
     const auto directory = temporary_project_path("sqlite-statement");
@@ -197,6 +199,52 @@ TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentit
     const auto corrupted = (*reopened)->read_event(project, selected_id);
     ASSERT_FALSE(corrupted);
     EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies indexed page hydration preserves caller order while bounding frame verification and telemetry to one batch.
+TEST(RuntimeInfrastructureTest, EventLogReadsSelectedEventsInOneVerifiedBatch) {
+    const auto directory = temporary_project_path("event-id-batch");
+    const core::ProjectId project{"event-id-batch-project"};
+    const core::CorrelationId correlation{"event-id-batch-correlation"};
+    const auto opened = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened);
+
+    std::vector<core::events::EventDraft> drafts;
+    for (std::size_t index = 0U; index < 3U; ++index) {
+        const auto value = std::to_string(index);
+        drafts.emplace_back(project, "history", "batch-entity-" + value, "HistoryRecordChanged", 1U, correlation,
+                            std::nullopt, "runtime-test", "batch-key-" + value, "value=" + value + ";");
+    }
+    const auto appended = (*opened)->append(project, drafts);
+    ASSERT_TRUE(appended);
+    const std::array requested_ids{appended->batch.events[2U].event_id, appended->batch.events[0U].event_id,
+                                   appended->batch.events[1U].event_id};
+
+    std::size_t captured_span_count{};
+    std::vector<core::events::EventEnvelope> loaded;
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto result = (*opened)->read_events(project, requested_ids);
+        ASSERT_TRUE(result);
+        loaded = std::move(*result);
+        captured_span_count = captured_spans.spans().size();
+    }
+    ASSERT_EQ(loaded.size(), requested_ids.size());
+    EXPECT_EQ(captured_span_count, 1U);
+    for (std::size_t index = 0U; index < requested_ids.size(); ++index)
+        EXPECT_EQ(loaded[index].event_id, requested_ids[index]);
+    EXPECT_EQ(loaded[0U].aggregate_id, "batch-entity-2");
+    EXPECT_EQ(loaded[1U].aggregate_id, "batch-entity-0");
+    EXPECT_EQ(loaded[2U].aggregate_id, "batch-entity-1");
+
+    const std::vector<core::EventId> oversized(core::contracts::maximum_event_batch_event_count + 1U,
+                                               requested_ids.front());
+    const auto rejected = (*opened)->read_events(project, oversized);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::invalid_argument);
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);

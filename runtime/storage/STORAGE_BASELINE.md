@@ -78,9 +78,10 @@ performed. See
 “Event payload” below means the typed event builder's domain payload, not the common envelope. The log codec preserves
 that serialized payload exactly, but fields absent from the payload cannot be recovered by any later layer. SQLite's
 `projection_events` stores a duplicate payload copy for history inspection; subject tables contain only the listed
-current-state columns. Normal instruction/function/symbol/memory queries use the in-memory `IProjectQuery` view;
-reference and event-history queries use SQLite-backed readers. RPC serializers consume those query results and do not
-provide an alternate durable source.
+current-state columns. `IProjectQuery` is the semantic read contract: SQLite-backed instances use revision-pinned
+current-entity providers for supported lookups and pages, while in-memory providers remain available for fallback
+scenarios. Reference and event-history queries also use SQLite-backed readers. RPC serializers consume those query
+results and do not provide an alternate durable source.
 
 | Domain | Event payload | SQLite current projection | RAM replay and RPC-visible query state |
 |---|---|---|---|
@@ -100,13 +101,32 @@ provide an alternate durable source.
 [`ProjectionCoordinator::recover`](../projections/projection_coordinator.cppm) to validate the exact checkpoint. A valid
 head checkpoint causes zero SQLite event writes; a valid earlier checkpoint persists only the event tail. Missing,
 ahead, divergent, unsupported, or corrupt SQLite state is reset and rebuilt from active history. In all cases the
-coordinator streams the complete event history into `SoftwareModelProjection`; warm recovery does not skip RAM
-restoration. Instructions, functions, symbols, memory, and types are queried from that RAM model. Reference pages and
-event-history pages are queried from the SQLite projection. Listing/function RPCs serialize the project query contract through
+coordinator streams the complete event history through `SoftwareModelProjection`; warm recovery does not skip RAM
+restoration. A SQLite-backed `IProjectQuery` snapshot composes entity, reference, and listing readers on one
+revision-pinned read transaction. Indexed entity lookups and bounded pages select current event IDs from SQLite, then
+hydrate only the requested typed rows through one batched event-store read. Whole-collection convenience methods
+collect those bounded pages into their existing owning-vector result; callers that need bounded memory can stay on
+the page methods. Chunk-backed instructions continue to use the object-manifest listing provider. Without a SQLite
+provider, the query contract retains its in-memory fallback. Listing/function RPCs serialize the project query contract through
 [`listing.cppm`](../rpc/service/listing.cppm) and [`functions.cppm`](../rpc/service/functions.cppm), while event-history
 RPCs use [`events.cppm`](../rpc/service/events.cppm); public methods and shapes are catalogued in
 [`API.md`](../rpc/API.md). Consequently, absent payload fields affect replayed query values, while compact SQLite
 columns do not by themselves cause payload loss because the event payload copy remains available.
+
+### T13 indexed-query scale checks
+
+The standalone runner now verifies current functions and direct instructions by consuming one 64-row entity page at a
+time, and samples exact name-and-namespace searches without retaining their result collections. One 200,000-function
+run verified 3,125 pages and 1,000 exact searches; p95 name-search latency was 31.994 ms, peak process working set was
+788,652,032 bytes, and the event/projection files occupied 1,389,058,955 bytes. The run data was removed after the
+`metrics.json` report was retained under the build tree.
+
+The separate object-backed listing run verified 10,000,000 exact snapshots and traversed 10,000,000 candidate rows
+with a 512-row maximum page. It used 39 chunk events for 2,218,903,476 canonical object bytes. A single sparse edit
+took 376.06 ms, kept the chunk-row count at 39, and produced one overlay row. Total elapsed time was 290.323 seconds;
+the run's `listing-chunk-import.json` report remains under the build tree while generated event/object/database files
+were removed. These are single-run measurements on the current Windows x64 RelWithDebInfo environment, not latency or
+RSS guarantees for other workloads.
 
 ## Existing Semantic Oracles
 

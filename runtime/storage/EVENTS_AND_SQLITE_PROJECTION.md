@@ -204,6 +204,11 @@ applied_events records application, not payload. event_history stores searchable
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, full payload, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
 | data_type_files | entity_id, relative_path, full payload, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
+| current_entity_events | project, aggregate family, entity identity, selected event ID and stable sequence keys | Latest full-snapshot event pointer for symbols, memory regions, types, and type files |
+| function_current_by_entry | project, space, exact entry, body end, entity identity, event ID and sequence | Function entry/body lookup and deterministic candidate pages; multiple entity IDs at one entry remain distinct |
+| function_current_by_name | project, entity identity, exact name/namespace, event ID and sequence | Case-sensitive exact-name and namespace search; composite index orders by stable entity identity |
+| instruction_current_by_address | project, space, exact address, entity identity, event ID and sequence | Direct `ListingStateChanged` lookup and range pages; chunk-backed listing rows remain owned by the object manifest |
+| current_type_file_members | project, file identity, ordinal, member type identity | Indexed current type-file membership, including type/file removal effects |
 | references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
 | listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; schema version recorded in listing_schema_versions |
 | listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |

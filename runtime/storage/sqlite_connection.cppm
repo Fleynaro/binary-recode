@@ -730,22 +730,47 @@ public:
     /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
     [[nodiscard]] core::Result<std::vector<std::vector<std::string>>>
     query_text_rows(std::string_view sql, std::span<const std::string> values = {}) const {
+        return query_text_rows_impl(sql, values, true);
+    }
+
+    /// Executes an internal per-event lookup under its enclosing batch span to avoid one child span per entity.
+    /// @param sql SELECT statement with placeholders for project-owned values.
+    /// @param values Ordered text parameters bound without SQL interpolation.
+    /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
+    [[nodiscard]] core::Result<std::vector<std::vector<std::string>>>
+    query_text_rows_without_span(std::string_view sql, std::span<const std::string> values = {}) const {
+        return query_text_rows_impl(sql, values, false);
+    }
+
+private:
+    /// Executes a bounded text-row query with optional instrumentation at the surrounding operation boundary.
+    /// @param sql SELECT statement with placeholders for project-owned values.
+    /// @param values Ordered text parameters bound without SQL interpolation.
+    /// @param capture_span Whether this query owns a child span or reports failures through its enclosing batch.
+    /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
+    [[nodiscard]] core::Result<std::vector<std::vector<std::string>>> query_text_rows_impl(
+        std::string_view sql, std::span<const std::string> values, bool capture_span) const {
         const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
         const std::scoped_lock lock{statement_mutex_};
         // PRAGMA reads and row-producing schema operations share this API, so invalidate conservatively before use.
         if (invalidates_schema)
             invalidate_statements_locked();
-        auto span = sqlite_query_telemetry::begin_query_span(sql);
-        span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
+        std::optional<telemetry::Span> span;
+        if (capture_span) {
+            span.emplace(sqlite_query_telemetry::begin_query_span(sql));
+            span->attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
+        }
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
         if (!prepared) {
-            sqlite_query_telemetry::fail_query_span(span, prepared.error(), "prepare");
+            if (span)
+                sqlite_query_telemetry::fail_query_span(*span, prepared.error(), "prepare");
             return std::unexpected(prepared.error());
         }
         auto statement = std::move(*prepared);
         for (std::size_t index = 0; index < values.size(); ++index) {
             if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound) {
-                sqlite_query_telemetry::fail_query_span(span, bound.error(), "bind");
+                if (span)
+                    sqlite_query_telemetry::fail_query_span(*span, bound.error(), "bind");
                 return std::unexpected(bound.error());
             }
         }
@@ -753,7 +778,8 @@ public:
         for (;;) {
             const auto stepped = statement.step();
             if (!stepped) {
-                sqlite_query_telemetry::fail_query_span(span, stepped.error(), "step");
+                if (span)
+                    sqlite_query_telemetry::fail_query_span(*span, stepped.error(), "step");
                 return std::unexpected(stepped.error());
             }
             if (*stepped == sqlite::StepResult::done)
@@ -765,13 +791,16 @@ public:
             rows.push_back(std::move(row));
         }
         if (const auto finalized = statement.finish(); !finalized) {
-            sqlite_query_telemetry::fail_query_span(span, finalized.error(), "finalize");
+            if (span)
+                sqlite_query_telemetry::fail_query_span(*span, finalized.error(), "finalize");
             return std::unexpected(finalized.error());
         }
-        span.attribute("db.response.returned_rows", static_cast<std::int64_t>(rows.size()));
+        if (span)
+            span->attribute("db.response.returned_rows", static_cast<std::int64_t>(rows.size()));
         return rows;
     }
 
+public:
     /// Reads effective journal, page, cache, mapping, temp-store, and synchronous PRAGMA values from this connection.
     /// @return Actual live connection settings, or the first PRAGMA query/decoding error.
     [[nodiscard]] core::Result<SqlitePragmaSettings> pragma_settings() const {

@@ -73,6 +73,42 @@ public:
         return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
     }
 
+    /// Returns all in-memory candidates at one entry for providers that do not have a SQLite entity index.
+    /// @param context Read-only project query context for the requested fallback lookup.
+    /// @param address Entry address whose candidates are requested.
+    /// @return Zero or one current candidate because the in-memory fallback is keyed by entry address.
+    [[nodiscard]] static core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_at(const QueryContext& context, core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::FunctionSnapshot> result;
+        const auto iterator = context.functions.find(address);
+        if (iterator != context.functions.end())
+            result.push_back(iterator->second);
+        return result;
+    }
+
+    /// Returns every in-memory function whose body contains the address for non-SQLite fallback providers.
+    /// @param context Read-only project query context for the requested fallback lookup.
+    /// @param address Address whose overlapping function bodies are requested.
+    /// @return Up to 4,096 entry-ordered candidates, or a resource diagnostic for an unusually ambiguous address.
+    [[nodiscard]] static core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_containing(const QueryContext& context, core::Address address) {
+        constexpr std::size_t maximum_candidates{4096U};
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::FunctionSnapshot> result;
+        for (const auto& [unused, function] : context.functions) {
+            if (!function.body.contains(address))
+                continue;
+            // A fixed ambiguity cap prevents the fallback path from turning one query into an unbounded copy.
+            if (result.size() == maximum_candidates)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "In-memory function containment query exceeds its 4,096-candidate safety limit"));
+            result.push_back(function);
+        }
+        return result;
+    }
+
     /// Returns a copy of the function whose body contains the requested address.
     /// @param context Read-only project query context for the requested software-model lookup.
     /// @param address Address to locate inside a function body.

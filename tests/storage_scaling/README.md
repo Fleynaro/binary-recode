@@ -14,9 +14,10 @@ runner builds bounded batches instead of retaining a full generated workload in 
 - [`fixture_tests.cppm`](fixture_tests.cppm) checks same-seed payload stability, seed sensitivity, address-space
   variation, and expected event/reference counters.
 - [`benchmark_main.cpp`](benchmark_main.cpp) commits through `ProjectionCoordinator`, measures log reopen and fresh
-  replay, validates projected row/reference totals, samples exact-address queries, and writes JSON measurements under
-  the build tree. SQLite `dbstat` provides per-table/index page bytes. The runner exits non-zero when any integrity or
-  count check fails.
+  replay, validates instruction and function totals through bounded `IProjectQuery` pages, samples indexed exact-name
+  function searches and exact-address queries, and writes JSON measurements under the build tree. It releases each
+  page before fetching the next, including at the 10M-instruction scale. SQLite `dbstat` provides per-table/index page
+  bytes. The runner exits non-zero when any integrity, page-shape, search, or count check fails.
 - [`event_dedup_benchmark.cpp`](event_dedup_benchmark.cpp) measures the production event log at explicit 100K/1M
   sizes, including recovery and exact duplicate retries. Its comparison mode benchmarks an all-RAM hash-to-ordinal
   index against a SQLite composite primary-key index with a 4,096-key recent cache. It reports lower-bound RAM object
@@ -71,6 +72,11 @@ are intentionally opt-in and should use a timeout sized for the current implemen
 correctness-test duration. Each completed run retains its generated project and `metrics.json` under
 `build/test-reports/storage-scaling/` for inspection. Measurements describe the current source revision and hardware;
 they do not claim any roadmap target has been met.
+
+For bounded query-provider scale checks, `--instructions=0 --functions=200000 --queries=1000` pages through the full
+function collection and samples exact indexed name searches across it. The separate listing-chunk import benchmark
+accepts `--instructions=10000000` and traverses all active instruction candidates in pages capped at 512 rows, without
+constructing a binary-wide instruction vector.
 
 ### Immutable object codec and inline-size benchmark
 

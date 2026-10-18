@@ -11,6 +11,7 @@ import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.sqlite_listing_query;
+import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
@@ -23,12 +24,14 @@ namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
 /// Version of the complete disposable SQLite table layout accepted by this runtime.
-inline constexpr std::uint32_t sqlite_projection_schema_version{1U};
+inline constexpr std::uint32_t sqlite_projection_schema_version{5U};
 /// Version of the event reducers whose outcomes are represented by the current SQLite rows.
-inline constexpr std::uint32_t sqlite_projection_resolver_version{1U};
+inline constexpr std::uint32_t sqlite_projection_resolver_version{5U};
 
-/// Couples reference and listing readers to the same SQLite transaction so one query snapshot cannot mix checkpoints.
+/// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
+    /// Current entity index reader that hydrates selected events from authoritative history.
+    std::shared_ptr<SqliteEntityQuery> entities;
     /// Reference projection reader sharing the snapshot's read-only connection.
     std::shared_ptr<SqliteReferenceQuery> references;
     /// Chunk manifest reader sharing the snapshot's read-only connection when the project owns an object store.
@@ -189,7 +192,36 @@ public:
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
-            "payload TEXT NOT NULL, revision INTEGER NOT NULL);");
+            "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
+            "entity_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,created_key TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,aggregate_kind,entity_id));"
+            "CREATE INDEX IF NOT EXISTS current_entity_events_identity ON current_entity_events(project_id,"
+            "aggregate_kind,entity_id,event_id);"
+            "CREATE TABLE IF NOT EXISTS function_current_by_entry(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "entry_key TEXT NOT NULL,end_key TEXT NOT NULL,entity_id TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "sequence_key TEXT NOT NULL,PRIMARY KEY(project_id,space,entry_key,entity_id));"
+            "CREATE INDEX IF NOT EXISTS function_current_by_entry_entity ON function_current_by_entry(project_id,"
+            "entity_id);"
+            "CREATE INDEX IF NOT EXISTS function_current_by_body ON function_current_by_entry(project_id,space,"
+            "end_key,entry_key,entity_id);"
+            "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
+            "name TEXT NOT NULL,namespace TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,entity_id));"
+            "CREATE INDEX IF NOT EXISTS function_current_by_name_namespace ON function_current_by_name(project_id,"
+            "name,namespace,entity_id);"
+            "CREATE TABLE IF NOT EXISTS current_type_file_members(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
+            "ordinal INTEGER NOT NULL,type_id TEXT NOT NULL,PRIMARY KEY(project_id,file_id,ordinal));"
+            "CREATE INDEX IF NOT EXISTS current_type_file_members_by_type ON current_type_file_members(project_id,"
+            "type_id,file_id);"
+            "CREATE TABLE IF NOT EXISTS instruction_current_by_address(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "address_key TEXT NOT NULL,entity_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,space,address_key));"
+            "CREATE INDEX IF NOT EXISTS instruction_current_by_address_entity ON instruction_current_by_address(project_id,"
+            "entity_id);"
+            "CREATE INDEX IF NOT EXISTS functions_by_name ON functions(name,entity_id);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+            "CREATE INDEX IF NOT EXISTS regions_by_address ON memory_regions(space,start_address,end_address);");
         if (!schema) {
             if (is_rebuildable_sqlite_corruption(schema.error())) {
                 if (const auto removed = remove_projection_database_files(); !removed) {
@@ -797,6 +829,8 @@ public:
         }
 
         SqliteProjectQuerySnapshot snapshot;
+        if (event_store_)
+            snapshot.entities = std::make_shared<SqliteEntityQuery>(*connection, event_store_, *project_, revision);
         snapshot.references = std::make_shared<SqliteReferenceQuery>(*connection);
         if (!object_store_) {
             // Old projects have no chunk manifests; their legacy instruction snapshot remains the compatible view.
@@ -806,7 +840,7 @@ public:
         } else {
             snapshot.listing = std::make_shared<SqliteListingQuery>(*connection, object_store_, *project_, revision);
         }
-        span.result(snapshot.listing_error ? "pinned_with_legacy_listing" : "pinned");
+        span.result(snapshot.listing_error ? "pinned_with_listing_error" : "pinned");
         return snapshot;
     }
 
@@ -1708,7 +1742,173 @@ private:
         }
         if (!entity_result)
             return fail(entity_result.error());
+        if (const auto indexed = update_current_query_indices(event); !indexed)
+            return fail(indexed.error());
 
+        return {};
+    }
+
+    /// Advances the small address/entity indexes used by revision-pinned typed query pages.
+    /// @param event Current-state event whose reducer already updated its SQLite materialization in this transaction.
+    /// @return Success after the exact event pointer is indexed, or a validation/SQLite diagnostic.
+    [[nodiscard]] core::Result<void> update_current_query_indices(const core::events::EventEnvelope& event) {
+        const auto fields = core::events::decode_fields(event.payload);
+        const auto field = [&fields](std::string_view name) -> std::string {
+            const auto found = fields.find(std::string{name});
+            return found == fields.end() ? std::string{} : found->second;
+        };
+        const auto parse_offset = [](std::string_view text) -> core::Result<std::uint64_t> {
+            std::uint64_t value{};
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (text.empty() || error != std::errc{} || end != text.data() + text.size())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Current query index event contains an invalid address"));
+            return value;
+        };
+        const auto execute = [this](std::string_view sql,
+                                    const std::vector<SqliteParameter>& parameters) -> core::Result<void> {
+            const auto changed = connection_->execute_cached(sql, parameters);
+            if (!changed)
+                return std::unexpected(changed.error());
+            return {};
+        };
+        if (event.event_type == "TypeRemoved" || event.event_type == "TypeFileRemoved") {
+            const auto removed = execute(
+                "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind=? AND entity_id=?;",
+                {project_->value(), event.aggregate_kind, event.aggregate_id});
+            if (!removed)
+                return removed;
+            if (event.event_type == "TypeRemoved")
+                return execute("DELETE FROM current_type_file_members WHERE project_id=? AND type_id=?;",
+                               {project_->value(), event.aggregate_id});
+            return execute("DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
+                           {project_->value(), event.aggregate_id});
+        }
+
+        const bool function_event = event.event_type == "FunctionStateChanged";
+        const bool direct_instruction_event = event.event_type == "ListingStateChanged";
+        const bool indexed_entity_event = function_event || direct_instruction_event ||
+                                          event.event_type == "MemoryStateChanged" ||
+                                          event.event_type == "SymbolStateChanged" ||
+                                          event.event_type == "TypeStateChanged" ||
+                                          event.event_type == "TypeFileStateChanged";
+        if (!indexed_entity_event)
+            return {};
+        const auto entity_id = field("id");
+        if (entity_id.empty() || entity_id != event.aggregate_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Current query index event identity does not match its aggregate"));
+
+        const std::vector<SqliteParameter> current_event_values{
+            project_->value(), event.aggregate_kind, entity_id, event.event_id.value(), padded_decimal(event.global_sequence),
+            padded_decimal(event.created_at)};
+        if (const auto written = execute(
+                "INSERT INTO current_entity_events(project_id,aggregate_kind,entity_id,event_id,sequence_key,created_key) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,aggregate_kind,entity_id) DO UPDATE SET "
+                "event_id=excluded.event_id,sequence_key=excluded.sequence_key,created_key=excluded.created_key;",
+                current_event_values);
+            !written)
+            return written;
+
+        if (function_event) {
+            const auto space = field("space");
+            const auto name = field("name");
+            const auto name_space = field("namespace");
+            const auto entry = parse_offset(field("entry"));
+            const auto end = parse_offset(field("end"));
+            if (space.empty() || name.empty() || !entry || !end)
+                return std::unexpected(!entry ? entry.error()
+                                             : !end ? end.error()
+                                                    : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                        "Function query index is missing its address or name"));
+            const auto key = padded_decimal(*entry);
+            // The entity index removes only this candidate's stale entry; a distinct function may share the address.
+            if (const auto removed = execute(
+                    "DELETE FROM function_current_by_entry WHERE project_id=? AND entity_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
+            if (const auto removed = execute(
+                    "DELETE FROM function_current_by_name WHERE project_id=? AND entity_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
+            if (const auto named = execute(
+                    "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,event_id,sequence_key) "
+                    "VALUES(?,?,?,?,?,?);",
+                    {project_->value(), entity_id, name, name_space, event.event_id.value(),
+                     padded_decimal(event.global_sequence)});
+                !named)
+                return named;
+            return execute(
+                "INSERT INTO function_current_by_entry(project_id,space,entry_key,end_key,entity_id,event_id,sequence_key) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,space,entry_key,entity_id) DO UPDATE SET "
+                "end_key=excluded.end_key,entity_id=excluded.entity_id,event_id=excluded.event_id,"
+                "sequence_key=excluded.sequence_key;",
+                {project_->value(), space, key, padded_decimal(*end), entity_id, event.event_id.value(),
+                 padded_decimal(event.global_sequence)});
+        }
+        if (direct_instruction_event) {
+            const auto space = field("space");
+            const auto address = parse_offset(field("address"));
+            if (space.empty() || !address)
+                return std::unexpected(!address ? address.error()
+                                               : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                   "Instruction query index is missing its address space"));
+            const std::vector<std::string> current_values{project_->value(), space, padded_decimal(*address)};
+            const auto previous = connection_->query_text_rows_without_span(
+                "SELECT entity_id FROM instruction_current_by_address WHERE project_id=? AND space=? AND address_key=?;",
+                current_values);
+            if (!previous)
+                return std::unexpected(previous.error());
+            if (!previous->empty() && previous->front().size() == 1U && previous->front().front() != entity_id) {
+                if (const auto removed = execute(
+                        "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind='instruction' "
+                        "AND entity_id=?;",
+                        {project_->value(), previous->front().front()});
+                    !removed)
+                    return removed;
+                if (const auto removed = execute("DELETE FROM instructions WHERE entity_id=?;",
+                                                 {previous->front().front()});
+                    !removed)
+                    return removed;
+            }
+            if (const auto removed = execute(
+                    "DELETE FROM instruction_current_by_address WHERE project_id=? AND entity_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
+            return execute(
+                "INSERT INTO instruction_current_by_address(project_id,space,address_key,entity_id,event_id,sequence_key) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,space,address_key) DO UPDATE SET "
+                "entity_id=excluded.entity_id,event_id=excluded.event_id,sequence_key=excluded.sequence_key;",
+                {project_->value(), space, padded_decimal(*address), entity_id, event.event_id.value(),
+                 padded_decimal(event.global_sequence)});
+        }
+        if (event.event_type == "TypeFileStateChanged") {
+            const auto member_count = parse_offset(field("type_count"));
+            if (!member_count || *member_count > fields.size())
+                return std::unexpected(!member_count ? member_count.error()
+                                                     : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                         "Type-file member count exceeds its event fields"));
+            if (const auto cleared = execute(
+                    "DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
+                    {project_->value(), entity_id});
+                !cleared)
+                return cleared;
+            for (std::uint64_t index = 0U; index < *member_count; ++index) {
+                const auto member_id = field("type." + std::to_string(index));
+                if (member_id.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type-file event is missing a member identity"));
+                if (const auto inserted = execute(
+                        "INSERT INTO current_type_file_members(project_id,file_id,ordinal,type_id) VALUES(?,?,?,?);",
+                        {project_->value(), entity_id, static_cast<std::int64_t>(index), member_id});
+                    !inserted)
+                    return inserted;
+            }
+            return {};
+        }
         return {};
     }
 
@@ -2063,11 +2263,13 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 19> derived_tables{
+        static constexpr std::array<std::string_view, 24> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
-            "analysis_runs", "data_objects", "data_types", "data_type_files", "references_projection"};
+            "analysis_runs", "data_objects", "data_types", "data_type_files", "references_projection",
+            "current_entity_events", "function_current_by_entry", "function_current_by_name",
+            "current_type_file_members", "instruction_current_by_address"};
         for (const auto table : derived_tables) {
             const auto deleted = connection_->execute("DELETE FROM " + std::string{table} + ";");
             if (!deleted) {

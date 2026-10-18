@@ -118,8 +118,9 @@ private:
 
     /// Resolves schema-preparation facts from current backend analysis and an editable generated test folder.
     /// @param function Canonical analyzed function selected by stable backend identity.
-    /// @param query Read-only canonical project view used to resolve parameter and return types.
+    /// @param query Live canonical project view used to pin the target's query revision after path validation.
     /// @param create_test_folder Whether the backend may create the implied generated `build/tests` directory.
+    /// @param target_query Receives one immutable query snapshot reused for type resolution and schema preparation.
     /// @return Validated snapshot target facts, or no value when bulk selection should skip a function without tests.
     /// @post Creates missing generated test directories only when `create_test_folder` is true.
     /// @throws RpcError When metadata is stale, a path escapes the function's generated tree, or filesystem access
@@ -127,7 +128,8 @@ private:
     [[nodiscard]] std::optional<snapshot_facts::SnapshotTargetFacts>
     trace_test_snapshot_target(const core::FunctionSnapshot& function,
                                const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                               bool create_test_folder) const {
+                               bool create_test_folder,
+                               std::shared_ptr<const core::contracts::IProjectQuery>& target_query) const {
         const auto generated_root = std::filesystem::path{context_.project_root} / "recode";
         const auto function_root =
             generated_root / "functions" / source::GeneratedSourceRepository::function_source_name(function);
@@ -160,6 +162,11 @@ private:
         const auto canonical_tests = std::filesystem::canonical(test_root, error);
         if (error || !path_is_within(canonical_generated, canonical_tests))
             throw RpcError{-32602, "The generated function test folder resolves outside the ReCode source tree."};
+        if (!query)
+            throw RpcError{-32001, "The project query is unavailable while preparing a trace snapshot."};
+        target_query = query->pinned_snapshot();
+        if (!target_query)
+            throw RpcError{-32001, "The project query could not pin a stable revision for trace snapshot preparation."};
         const auto resolved_signature = context_.effective_function_signature(function);
         if (!resolved_signature)
             throw RpcError{-32602,
@@ -179,7 +186,7 @@ private:
         const auto type_for = [&](std::string type_id) {
             snapshot_facts::SnapshotAbiTypeFacts result;
             for (std::size_t depth = 0; depth < 16U; ++depth) {
-                const auto type = query->data_type(type_id);
+                const auto type = target_query->data_type(type_id);
                 if (!type)
                     return result;
                 if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
@@ -192,7 +199,7 @@ private:
                 if (type->kind == core::DataTypeKind::pointer && !type->element_type.empty()) {
                     auto pointee_id = type->element_type;
                     for (std::size_t pointee_depth = 0; pointee_depth < 16U; ++pointee_depth) {
-                        const auto pointee = query->data_type(pointee_id);
+                        const auto pointee = target_query->data_type(pointee_id);
                         if (!pointee)
                             break;
                         if (pointee->kind == core::DataTypeKind::typedef_type && !pointee->element_type.empty()) {
@@ -343,7 +350,7 @@ private:
                             }
                             if (candidate.empty())
                                 return std::nullopt;
-                            const auto resolved = query->data_type(candidate);
+                            const auto resolved = target_query->data_type(candidate);
                             if (!resolved || resolved->kind != recovered.return_type.kind ||
                                 resolved->size != recovered.return_type.size ||
                                 resolved->signed_value != recovered.return_type.signed_value)
@@ -476,7 +483,7 @@ private:
                                              !function.body.contains(*instruction.flow.target);
             if ((!is_direct_call && !is_direct_tail_jump) || !instruction.flow.target)
                 continue;
-            const auto callee = query->function_at(*instruction.flow.target);
+            const auto callee = target_query->function_at(*instruction.flow.target);
             if (!callee || callee->key.entry.offset < context_.preferred_image_base)
                 continue;
             const auto callee_rva = callee->key.entry.offset - context_.preferred_image_base;
@@ -629,7 +636,7 @@ private:
                                          instruction.flow.kind == core::FlowKind::conditional_call;
                 return direct_call && instruction.flow.target &&
                        instruction.flow.target->space == function.key.entry.space &&
-                       !query->function_at(*instruction.flow.target);
+                       !target_query->function_at(*instruction.flow.target);
             });
         if ((contains_indirect_transfer || contains_unindexed_direct_target) && pointer_width == 64U &&
             context_.architecture == "x86-64") {
@@ -1395,7 +1402,9 @@ private:
         for (const auto* function : functions) {
             // Single-target capture owns its output directory and does not require an SDK-generated test adapter; bulk
             // creation stays scoped to functions whose test output tree was already selected by the caller.
-            auto target = trace_test_snapshot_target(*function, query, method == "traceTestSnapshot/create");
+            std::shared_ptr<const core::contracts::IProjectQuery> target_query;
+            auto target = trace_test_snapshot_target(*function, query, method == "traceTestSnapshot/create",
+                                                     target_query);
             if (!target) {
                 if (method == "traceTestSnapshot/create")
                     throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
@@ -1417,7 +1426,10 @@ private:
             // Custom files already contain the complete prepared route graph, so only the automatic choice invokes
             // decompilation and High-Pcode schema derivation on this recording request.
             auto prepared = custom_schema_file ? read_custom_snapshot_schema(*target, *custom_schema_file)
-                                               : prepare_high_pcode_snapshot_request(*target, query);
+                                               : prepare_high_pcode_snapshot_request(*target, target_query);
+            // Snapshot type reads finish with schema preparation; release the read transaction before a potentially
+            // long TTD replay so the immutable analysis view cannot retain old SQLite WAL pages.
+            target_query.reset();
             if (!prepared) {
                 append_error(prepared.error());
                 status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";

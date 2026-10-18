@@ -13,6 +13,7 @@ import recode.core.events.symbol;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.sqlite_listing_query;
+import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.projections.software_model.query;
@@ -358,9 +359,32 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
-    /// Copies every query-visible partition under one lock so later commits cannot mix revisions for a reader.
+    /// Pins one query-visible revision; nested pins share the existing SQLite readers without adding another operation
+    /// span.
     /// @return Immutable project-query snapshot containing the captured revision.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> pinned_snapshot() const override {
+        if (pinned_entity_query_ || pinned_reference_query_ || pinned_listing_query_ || reference_query_error_ ||
+            listing_query_error_) {
+            // Repeated query consumers may ask an already-pinned view for another immutable view while visiting
+            // symbols, types, or functions. The readers already define the shared database snapshot, so recording a
+            // second span here would add per-row telemetry without observing any new I/O or revision boundary.
+            auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
+            {
+                std::shared_lock lock(mutex_);
+                snapshot->revision_ = revision_;
+                snapshot->last_event_id_ = last_event_id_;
+                if (!pinned_entity_query_)
+                    copy_model_rows_into(*snapshot);
+            }
+            // A nested snapshot keeps the already-pinned transaction; reopening by its older revision would fail
+            // after a later writer advances the live checkpoint.
+            snapshot->pinned_reference_query_ = pinned_reference_query_;
+            snapshot->pinned_listing_query_ = pinned_listing_query_;
+            snapshot->pinned_entity_query_ = pinned_entity_query_;
+            snapshot->reference_query_error_ = reference_query_error_;
+            snapshot->listing_query_error_ = listing_query_error_;
+            return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+        }
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
         constexpr std::size_t maximum_revision_retries{16U};
@@ -370,15 +394,6 @@ public:
                 std::shared_lock lock(mutex_);
                 snapshot->revision_ = revision_;
                 snapshot->last_event_id_ = last_event_id_;
-                snapshot->instructions_ = instructions_;
-                snapshot->instruction_sequences_ = instruction_sequences_;
-                snapshot->listing_chunk_scopes_ = listing_chunk_scopes_;
-                snapshot->functions_ = functions_;
-                snapshot->regions_ = regions_;
-                snapshot->symbols_ = symbols_;
-                snapshot->types_ = types_;
-                snapshot->type_files_ = type_files_;
-                snapshot->last_modified_at_ = last_modified_at_;
             }
             // One read transaction must pin both SQL providers: separate connections can straddle a later commit even
             // after a reference snapshot already matched this in-memory revision.
@@ -387,7 +402,18 @@ public:
                 if (read_snapshot) {
                     snapshot->pinned_reference_query_ = std::move(read_snapshot->references);
                     snapshot->pinned_listing_query_ = std::move(read_snapshot->listing);
+                    snapshot->pinned_entity_query_ = std::move(read_snapshot->entities);
                     snapshot->listing_query_error_ = std::move(read_snapshot->listing_error);
+                    if (!snapshot->pinned_entity_query_) {
+                        // Detached tests and projects without an event reader still get one coherent in-memory copy.
+                        std::shared_lock lock(mutex_);
+                        if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
+                            lock.unlock();
+                            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                            continue;
+                        }
+                        copy_model_rows_into(*snapshot);
+                    }
                     span.attribute("recode.projection.snapshot_retry_count", static_cast<std::int64_t>(attempt));
                     span.attribute("recode.projection.snapshot_status",
                                    snapshot->listing_query_error_ ? "captured_with_listing_error" : "captured");
@@ -404,9 +430,23 @@ public:
                     std::this_thread::sleep_for(std::chrono::milliseconds{1});
                     continue;
                 }
+                std::shared_lock lock(mutex_);
+                if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
+                    lock.unlock();
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    continue;
+                }
+                copy_model_rows_into(*snapshot);
             } else {
                 snapshot->reference_query_error_ = core::Error::make(
                     core::DiagnosticCode::projection_failure, "Project query has no SQLite reference projection");
+                std::shared_lock lock(mutex_);
+                if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
+                    lock.unlock();
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    continue;
+                }
+                copy_model_rows_into(*snapshot);
             }
             span.attribute("recode.projection.snapshot_retry_count", static_cast<std::int64_t>(attempt));
             span.attribute("recode.projection.snapshot_status", "references_unavailable");
@@ -461,6 +501,44 @@ public:
         using Page = core::contracts::ProjectModelPartitionPage;
         using core::contracts::maximum_project_model_enumeration_page_size;
         using core::contracts::maximum_project_model_partition_rows;
+        if (partition.kind == Kind::instruction_range) {
+            if (limit == 0U || limit > maximum_project_model_enumeration_page_size ||
+                offset > maximum_project_model_partition_rows)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction-range page is outside its supported bounds"));
+            if (const auto key = core::contracts::encode_project_model_partition_key(partition); !key)
+                return std::unexpected(key.error());
+            if (auto entity_query = entity_query_handle(); entity_query) {
+                if (partition.ranges.empty()) {
+                    if (offset != 0U)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                                 "Empty instruction-range page offset is out of range"));
+                    return Page{Kind::instruction_range, 0U, 0U, std::vector<core::Instruction>{}};
+                }
+                auto selected = (*entity_query)->instruction_ranges_page(
+                    partition.ranges, offset, limit);
+                if (!selected)
+                    return std::unexpected(selected.error());
+                if (selected->total_count > maximum_project_model_partition_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Instruction-range currentness exceeds its 4,096-row limit"));
+                std::vector<core::Instruction> instructions;
+                instructions.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Instruction>(
+                        event, [](const auto& model) { return model.instructions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    instructions.push_back(std::move(*decoded));
+                }
+                return Page{Kind::instruction_range, offset, selected->total_count, std::move(instructions)};
+            }
+            if (pinned_entity_query_)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Pinned SQLite entity query is unavailable"));
+            return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
+        }
         if (partition.kind != Kind::references_from)
             return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
         if (limit == 0U || limit > maximum_project_model_enumeration_page_size ||
@@ -522,6 +600,75 @@ public:
         if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project-model enumeration page offset exceeds its supported iterator range"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->page(enumeration.kind, offset, limit);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page{enumeration.kind, offset, selected->total_count, std::vector<core::FunctionSnapshot>{}};
+            const auto decode_rows = [&]<typename Row>(auto reader) -> core::Result<std::vector<Row>> {
+                std::vector<Row> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<Row>(event, reader);
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                return rows;
+            };
+            switch (enumeration.kind) {
+                case Kind::functions: {
+                    auto rows = decode_rows.template operator()<core::FunctionSnapshot>(
+                        [](const auto& model) { return model.functions(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+                case Kind::instructions: {
+                    auto rows = decode_rows.template operator()<core::Instruction>(
+                        [](const auto& model) { return model.instructions(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+                case Kind::data_objects:
+                    page.rows = std::vector<core::DataObject>{};
+                    break;
+                case Kind::symbols: {
+                    auto rows = decode_rows.template operator()<core::Symbol>(
+                        [](const auto& model) { return model.symbols(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+                case Kind::memory_regions: {
+                    auto rows = decode_rows.template operator()<core::MemoryRegion>(
+                        [](const auto& model) { return model.memory_regions(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+                case Kind::data_types: {
+                    auto rows = decode_rows.template operator()<core::DataTypeDescriptor>(
+                        [](const auto& model) { return model.data_types(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+                case Kind::data_type_files: {
+                    auto rows = decode_rows.template operator()<core::DataTypeFileBinding>(
+                        [](const auto& model) { return model.data_type_files(); });
+                    if (!rows) return std::unexpected(rows.error());
+                    page.rows = std::move(*rows);
+                    break;
+                }
+            }
+            if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                    page, enumeration.kind, offset, limit);
+                !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
         std::shared_lock lock(mutex_);
         switch (enumeration.kind) {
             case Kind::functions: {
@@ -564,25 +711,160 @@ public:
         }
     }
 
+    /// Reads one exact function or symbol name-and-namespace page through the indexed project query provider.
+    /// @param search Exact case-sensitive name and namespace selection.
+    /// @param offset Zero-based page position in stable entity-ID order.
+    /// @param limit Maximum typed rows to return, capped by the project-query contract.
+    /// @return Stable result count and typed rows, or a validation, index, event, or reducer error.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelNameSearchPage>
+    project_model_name_search_page(const core::contracts::ProjectModelNameSearch& search, std::size_t offset,
+                                   std::size_t limit) const override {
+        using SearchKind = core::contracts::ProjectModelNameSearchKind;
+        using Page = core::contracts::ProjectModelNameSearchPage;
+        using core::contracts::maximum_project_model_enumeration_page_size;
+        if (search.name.empty() || search.name.size() > 4096U || search.namespace_name.size() > 4096U ||
+            limit == 0U || limit > maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model exact-name search is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->named_search_page(search, offset, limit);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page{search.kind, offset, selected->total_count, std::vector<core::FunctionSnapshot>{}};
+            if (search.kind == SearchKind::functions) {
+                std::vector<core::FunctionSnapshot> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                        event, [](const auto& model) { return model.functions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    if (decoded->name != search.name || decoded->namespace_name != search.namespace_name)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Function name index returned an entity outside the requested exact match"));
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else if (search.kind == SearchKind::symbols) {
+                std::vector<core::Symbol> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    if (decoded->name != search.name || decoded->namespace_name != search.namespace_name)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Symbol name index returned an entity outside the requested exact match"));
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model exact-name search family is invalid"));
+            }
+            if (const auto valid = core::contracts::validate_project_model_name_search_page(
+                    page, search.kind, offset, limit);
+                !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        Page page{search.kind, offset, 0U, std::vector<core::FunctionSnapshot>{}};
+        if (search.kind == SearchKind::functions) {
+            std::vector<core::FunctionSnapshot> matches;
+            for (const auto& [entry, function] : functions_) {
+                static_cast<void>(entry);
+                if (function.name == search.name && function.namespace_name == search.namespace_name)
+                    matches.push_back(function);
+            }
+            page.total_count = matches.size();
+            if (offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model name-search offset exceeds its match count"));
+            std::ranges::sort(matches, {}, [](const auto& function) { return function.key.entity.value(); });
+            page.rows = std::vector<core::FunctionSnapshot>(
+                matches.begin() + static_cast<std::ptrdiff_t>(offset),
+                matches.begin() + static_cast<std::ptrdiff_t>(offset + std::min(limit, matches.size() - offset)));
+        } else if (search.kind == SearchKind::symbols) {
+            std::vector<core::Symbol> matches;
+            for (const auto& [id, symbol] : symbols_) {
+                static_cast<void>(id);
+                if (symbol.name == search.name && symbol.namespace_name == search.namespace_name)
+                    matches.push_back(symbol);
+            }
+            page.total_count = matches.size();
+            if (offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model name-search offset exceeds its match count"));
+            page.rows = std::vector<core::Symbol>(
+                matches.begin() + static_cast<std::ptrdiff_t>(offset),
+                matches.begin() + static_cast<std::ptrdiff_t>(offset + std::min(limit, matches.size() - offset)));
+        } else {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model exact-name search family is invalid"));
+        }
+        if (const auto valid = core::contracts::validate_project_model_name_search_page(
+                page, search.kind, offset, limit);
+            !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
     /// Returns the most recent durable event timestamp for one aggregate identity.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
+        if (auto query = entity_query_handle(); query) {
+            auto modified = (*query)->last_modified_at(entity_id);
+            if (modified)
+                return std::move(*modified);
+            log_entity_query_failure("last_modified_at", modified.error());
+            if (pinned_entity_query_)
+                return std::nullopt;
+        }
         return model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id);
     }
 
     /// Returns a copy of one exact instruction.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
-        auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
-        if (!reference_store_)
-            return legacy;
+        std::optional<core::Instruction> legacy;
         std::uint64_t legacy_sequence{};
-        {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->instruction_at(address);
+            if (!selected) {
+                log_entity_query_failure("instruction_at", selected.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else if (*selected) {
+                auto decoded = decode_entity_row<core::Instruction>(
+                    **selected, [](const auto& model) { return model.instructions(); });
+                if (!decoded) {
+                    log_entity_query_failure("instruction_at_decode", decoded.error());
+                    if (pinned_entity_query_)
+                        return std::nullopt;
+                } else {
+                    legacy_sequence = (**selected).global_sequence;
+                    legacy = std::move(*decoded);
+                }
+            }
+        } else if (!pinned_entity_query_) {
+            legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
             std::shared_lock lock(mutex_);
             const auto found = instruction_sequences_.find(address);
             if (found != instruction_sequences_.end())
                 legacy_sequence = found->second;
         }
+        if (!reference_store_)
+            return legacy;
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instruction_at", query.error());
@@ -606,18 +888,37 @@ public:
     /// @param address Exact code address whose already computed p-code may be reused during decompilation.
     /// @return Instruction with nonempty p-code, or empty when the caller should decode from immutable memory bytes.
     [[nodiscard]] std::optional<core::Instruction> instruction_with_pcode_at(core::Address address) const override {
-        auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
-        if (!legacy || legacy->pcode.operations.empty())
-            return std::nullopt;
-        if (!reference_store_)
-            return legacy;
+        std::optional<core::Instruction> legacy;
         std::uint64_t legacy_sequence{};
-        {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->instruction_at(address);
+            if (!selected) {
+                log_entity_query_failure("instruction_with_pcode_at", selected.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else if (*selected) {
+                auto decoded = decode_entity_row<core::Instruction>(
+                    **selected, [](const auto& model) { return model.instructions(); });
+                if (!decoded) {
+                    log_entity_query_failure("instruction_with_pcode_at_decode", decoded.error());
+                    if (pinned_entity_query_)
+                        return std::nullopt;
+                } else {
+                    legacy_sequence = (**selected).global_sequence;
+                    legacy = std::move(*decoded);
+                }
+            }
+        } else if (!pinned_entity_query_) {
+            legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
             std::shared_lock lock(mutex_);
             const auto found = instruction_sequences_.find(address);
             if (found != instruction_sequences_.end())
                 legacy_sequence = found->second;
         }
+        if (!legacy || legacy->pcode.operations.empty())
+            return std::nullopt;
+        if (!reference_store_)
+            return legacy;
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instruction_with_pcode_at", query.error());
@@ -687,18 +988,138 @@ public:
     /// Returns a copy of one function at its entry.
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_at(core::Address address) const override {
+        if (auto query = entity_query_handle(); query) {
+            auto selected = (*query)->function_at(address);
+            if (!selected) {
+                log_entity_query_failure("function_at", selected.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else if (!*selected) {
+                return std::nullopt;
+            } else {
+                auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                    **selected, [](const auto& model) { return model.functions(); });
+                if (decoded)
+                    return std::move(*decoded);
+                log_entity_query_failure("function_at_decode", decoded.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            }
+        }
         return model_query::SoftwareModelQuery::function_at(query_context(), address);
+    }
+
+    /// Returns all active function identities at an entry without forcing callers to scan the project collection.
+    /// @param address Entry address whose current candidate snapshots are requested.
+    /// @return Entry-ordered candidates, or a SQLite, event-hydration, or decode diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_at(core::Address address) const override {
+        const auto query = entity_query_handle();
+        if (!query) {
+            // A configured or pinned SQLite reader must fail visibly; only a projection with no SQL reader uses maps.
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_candidates_at", query.error());
+                return std::unexpected(query.error());
+            }
+            return model_query::SoftwareModelQuery::function_candidates_at(query_context(), address);
+        }
+
+        auto events = (*query)->function_candidates_at(address);
+        if (!events) {
+            log_entity_query_failure("function_candidates_at", events.error());
+            return std::unexpected(events.error());
+        }
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(events->size());
+        for (const auto& event : *events) {
+            auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [](const auto& model) {
+                return model.functions();
+            });
+            if (!decoded) {
+                log_entity_query_failure("function_candidates_at_decode", decoded.error());
+                return std::unexpected(decoded.error());
+            }
+            if (decoded->key.entry != address) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function entry index returned an event for another address");
+                log_entity_query_failure("function_candidates_at_identity", error);
+                return std::unexpected(error);
+            }
+            result.push_back(std::move(*decoded));
+        }
+        return result;
+    }
+
+    /// Returns active function bodies overlapping one address through the SQLite interval index.
+    /// @param address Address whose body candidates are requested.
+    /// @return At most 4,096 matching snapshots in stable entry/entity order, or a storage/decode diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_containing(core::Address address) const override {
+        const auto query = entity_query_handle();
+        if (!query) {
+            // A configured or pinned SQLite reader must fail visibly; only a projection with no SQL reader uses maps.
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_candidates_containing", query.error());
+                return std::unexpected(query.error());
+            }
+            return model_query::SoftwareModelQuery::function_candidates_containing(query_context(), address);
+        }
+
+        const auto events = (*query)->functions_containing(address);
+        if (!events) {
+            log_entity_query_failure("function_candidates_containing", events.error());
+            return std::unexpected(events.error());
+        }
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(events->size());
+        for (const auto& event : *events) {
+            auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [](const auto& model) {
+                return model.functions();
+            });
+            if (!decoded) {
+                log_entity_query_failure("function_candidates_containing_decode", decoded.error());
+                return std::unexpected(decoded.error());
+            }
+            // The indexed end key is a coarse bound, so discontiguous bodies must be checked before exposing a match.
+            if (decoded->body.contains(address))
+                result.push_back(std::move(*decoded));
+        }
+        return result;
     }
 
     /// Returns a copy of the function whose body contains an address.
     /// @param address Address to locate inside a function body.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
+        if (auto query = entity_query_handle(); query) {
+            auto candidates = (*query)->functions_containing(address);
+            if (!candidates) {
+                log_entity_query_failure("function_containing", candidates.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else {
+                for (const auto& event : *candidates) {
+                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                        event, [](const auto& model) { return model.functions(); });
+                    if (!decoded) {
+                        log_entity_query_failure("function_containing_decode", decoded.error());
+                        if (pinned_entity_query_)
+                            return std::nullopt;
+                        break;
+                    }
+                    if (decoded->body.contains(address))
+                        return std::move(*decoded);
+                }
+                if (pinned_entity_query_ || candidates->empty())
+                    return std::nullopt;
+            }
+        }
         return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
     /// Returns all function snapshots in entry order.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
-        return model_query::SoftwareModelQuery::functions(query_context());
+        return read_all_enumeration_rows<core::FunctionSnapshot>(
+            core::contracts::ProjectModelEnumerationKind::functions, "functions");
     }
 
     /// Returns all instruction snapshots in address order.
@@ -714,7 +1135,38 @@ public:
             return result;
         }
         std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
-        {
+        bool query_succeeded = true;
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            std::size_t offset{};
+            while (true) {
+                auto page = (*entity_query)->page(core::contracts::ProjectModelEnumerationKind::instructions, offset,
+                                                  core::contracts::maximum_project_model_enumeration_page_size);
+                if (!page) {
+                    log_entity_query_failure("instructions", page.error());
+                    query_succeeded = false;
+                    break;
+                }
+                for (const auto& event : page->events) {
+                    auto decoded = decode_entity_row<core::Instruction>(
+                        event, [](const auto& model) { return model.instructions(); });
+                    if (!decoded) {
+                        log_entity_query_failure("instructions_decode", decoded.error());
+                        query_succeeded = false;
+                        break;
+                    }
+                    selected[decoded->key.address] = {event.global_sequence, std::move(*decoded)};
+                }
+                if (!query_succeeded || page->events.empty() ||
+                    offset + page->events.size() >= page->total_count)
+                    break;
+                offset += page->events.size();
+            }
+        } else if (pinned_entity_query_) {
+            log_entity_query_failure(
+                "instructions", core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                    "Pinned SQLite entity query is unavailable"));
+            query_succeeded = false;
+        } else {
             std::shared_lock lock(mutex_);
             for (const auto& [address, instruction] : instructions_) {
                 const auto sequence = instruction_sequences_.find(address);
@@ -722,7 +1174,6 @@ public:
                                                     instruction});
             }
         }
-        bool query_succeeded = true;
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instructions", query.error());
@@ -765,7 +1216,31 @@ public:
         if (!reference_store_)
             return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
         std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
-        {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            if (!ranges.ranges().empty()) {
+                std::size_t offset{};
+                while (true) {
+                    auto page = (*entity_query)->instruction_ranges_page(
+                        ranges.ranges(), offset, core::contracts::maximum_project_model_enumeration_page_size);
+                    if (!page) {
+                        log_entity_query_failure("instructions_in", page.error());
+                        break;
+                    }
+                    for (const auto& event : page->events) {
+                        auto decoded = decode_entity_row<core::Instruction>(
+                            event, [](const auto& model) { return model.instructions(); });
+                        if (!decoded) {
+                            log_entity_query_failure("instructions_in_decode", decoded.error());
+                            break;
+                        }
+                        selected[decoded->key.address] = {event.global_sequence, std::move(*decoded)};
+                    }
+                    if (page->events.empty() || offset + page->events.size() >= page->total_count)
+                        break;
+                    offset += page->events.size();
+                }
+            }
+        } else if (!pinned_entity_query_) {
             std::shared_lock lock(mutex_);
             // Seek directly to each normalized range so one function query does not scan every legacy instruction
             // retained in a large project-wide map.
@@ -780,6 +1255,10 @@ public:
                     ++instruction;
                 }
             }
+        } else {
+            log_entity_query_failure(
+                "instructions_in", core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                       "Pinned SQLite entity query is unavailable"));
         }
         auto query = listing_query_handle();
         if (!query) {
@@ -993,28 +1472,50 @@ public:
 
     /// Returns all symbols in stable entity order.
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
-        return model_query::SoftwareModelQuery::symbols(query_context());
+        return read_all_enumeration_rows<core::Symbol>(core::contracts::ProjectModelEnumerationKind::symbols,
+                                                       "symbols");
     }
 
     /// Returns all mapped regions in stable entity order.
     [[nodiscard]] std::vector<core::MemoryRegion> memory_regions() const override {
-        return model_query::SoftwareModelQuery::memory_regions(query_context());
+        return read_all_enumeration_rows<core::MemoryRegion>(
+            core::contracts::ProjectModelEnumerationKind::memory_regions, "memory_regions");
     }
 
     /// Returns all canonical data types in deterministic stable-ID order.
     [[nodiscard]] std::vector<core::DataTypeDescriptor> data_types() const override {
-        return model_query::SoftwareModelQuery::data_types(query_context());
+        return read_all_enumeration_rows<core::DataTypeDescriptor>(
+            core::contracts::ProjectModelEnumerationKind::data_types, "data_types");
     }
 
     /// Returns one canonical data type by stable identity.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::data_types, id);
+            if (!event) {
+                log_entity_query_failure("data_type", event.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else if (*event) {
+                auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                    **event, [](const auto& model) { return model.data_types(); });
+                if (decoded)
+                    return std::move(*decoded);
+                log_entity_query_failure("data_type_decode", decoded.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else {
+                return std::nullopt;
+            }
+        }
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
     }
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
-        return model_query::SoftwareModelQuery::data_type_files(query_context());
+        return read_all_enumeration_rows<core::DataTypeFileBinding>(
+            core::contracts::ProjectModelEnumerationKind::data_type_files, "data_type_files");
     }
 
     /// Returns the currently replayed chunk scopes owned by one producer/candidate for rerun invalidation.
@@ -1210,6 +1711,16 @@ private:
                                                    std::string{core::diagnostic_code_name(error.code)}}});
     }
 
+    /// Reports failures from indexed entity reads whose public copy-returning contract has no error channel.
+    /// @param operation Stable query name used for bounded telemetry grouping.
+    /// @param error SQLite selection, event hydration, or reducer diagnostic.
+    static void log_entity_query_failure(std::string_view operation, const core::Error& error) {
+        telemetry::log(telemetry::Severity::error, "storage", "SQLite entity query failed",
+                       std::array{telemetry::Field{"recode.entity.query.operation", std::string{operation}},
+                                  telemetry::Field{"recode.error.code",
+                                                   std::string{core::diagnostic_code_name(error.code)}}});
+    }
+
     /// Returns the pinned SQLite reader or the live store reader used by this projection view.
     /// @return Reader whose lifetime is bounded by this query call or snapshot, or a storage configuration error.
     [[nodiscard]] core::Result<std::shared_ptr<storage::SqliteReferenceQuery>> reference_query_handle() const {
@@ -1225,6 +1736,23 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite reference projection is not open"));
         return query;
+    }
+
+    /// Returns this immutable snapshot's entity reader or opens a short-lived revision-pinned reader for a live query.
+    /// @return SQLite entity provider for one exact model revision, or a storage/configuration diagnostic.
+    [[nodiscard]] core::Result<std::shared_ptr<storage::SqliteEntityQuery>> entity_query_handle() const {
+        if (pinned_entity_query_)
+            return pinned_entity_query_;
+        if (!reference_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project query has no SQLite entity projection"));
+        const auto snapshot = reference_store_->query_snapshot(current_revision());
+        if (!snapshot)
+            return std::unexpected(snapshot.error());
+        if (!snapshot->entities)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project query has no authoritative event reader"));
+        return snapshot->entities;
     }
 
     /// Returns the pinned listing reader or opens one for this projection's exact current revision.
@@ -1294,6 +1822,104 @@ private:
         for (std::size_t index = 0U; index < count; ++index, ++current)
             result.push_back(current->second);
         return result;
+    }
+
+    /// Materializes a legacy whole-collection result by consuming one stable provider page at a time.
+    /// @tparam Row Owned row family returned by the requested enumeration.
+    /// @param kind Collection identity exposed by the semantic project-query contract.
+    /// @param operation Stable operation name used if the copy-returning API cannot report a query failure.
+    /// @return Every row in provider order, or an empty vector after logging a page or integrity failure.
+    template <typename Row>
+    [[nodiscard]] std::vector<Row> read_all_enumeration_rows(core::contracts::ProjectModelEnumerationKind kind,
+                                                             std::string_view operation) const {
+        const auto snapshot = pinned_snapshot();
+        if (!snapshot) {
+            log_entity_query_failure(operation, core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Unable to pin the requested project-model collection"));
+            return {};
+        }
+        std::vector<Row> result;
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            auto page = snapshot->project_model_enumeration_page(
+                {kind}, offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page) {
+                log_entity_query_failure(operation, page.error());
+                return {};
+            }
+            if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                    *page, kind, offset, core::contracts::maximum_project_model_enumeration_page_size,
+                    expected_total);
+                !valid) {
+                log_entity_query_failure(operation, valid.error());
+                return {};
+            }
+            const auto* rows = std::get_if<std::vector<Row>>(&page->rows);
+            if (rows == nullptr) {
+                log_entity_query_failure(operation, core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Project-model provider returned the wrong row family"));
+                return {};
+            }
+            expected_total = page->total_count;
+            result.insert(result.end(), std::make_move_iterator(rows->begin()), std::make_move_iterator(rows->end()));
+            offset += rows->size();
+        }
+        return result;
+    }
+
+    /// Replays one authoritative full-state event through the canonical reducer and returns its single typed row.
+    /// @tparam Row Typed project-model record reconstructed from the event.
+    /// @tparam Reader Selector that reads the matching detached projection collection.
+    /// @param event Verified event selected by the revision-pinned SQLite index.
+    /// @param reader Collection selector that preserves the software-model reducer's decoding rules.
+    /// @return Exactly one decoded row, or the reducer/integrity error when the event is invalid.
+    template <typename Row, typename Reader>
+    [[nodiscard]] static core::Result<Row> decode_entity_row(const core::events::EventEnvelope& event,
+                                                             Reader&& reader) {
+        SoftwareModelProjection decoded{event.project};
+        core::Result<void> applied;
+        {
+            // Page hydration already has an aggregate provider span; bypass the public instrumented batch entry point
+            // so a large page does not create one projection span per selected row.
+            std::scoped_lock lock{decoded.mutex_};
+            try {
+                applied = decoded.apply_locked(event);
+            } catch (const std::exception&) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Projection reducer threw while applying a committed event",
+                    "Inspect the committed event and retry projection replay; the prior query revision was restored."));
+            } catch (...) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Projection reducer raised an unknown exception while applying a committed event",
+                    "Inspect the committed event and retry projection replay; the prior query revision was restored."));
+            }
+        }
+        if (!applied)
+            return std::unexpected(applied.error());
+        auto rows = std::invoke(std::forward<Reader>(reader), decoded);
+        if (rows.size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Current-entity event did not decode to exactly one project-model row"));
+        return std::move(rows.front());
+    }
+
+    /// Copies reducer rows only for a detached query that has no event-backed entity reader.
+    /// @param snapshot Snapshot whose revision already matches the caller's shared lock.
+    /// @pre The source projection's `mutex_` is held in shared mode and its revision equals `snapshot.revision_`.
+    void copy_model_rows_into(SoftwareModelProjection& snapshot) const {
+        snapshot.instructions_ = instructions_;
+        snapshot.instruction_sequences_ = instruction_sequences_;
+        snapshot.listing_chunk_scopes_ = listing_chunk_scopes_;
+        snapshot.functions_ = functions_;
+        snapshot.regions_ = regions_;
+        snapshot.symbols_ = symbols_;
+        snapshot.types_ = types_;
+        snapshot.type_files_ = type_files_;
+        snapshot.last_modified_at_ = last_modified_at_;
     }
 
     /// Creates a borrowed read view for non-reference project rows protected by the projection lock.
@@ -1394,12 +2020,15 @@ private:
             erase_owned_rows();
             erase_scope_ownership();
         }
-        // Detached projections have no durable manifest, so retain their bounded test/local compatibility view;
-        // persistent projects resolve chunk rows lazily and keep only legacy point events in this map.
-        for (auto& instruction : instructions) {
-            const auto address = instruction.key.address;
-            replace_row(instructions_, address, std::move(instruction), journal);
-            replace_row(instruction_sequences_, address, event.global_sequence, journal);
+        // Persistent projects resolve immutable chunks from SQLite and object storage, so retaining their decoded
+        // instructions here would turn one bounded publication page back into an unbounded project-wide map.
+        if (!reference_store_) {
+            // Detached reducers have no durable query provider and keep the local view needed by isolated callers.
+            for (auto& instruction : instructions) {
+                const auto address = instruction.key.address;
+                replace_row(instructions_, address, std::move(instruction), journal);
+                replace_row(instruction_sequences_, address, event.global_sequence, journal);
+            }
         }
         auto scopes = listing_chunk_scopes_.contains(metadata->owner)
                           ? listing_chunk_scopes_.at(metadata->owner)
@@ -2125,6 +2754,8 @@ private:
     std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// Read transaction pinned to this snapshot's exact project revision, when this query is immutable.
     std::shared_ptr<storage::SqliteReferenceQuery> pinned_reference_query_;
+    /// Current-entity pages pinned to the same transaction and revision as references and listing candidates.
+    std::shared_ptr<storage::SqliteEntityQuery> pinned_entity_query_;
     /// Listing manifest and current-scope cache pinned to this snapshot's exact project revision.
     std::shared_ptr<storage_listing::SqliteListingQuery> pinned_listing_query_;
     /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.

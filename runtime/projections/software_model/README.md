@@ -7,8 +7,14 @@ keeping the event-backed rows and synchronization owned by the parent
 ## Modules and navigation
 
 - [`query.cppm`](query.cppm) implements the read-only `IProjectQuery` copy and
-  range operations over a borrowed `QueryContext`. It owns no canonical rows;
-  every method takes the projection's shared lock before accessing its values.
+  range operations over a borrowed `QueryContext` for in-memory providers and
+  fallback reads. It owns no canonical rows; every fallback method takes the
+  projection's shared lock before accessing its values. SQLite-backed snapshots
+  route entity pages and name searches through
+  [`../../storage/sqlite_entity_query.cppm`](../../storage/sqlite_entity_query.cppm).
+  Function candidate lookups use the entry/body interval indexes and retain
+  stable entity identities; fallback containment reads are capped at 4,096
+  matches.
 - [`model_fingerprint.cppm`](model_fingerprint.cppm) creates bounded,
   versioned content tokens for exact function-entry and instruction-address
   rows, including absent rows, plus complete function, instruction, data-object,
@@ -67,13 +73,17 @@ keeping the event-backed rows and synchronization owned by the parent
 ## Ownership and dependencies
 
 `QueryContext` borrows a shared mutex, the current revision, and reducer-owned
-non-reference maps. The caller must keep the projection alive for the full
-query call. `SoftwareModelProjection` continues to own event ordering, batch
-rollback, replay, and non-reference mutations; its reference methods delegate
-to SQLite. The parent projection's `pinned_snapshot()` copies entity rows under
-the shared lock, then pins a read transaction at the same checkpoint. Both
-source modules use the project's `ReCode::Core` API and the C++ standard
-library; the package adds no external dependency.
+non-reference maps for fallback providers. The caller must keep the projection
+alive for the full query call. `SoftwareModelProjection` continues to own event
+ordering, batch rollback, replay, and non-reference mutations; its reference
+and indexed entity reads delegate to SQLite when that provider is available.
+The parent projection's `pinned_snapshot()` captures the entity, reference, and
+listing providers from one read transaction at the same checkpoint instead of
+copying every entity map. Entity pages hydrate only selected event IDs through
+the event store's batch-read API. Without a SQLite provider, the snapshot keeps
+the existing value-owned fallback maps. Both source modules use the project's
+`ReCode::Core` API and the C++ standard library; the package adds no external
+dependency.
 
 ## Validation
 

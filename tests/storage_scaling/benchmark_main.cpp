@@ -70,6 +70,12 @@ struct BenchmarkMetrics final {
     std::uint64_t instruction_rows{};
     /// Number of rows verified in the current function projection.
     std::uint64_t function_rows{};
+    /// Number of bounded instruction pages traversed to verify the current projection.
+    std::uint64_t instruction_query_pages{};
+    /// Number of bounded function pages traversed to verify the current projection.
+    std::uint64_t function_query_pages{};
+    /// Number of exact function-name searches sampled against the generated function index.
+    std::uint64_t function_search_samples{};
     /// Number of inbound rows verified at the fixture's shared hot reference target.
     std::uint64_t hot_reference_rows{};
     /// Time spent committing deterministic listing and function batches, in milliseconds.
@@ -86,6 +92,12 @@ struct BenchmarkMetrics final {
     double query_p95_microseconds{};
     /// P99 exact-address project-query latency, in microseconds.
     double query_p99_microseconds{};
+    /// P50 exact function-name search latency, in microseconds.
+    double function_search_p50_microseconds{};
+    /// P95 exact function-name search latency, in microseconds.
+    double function_search_p95_microseconds{};
+    /// P99 exact function-name search latency, in microseconds.
+    double function_search_p99_microseconds{};
     /// Current process working set after replay and query sampling, in bytes.
     std::uint64_t current_working_set_bytes{};
     /// Peak process working set after replay and query sampling, in bytes.
@@ -115,6 +127,92 @@ struct BenchmarkMetrics final {
     /// Per-table and per-index allocated bytes returned by dbstat.
     std::vector<SqlObjectSize> sql_object_sizes;
 };
+
+/// Holds one validated count and the bounded page calls needed to read its complete collection.
+struct PagedEnumerationCounts final {
+    /// Total current rows observed across all identity-ordered pages.
+    std::uint64_t rows{};
+    /// Number of provider pages visited, including the first empty page for an empty collection.
+    std::uint64_t pages{};
+};
+
+/// Counts one complete project-model collection by releasing each bounded page before fetching the next.
+/// @param query Immutable query snapshot that pins one projection revision for every page.
+/// @param kind Collection family whose row count and traversal-page count are measured.
+/// @return Validated row/page counts, or a provider/shape diagnostic when a page is incomplete.
+[[nodiscard]] std::expected<PagedEnumerationCounts, std::string>
+count_project_model_rows(const core::contracts::IProjectQuery& query,
+                         core::contracts::ProjectModelEnumerationKind kind) {
+    constexpr auto page_limit = core::contracts::maximum_project_model_enumeration_page_size;
+    std::optional<std::size_t> stable_total;
+    std::size_t offset{};
+    std::uint64_t pages{};
+
+    do {
+        auto page = query.project_model_enumeration_page(core::contracts::ProjectModelEnumeration{kind}, offset,
+                                                         page_limit);
+        if (!page)
+            return std::unexpected("Could not read a project-model enumeration page: " + page.error().message);
+
+        if (!stable_total) {
+            // The first page establishes the total that every later page must preserve in this pinned revision.
+            stable_total = page->total_count;
+        }
+        if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                *page, kind, offset, page_limit, stable_total);
+            !valid)
+            return std::unexpected("Project-model enumeration page is invalid: " + valid.error().message);
+
+        const auto rows_in_page = std::visit([](const auto& rows) { return rows.size(); }, page->rows);
+        ++pages;
+        offset += rows_in_page;
+        // `page` owns at most one bounded result batch and is destroyed at the end of this loop iteration.
+    } while (offset < *stable_total);
+
+    return PagedEnumerationCounts{static_cast<std::uint64_t>(offset), pages};
+}
+
+/// Samples exact function-name searches without retaining results from the generated project.
+/// @param query Immutable query snapshot whose name index and current rows share one revision.
+/// @param function_count Number of generated functions used to choose deterministic search identities.
+/// @param requested_samples Maximum name searches to issue, normally the benchmark's general query count.
+/// @return Search latencies in microseconds, or a diagnostic if an exact result is missing or malformed.
+[[nodiscard]] std::expected<std::vector<double>, std::string>
+sample_function_name_searches(const core::contracts::IProjectQuery& query, std::uint64_t function_count,
+                              std::uint64_t requested_samples) {
+    const auto sample_count = std::min(function_count, requested_samples);
+    std::vector<double> latencies;
+    latencies.reserve(static_cast<std::size_t>(sample_count));
+    if (sample_count == 0U)
+        return latencies;
+
+    for (std::uint64_t sample = 0U; sample < sample_count; ++sample) {
+        // Even spacing samples the full generated ID range without retaining or searching all function rows.
+        const auto index = sample * function_count / sample_count;
+        const auto expected_id = "scale-function-" + std::to_string(index);
+        const auto started = std::chrono::steady_clock::now();
+        const auto page = query.project_model_name_search_page(
+            core::contracts::ProjectModelNameSearch{core::contracts::ProjectModelNameSearchKind::functions,
+                                                    "scale_function_" + std::to_string(index),
+                                                    "storage_scale_fixture"},
+            0U, 1U);
+        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (!page)
+            return std::unexpected("Exact function-name search failed: " + page.error().message);
+        if (const auto valid = core::contracts::validate_project_model_name_search_page(
+                *page, core::contracts::ProjectModelNameSearchKind::functions, 0U, 1U, 1U);
+            !valid)
+            return std::unexpected("Exact function-name search returned an invalid page: " + valid.error().message);
+
+        const auto* rows = std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows);
+        if (rows == nullptr || rows->size() != 1U || rows->front().key.entity.value() != expected_id)
+            return std::unexpected("Exact function-name search returned the wrong generated function");
+        latencies.push_back(elapsed);
+    }
+
+    return latencies;
+}
 
 /// Holds one codec/payload-size measurement produced by the immutable object-pack benchmark mode.
 struct ObjectBenchmarkRow final {
@@ -696,6 +794,12 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
            << "  \"payload_bytes\": " << metrics.payload_bytes << ",\n"
            << "  \"instruction_rows\": " << metrics.instruction_rows << ",\n"
            << "  \"function_rows\": " << metrics.function_rows << ",\n"
+           << "  \"instruction_query_pages\": " << metrics.instruction_query_pages << ",\n"
+           << "  \"function_query_pages\": " << metrics.function_query_pages << ",\n"
+           << "  \"function_search_samples\": " << metrics.function_search_samples << ",\n"
+           << "  \"function_search_p50_microseconds\": " << metrics.function_search_p50_microseconds << ",\n"
+           << "  \"function_search_p95_microseconds\": " << metrics.function_search_p95_microseconds << ",\n"
+           << "  \"function_search_p99_microseconds\": " << metrics.function_search_p99_microseconds << ",\n"
            << "  \"hot_reference_rows\": " << metrics.hot_reference_rows << ",\n"
            << "  \"ingestion_milliseconds\": " << metrics.ingestion_milliseconds << ",\n"
            << "  \"log_open_milliseconds\": " << metrics.log_open_milliseconds << ",\n"
@@ -918,16 +1022,38 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
                                      std::chrono::steady_clock::now() - replay_started)
                                      .count();
 
-    metrics.instruction_rows = replay_projection->instructions().size();
-    metrics.function_rows = replay_projection->functions().size();
+    const auto query_snapshot = replay_projection->pinned_snapshot();
+    const auto instruction_counts = count_project_model_rows(
+        *query_snapshot, core::contracts::ProjectModelEnumerationKind::instructions);
+    const auto function_counts = count_project_model_rows(
+        *query_snapshot, core::contracts::ProjectModelEnumerationKind::functions);
+    if (!instruction_counts || !function_counts) {
+        std::cerr << "Could not verify paged project-model rows: "
+                  << (!instruction_counts ? instruction_counts.error() : function_counts.error()) << '\n';
+        return 1;
+    }
+    metrics.instruction_rows = instruction_counts->rows;
+    metrics.instruction_query_pages = instruction_counts->pages;
+    metrics.function_rows = function_counts->rows;
+    metrics.function_query_pages = function_counts->pages;
     if (metrics.instruction_rows != options.instruction_count || metrics.function_rows != options.function_count) {
         std::cerr << "Projection row count mismatch after replay: instructions=" << metrics.instruction_rows
                   << ", functions=" << metrics.function_rows << '\n';
         return 1;
     }
+    auto function_search_samples =
+        sample_function_name_searches(*query_snapshot, metrics.function_rows, options.query_count);
+    if (!function_search_samples) {
+        std::cerr << function_search_samples.error() << '\n';
+        return 1;
+    }
+    metrics.function_search_samples = function_search_samples->size();
+    metrics.function_search_p50_microseconds = percentile_microseconds(*function_search_samples, 50U);
+    metrics.function_search_p95_microseconds = percentile_microseconds(*function_search_samples, 95U);
+    metrics.function_search_p99_microseconds = percentile_microseconds(std::move(*function_search_samples), 99U);
     if (options.instruction_count > 0U) {
         const auto hot_address = fixture.call_target(0U);
-        metrics.hot_reference_rows = replay_projection->references_to(hot_address).size();
+        metrics.hot_reference_rows = query_snapshot->reference_count_to(hot_address);
         const auto expected_hot = storage_scaling::StorageScaleFixture::expected_hot_reference_count(
             options.instruction_count);
         if (metrics.hot_reference_rows != expected_hot) {
@@ -943,7 +1069,7 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
     for (std::uint64_t sample = 0U; sample < options.query_count && options.instruction_count > 0U; ++sample) {
         const auto index = random() % options.instruction_count;
         const auto query_started = std::chrono::steady_clock::now();
-        const auto instruction = replay_projection->instruction_at(storage_scaling::StorageScaleFixture::address_for(index));
+        const auto instruction = query_snapshot->instruction_at(storage_scaling::StorageScaleFixture::address_for(index));
         const auto elapsed = std::chrono::duration<double, std::micro>(
                                  std::chrono::steady_clock::now() - query_started)
                                  .count();

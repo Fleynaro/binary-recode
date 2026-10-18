@@ -702,6 +702,89 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Reads a bounded page of indexed events with one file handle and one telemetry span for the whole batch.
+    /// @param project Project identity that scopes every selected frame.
+    /// @param event_ids Stable event identities in the result order requested by the caller.
+    /// @return Fully hydrated events in input order, or an argument, file, payload, or integrity diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    read_events(const core::ProjectId& project, std::span<const core::EventId> event_ids) const override {
+        telemetry::Span span{"event_store.read_events", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_store"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.read.event_count", static_cast<std::int64_t>(event_ids.size()));
+        if (event_ids.size() > core::contracts::maximum_event_batch_event_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Selected event batch exceeds the supported bounded read size");
+            span.fail(error, "validate_batch_size");
+            return std::unexpected(error);
+        }
+        if (event_ids.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        std::scoped_lock lock(mutex_);
+        std::ifstream input(path_, std::ios::binary);
+        if (!input) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to open events.log for indexed event batch lookup");
+            span.fail(error, "open_log");
+            return std::unexpected(error);
+        }
+
+        // Projection pages commonly select many events from the same append frame. Verify that frame once while
+        // still checking each event identity and project independently before exposing its decoded payload.
+        std::unordered_set<std::uint64_t> verified_frames;
+        verified_frames.reserve(event_ids.size());
+        std::vector<core::events::EventEnvelope> result;
+        result.reserve(event_ids.size());
+        std::uint64_t hydrated_payload_bytes{};
+        for (const auto& event_id : event_ids) {
+            const auto location = event_id_index_.find(event_id.value());
+            if (location == event_id_index_.end()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A selected projection event is missing from authoritative event history",
+                    "Rebuild the disposable SQLite projection from the verified event log.");
+                span.fail(error, "resolve_event_identity");
+                return std::unexpected(error);
+            }
+            const auto frame = std::ranges::lower_bound(frames_, location->second.frame_offset, std::ranges::less{},
+                                                        &FrameLocation::frame_offset);
+            if (frame == frames_.end() || frame->frame_offset != location->second.frame_offset) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "An event identity points to a missing event-log frame");
+                span.fail(error, "resolve_event_frame");
+                return std::unexpected(error);
+            }
+            if (verified_frames.insert(frame->frame_offset).second) {
+                if (const auto checked = verify_frame_checksum(input, *frame); !checked) {
+                    span.fail(checked.error(), "verify_event_frame");
+                    return std::unexpected(checked.error());
+                }
+            }
+            auto event = read_indexed_event(input, location->second, false);
+            if (!event) {
+                span.fail(event.error(), "decode_selected_event");
+                return std::unexpected(event.error());
+            }
+            if (event->event_id != event_id || event->project != project) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "An event identity selected by the projection index resolved outside its authoritative scope",
+                    "Rebuild the disposable SQLite projection from the verified event log.");
+                span.fail(error, "validate_event_scope");
+                return std::unexpected(error);
+            }
+            hydrated_payload_bytes += static_cast<std::uint64_t>(event->payload_length);
+            result.push_back(std::move(*event));
+        }
+        span.attribute("recode.event_store.read.unique_frame_count", static_cast<std::int64_t>(verified_frames.size()));
+        span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(hydrated_payload_bytes));
+        span.result("loaded_verified_batch");
+        return result;
+    }
+
     /// Visits an ordered history suffix using bounded, hydrated batches from the compact local frame index.
     /// @param project Project identity that scopes this operation.
     /// @param from Inclusive global sequence from which to begin traversal.
@@ -1093,15 +1176,26 @@ private:
     /// @return Decoded envelope with any retained payload verified and hydrated, or an I/O/corruption diagnostic.
     [[nodiscard]] core::Result<core::events::EventEnvelope> read_indexed_event(const EventLocation& location,
                                                                                bool verify_frame) const {
+        std::ifstream input(path_, std::ios::binary);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open events.log for indexed event lookup"));
+        return read_indexed_event(input, location, verify_frame);
+    }
+
+    /// Reads one indexed event through a caller-owned stream so bounded batches can reuse the same file handle.
+    /// @param input Open binary stream positioned independently of prior event reads.
+    /// @param location Local event-log byte offset and encoded event length selected by the index.
+    /// @param verify_frame Whether to confirm the containing frame checksum before decoding the event.
+    /// @return Decoded envelope with any retained payload verified and hydrated, or an I/O/corruption diagnostic.
+    [[nodiscard]] core::Result<core::events::EventEnvelope> read_indexed_event(std::ifstream& input,
+                                                                               const EventLocation& location,
+                                                                               bool verify_frame) const {
         if (location.encoded_size > maximum_encoded_event_bytes_ ||
             location.encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
             location.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "An event-log index points outside supported event bounds"));
-        std::ifstream input(path_, std::ios::binary);
-        if (!input)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to open events.log for indexed event lookup"));
         if (verify_frame) {
             const auto frame = std::ranges::lower_bound(frames_, location.frame_offset, std::ranges::less{},
                                                         &FrameLocation::frame_offset);

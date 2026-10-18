@@ -1,6 +1,7 @@
 // Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle
 // so mutations remain serialized. It commits direct project entities and schedules bounded native analysis waves from
-// newly committed trigger events.
+// newly committed trigger events. Decompilation requests capture an immutable query revision so their function root
+// and provider lookups remain consistent while queued native work runs.
 export module recode.runtime.project.session;
 
 import std;
@@ -549,6 +550,7 @@ public:
     /// `wait_for_capacity` blocks only this caller while a full queue drains.
     /// It returns a task; a missing function snapshot produces a failed task.
     /// The request is queued as one worker operation and may outlive this method call.
+    /// The root function and query providers share one immutable revision snapshot through completion.
     /// @param function Function identity or snapshot to process.
     /// @param priority Scheduling priority assigned to the work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
@@ -575,7 +577,17 @@ public:
                                                                               : "background");
         span.attribute("recode.decompile.wait_for_capacity", wait_for_capacity);
         span.attribute("recode.decompile.signature_override", signature_override.has_value());
-        auto current = projection_->function_at(function.entry);
+        // Capture the function and every later provider lookup from one revision so queued work cannot mix rows from
+        // a later publication with the root snapshot selected here.
+        const auto query_snapshot = projection_->pinned_snapshot();
+        if (!query_snapshot) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "No immutable project query is available for decompilation");
+            span.fail(error, "prepare_snapshot");
+            return submit_error<core::Result<core::Decompilation>>(error);
+        }
+        const auto read_revision = query_snapshot->current_revision();
+        auto current = query_snapshot->function_at(function.entry);
         if (!current || !decompiler_) {
             const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "No decoded function/decompiler is available");
@@ -587,10 +599,10 @@ public:
         core::contracts::DecompileRequest request;
         request.function = *current;
         apply_local_variable_overrides(request.function, std::move(local_variable_overrides));
-        request.read_revision = projection_->checkpoint();
+        request.read_revision = read_revision;
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, projection_, architecture_};
+                                             image_, query_snapshot, architecture_};
         auto operation = std::make_shared<core::contracts::OperationControl>();
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
@@ -598,7 +610,7 @@ public:
         span.attribute("recode.decompile.route", "direct_function_snapshot");
         try {
             auto task = decompiler_->decompile(std::move(request),
-                                               core::contracts::OperationContext{config_.id, projection_->checkpoint(),
+                                               core::contracts::OperationContext{config_.id, read_revision,
                                                                                  operation->cancellation(), operation,
                                                                                  operation_id},
                                                priority, wait_for_capacity);
