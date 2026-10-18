@@ -267,6 +267,195 @@ TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSame
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies typed-data candidates coexist with code at the same address and preserve selection, facts, and tombstones.
+TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTombstones) {
+    const auto directory = temporary_project_path("typed-data-candidates");
+    const core::ProjectId project{"typed-data-candidates-project"};
+    const core::CorrelationId correlation{"typed-data-candidates-correlation"};
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    core::DataObject unknown_value;
+    unknown_value.id = core::EntityId{"typed-data-candidate-a"};
+    unknown_value.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2000U},
+                                             core::Address{core::AddressSpaceId{"ram"}, 0x2003U}};
+    unknown_value.type_state = core::FactState::unknown;
+    unknown_value.value_state = core::FactState::empty;
+    unknown_value.display = "untyped bytes";
+    unknown_value.selection = core::CandidateSelectionState::candidate;
+    core::DataObject selected_value;
+    selected_value.id = core::EntityId{"typed-data-candidate-b"};
+    selected_value.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2002U},
+                                              core::Address{core::AddressSpaceId{"ram"}, 0x2005U}};
+    selected_value.type_state = core::FactState::present;
+    selected_value.type = core::DataTypeId{"u32"};
+    selected_value.value_state = core::FactState::unavailable;
+    selected_value.display = "u32";
+    selected_value.selection = core::CandidateSelectionState::selected;
+    core::MemoryRegion region;
+    region.id = core::EntityId{"typed-data-candidate-region"};
+    region.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2000U},
+                                      core::Address{core::AddressSpaceId{"ram"}, 0x2fffU}};
+    region.name = "initialized-image-data";
+    region.initialized = true;
+    region.headers = true;
+    region.file_backed = true;
+    region.artifact_range = std::pair<std::uint64_t, std::uint64_t>{0x2000U, 0x1000U};
+    region.artifact_range_state = core::FactState::present;
+    region.provenance = "primary-image-loader";
+    core::Instruction overlapping_code;
+    overlapping_code.key = core::InstructionKey{core::EntityId{"typed-data-overlap-code"},
+                                                core::Address{core::AddressSpaceId{"ram"}, 0x2002U}};
+    overlapping_code.length = 1U;
+    overlapping_code.mnemonic = "nop";
+    overlapping_code.assembly = "nop";
+    overlapping_code.architecture = "x86-64";
+    overlapping_code.provenance = "decoder";
+    const std::array candidate_events{
+        core::events::data_object_state_changed(project, unknown_value, correlation),
+        core::events::data_object_state_changed(project, selected_value, correlation),
+        core::events::memory_state_changed(project, region, correlation),
+        core::events::listing_state_changed(project, overlapping_code, correlation)};
+    const auto candidates_committed = coordinator.commit(project, std::span{candidate_events});
+    ASSERT_TRUE(candidates_committed) << (candidates_committed ? "" : candidates_committed.error().message);
+
+    const auto page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->total_count, 2U);
+    const auto* rows = std::get_if<std::vector<core::DataObject>>(&page->rows);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 2U);
+    EXPECT_EQ((*rows)[0].range.start.offset, 0x2000U);
+    EXPECT_EQ((*rows)[1].range.start.offset, 0x2002U);
+    EXPECT_EQ((*rows)[0].type_state, core::FactState::unknown);
+    EXPECT_EQ((*rows)[0].value_state, core::FactState::empty);
+    EXPECT_EQ((*rows)[1].type, core::DataTypeId{"u32"});
+    EXPECT_EQ((*rows)[1].value_state, core::FactState::unavailable);
+    EXPECT_EQ((*rows)[1].selection, core::CandidateSelectionState::selected);
+    const auto memory_regions = projection->memory_regions();
+    ASSERT_EQ(memory_regions.size(), 1U);
+    EXPECT_TRUE(memory_regions.front().initialized);
+    EXPECT_TRUE(memory_regions.front().headers);
+    EXPECT_TRUE(memory_regions.front().file_backed);
+    EXPECT_EQ(memory_regions.front().artifact_range, region.artifact_range);
+    EXPECT_EQ(memory_regions.front().provenance, "primary-image-loader");
+    const auto current_code = projection->instruction_at(overlapping_code.key.address);
+    ASSERT_TRUE(current_code);
+    EXPECT_EQ(current_code->key.entity, overlapping_code.key.entity);
+
+    const auto removal = core::events::data_object_removed(project, unknown_value.id, correlation,
+                                                            "remove-typed-data-candidate-a");
+    const auto removed = coordinator.commit(project, std::span{&removal, 1U});
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    const auto after_removal_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(after_removal_page) << (after_removal_page ? "" : after_removal_page.error().message);
+    ASSERT_EQ(after_removal_page->total_count, 1U);
+    const auto* remaining_page_rows = std::get_if<std::vector<core::DataObject>>(&after_removal_page->rows);
+    ASSERT_NE(remaining_page_rows, nullptr);
+    ASSERT_EQ(remaining_page_rows->size(), 1U);
+    EXPECT_EQ(remaining_page_rows->front().id, selected_value.id);
+    const auto after_removal = projection->data_objects();
+    ASSERT_EQ(after_removal.size(), 1U);
+    EXPECT_EQ(after_removal.front().id, selected_value.id);
+    ASSERT_TRUE(coordinator.rebuild(project));
+    const auto after_replay = projection->data_objects();
+    ASSERT_EQ(after_replay.size(), 1U);
+    EXPECT_EQ(after_replay.front().id, selected_value.id);
+    const auto replayed_regions = projection->memory_regions();
+    ASSERT_EQ(replayed_regions.size(), 1U);
+    EXPECT_EQ(replayed_regions.front().artifact_range, region.artifact_range);
+    EXPECT_TRUE(replayed_regions.front().file_backed);
+    const auto replayed_code = projection->instruction_at(overlapping_code.key.address);
+    ASSERT_TRUE(replayed_code);
+    EXPECT_EQ(replayed_code->key.entity, overlapping_code.key.entity);
+}
+
+/// Verifies function metadata and committed locals survive the live reducer and a complete event-log rebuild.
+TEST(RuntimeInfrastructureTest, CommittedFunctionFactsPersistAndReplayWithoutTransientLocals) {
+    const auto directory = temporary_project_path("committed-function-facts");
+    const core::ProjectId project{"committed-function-facts-project"};
+    const core::CorrelationId correlation{"committed-function-facts-correlation"};
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"committed-function"}, core::Address{ram, 0x4000U}};
+    function.name = "committed_function";
+    function.external = true;
+    function.external_state = core::FactState::present;
+    function.thunk_target = core::FunctionKey{core::EntityId{"committed-function.target"},
+                                              core::Address{ram, 0x3f00U}};
+    function.thunk_target_state = core::FactState::present;
+    function.stack_frame = core::VariableStorage{{core::StorageLocation{"stack", 0x20U, 8U}}};
+    function.stack_frame_state = core::FactState::present;
+    function.variables_state = core::FactState::present;
+    core::VariableDescription committed_local;
+    committed_local.id = core::EntityId{"committed-function.local.result"};
+    committed_local.name = "result";
+    committed_local.name_state = core::FactState::present;
+    committed_local.type = core::DataTypeId{"u64"};
+    committed_local.type_state = core::FactState::present;
+    committed_local.storage.pieces.emplace_back("stack", 0x28U, 8U);
+    committed_local.storage_state = core::FactState::present;
+    committed_local.live_ranges.push_back(
+        core::AddressRange{core::Address{ram, 0x4000U}, core::Address{ram, 0x4010U}});
+    committed_local.live_ranges_state = core::FactState::present;
+    committed_local.committed = true;
+    committed_local.source = "user";
+    function.variables.push_back(committed_local);
+    core::VariableDescription transient_local;
+    transient_local.id = core::EntityId{"committed-function.local.temporary"};
+    transient_local.name = "temporary";
+    function.variables.push_back(transient_local);
+
+    const auto draft = core::events::function_state_changed(project, function, correlation);
+    const auto committed = coordinator.commit(project, std::span{&draft, 1U});
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+    // Reuse one assertion block so the live reducer and full replay must expose the same committed-only facts.
+    const auto assert_facts = [&](const std::vector<core::FunctionSnapshot>& functions) {
+        const auto current = std::ranges::find_if(functions, [&](const auto& candidate) {
+            return candidate.key.entity == function.key.entity;
+        });
+        ASSERT_NE(current, functions.end());
+        EXPECT_TRUE(current->external);
+        EXPECT_EQ(current->thunk_target, function.thunk_target);
+        ASSERT_TRUE(current->stack_frame);
+        ASSERT_EQ(current->stack_frame->pieces.size(), 1U);
+        EXPECT_EQ(current->stack_frame_state, core::FactState::present);
+        ASSERT_EQ(current->variables.size(), 1U);
+        EXPECT_EQ(current->variables.front().id, committed_local.id);
+        EXPECT_EQ(current->variables.front().type, committed_local.type);
+        EXPECT_EQ(current->variables.front().live_ranges, committed_local.live_ranges);
+    };
+    const auto function_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::functions}, 0U, 8U);
+    ASSERT_TRUE(function_page) << (function_page ? "" : function_page.error().message);
+    const auto* function_rows = std::get_if<std::vector<core::FunctionSnapshot>>(&function_page->rows);
+    ASSERT_NE(function_rows, nullptr);
+    assert_facts(*function_rows);
+    ASSERT_TRUE(coordinator.rebuild(project));
+    const auto replayed_function_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::functions}, 0U, 8U);
+    ASSERT_TRUE(replayed_function_page) << (replayed_function_page ? "" : replayed_function_page.error().message);
+    const auto* replayed_function_rows =
+        std::get_if<std::vector<core::FunctionSnapshot>>(&replayed_function_page->rows);
+    ASSERT_NE(replayed_function_rows, nullptr);
+    assert_facts(*replayed_function_rows);
+}
+
 /// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
 TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentlyAndReplays) {
     const auto directory = temporary_project_path("listing-chunk-event-replay");
@@ -740,7 +929,21 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
     replacement.mnemonic = "ret";
     replacement.assembly = "ret";
-    replacement.flow = {};
+    replacement.architecture = "x86-64";
+    replacement.flow.kind = core::FlowKind::conditional_call;
+    replacement.flow.target = core::Address{core::AddressSpaceId{"overlay"}, 0x90U};
+    replacement.flow.has_fallthrough = true;
+    core::InstructionOperand replacement_operand;
+    replacement_operand.text = "rax+4";
+    replacement_operand.kind = core::OperandKind::memory;
+    replacement_operand.scalar = core::Scalar{0x104U, 32U, false, true, true};
+    replacement_operand.address = core::Address{core::AddressSpaceId{"overlay"}, 0x104U};
+    replacement_operand.register_value = core::RegisterDescriptor{
+        "rax", core::StorageLocation{"register", 0U, 8U}, "RAX", std::string{"xmm0"}, 8U, 32U};
+    replacement_operand.value_mask = {0xf0U, 0x0fU};
+    replacement_operand.objects.push_back(
+        core::OperandObject{core::OperandObject::Kind::address, 0x104, true, true, true});
+    replacement.operands.push_back(replacement_operand);
     core::events::InstructionOverride replacement_edit;
     replacement_edit.override_identity = "overlay-replacement-edit";
     replacement_edit.operation = core::events::InstructionOverrideOperation::replace;
@@ -759,6 +962,21 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     EXPECT_EQ(replaced_lookup->candidates.front().instruction.mnemonic, "ret");
     EXPECT_EQ(replaced_lookup->candidates.front().override_identity, replacement_edit.override_identity);
     EXPECT_TRUE(replaced_lookup->candidates.front().instruction.instruction_mask.empty());
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.architecture, "x86-64");
+    ASSERT_TRUE(replaced_lookup->candidates.front().instruction.flow.target);
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->space.name(), "overlay");
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->offset, 0x90U);
+    ASSERT_EQ(replaced_lookup->candidates.front().instruction.operands.size(), 1U);
+    const auto& replaced_operand = replaced_lookup->candidates.front().instruction.operands.front();
+    EXPECT_EQ(replaced_operand.text, "rax+4");
+    EXPECT_EQ(replaced_operand.scalar, replacement_operand.scalar);
+    EXPECT_EQ(replaced_operand.address, replacement_operand.address);
+    ASSERT_TRUE(replaced_operand.register_value);
+    EXPECT_EQ(replaced_operand.register_value->parent, replacement_operand.register_value->parent);
+    EXPECT_EQ(replaced_operand.value_mask, replacement_operand.value_mask);
+    ASSERT_EQ(replaced_operand.objects.size(), 1U);
+    EXPECT_EQ(replaced_operand.objects.front().value, 0x104);
+    EXPECT_TRUE(replaced_operand.objects.front().address_scalar);
 
     // A stable override ID is its retry key: different content with that ID conflicts before the event log advances.
     auto conflicting_retry = replacement_edit;
@@ -779,11 +997,20 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     EXPECT_TRUE(invalidated_function->instruction_starts.empty());
     EXPECT_TRUE(invalidated_function->blocks.empty());
 
-    // Replacing the old branch with a return removes its stale direct-flow row while the following branch remains.
+    // The replacement's cross-space conditional call and the following branch each own one current flow row.
     auto flow_rows = (*flow_connection)->scalar_u64(
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
     ASSERT_TRUE(flow_rows);
-    EXPECT_EQ(*flow_rows, 1U);
+    EXPECT_EQ(*flow_rows, 2U);
+    const auto cross_space_flow = (*flow_connection)->query_text_rows(
+        "SELECT target_space,target_address_key FROM references_projection WHERE producer_id=? AND source_space=? "
+        "AND source_address_key=?;",
+        std::vector<std::string>{"listing_flow_projection", "ram", std::to_string(instruction_address)});
+    ASSERT_TRUE(cross_space_flow);
+    ASSERT_EQ(cross_space_flow->size(), 1U);
+    ASSERT_EQ(cross_space_flow->front().size(), 2U);
+    EXPECT_EQ(cross_space_flow->front()[0], "overlay");
+    EXPECT_EQ(cross_space_flow->front()[1], std::to_string(0x90U));
 
     core::Instruction alternative = replacement;
     alternative.key.entity = core::EntityId{"overlay-user-alternative"};

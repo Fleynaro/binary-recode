@@ -27,9 +27,9 @@ namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
 /// Version of the complete disposable SQLite table layout accepted by this runtime.
-inline constexpr std::uint32_t sqlite_projection_schema_version{6U};
+inline constexpr std::uint32_t sqlite_projection_schema_version{7U};
 /// Version of the event reducers whose outcomes are represented by the current SQLite rows.
-inline constexpr std::uint32_t sqlite_projection_resolver_version{6U};
+inline constexpr std::uint32_t sqlite_projection_resolver_version{7U};
 
 /// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
@@ -185,13 +185,19 @@ public:
             "source_service TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS memory_regions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, readable INTEGER NOT "
-            "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL);"
+            "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL, initialized INTEGER NOT NULL, headers INTEGER "
+            "NOT NULL, file_backed INTEGER NOT NULL, artifact_range_state INTEGER NOT NULL, artifact_range_start TEXT "
+            "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS analysis_runs(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, sequence INTEGER "
             "NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, address INTEGER NOT NULL, type TEXT "
-            "NOT NULL, value TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
+            "start_address TEXT NOT NULL, start_key TEXT NOT NULL, end_address TEXT NOT NULL, end_key TEXT NOT NULL, "
+            "type_state INTEGER NOT NULL, type TEXT NOT NULL, display TEXT NOT NULL, value_state INTEGER NOT NULL, "
+            "value TEXT NOT NULL, read_only INTEGER NOT NULL, aligned INTEGER NOT NULL, string_value INTEGER NOT NULL, "
+            "selection INTEGER NOT NULL, provenance TEXT NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS data_objects_by_range ON data_objects(space,start_key,end_key,selection,entity_id);"
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
@@ -950,6 +956,10 @@ private:
     /// @return Success after both row families change, or a checked payload/SQLite diagnostic.
     [[nodiscard]] core::Result<void> persist_listing_snapshot(
         const core::events::EventEnvelope& event, const std::map<std::string, std::string>& fields) {
+        if (event.schema_version != core::events::listing_state_event_schema_version ||
+            !core::events::has_supported_listing_state_fields_v2(fields))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Listing snapshot schema or field set is unsupported"));
         // Treat missing optional text as empty, while numeric fields below remain required and strictly parsed.
         const auto field = [&fields](std::string_view name) -> std::string {
             const auto found = fields.find(std::string{name});
@@ -993,7 +1003,8 @@ private:
         if (!written)
             return std::unexpected(written.error());
         return persist_listing_flow_reference(*connection_, field("space"), std::to_string(*address),
-                                              field("flow_kind"), field("flow_target"), event.source_service,
+                                              field("flow_kind"), field("flow_target_space"), field("flow_target"),
+                                              event.source_service,
                                               event.global_sequence);
     }
 
@@ -1053,7 +1064,7 @@ private:
                     return std::unexpected(prior_chunk.error());
                 for (const auto& record : prior_chunk->records())
                     if (const auto removed_flow = persist_listing_flow_reference(
-                            *connection_, owner.address_space, std::to_string(record.address_offset), "0", {},
+                            *connection_, owner.address_space, std::to_string(record.address_offset), "0", {}, {},
                             owner.producer_id, sequence);
                         !removed_flow)
                         return removed_flow;
@@ -1100,7 +1111,7 @@ private:
             if (address < scope_start || address > scope_end_inclusive)
                 continue;
             if (const auto removed_flow = persist_listing_flow_reference(*connection_, owner.address_space, row[1],
-                                                                         "0", {}, owner.producer_id, sequence);
+                                                                         "0", {}, {}, owner.producer_id, sequence);
                 !removed_flow)
                 return removed_flow;
             const std::vector<SqliteParameter> delete_values{row[0]};
@@ -1211,6 +1222,8 @@ private:
                                                          "Chunk listing snapshot is missing its flow kind"));
             if (const auto flow = persist_listing_flow_reference(
                     *connection_, metadata->owner.address_space, address->second, flow_kind->second,
+                    fields.contains("flow_target_space") ? std::string_view{fields.at("flow_target_space")}
+                                                          : std::string_view{},
                     flow_target == fields.end() ? std::string_view{} : std::string_view{flow_target->second},
                     event.source_service, event.global_sequence);
                 !flow)
@@ -1568,11 +1581,12 @@ private:
         if (selected == candidates.end() || !selected->second.visible)
             selected = std::ranges::find_if(candidates, [](const auto& item) { return item.second.visible; });
         if (selected == candidates.end())
-            return persist_listing_flow_reference(*connection_, space, address, "0", {}, "user", sequence);
+            return persist_listing_flow_reference(*connection_, space, address, "0", {}, {}, "user", sequence);
         const auto& flow = selected->second.flow;
         const auto kind = std::to_string(std::to_underlying(flow.kind));
+        const auto target_space = flow.target ? std::string{flow.target->space.name()} : std::string{};
         const auto target = flow.target ? std::to_string(flow.target->offset) : std::string{};
-        return persist_listing_flow_reference(*connection_, space, address, kind, target,
+        return persist_listing_flow_reference(*connection_, space, address, kind, target_space, target,
                                               selected->second.provenance, sequence);
     }
 
@@ -1683,12 +1697,20 @@ private:
                 field("id"), field("space"), sqlite_integer_or_text(*start), sqlite_integer_or_text(*end), field("name"),
                 sqlite_integer_or_text(field("r") == "1" ? "1" : "0"),
                 sqlite_integer_or_text(field("w") == "1" ? "1" : "0"),
-                sqlite_integer_or_text(field("x") == "1" ? "1" : "0")};
+                sqlite_integer_or_text(field("x") == "1" ? "1" : "0"),
+                sqlite_integer_or_text(field("initialized")), sqlite_integer_or_text(field("headers")),
+                sqlite_integer_or_text(field("file_backed")), sqlite_integer_or_text(field("artifact_range_state")),
+                field("artifact_range_start"), field("artifact_range_length"), field("provenance")};
             entity_result = execute_entity(
                 "INSERT INTO memory_regions(entity_id,space,start_address,end_address,name,readable,writable,"
-                "executable) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
+                "executable,initialized,headers,file_backed,artifact_range_state,artifact_range_start,"
+                "artifact_range_length,provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
                 "start_address=excluded.start_address,end_address=excluded.end_address,name=excluded.name,"
-                "readable=excluded.readable,writable=excluded.writable,executable=excluded.executable;",
+                "readable=excluded.readable,writable=excluded.writable,executable=excluded.executable,"
+                "initialized=excluded.initialized,headers=excluded.headers,file_backed=excluded.file_backed,"
+                "artifact_range_state=excluded.artifact_range_state,artifact_range_start=excluded.artifact_range_start,"
+                "artifact_range_length=excluded.artifact_range_length,provenance=excluded.provenance;",
                 values);
         } else if (event.event_type == "InstructionOverrideChanged") {
             entity_result = persist_instruction_override(event);
@@ -1720,6 +1742,37 @@ private:
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                 "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority;",
                 values);
+        } else if (event.event_type == "DataObjectStateChanged") {
+            const auto start = number("start");
+            const auto end = number("end");
+            if (!start || !end)
+                return fail(!start ? start.error() : end.error());
+            const auto start_value = parse_decimal(*start);
+            const auto end_value = parse_decimal(*end);
+            if (!start_value || !end_value)
+                return fail(!start_value ? start_value.error() : end_value.error());
+            if (*start_value > *end_value || field("start_space") != field("end_space"))
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt, "Typed-data range is invalid"));
+            const std::vector<SqliteParameter> values{
+                field("id"), field("start_space"), field("start"), padded_decimal(*start_value), field("end"),
+                padded_decimal(*end_value), sqlite_integer_or_text(field("type_state")), field("type"), field("display"),
+                sqlite_integer_or_text(field("value_state")), field("value"),
+                sqlite_integer_or_text(field("read_only")), sqlite_integer_or_text(field("aligned")),
+                sqlite_integer_or_text(field("string_value")), sqlite_integer_or_text(field("selection")),
+                field("provenance")};
+            entity_result = execute_entity(
+                "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
+                "display,value_state,value,read_only,aligned,string_value,selection,provenance) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
+                "space=excluded.space,start_address=excluded.start_address,start_key=excluded.start_key,"
+                "end_address=excluded.end_address,end_key=excluded.end_key,type_state=excluded.type_state,"
+                "type=excluded.type,display=excluded.display,value_state=excluded.value_state,value=excluded.value,"
+                "read_only=excluded.read_only,aligned=excluded.aligned,string_value=excluded.string_value,"
+                "selection=excluded.selection,provenance=excluded.provenance;",
+                values);
+        } else if (event.event_type == "DataObjectRemoved") {
+            const std::vector<SqliteParameter> values{field("id")};
+            entity_result = execute_entity("DELETE FROM data_objects WHERE entity_id=?;", values);
         } else if (event.event_type == "TypeRemoved") {
             const std::vector<std::string> values{field("id")};
             entity_result = execute_entity("DELETE FROM data_types WHERE entity_id=?;", values);
@@ -1800,13 +1853,39 @@ private:
                            {project_->value(), event.aggregate_id});
         }
 
+        if (event.event_type == "DataObjectRemoved") {
+            if (event.schema_version != core::events::data_object_event_schema_version ||
+                !core::events::has_supported_data_object_removed_fields_v1(fields) ||
+                fields.at("id") != event.aggregate_id)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Typed-data tombstone schema or identity is unsupported"));
+            return execute(
+                "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind='data_object' AND entity_id=?;",
+                {project_->value(), event.aggregate_id});
+        }
+
         const bool function_event = event.event_type == "FunctionStateChanged";
         const bool direct_instruction_event = event.event_type == "ListingStateChanged";
         if (function_event &&
             (event.schema_version != core::events::function_event_schema_version ||
-             !core::events::has_supported_function_event_fields_v2(fields)))
+             !core::events::has_supported_function_event_fields_v3(fields)))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Function event schema or field set is unsupported"));
+        if (direct_instruction_event &&
+            (event.schema_version != core::events::listing_state_event_schema_version ||
+             !core::events::has_supported_listing_state_fields_v2(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing event schema or field set is unsupported"));
+        if (event.event_type == "DataObjectStateChanged" &&
+            (event.schema_version != core::events::data_object_event_schema_version ||
+             !core::events::has_supported_data_object_event_fields_v1(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Typed-data event schema or field set is unsupported"));
+        if (event.event_type == "MemoryStateChanged" &&
+            (event.schema_version != core::events::memory_event_schema_version ||
+             !core::events::has_supported_memory_event_fields_v2(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Memory event schema or field set is unsupported"));
         if (event.event_type == "SymbolStateChanged" &&
             (event.schema_version != core::events::symbol_event_schema_version ||
              !core::events::has_supported_symbol_event_fields_v3(fields)))
@@ -1819,6 +1898,7 @@ private:
                 core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
         const bool indexed_entity_event = function_event || direct_instruction_event ||
                                           event.event_type == "MemoryStateChanged" ||
+                                          event.event_type == "DataObjectStateChanged" ||
                                           event.event_type == "SymbolStateChanged" ||
                                           event.event_type == "TypeStateChanged" ||
                                           event.event_type == "TypeFileStateChanged";
@@ -2560,7 +2640,8 @@ private:
     /// @return True only when the decoder may safely treat payload bytes as UTF-8 key/value text.
     [[nodiscard]] static bool is_field_payload_event(std::string_view event_type) {
         static constexpr std::array event_types{
-            "ProjectCreated", "ProjectInputsChanged", "MemoryStateChanged", "ListingStateChanged",
+            "ProjectCreated", "ProjectInputsChanged", "MemoryStateChanged", "DataObjectStateChanged",
+            "DataObjectRemoved", "ListingStateChanged",
             "InstructionOverrideChanged",
             "ListingChunkPublished", "ListingChunkUnpublished",
             "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
@@ -2696,6 +2777,8 @@ private:
             {"ProjectCreated", "Create project"},
             {"ProjectInputsChanged", "Update project inputs"},
             {"MemoryStateChanged", "Update memory region"},
+            {"DataObjectStateChanged", "Set typed-data candidate"},
+            {"DataObjectRemoved", "Remove typed-data candidate"},
             {"ListingStateChanged", "Update instruction"},
             {"InstructionOverrideChanged", "Edit instruction candidate"},
             {"ListingChunkPublished", "Publish instruction chunk"},
@@ -3297,6 +3380,17 @@ private:
             if (!types.empty())
                 description += " to include " + types;
             description += ".";
+        } else if (event.event_type == "DataObjectStateChanged") {
+            description = "Recorded a typed-data candidate";
+            if (!readable_field("display").empty())
+                description += named(readable_field("display"));
+            description += " over " + readable_field("start_space") + ":" + readable_field("start") +
+                           " through " + readable_field("end") + ".";
+            description += field("selection") == std::to_string(std::to_underlying(core::CandidateSelectionState::selected))
+                               ? " This candidate is explicitly selected."
+                               : " This candidate remains available alongside other interpretations.";
+        } else if (event.event_type == "DataObjectRemoved") {
+            description = "Removed the typed-data candidate from current state. Its tombstone remains in project history.";
         } else if (event.event_type == "TypeRemoved") {
             description = "Removed a data type from the current project type registry. "
                            "Its historical event remains in the project log.";

@@ -107,6 +107,31 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
     FunctionSnapshot function;
     function.key = FunctionKey{EntityId{"function-cfg"}, Address{ram, 0x1400}};
     function.name = "conditional_flow";
+    function.external = true;
+    function.external_state = FactState::present;
+    function.thunk_target = FunctionKey{EntityId{"function-cfg.target"}, Address{ram, 0x1300}};
+    function.thunk_target_state = FactState::present;
+    function.stack_frame = VariableStorage{{StorageLocation{"stack", 0x20U, 8U}, StorageLocation{"register", 1U, 8U}}};
+    function.stack_frame_state = FactState::present;
+    function.variables_state = FactState::present;
+    VariableDescription committed_local;
+    committed_local.id = EntityId{"function-cfg.local.value"};
+    committed_local.name = "value";
+    committed_local.name_state = FactState::present;
+    committed_local.type = DataTypeId{"u64"};
+    committed_local.type_state = FactState::present;
+    committed_local.storage.pieces.emplace_back("stack", 0x28U, 8U);
+    committed_local.storage_state = FactState::present;
+    committed_local.live_ranges.push_back(AddressRange{Address{ram, 0x1400}, Address{ram, 0x1404}});
+    committed_local.live_ranges_state = FactState::present;
+    committed_local.source = "user";
+    committed_local.committed = true;
+    function.variables.push_back(committed_local);
+    // Transient decompiler facts remain available to the caller but are omitted from the durable function event.
+    VariableDescription inferred_local;
+    inferred_local.id = EntityId{"function-cfg.local.inferred"};
+    inferred_local.name = "temporary";
+    function.variables.push_back(inferred_local);
     function.instruction_starts = {0x1400, 0x1402, 0x1404};
     function.body.add(AddressRange{Address{ram, 0x1400}, Address{ram, 0x1404}});
 
@@ -129,7 +154,15 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
         events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto fields = events::decode_fields(event.payload);
     EXPECT_EQ(event.schema_version, events::function_event_schema_version);
-    EXPECT_TRUE(events::has_supported_function_event_fields_v2(fields));
+    EXPECT_TRUE(events::has_supported_function_event_fields_v3(fields));
+    EXPECT_EQ(fields.at("external"), "1");
+    EXPECT_EQ(fields.at("thunk_target_id"), "function-cfg.target");
+    EXPECT_EQ(fields.at("stack_frame_piece_count"), "2");
+    EXPECT_EQ(fields.at("variables_state"), std::to_string(std::to_underlying(FactState::present)));
+    EXPECT_EQ(fields.at("variable_count"), "1");
+    EXPECT_EQ(fields.at("variable.0.id"), "function-cfg.local.value");
+    EXPECT_EQ(fields.at("variable.0.storage_count"), "1");
+    EXPECT_EQ(fields.at("variable.0.live_range_count"), "1");
     EXPECT_FALSE(fields.contains("instruction_start_count"));
     EXPECT_FALSE(fields.contains("block.0.instruction_count"));
     EXPECT_EQ(fields.at("block_count"), "2");
@@ -160,7 +193,71 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
 
     auto unsupported = fields;
     unsupported.emplace("function.extra", "1");
-    EXPECT_FALSE(events::has_supported_function_event_fields_v2(unsupported));
+    EXPECT_FALSE(events::has_supported_function_event_fields_v3(unsupported));
+}
+
+/// Verifies point listing events preserve typed operands and cross-space flow facts through the core wire codec.
+TEST(CoreEventTest, ListingStateEventPreservesTypedOperandAndFlowMetadata) {
+    Instruction instruction;
+    instruction.key = InstructionKey{EntityId{"instruction-typed-facts"}, Address{AddressSpaceId{"ram"}, 0x5000U}};
+    instruction.length = 4U;
+    instruction.bytes = Bytes{std::vector<std::uint8_t>{0x48U, 0x8bU, 0x01U, 0x90U}};
+    instruction.instruction_mask = {0xffU, 0xf0U, 0xffU, 0xffU};
+    instruction.mnemonic = "call";
+    instruction.assembly = "call register_target";
+    instruction.architecture = "x86-64";
+    instruction.provenance = "user-analysis";
+    instruction.flow.kind = FlowKind::indirect_call;
+    instruction.flow.target = Address{AddressSpaceId{"overlay"}, 0x12345678U};
+    instruction.flow.indirect_target = StorageLocation{"register", 0x18U, 8U};
+    instruction.flow.has_fallthrough = false;
+    instruction.flow.terminal = true;
+    InstructionOperand operand;
+    operand.text = "register_target+0x4";
+    operand.kind = OperandKind::memory;
+    operand.scalar = Scalar{0xf0000004U, 32U, true, false, true};
+    operand.address = Address{AddressSpaceId{"overlay"}, 0xf0000004U};
+    operand.register_value = RegisterDescriptor{"rax", StorageLocation{"register", 0U, 8U}, "RAX",
+                                                std::string{"xmm0"}, 16U, 32U};
+    operand.value_mask = {0xf0U, 0x0fU};
+    operand.objects.push_back(OperandObject{OperandObject::Kind::address, -4, false, true, true});
+    instruction.operands.push_back(operand);
+
+    const auto event = events::listing_state_changed(ProjectId{"codec-project"}, instruction,
+                                                      CorrelationId{"codec-correlation"});
+    const auto decoded = events::decode_listing_state_payload(event.payload);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(event.schema_version, events::listing_state_event_schema_version);
+    EXPECT_EQ(decoded->key, instruction.key);
+    EXPECT_EQ(decoded->architecture, instruction.architecture);
+    EXPECT_EQ(decoded->provenance, instruction.provenance);
+    EXPECT_EQ(decoded->flow.kind, instruction.flow.kind);
+    EXPECT_EQ(decoded->flow.target, instruction.flow.target);
+    EXPECT_EQ(decoded->flow.indirect_target, instruction.flow.indirect_target);
+    EXPECT_EQ(decoded->flow.has_fallthrough, instruction.flow.has_fallthrough);
+    EXPECT_EQ(decoded->flow.terminal, instruction.flow.terminal);
+    ASSERT_EQ(decoded->operands.size(), 1U);
+    const auto& decoded_operand = decoded->operands.front();
+    EXPECT_EQ(decoded_operand.text, operand.text);
+    EXPECT_EQ(decoded_operand.kind, operand.kind);
+    EXPECT_EQ(decoded_operand.scalar, operand.scalar);
+    EXPECT_EQ(decoded_operand.address, operand.address);
+    ASSERT_TRUE(decoded_operand.register_value);
+    EXPECT_EQ(decoded_operand.register_value->name, "rax");
+    EXPECT_EQ(decoded_operand.register_value->storage, operand.register_value->storage);
+    EXPECT_EQ(decoded_operand.register_value->display_name, "RAX");
+    EXPECT_EQ(decoded_operand.register_value->parent, operand.register_value->parent);
+    EXPECT_EQ(decoded_operand.register_value->bit_offset, 16U);
+    EXPECT_EQ(decoded_operand.register_value->bit_size, 32U);
+    EXPECT_EQ(decoded_operand.value_mask, operand.value_mask);
+    ASSERT_EQ(decoded_operand.objects.size(), 1U);
+    EXPECT_EQ(decoded_operand.objects.front().value, -4);
+    EXPECT_TRUE(decoded_operand.objects.front().address_scalar);
+    EXPECT_TRUE(decoded_operand.objects.front().relocated);
+    auto fields = events::decode_fields(event.payload);
+    EXPECT_TRUE(events::has_supported_listing_state_fields_v2(fields));
+    fields.emplace("operand.unrecognized", "unexpected");
+    EXPECT_FALSE(events::has_supported_listing_state_fields_v2(fields));
 }
 
 } // namespace

@@ -7,18 +7,20 @@ import std;
 import recode.core.address_range;
 import recode.core.events.event;
 import recode.core.function;
+import recode.core.fact_state;
+import recode.core.variable;
 import recode.core.digest;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
 
 /// Current durable schema for compact FunctionStateChanged snapshots.
-inline constexpr std::uint32_t function_event_schema_version{2U};
+inline constexpr std::uint32_t function_event_schema_version{3U};
 
-/// Validates the exact field set emitted by the active compact function snapshot format.
+/// Validates the exact field set emitted by the active function snapshot format, including committed variables.
 /// @param fields Decoded key-value payload from one FunctionStateChanged event.
-/// @return True only when every declared range, block, edge, and signature child is present without extras.
-[[nodiscard]] inline bool has_supported_function_event_fields_v2(const std::map<std::string, std::string>& fields) {
+/// @return True only when all declared child fields and explicit knowledge states are consistent and no extras exist.
+[[nodiscard]] inline bool has_supported_function_event_fields_v3(const std::map<std::string, std::string>& fields) {
     const auto count_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
         const auto iterator = fields.find(std::string{key});
         if (iterator == fields.end() || iterator->second.empty())
@@ -30,9 +32,17 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
             return std::nullopt;
         return value;
     };
-    static constexpr std::array<std::string_view, 12> fixed_fields{
-        "id", "space", "entry", "name", "namespace", "end", "status", "no_return", "has_signature",
-        "body_range_count", "block_count", "signature_id"};
+    const auto fact_state = [&](std::string_view key) -> std::optional<std::uint64_t> {
+        const auto value = count_field(key);
+        if (!value || *value > std::to_underlying(FactState::present))
+            return std::nullopt;
+        return value;
+    };
+    static constexpr std::array<std::string_view, 20> fixed_fields{
+        "id", "space", "entry", "name", "namespace", "end", "status", "no_return", "external",
+        "external_state", "thunk_target_state", "stack_frame_state", "stack_frame_piece_count",
+        "signature_state", "has_signature", "variables_state", "variable_count", "body_range_count",
+        "block_count", "signature_id"};
     if (fields.size() < fixed_fields.size() ||
         !std::ranges::all_of(fixed_fields, [&](std::string_view field) {
             return fields.contains(std::string{field});
@@ -40,14 +50,90 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
         return false;
     const auto body_range_count = count_field("body_range_count");
     const auto block_count = count_field("block_count");
+    const auto stack_frame_piece_count = count_field("stack_frame_piece_count");
+    const auto variable_count = count_field("variable_count");
+    const auto external_state = fact_state("external_state");
+    const auto thunk_target_state = fact_state("thunk_target_state");
+    const auto stack_frame_state = fact_state("stack_frame_state");
+    const auto signature_state = fact_state("signature_state");
+    const auto variables_state = fact_state("variables_state");
     const auto has_signature = fields.find("has_signature");
-    if (!body_range_count || !block_count || has_signature == fields.end() ||
-        (has_signature->second != "0" && has_signature->second != "1"))
+    const auto external = fields.find("external");
+    const auto no_return = fields.find("no_return");
+    if (!body_range_count || !block_count || !stack_frame_piece_count || !variable_count || !external_state ||
+        !thunk_target_state || !stack_frame_state || !signature_state || !variables_state ||
+        has_signature == fields.end() || external == fields.end() || no_return == fields.end() ||
+        (has_signature->second != "0" && has_signature->second != "1") ||
+        (external->second != "0" && external->second != "1") ||
+        (no_return->second != "0" && no_return->second != "1") ||
+        (*external_state != std::to_underlying(FactState::present) && external->second != "0") ||
+        ((has_signature->second == "1") != (*signature_state == std::to_underlying(FactState::present))) ||
+        ((*stack_frame_state == std::to_underlying(FactState::present)) != (*stack_frame_piece_count > 0U)) ||
+        ((*stack_frame_state != std::to_underlying(FactState::present) &&
+          *stack_frame_state != std::to_underlying(FactState::empty)) && *stack_frame_piece_count != 0U) ||
+        ((*variables_state == std::to_underlying(FactState::present)) != (*variable_count > 0U)) ||
+        ((*variables_state != std::to_underlying(FactState::present) &&
+          *variables_state != std::to_underlying(FactState::empty)) && *variable_count != 0U))
         return false;
 
     std::set<std::string> expected;
     for (const auto field : fixed_fields)
         expected.emplace(field);
+    if (*thunk_target_state == std::to_underlying(FactState::present))
+        for (const auto field : {"thunk_target_id", "thunk_target_space", "thunk_target_entry"})
+            expected.emplace(field);
+    for (std::uint64_t index = 0; index < *stack_frame_piece_count; ++index) {
+        const auto prefix = "stack_frame.piece." + std::to_string(index) + ".";
+        for (const auto field : {"space", "offset", "size"})
+            expected.insert(prefix + field);
+    }
+    for (std::uint64_t index = 0; index < *variable_count; ++index) {
+        const auto prefix = "variable." + std::to_string(index) + ".";
+        for (const auto field : {"id", "name_state", "name", "type_state", "type", "storage_state",
+                                 "storage_count", "live_ranges_state", "live_range_count", "source", "isolated",
+                                 "committed", "first_use_state", "first_use"})
+            expected.insert(prefix + field);
+        static constexpr std::array<std::string_view, 14> variable_fields{
+            "id", "name_state", "name", "type_state", "type", "storage_state", "storage_count",
+            "live_ranges_state", "live_range_count", "source", "isolated", "committed", "first_use_state",
+            "first_use"};
+        if (!std::ranges::all_of(variable_fields, [&](std::string_view field) {
+                return fields.contains(prefix + std::string{field});
+            }))
+            return false;
+        const auto name_state = fact_state(prefix + "name_state");
+        const auto type_state = fact_state(prefix + "type_state");
+        const auto storage_state = fact_state(prefix + "storage_state");
+        const auto live_ranges_state = fact_state(prefix + "live_ranges_state");
+        const auto first_use_state = fact_state(prefix + "first_use_state");
+        const auto storage_count = count_field(prefix + "storage_count");
+        const auto live_range_count = count_field(prefix + "live_range_count");
+        if (!name_state || !type_state || !storage_state || !live_ranges_state || !first_use_state || !storage_count ||
+            !live_range_count ||
+            ((*name_state == std::to_underlying(FactState::present)) !=
+             !fields.at(prefix + "name").empty()) ||
+            ((*type_state == std::to_underlying(FactState::present)) != !fields.at(prefix + "type").empty()) ||
+            ((*storage_state == std::to_underlying(FactState::present)) != (*storage_count > 0U)) ||
+            ((*live_ranges_state == std::to_underlying(FactState::present)) != (*live_range_count > 0U)) ||
+            ((*first_use_state == std::to_underlying(FactState::present)) != !fields.at(prefix + "first_use").empty()) ||
+            (fields.at(prefix + "committed") != "1") ||
+            (fields.at(prefix + "isolated") != "0" && fields.at(prefix + "isolated") != "1") ||
+            ((*storage_state != std::to_underlying(FactState::present) &&
+              *storage_state != std::to_underlying(FactState::empty)) && *storage_count != 0U) ||
+            ((*live_ranges_state != std::to_underlying(FactState::present) &&
+              *live_ranges_state != std::to_underlying(FactState::empty)) && *live_range_count != 0U))
+            return false;
+        for (std::uint64_t piece = 0; piece < *storage_count; ++piece) {
+            const auto storage_prefix = prefix + "storage." + std::to_string(piece) + ".";
+            for (const auto field : {"space", "offset", "size"})
+                expected.insert(storage_prefix + field);
+        }
+        for (std::uint64_t range = 0; range < *live_range_count; ++range) {
+            const auto range_prefix = prefix + "live_range." + std::to_string(range) + ".";
+            for (const auto field : {"start_space", "start", "end_space", "end"})
+                expected.insert(range_prefix + field);
+        }
+    }
     for (std::uint64_t index = 0; index < *body_range_count; ++index) {
         const auto prefix = "body_range." + std::to_string(index) + ".";
         for (const auto field : {"start_space", "start", "end_space", "end"})
@@ -170,6 +256,25 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
         });
         end = std::to_string(maximum->end.offset);
     }
+    const auto state_for_collection = [](FactState state, bool has_items) {
+        if (has_items)
+            return FactState::present;
+        return state == FactState::present ? FactState::empty : state;
+    };
+    const auto external_state = function.external ? FactState::present : function.external_state;
+    const auto thunk_target_state = function.thunk_target ? FactState::present : function.thunk_target_state;
+    const auto stack_frame_state = function.stack_frame
+                                       ? function.stack_frame->pieces.empty() ? FactState::empty : FactState::present
+                                       : function.stack_frame_state;
+    const auto signature_state = function.signature ? FactState::present : function.signature_state;
+    std::vector<const VariableDescription*> committed_variables;
+    for (const auto& variable : function.variables)
+        if (variable.committed)
+            committed_variables.push_back(std::addressof(variable));
+    const auto variables_state = state_for_collection(function.variables_state, !committed_variables.empty());
+    const auto stack_frame_piece_count = stack_frame_state == FactState::present && function.stack_frame
+                                             ? function.stack_frame->pieces.size()
+                                             : 0U;
     std::map<std::string, std::string> fields{
         {"id", function.key.entity.value()},
         {"space", function.key.entry.space.name()},
@@ -179,9 +284,30 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
         {"end", end},
         {"status", function.analysis_status},
         {"no_return", function.no_return ? "1" : "0"},
+        {"external", function.external ? "1" : "0"},
+        {"external_state", std::to_string(std::to_underlying(external_state))},
+        {"thunk_target_state", std::to_string(std::to_underlying(thunk_target_state))},
+        {"stack_frame_state", std::to_string(std::to_underlying(stack_frame_state))},
+        {"stack_frame_piece_count", std::to_string(stack_frame_piece_count)},
+        {"signature_state", std::to_string(std::to_underlying(signature_state))},
         {"has_signature", function.signature ? "1" : "0"},
+        {"variables_state", std::to_string(std::to_underlying(variables_state))},
+        {"variable_count", std::to_string(committed_variables.size())},
         {"body_range_count", std::to_string(function.body.ranges().size())},
         {"block_count", std::to_string(function.blocks.size())}};
+    if (function.thunk_target && thunk_target_state == FactState::present) {
+        fields.emplace("thunk_target_id", function.thunk_target->entity.value());
+        fields.emplace("thunk_target_space", function.thunk_target->entry.space.name());
+        fields.emplace("thunk_target_entry", std::to_string(function.thunk_target->entry.offset));
+    }
+    if (function.stack_frame && stack_frame_state == FactState::present)
+        for (std::size_t index = 0; index < function.stack_frame->pieces.size(); ++index) {
+            const auto prefix = "stack_frame.piece." + std::to_string(index) + ".";
+            const auto& piece = function.stack_frame->pieces[index];
+            fields.emplace(prefix + "space", piece.space.name());
+            fields.emplace(prefix + "offset", std::to_string(piece.offset));
+            fields.emplace(prefix + "size", std::to_string(piece.size));
+        }
     // This maximum is a derived SQL candidate-pruning bound; exact membership is represented by every body range.
     for (std::size_t index = 0; index < function.body.ranges().size(); ++index) {
         const auto prefix = "body_range." + std::to_string(index) + ".";
@@ -190,6 +316,45 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
         fields.emplace(prefix + "start", std::to_string(range.start.offset));
         fields.emplace(prefix + "end_space", range.end.space.name());
         fields.emplace(prefix + "end", std::to_string(range.end.offset));
+    }
+    for (std::size_t index = 0; index < committed_variables.size(); ++index) {
+        const auto prefix = "variable." + std::to_string(index) + ".";
+        const auto& variable = *committed_variables[index];
+        const auto name_state = !variable.name.empty() ? FactState::present : variable.name_state;
+        const auto type_state = !variable.type.value().empty() ? FactState::present : variable.type_state;
+        const auto storage_state = !variable.storage.pieces.empty() ? FactState::present : variable.storage_state;
+        const auto live_ranges_state = !variable.live_ranges.empty() ? FactState::present : variable.live_ranges_state;
+        const auto first_use_state = variable.first_use_address ? FactState::present : FactState::unknown;
+        fields.emplace(prefix + "id", variable.id.value());
+        fields.emplace(prefix + "name_state", std::to_string(std::to_underlying(name_state)));
+        fields.emplace(prefix + "name", variable.name);
+        fields.emplace(prefix + "type_state", std::to_string(std::to_underlying(type_state)));
+        fields.emplace(prefix + "type", variable.type.value());
+        fields.emplace(prefix + "storage_state", std::to_string(std::to_underlying(storage_state)));
+        fields.emplace(prefix + "storage_count", std::to_string(variable.storage.pieces.size()));
+        fields.emplace(prefix + "live_ranges_state", std::to_string(std::to_underlying(live_ranges_state)));
+        fields.emplace(prefix + "live_range_count", std::to_string(variable.live_ranges.size()));
+        fields.emplace(prefix + "source", variable.source);
+        fields.emplace(prefix + "isolated", variable.isolated ? "1" : "0");
+        fields.emplace(prefix + "committed", "1");
+        fields.emplace(prefix + "first_use_state", std::to_string(std::to_underlying(first_use_state)));
+        fields.emplace(prefix + "first_use", variable.first_use_address ? std::to_string(*variable.first_use_address)
+                                                                          : std::string{});
+        for (std::size_t piece_index = 0; piece_index < variable.storage.pieces.size(); ++piece_index) {
+            const auto storage_prefix = prefix + "storage." + std::to_string(piece_index) + ".";
+            const auto& piece = variable.storage.pieces[piece_index];
+            fields.emplace(storage_prefix + "space", piece.space.name());
+            fields.emplace(storage_prefix + "offset", std::to_string(piece.offset));
+            fields.emplace(storage_prefix + "size", std::to_string(piece.size));
+        }
+        for (std::size_t range_index = 0; range_index < variable.live_ranges.size(); ++range_index) {
+            const auto range_prefix = prefix + "live_range." + std::to_string(range_index) + ".";
+            const auto& range = variable.live_ranges[range_index];
+            fields.emplace(range_prefix + "start_space", range.start.space.name());
+            fields.emplace(range_prefix + "start", std::to_string(range.start.offset));
+            fields.emplace(range_prefix + "end_space", range.end.space.name());
+            fields.emplace(range_prefix + "end", std::to_string(range.end.offset));
+        }
     }
     for (std::size_t index = 0; index < function.blocks.size(); ++index) {
         const auto prefix = "block." + std::to_string(index) + ".";
@@ -215,7 +380,7 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
                            block.predecessors[predecessor_index].value());
     }
     std::string signature_id;
-    if (function.signature) {
+    if (function.signature && signature_state == FactState::present) {
         fields.emplace("signature.comment", function.signature->comment);
         fields.emplace("signature.return_type", function.signature->return_type.value());
         fields.emplace("signature.calling_convention", function.signature->calling_convention.name);
@@ -266,7 +431,7 @@ inline constexpr std::uint32_t function_event_schema_version{2U};
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);
         idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
                           "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function) +
-                          "-snapshot-sha256-v2-" + sha256_digest_hex(payload);
+                          "-snapshot-sha256-v3-" + sha256_digest_hex(payload);
     }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged",
                       function_event_schema_version, correlation, std::nullopt, source,

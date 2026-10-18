@@ -196,6 +196,7 @@ namespace core = recode::core;
 /// @param source_space Named address space containing the decoded instruction.
 /// @param source_address Exact instruction address in unsigned decimal form.
 /// @param flow_kind Serialized `FlowKind` discriminator from the durable listing event.
+/// @param flow_target_space Optional named address space containing the direct flow destination.
 /// @param flow_target Optional direct target offset in unsigned decimal form; an empty value removes any old flow row.
 /// @param provenance Source service that produced the durable listing event.
 /// @param sequence Global event sequence used to preserve deterministic projection ordering.
@@ -204,6 +205,7 @@ namespace core = recode::core;
                                                                   std::string_view source_space,
                                                                   std::string_view source_address,
                                                                   std::string_view flow_kind,
+                                                                  std::string_view flow_target_space,
                                                                   std::string_view flow_target,
                                                                   std::string_view provenance,
                                                                   std::uint64_t sequence) {
@@ -227,8 +229,15 @@ namespace core = recode::core;
         !removed)
         return std::unexpected(removed.error());
 
-    if (flow_target.empty())
+    if (flow_target.empty()) {
+        if (!flow_target_space.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing reference has a target space without a target"));
         return {};
+    }
+    if (flow_target_space.empty())
+        return std::unexpected(
+            core::Error::make(core::DiagnosticCode::event_corrupt, "Listing reference target has no address space"));
     std::uint64_t parsed_target{};
     const auto [target_end, target_error] =
         std::from_chars(flow_target.data(), flow_target.data() + flow_target.size(), parsed_target);
@@ -272,11 +281,11 @@ namespace core = recode::core;
     append_component(identity, source_space);
     append_component(identity, address_key);
     append_component(identity, normalized_kind);
-    append_component(identity, source_space);
+    append_component(identity, flow_target_space);
     append_component(identity, target_key);
     const std::vector<SqliteParameter> values{
         identity, "listing_flow_projection", std::string{source_space} + ":" + address_key, "1", "",
-        std::string{source_space}, sqlite_integer_or_text(address_key), address_key, std::string{source_space},
+        std::string{source_space}, sqlite_integer_or_text(address_key), address_key, std::string{flow_target_space},
         sqlite_integer_or_text(target_key), target_key, "", "", std::to_string(std::to_underlying(*kind)), "default",
         "memory", std::int64_t{0}, "", std::int64_t{0}, "", "", std::int64_t{1}, std::int64_t{0},
         std::int64_t{0}, "", "", "", std::int64_t{0}, "", "", "", std::int64_t{0}, std::int64_t{0},

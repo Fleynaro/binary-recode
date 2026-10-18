@@ -2,6 +2,7 @@ set(RECODE_CORE_MODULES
     core.cppm
     domain/domain.cppm
     domain/identifiers.cppm
+    domain/fact_state.cppm
     domain/digest.cppm
     domain/diagnostics.cppm
     domain/bytes.cppm
@@ -72,6 +73,7 @@ set(RECODE_CORE_MODULES
     events/event.cppm
     events/project_events.cppm
     events/memory_events.cppm
+    events/data_object_events.cppm
     events/code_events.cppm
     events/reference_events.cppm
     events/function_events.cppm

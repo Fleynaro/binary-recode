@@ -340,6 +340,13 @@ public:
                 native_binding->storage.pieces.front().size =
                     static_cast<std::uint32_t>(std::max<std::uint64_t>(
                         native_binding->storage.pieces.front().size, type->size));
+                native_binding->name_state = core::FactState::present;
+                native_binding->type_state = core::FactState::present;
+                native_binding->storage_state = core::FactState::present;
+                native_binding->committed = true;
+                // The event snapshot is authoritative across project restarts; the runtime maps only accelerate the
+                // immediate source refresh and keep native storage scope available to this decompilation session.
+                persist_function_variable(context, *function, *native_binding, "type");
                 context.local_type_overrides[id] = target;
                 context.local_variable_type_bindings[id] = std::move(*native_binding);
                 span.attribute("recode.local_type.signature_preserved",
@@ -668,15 +675,14 @@ public:
                 });
                 if (duplicate)
                     throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                auto original_name = known->second;
-                if (const auto existing = context.variable_renames.find(id); existing != context.variable_renames.end())
-                    original_name = existing->second.first;
-                context.variable_renames[id] = {std::move(original_name), name};
+                const auto owner_function_id = persist_parameter_name(context, id, name);
+                // The complete signature now carries the selected spelling, so a text-only rename overlay is stale.
+                context.variable_renames.erase(id);
                 context.parameter_symbol_names[id] = name;
                 found_symbol = true;
                 ++context.source_revision;
                 context.refresh_model(true);
-                context.invalidate_function_source_artifacts(scope);
+                context.invalidate_function_source_artifacts(owner_function_id);
             }
             if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
                 telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
@@ -697,10 +703,42 @@ public:
                     });
                 if (duplicate || duplicate_parameter)
                     throw RpcError{-32602, "A variable with that name already exists in the function"};
-                auto original_name = known->second;
-                if (const auto existing = context.variable_renames.find(id); existing != context.variable_renames.end())
-                    original_name = existing->second.first;
-                context.variable_renames[id] = {std::move(original_name), name};
+                const auto owner = std::ranges::find_if(context.functions, [&](const auto& function) {
+                    return function.key.entity.value() == function_id;
+                });
+                if (owner == context.functions.end())
+                    throw RpcError{-32602, "Local variable owner function is unavailable: " + function_id};
+                core::VariableDescription committed_variable;
+                committed_variable.id = core::EntityId{id};
+                committed_variable.name = name;
+                committed_variable.name_state = core::FactState::present;
+                committed_variable.committed = true;
+                committed_variable.source = "user";
+                if (const auto existing = std::ranges::find_if(owner->variables, [&](const auto& variable) {
+                        return variable.id.value() == id;
+                    }); existing != owner->variables.end())
+                    committed_variable = *existing;
+                committed_variable.id = core::EntityId{id};
+                committed_variable.name = name;
+                committed_variable.name_state = core::FactState::present;
+                committed_variable.committed = true;
+                if (const auto binding = context.local_variable_type_bindings.find(id);
+                    binding != context.local_variable_type_bindings.end()) {
+                    if (committed_variable.type.value().empty()) {
+                        committed_variable.type = binding->second.type;
+                        committed_variable.type_state = binding->second.type_state;
+                    }
+                    if (committed_variable.storage.pieces.empty()) {
+                        committed_variable.storage = binding->second.storage;
+                        committed_variable.storage_state = binding->second.storage_state;
+                    }
+                    committed_variable.source = binding->second.source;
+                    committed_variable.isolated = binding->second.isolated;
+                    committed_variable.first_use_address = binding->second.first_use_address;
+                }
+                // The committed variable snapshot now carries this spelling and its stable identity.
+                persist_function_variable(context, *owner, std::move(committed_variable), "rename");
+                context.variable_renames.erase(id);
                 context.local_symbol_names[id] = name;
                 found_symbol = true;
                 ++context.source_revision;
@@ -759,12 +797,14 @@ public:
                         });
                         if (duplicate)
                             throw RpcError{-32602, "A variable with that name already exists in the function"};
-                        auto original_name = variable.name;
-                        if (const auto existing = context.variable_renames.find(id);
-                            existing != context.variable_renames.end())
-                            original_name = existing->second.first;
-                        context.variable_renames[id] = {std::move(original_name), name};
+                        auto committed_variable = variable;
+                        committed_variable.name = name;
+                        committed_variable.name_state = core::FactState::present;
+                        committed_variable.committed = true;
                         const auto owner_function_id = function.key.entity.value();
+                        // Persist the explicit selection before clearing the process-local text overlay.
+                        persist_function_variable(context, function, std::move(committed_variable), "rename");
+                        context.variable_renames.erase(id);
                         found_symbol = true;
                         ++context.source_revision;
                         context.refresh_model(true);
@@ -782,12 +822,10 @@ public:
                                                     [&](const auto& candidate) { return candidate.name == name; });
                             if (duplicate)
                                 throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                            auto original_name = function.signature->parameters[index].name;
-                            if (const auto existing = context.variable_renames.find(id);
-                                existing != context.variable_renames.end())
-                                original_name = existing->second.first;
-                            context.variable_renames[id] = {std::move(original_name), name};
-                            const auto owner_function_id = function.key.entity.value();
+                            const auto owner_function_id = persist_parameter_name(context, id, name);
+                            // Parameter spelling now lives in the committed signature rather than an overlay.
+                            context.variable_renames.erase(id);
+                            context.parameter_symbol_names[id] = name;
                             found_symbol = true;
                             ++context.source_revision;
                             context.refresh_model(true);
@@ -886,6 +924,105 @@ public:
     }
 
 private:
+    /// Commits one selected local-variable description while retaining only previously committed peers.
+    /// @param context Synchronous mutation context with the open project facade and canonical revision query.
+    /// @param function Owner function whose current committed variable set is the replacement base.
+    /// @param variable User-approved name, type, storage, and liveness facts to persist under its stable identity.
+    /// @param action Bounded edit category used to scope command and correlation identities.
+    /// @return Nothing; throws an RPC diagnostic when the canonical command cannot complete.
+    static void persist_function_variable(const SourceMutationContext& context,
+                                          const core::FunctionSnapshot& function,
+                                          core::VariableDescription variable, std::string_view action) {
+        if (!context.facade)
+            throw RpcError{-32001, "No project is open"};
+        if (variable.id.value().empty())
+            throw RpcError{-32602, "A committed variable requires a stable identity"};
+        variable.committed = true;
+        std::vector<core::VariableDescription> variables;
+        for (const auto& existing : function.variables)
+            if (existing.committed && existing.id != variable.id)
+                variables.push_back(existing);
+        variables.push_back(std::move(variable));
+        const auto& selected = variables.back();
+        const auto revision = context.facade->query()->current_revision();
+        const core::contracts::CommandRequest request{
+            core::CommandId{"rpc-source-variable-" + std::string{action} + "-" + selected.id.value() + "-" +
+                            std::to_string(context.source_version())},
+            core::ProjectId{context.project_id},
+            core::CorrelationId{"rpc-source-variable-correlation-" + selected.id.value()},
+            std::nullopt,
+            revision,
+            core::contracts::ExecutionMode::inline_mode,
+            core::contracts::WorkPriority::interactive,
+            core::contracts::AssignFunctionVariables{function.key, std::move(variables)}};
+        const auto committed = context.facade->execute(request);
+        if (!committed)
+            throw RpcError{-32602, committed.error().message};
+        if (committed->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "The committed local-variable edit did not complete"};
+    }
+
+    /// Renames one signature parameter by stable function-scoped ordinal and commits the complete resulting ABI.
+    /// @param context Synchronous mutation context with project commands and current generated artifacts.
+    /// @param parameter_id Stable identity in the form `<function-id>.parameter.<ordinal>`.
+    /// @param name New user-selected parameter spelling to persist.
+    /// @return Owning function identity used to invalidate only its generated source artifacts.
+    /// @throws RpcError If the function, signature, ordinal, or project command is unavailable or invalid.
+    [[nodiscard]] static std::string persist_parameter_name(const SourceMutationContext& context,
+                                                            std::string_view parameter_id,
+                                                            std::string_view name) {
+        const auto separator = parameter_id.rfind(".parameter.");
+        if (separator == std::string_view::npos)
+            throw RpcError{-32602, "Function parameter symbol ID is malformed: " + std::string{parameter_id}};
+        const auto function_id = std::string{parameter_id.substr(0U, separator)};
+        const auto ordinal_text = parameter_id.substr(separator + std::string_view{".parameter."}.size());
+        std::size_t ordinal{};
+        const auto [end, error] = std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
+        if (ordinal_text.empty() || error != std::errc{} || end != ordinal_text.data() + ordinal_text.size())
+            throw RpcError{-32602, "Function parameter symbol ID has an invalid ordinal: " + std::string{parameter_id}};
+        const auto function = std::ranges::find_if(context.functions, [&](const auto& candidate) {
+            return candidate.key.entity.value() == function_id;
+        });
+        if (function == context.functions.end())
+            throw RpcError{-32602, "Parameter owner function is unavailable: " + function_id};
+        if (!context.facade)
+            throw RpcError{-32001, "No project is open"};
+        auto signature = function->signature;
+        if (!signature) {
+            const auto artifact = context.generated_function_artifact(*function);
+            if (artifact) {
+                signature = artifact->signature;
+                if (!signature && context.function_signature_for_source)
+                    signature = context.function_signature_for_source(*function, artifact->source);
+            }
+        }
+        if (!signature || ordinal >= signature->parameters.size())
+            throw RpcError{-32602, "Function parameter has no complete recoverable signature: " +
+                                       std::string{parameter_id}};
+        for (std::size_t index{}; index < signature->parameters.size(); ++index)
+            if (index != ordinal && signature->parameters[index].name == name)
+                throw RpcError{-32602, "A parameter with that name already exists in the function"};
+        signature->parameters[ordinal].name = name;
+        signature->source = "user";
+        const auto revision = context.facade->query()->current_revision();
+        const core::contracts::CommandRequest request{
+            core::CommandId{"rpc-source-parameter-rename-" + std::string{parameter_id} + "-" +
+                            std::to_string(context.source_version())},
+            core::ProjectId{context.project_id},
+            core::CorrelationId{"rpc-source-parameter-rename-correlation-" + std::string{parameter_id}},
+            std::nullopt,
+            revision,
+            core::contracts::ExecutionMode::inline_mode,
+            core::contracts::WorkPriority::interactive,
+            core::contracts::AssignFunctionSignature{function->key, std::move(*signature)}};
+        const auto committed = context.facade->execute(request);
+        if (!committed)
+            throw RpcError{-32602, committed.error().message};
+        if (committed->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "The committed parameter rename did not complete"};
+        return function_id;
+    }
+
     /// Delegates mutation response mapping to the type endpoint's shared impact formatter.
     /// @param context Request-scoped callback owner used for the existing type DTO mapping.
     /// @param entity_id Stable type or source-symbol identity returned to the editor.

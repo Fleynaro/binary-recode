@@ -6,6 +6,7 @@ export module recode.core.data_object;
 import std;
 import recode.core.address_range;
 import recode.core.data_type;
+import recode.core.fact_state;
 import recode.core.identifiers;
 
 export namespace recode::core {
@@ -16,12 +17,18 @@ struct DataObject {
     EntityId id;
     /// Address range covered by this value.
     AddressRange range;
-    /// Type descriptor associated with the value.
+    /// State distinguishing an unknown or unavailable type from an explicitly empty or present type.
+    FactState type_state{FactState::unknown};
+    /// Type descriptor associated with the value when `type_state` is present.
     DataTypeId type;
     /// User-facing rendering of the data object value.
     std::string display;
-    /// Textual value represented by this data object.
+    /// State distinguishing unknown bytes from unavailable bytes and a known empty value.
+    FactState value_state{FactState::unknown};
+    /// Textual value represented by this data object when `value_state` is present.
     std::string value;
+    /// Whether the data object is a retained interpretation or the selected interpretation for its range.
+    CandidateSelectionState selection{CandidateSelectionState::candidate};
     /// Whether consumers must treat the resource as immutable.
     bool read_only{};
     /// Whether the data object is aligned to its declared type.

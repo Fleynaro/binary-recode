@@ -1518,6 +1518,7 @@ private:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
         current->signature = command.signature;
+        current->signature_state = core::FactState::present;
         current->no_return = command.signature.no_return;
         const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user",
                                                                 request.id.value());
@@ -1530,6 +1531,153 @@ private:
                                                 {},
                                                 committed->committed_revision,
                                                 {}};
+    }
+
+    /// Persists a user-selected typed-data candidate without replacing other candidates at the same address.
+    /// @param command Typed data definition requested by the user.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return The selected DataObject snapshot and committed revision, or a validation/commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::DefineData& command, const core::contracts::CommandRequest& request) {
+        auto data = command.data;
+        if (data.id.value().empty() || data.range.start.space != data.range.end.space ||
+            data.range.start.offset > data.range.end.offset)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Typed data requires a stable identity and a valid inclusive range in one address space"));
+        if (std::to_underlying(data.type_state) > std::to_underlying(core::FactState::present) ||
+            std::to_underlying(data.value_state) > std::to_underlying(core::FactState::present) ||
+            std::to_underlying(data.selection) > std::to_underlying(core::CandidateSelectionState::selected))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Typed data contains an unsupported fact or selection state"));
+        if ((data.type_state == core::FactState::present && data.type.value().empty()) ||
+            (data.value_state == core::FactState::present && data.value.empty()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A present typed-data fact must contain its type identity or non-empty value"));
+        // Defining data is an explicit user decision; same-range candidates remain indexed under their own IDs.
+        data.selection = core::CandidateSelectionState::selected;
+        telemetry::Span span{"project.data_object.define", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.data_object.selection", std::string{"selected"});
+        const auto draft = core::events::data_object_state_changed(config_.id, data, request.correlation, "user",
+                                                                   request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed) {
+            span.fail(committed.error(), "commit_data_object");
+            return std::unexpected(committed.error());
+        }
+        span.result("committed");
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{std::move(data)},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
+    }
+
+    /// Replaces a function's explicitly committed local-variable set in one function-entity event.
+    /// @param command Function identity and complete committed variable set to persist.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return The updated FunctionSnapshot and committed revision, or a validation/commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse> handle_command(
+        const core::contracts::AssignFunctionVariables& command, const core::contracts::CommandRequest& request) {
+        telemetry::Span span{"project.function.assign_variables", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.function.id", command.function.entity.value());
+        span.attribute("recode.function.committed_variable_count",
+                       static_cast<std::int64_t>(command.variables.size()));
+        const auto fail = [&span](const core::Error& error, std::string_view stage)
+            -> core::Result<core::contracts::CommandResponse> {
+            span.fail(error, stage);
+            return std::unexpected(error);
+        };
+        const auto candidates = projection_->function_candidates_at(command.function.entry);
+        if (!candidates)
+            return fail(candidates.error(), "resolve_function_candidates");
+        auto current = std::ranges::find_if(*candidates, [&](const core::FunctionSnapshot& function) {
+            return function.key.entity == command.function.entity;
+        });
+        if (current == candidates->end())
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "Cannot update variables for an unknown function"),
+                        "resolve_function_identity");
+        auto updated = *current;
+        updated.variables = command.variables;
+        std::set<std::string> variable_ids;
+        for (auto& variable : updated.variables) {
+            if (variable.id.value().empty() || !variable_ids.insert(variable.id.value()).second)
+                return fail(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "Committed function variables require unique, non-empty stable identities"),
+                            "validate_variable_identity");
+            if (std::to_underlying(variable.name_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.type_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.storage_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.live_ranges_state) > std::to_underlying(core::FactState::present) ||
+                (variable.name_state == core::FactState::present && variable.name.empty()) ||
+                (variable.type_state == core::FactState::present && variable.type.value().empty()) ||
+                (variable.storage_state == core::FactState::present && variable.storage.pieces.empty()) ||
+                (variable.live_ranges_state == core::FactState::present && variable.live_ranges.empty()))
+                return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "Committed function variable facts have inconsistent knowledge states"),
+                            "validate_variable_facts");
+            if (std::ranges::any_of(variable.live_ranges, [](const core::AddressRange& range) {
+                    return range.start.space != range.end.space || range.start.offset > range.end.offset;
+                }))
+                return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "Committed function variable contains an invalid live range"),
+                            "validate_variable_ranges");
+            // A concrete field is stronger evidence than an omitted state; canonicalize it before event serialization.
+            variable.committed = true;
+            if (!variable.name.empty())
+                variable.name_state = core::FactState::present;
+            if (!variable.type.value().empty())
+                variable.type_state = core::FactState::present;
+            if (!variable.storage.pieces.empty())
+                variable.storage_state = core::FactState::present;
+            if (!variable.live_ranges.empty())
+                variable.live_ranges_state = core::FactState::present;
+        }
+        updated.variables_state = updated.variables.empty() ? core::FactState::empty : core::FactState::present;
+        const auto draft = core::events::function_state_changed(config_.id, updated, request.correlation, "user",
+                                                                 request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed)
+            return fail(committed.error(), "commit_function_variables");
+        span.result("committed");
+        telemetry::log(telemetry::Severity::info, "project", "Persisted committed function variables",
+                       std::array{telemetry::Field{"recode.function.id", command.function.entity.value()},
+                                  telemetry::Field{"recode.function.committed_variable_count",
+                                                   static_cast<std::int64_t>(updated.variables.size())}});
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{std::move(updated)},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
+    }
+
+    /// Appends a tombstone and removes only the requested typed-data candidate from current state.
+    /// @param command Stable identity of the typed-data candidate being removed.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return Committed revision or a missing-candidate/storage diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::RemoveDataObject& command, const core::contracts::CommandRequest& request) {
+        const auto candidates = projection_->data_objects();
+        if (std::ranges::none_of(candidates, [&](const core::DataObject& data) { return data.id == command.data_object; }))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Cannot remove an unknown typed-data candidate"));
+        telemetry::Span span{"project.data_object.remove", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        const auto draft = core::events::data_object_removed(config_.id, command.data_object, request.correlation,
+                                                             request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed) {
+            span.fail(committed.error(), "remove_data_object");
+            return std::unexpected(committed.error());
+        }
+        span.result("removed");
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{committed->committed_revision},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
     }
 
     /// Commits one sparse instruction overlay after checking its immutable publication precondition.

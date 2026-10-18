@@ -8,6 +8,7 @@ import recode.core.address;
 import recode.core.address_range;
 import recode.core.basic_block;
 import recode.core.function_signature;
+import recode.core.fact_state;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.variable;
@@ -39,16 +40,26 @@ struct FunctionSnapshot {
     std::vector<BasicBlock> blocks;
     /// Function entry reached by this thunk.
     std::optional<FunctionKey> thunk_target;
+    /// Knowledge state for thunk resolution; empty means the function was assessed as not being a thunk.
+    FactState thunk_target_state{FactState::unknown};
     /// Whether the function is external to the loaded program image.
     bool external{};
+    /// Knowledge state for external linkage; a present false value is distinct from an unassessed value.
+    FactState external_state{FactState::unknown};
     /// Whether the function is known not to return to its caller.
     bool no_return{};
     /// Stack-frame layout used to locate local variables.
     std::optional<VariableStorage> stack_frame;
+    /// Knowledge state for the stack-frame layout, including explicitly empty frames.
+    FactState stack_frame_state{FactState::unknown};
     /// Function signature applied to the function.
     std::optional<FunctionSignature> signature;
+    /// Knowledge state for the optional function signature.
+    FactState signature_state{FactState::unknown};
     /// Local variables associated with the function snapshot.
     std::vector<VariableDescription> variables;
+    /// Knowledge state for committed variables; unknown/unavailable snapshots preserve prior committed edits.
+    FactState variables_state{FactState::unknown};
     /// Origin label for the function snapshot, such as analysis or user input.
     std::string source;
     /// Lifecycle status of the analysis run.

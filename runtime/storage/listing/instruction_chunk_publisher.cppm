@@ -18,9 +18,9 @@ namespace core = recode::core;
 namespace events = recode::core::events;
 namespace objects = recode::runtime::storage::objects;
 
-/// Stores one bounded record extension containing the exact legacy listing snapshot until lazy decoding is available.
+/// Stores one bounded record extension containing exact typed listing facts for the current query reader.
 inline constexpr std::uint16_t instruction_chunk_listing_snapshot_extension{
-    std::to_underlying(InstructionChunkExtensionKind::compatibility_projection_snapshot)};
+    std::to_underlying(InstructionChunkExtensionKind::listing_projection_snapshot)};
 /// Versioned object namespace separating canonical listing chunks from other project objects.
 inline constexpr std::string_view instruction_chunk_object_namespace{"instruction-chunk"};
 /// Schema version of the immutable listing chunk object.
@@ -295,7 +295,7 @@ load_instruction_chunk(objects::ObjectStore& store, const core::events::EventEnv
                                                   &std::pair<std::uint16_t, std::vector<std::byte>>::first);
         if (extension == record.extensions.end())
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing chunk record has no compatibility snapshot extension"));
+                                                     "Listing chunk record has no typed listing snapshot extension"));
     }
     span.attribute("recode.storage.listing.record_count", static_cast<std::int64_t>(chunk->records().size()));
     span.attribute("recode.storage.listing.byte_length", static_cast<std::int64_t>(metadata->object->byte_length));
@@ -303,168 +303,25 @@ load_instruction_chunk(objects::ObjectStore& store, const core::events::EventEnv
     return chunk;
 }
 
-/// Returns the exact compatibility listing payload attached to one chunk record.
+/// Returns the exact typed listing payload attached to one chunk record.
 /// @param record Validated record from a version-one chunk object.
-/// @return Bounded non-owning payload view, or an event-corruption diagnostic if the required extension is absent.
+/// @return Bounded non-owning payload view, or an event-corruption diagnostic if the required snapshot is absent.
 [[nodiscard]] core::Result<std::string_view> listing_snapshot_payload(const InstructionChunkRecord& record) {
     const auto extension = std::ranges::find(record.extensions, instruction_chunk_listing_snapshot_extension,
                                               &std::pair<std::uint16_t, std::vector<std::byte>>::first);
     if (extension == record.extensions.end())
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Listing chunk record has no compatibility snapshot extension"));
+                                                 "Listing chunk record has no typed listing snapshot extension"));
     return std::string_view{reinterpret_cast<const char*>(extension->second.data()), extension->second.size()};
 }
 
-/// Decodes one exact legacy listing snapshot retained in a chunk record.
-/// @param payload Escaped fields from the record's required compatibility extension.
+/// Decodes one exact listing snapshot retained in a chunk record.
+/// @param payload Escaped fields from the record's required typed listing snapshot extension.
 /// @param provenance Producer provenance recorded for this particular candidate.
 /// @return Query-compatible instruction state, or a corruption diagnostic for malformed facts.
 [[nodiscard]] core::Result<core::Instruction> decode_listing_snapshot(std::string_view payload,
                                                                       std::string_view provenance) {
-    const auto fields = core::events::decode_fields(payload);
-    const auto required = [&fields](std::string_view name) -> core::Result<std::string> {
-        const auto found = fields.find(std::string{name});
-        if (found == fields.end())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot is missing field " + std::string{name}));
-        return found->second;
-    };
-    const auto number = [&fields](std::string_view name, std::uint64_t fallback = 0U) -> core::Result<std::uint64_t> {
-        const auto found = fields.find(std::string{name});
-        if (found == fields.end())
-            return fallback;
-        std::uint64_t value{};
-        const auto [end, error] = std::from_chars(found->second.data(), found->second.data() + found->second.size(), value);
-        if (error != std::errc{} || end != found->second.data() + found->second.size())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot contains an invalid decimal field"));
-        return value;
-    };
-    const auto id = required("id");
-    const auto space = required("space");
-    const auto address = number("address");
-    const auto length = number("length");
-    const auto mnemonic = required("mnemonic");
-    const auto assembly = required("assembly");
-    if (!id || !space || !address || !length || !mnemonic || !assembly || space->empty() || id->empty() ||
-        *length == 0U || *length > instruction_chunk_maximum_instruction_length)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Listing snapshot identity or instruction length is invalid"));
-    core::Instruction instruction;
-    instruction.key = core::InstructionKey{core::EntityId{*id}, core::Address{core::AddressSpaceId{*space}, *address}};
-    instruction.length = static_cast<std::size_t>(*length);
-    instruction.mnemonic = *mnemonic;
-    instruction.assembly = *assembly;
-    instruction.provenance = std::string{provenance};
-    if (fields.contains("bytes")) {
-        const auto& encoded = fields.at("bytes");
-        if (encoded.size() % 2U != 0U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot contains an odd-length byte field"));
-        std::vector<std::uint8_t> bytes;
-        bytes.reserve(encoded.size() / 2U);
-        const auto digit = [](char value) -> std::optional<std::uint8_t> {
-            if (value >= '0' && value <= '9')
-                return static_cast<std::uint8_t>(value - '0');
-            if (value >= 'a' && value <= 'f')
-                return static_cast<std::uint8_t>(value - 'a' + 10);
-            if (value >= 'A' && value <= 'F')
-                return static_cast<std::uint8_t>(value - 'A' + 10);
-            return std::nullopt;
-        };
-        for (std::size_t offset{}; offset < encoded.size(); offset += 2U) {
-            const auto high = digit(encoded[offset]);
-            const auto low = digit(encoded[offset + 1U]);
-            if (!high || !low)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Listing snapshot contains invalid hexadecimal bytes"));
-            bytes.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
-        }
-        instruction.bytes = core::Bytes{std::move(bytes)};
-    }
-    if (fields.contains("instruction_mask")) {
-        const auto& encoded = fields.at("instruction_mask");
-        if (encoded.size() % 2U != 0U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot mask has an odd number of hexadecimal digits"));
-        for (std::size_t offset{}; offset < encoded.size(); offset += 2U) {
-            const auto digit = [](char value) -> std::optional<std::uint8_t> {
-                if (value >= '0' && value <= '9')
-                    return static_cast<std::uint8_t>(value - '0');
-                if (value >= 'a' && value <= 'f')
-                    return static_cast<std::uint8_t>(value - 'a' + 10);
-                if (value >= 'A' && value <= 'F')
-                    return static_cast<std::uint8_t>(value - 'A' + 10);
-                return std::nullopt;
-            };
-            const auto high = digit(encoded[offset]);
-            const auto low = digit(encoded[offset + 1U]);
-            if (!high || !low)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Listing snapshot mask contains invalid hexadecimal bytes"));
-            instruction.instruction_mask.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
-        }
-    }
-    if (fields.contains("operands") && !fields.at("operands").empty()) {
-        const auto split = [](std::string_view value, char delimiter) {
-            std::vector<std::string_view> parts;
-            while (true) {
-                const auto position = value.find(delimiter);
-                parts.push_back(value.substr(0U, position));
-                if (position == std::string_view::npos)
-                    return parts;
-                value.remove_prefix(position + 1U);
-            }
-        };
-        try {
-            for (const auto operand_text : split(fields.at("operands"), ';')) {
-                const auto first = operand_text.find(':');
-                const auto second = first == std::string_view::npos ? std::string_view::npos
-                                                                     : operand_text.find(':', first + 1U);
-                if (first == std::string_view::npos || second == std::string_view::npos)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "Listing snapshot operand is malformed"));
-                core::InstructionOperand operand;
-                operand.kind = static_cast<core::OperandKind>(std::stoul(std::string{operand_text.substr(0U, first)}));
-                const auto scalar = operand_text.substr(first + 1U, second - first - 1U);
-                if (scalar != "_")
-                    operand.scalar = core::Scalar{std::stoull(std::string{scalar}), 64U, false,
-                                                  operand.kind == core::OperandKind::address, false};
-                const auto objects_text = operand_text.substr(second + 1U);
-                if (!objects_text.empty())
-                    for (const auto object_text : split(objects_text, ',')) {
-                        const auto object = split(object_text, ':');
-                        if (object.size() != 5U)
-                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                     "Listing snapshot operand object is malformed"));
-                        operand.objects.push_back(core::OperandObject{
-                            static_cast<core::OperandObject::Kind>(std::stoul(std::string{object[0]})),
-                            std::stoll(std::string{object[1]}), object[2] == "1", object[3] == "1", object[4] == "1"});
-                    }
-                instruction.operands.push_back(std::move(operand));
-            }
-        } catch (const std::exception&) {
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot contains invalid operand numbers"));
-        }
-    }
-    if (fields.contains("flow_kind")) {
-        const auto flow_kind = number("flow_kind");
-        if (!flow_kind || *flow_kind > std::to_underlying(core::FlowKind::return_op))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Listing snapshot flow kind is invalid"));
-        instruction.flow.kind = static_cast<core::FlowKind>(*flow_kind);
-    }
-    instruction.flow.has_fallthrough = fields.contains("flow_fallthrough") && fields.at("flow_fallthrough") == "1";
-    instruction.flow.terminal = fields.contains("flow_terminal") && fields.at("flow_terminal") == "1";
-    if (fields.contains("flow_target") && !fields.at("flow_target").empty()) {
-        const auto target = number("flow_target");
-        if (!target)
-            return std::unexpected(target.error());
-        instruction.flow.target = core::Address{instruction.key.address.space, *target};
-    }
-    instruction.pcode.instruction = instruction.key.address;
-    return instruction;
+    return core::events::decode_listing_state_payload(payload, provenance);
 }
 
 } // namespace recode::runtime::storage::listing

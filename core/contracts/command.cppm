@@ -16,6 +16,7 @@ import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.reference;
 import recode.core.function_signature;
+import recode.core.variable;
 import recode.core.contracts.operation;
 import recode.core.contracts.pe_loader;
 import recode.core.contracts.pcode_decoder;
@@ -100,6 +101,20 @@ struct DefineData {
     DataObject data;
 };
 
+/// Assigns an explicitly committed set of local variables to a function snapshot.
+struct AssignFunctionVariables {
+    /// Function identity or snapshot whose committed locals are replaced.
+    FunctionKey function;
+    /// Complete set of user-approved variable names, types, storage, and live ranges.
+    std::vector<VariableDescription> variables;
+};
+
+/// Removes one current typed-data candidate while retaining its deletion in event history.
+struct RemoveDataObject {
+    /// Stable identity of the candidate to remove; overlapping candidates remain independent.
+    EntityId data_object;
+};
+
 /// Requests creation of a function snapshot.
 struct CreateFunction {
     /// Function identity or snapshot to which this value applies.
@@ -131,7 +146,8 @@ struct CloseProject {};
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
                  IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature,
-                 DefineData, CreateFunction, AddReference, SetFlowOverride, SetInstructionOverride, CloseProject>;
+                 DefineData, AssignFunctionVariables, RemoveDataObject, CreateFunction, AddReference, SetFlowOverride,
+                 SetInstructionOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {
@@ -183,6 +199,10 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "assign_function_signature";
             else if constexpr (std::is_same_v<Command, DefineData>)
                 return "define_data";
+            else if constexpr (std::is_same_v<Command, AssignFunctionVariables>)
+                return "assign_function_variables";
+            else if constexpr (std::is_same_v<Command, RemoveDataObject>)
+                return "remove_data_object";
             else if constexpr (std::is_same_v<Command, CreateFunction>)
                 return "create_function";
             else if constexpr (std::is_same_v<Command, AddReference>)
@@ -217,7 +237,7 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
 }
 
 /// Carries the non-event result of a command.
-using CommandResult = std::variant<std::monostate, Revision, Instruction, DecodeBatchResult, PeLoadResult,
+using CommandResult = std::variant<std::monostate, Revision, Instruction, DataObject, DecodeBatchResult, PeLoadResult,
                                    FunctionSnapshot, Decompilation, FunctionIdResult, std::string>;
 
 /// Returns a command result and the events committed while producing it.

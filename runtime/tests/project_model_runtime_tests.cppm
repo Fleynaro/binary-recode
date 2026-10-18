@@ -346,6 +346,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOvers
     std::map<std::string, std::uint64_t> modified_at;
     std::map<core::Address, core::Instruction> instructions;
     std::map<core::EntityId, core::FunctionSnapshot> functions;
+    std::map<core::EntityId, core::DataObject> data_objects;
     std::map<core::EntityId, core::MemoryRegion> regions;
     std::map<core::EntityId, core::Symbol> symbols;
     const core::Address source{core::AddressSpaceId{"ram"}, 0xA000U};
@@ -359,7 +360,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOvers
     std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> types;
     std::map<std::string, core::DataTypeFileBinding> type_files;
     const projections::software_model::query::QueryContext context{
-        mutex, revision, modified_at, instructions, functions, regions, symbols, types, type_files};
+        mutex, revision, modified_at, instructions, functions, data_objects, regions, symbols, types, type_files};
     const core::contracts::ProjectModelPartition instruction_scope{
         core::contracts::ProjectModelPartitionKind::instruction_range,
         core::Address{},
@@ -581,6 +582,20 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
                                       core::Address{function.key.entry.space, function.key.entry.offset + 0x20U}};
     region.name = "image-region";
     region.permissions.readable = true;
+    region.initialized = true;
+    region.headers = true;
+    region.file_backed = true;
+    region.artifact_range = std::pair<std::uint64_t, std::uint64_t>{0x40U, 0x20U};
+    region.artifact_range_state = core::FactState::present;
+    region.provenance = "primary-image-loader";
+    core::DataObject data_object;
+    data_object.id = core::EntityId{"enum-data-object"};
+    data_object.range = core::AddressRange{function.key.entry,
+                                           core::Address{function.key.entry.space, function.key.entry.offset + 3U}};
+    data_object.type_state = core::FactState::unavailable;
+    data_object.value_state = core::FactState::empty;
+    data_object.selection = core::CandidateSelectionState::selected;
+    data_object.provenance = "user-selection";
     core::DataTypeDescriptor type;
     type.id = "enum-type";
     type.name = "EnumType";
@@ -610,11 +625,28 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
     events.push_back(make_projection_test_envelope(
         core::events::type_file_state_changed(project_id, type_file, core::CorrelationId{"enum-currentness"}), 6U,
         "enum-type-file-six"));
+    events.push_back(make_projection_test_envelope(
+        core::events::data_object_state_changed(project_id, data_object, core::CorrelationId{"enum-currentness"}), 7U,
+        "enum-data-object-seven"));
     ASSERT_TRUE(projection->apply_batch(events));
     const auto populated_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
-        EXPECT_EQ(is_current(kind, *populated_view), kind == core::contracts::ProjectModelEnumerationKind::data_objects)
+        EXPECT_FALSE(is_current(kind, *populated_view))
             << "Collection membership changed unexpectedly for kind " << std::to_underlying(kind);
+    const auto projected_regions = populated_view->memory_regions();
+    ASSERT_EQ(projected_regions.size(), 1U);
+    EXPECT_TRUE(projected_regions.front().initialized);
+    EXPECT_TRUE(projected_regions.front().headers);
+    EXPECT_TRUE(projected_regions.front().file_backed);
+    EXPECT_EQ(projected_regions.front().artifact_range, region.artifact_range);
+    EXPECT_EQ(projected_regions.front().artifact_range_state, core::FactState::present);
+    EXPECT_EQ(projected_regions.front().provenance, "primary-image-loader");
+    const auto projected_data_objects = populated_view->data_objects();
+    ASSERT_EQ(projected_data_objects.size(), 1U);
+    EXPECT_EQ(projected_data_objects.front().type_state, core::FactState::unavailable);
+    EXPECT_EQ(projected_data_objects.front().value_state, core::FactState::empty);
+    EXPECT_EQ(projected_data_objects.front().selection, core::CandidateSelectionState::selected);
+    EXPECT_EQ(projected_data_objects.front().provenance, "user-selection");
     // The original empty snapshot must remain an immutable view even after all live collections were populated.
     for (const auto kind : kinds)
         EXPECT_TRUE(is_current(kind, *empty_view));
@@ -627,8 +659,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
     }
     function.name = "FUN_8100_renamed";
     const auto renamed_function = core::events::function_state_changed(
-        project_id, function, core::CorrelationId{"enum-currentness"}, "test", "function-rename-7");
-    ASSERT_TRUE(projection->apply(make_projection_test_envelope(renamed_function, 7U, "enum-function-seven")));
+        project_id, function, core::CorrelationId{"enum-currentness"}, "test", "function-rename-8");
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(renamed_function, 8U, "enum-function-eight")));
     const auto renamed_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
         EXPECT_EQ(is_current(kind, *renamed_view), kind != core::contracts::ProjectModelEnumerationKind::functions);
@@ -636,8 +668,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
     // A symbol update is visible only to the symbol enumeration, despite advancing the global project revision.
     symbol.name = "renamed-symbol";
     ASSERT_TRUE(projection->apply(make_projection_test_envelope(
-        core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"enum-currentness"}), 8U,
-        "enum-symbol-eight")));
+        core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"enum-currentness"}), 9U,
+        "enum-symbol-nine")));
     const auto renamed_symbol_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
         EXPECT_EQ(is_current(kind, *renamed_symbol_view),
@@ -651,8 +683,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
         read.content_fingerprint = *token;
     }
     ASSERT_TRUE(projection->apply(make_projection_test_envelope(
-        core::events::type_removed(project_id, type.id, core::CorrelationId{"enum-currentness"}), 9U,
-        "enum-type-removed-nine")));
+        core::events::type_removed(project_id, type.id, core::CorrelationId{"enum-currentness"}), 10U,
+        "enum-type-removed-ten")));
     const auto removed_type_view = projection->pinned_snapshot();
     for (const auto kind : kinds)
         EXPECT_EQ(is_current(kind, *removed_type_view),

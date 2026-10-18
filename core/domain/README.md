@@ -6,7 +6,7 @@ This directory owns portable immutable values shared by backend services, event 
 
 - [`address.cppm`](address.cppm), [`address_space.cppm`](address_space.cppm), [`address_range.cppm`](address_range.cppm), and [`address_factory.cppm`](address_factory.cppm) define typed address identities and ranges.
 - [`instruction.cppm`](instruction.cppm), [`decoded_instruction.cppm`](decoded_instruction.cppm), [`basic_block.cppm`](basic_block.cppm), [`flow.cppm`](flow.cppm), [`reference.cppm`](reference.cppm), and [`instruction_reference.cppm`](instruction_reference.cppm) represent decoded code and its control/data references.
-- [`function.cppm`](function.cppm), [`function_signature.cppm`](function_signature.cppm), [`variable.cppm`](variable.cppm), [`symbol.cppm`](symbol.cppm), and [`data_type.cppm`](data_type.cppm) model project entities and editable source-level metadata.
+- [`function.cppm`](function.cppm), [`function_signature.cppm`](function_signature.cppm), [`variable.cppm`](variable.cppm), [`symbol.cppm`](symbol.cppm), and [`data_type.cppm`](data_type.cppm) model project entities and editable source-level metadata. [`fact_state.cppm`](fact_state.cppm) distinguishes unknown, unavailable, empty, and present facts; tombstone events represent deletion, and candidate-selection state records explicit choices.
 - [`decompilation.cppm`](decompilation.cppm), [`pcode.cppm`](pcode.cppm), [`low_pcode.cppm`](low_pcode.cppm), and [`pcode_opcode.cppm`](pcode_opcode.cppm) preserve native decompiler results and portable operation values.
 - [`analysis_fact.cppm`](analysis_fact.cppm), [`binary.cppm`](binary.cppm), [`memory_region.cppm`](memory_region.cppm), and [`relocation.cppm`](relocation.cppm) represent loader and analysis facts.
 

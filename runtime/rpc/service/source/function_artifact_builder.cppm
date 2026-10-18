@@ -120,9 +120,56 @@ public:
             }
             return std::nullopt;
         };
+        // Reattach a user-approved variable to the latest native decompilation by its persisted symbol identity or
+        // by an unambiguous storage range plus first-use scope. The latter survives native HighSymbol resizing after
+        // a type edit while avoiding accidental capture of another variable that reuses the same stack slot.
+        const auto committed_local_for = [&](std::string_view native_symbol_id,
+                                             const core::DecompilationVarnodeProvenance& varnode)
+            -> const core::VariableDescription* {
+            const auto exact = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                return candidate.committed && candidate.id.value() == native_symbol_id;
+            });
+            if (exact != function.variables.end())
+                return &*exact;
+
+            const core::VariableDescription* storage_match = nullptr;
+            for (const auto& candidate : function.variables) {
+                if (!candidate.committed || candidate.storage_state != core::FactState::present ||
+                    candidate.storage.pieces.empty())
+                    continue;
+                if (candidate.first_use_address &&
+                    candidate.first_use_address != varnode.symbol_first_use_address)
+                    continue;
+                const bool contains_native_value = std::ranges::any_of(candidate.storage.pieces, [&](const auto& piece) {
+                    return piece.size != 0U && piece.space.name() == varnode.space && varnode.offset >= piece.offset &&
+                           varnode.offset - piece.offset < piece.size &&
+                           (candidate.first_use_address.has_value() || varnode.offset == piece.offset);
+                });
+                if (!contains_native_value)
+                    continue;
+                // Overlapping committed storage without a unique first-use match is ambiguous; derive current facts
+                // from the native result instead of binding one user's edit to the wrong value.
+                if (storage_match != nullptr)
+                    return nullptr;
+                storage_match = &candidate;
+            }
+            return storage_match;
+        };
         const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
+        std::map<std::string, std::string> committed_name_corrections;
+        std::set<std::string> ambiguous_committed_names;
+        const auto remember_committed_name = [&](std::string_view native_name, std::string_view selected_name) {
+            if (native_name.empty() || selected_name.empty() || native_name == selected_name ||
+                ambiguous_committed_names.contains(std::string{native_name}))
+                return;
+            const auto [entry, inserted] = committed_name_corrections.emplace(native_name, selected_name);
+            if (!inserted && entry->second != selected_name) {
+                committed_name_corrections.erase(entry);
+                ambiguous_committed_names.emplace(native_name);
+            }
+        };
         // Reuse each exact language-register lookup because many SSA values share the same physical register range.
         std::map<std::tuple<std::string, std::uint64_t, std::uint32_t>, std::string> register_names;
         const auto register_name_for = [&](std::string_view space, std::uint64_t offset,
@@ -188,6 +235,22 @@ public:
                     symbol_id = function.key.entity.value() +
                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
                                 std::to_string(varnode.create_index);
+                const core::VariableDescription* committed_variable = nullptr;
+                if (!global && !parameter_ordinal && symbol_id) {
+                    committed_variable = committed_local_for(*symbol_id, varnode);
+                    if (committed_variable != nullptr) {
+                        symbol_id = committed_variable->id.value();
+                        if (committed_variable->name_state == core::FactState::present &&
+                            !committed_variable->name.empty()) {
+                            symbol_name = committed_variable->name;
+                            remember_committed_name(varnode.high_variable_name, symbol_name);
+                        }
+                        if (committed_variable->type_state == core::FactState::present &&
+                            !committed_variable->type.value().empty())
+                            effective_local_type_overrides.insert_or_assign(*symbol_id,
+                                                                            committed_variable->type.value());
+                    }
+                }
                 if (global) {
                     if (const auto rename = context.global_renames.find(*symbol_id);
                         rename != context.global_renames.end())
@@ -213,7 +276,7 @@ public:
                     // their stable identity here so declaration-only names and type ranges can still be mapped.
                     context.local_symbol_names.insert_or_assign(*symbol_id, symbol_name);
                     if (const auto selected_type = local_type_override_for(*symbol_id, varnode))
-                        effective_local_type_overrides.try_emplace(*symbol_id, *selected_type);
+                        effective_local_type_overrides.insert_or_assign(*symbol_id, *selected_type);
                 }
 
                 std::string type_id;
@@ -234,18 +297,26 @@ public:
                     if (!parameter_ordinal && symbol_id)
                         if (const auto type = local_type_override_for(*symbol_id, varnode))
                             type_id = *type;
-                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
-                    });
-                    if (type_id.empty() && variable != function.variables.end()) {
-                        type_id = variable->type.value();
-                    } else if (type_id.empty() && function.signature) {
-                        const auto parameter =
-                            std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
-                                return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                    if (type_id.empty()) {
+                        if (committed_variable != nullptr) {
+                            if (committed_variable->type_state == core::FactState::present)
+                                type_id = committed_variable->type.value();
+                        } else {
+                            const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                                return !candidate.committed &&
+                                       (candidate.name == varnode.high_variable_name || candidate.name == symbol_name);
                             });
-                        if (parameter != function.signature->parameters.end())
-                            type_id = parameter->type.value();
+                            if (variable != function.variables.end())
+                                type_id = variable->type.value();
+                            if (type_id.empty() && function.signature) {
+                                const auto parameter =
+                                    std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                                    });
+                                if (parameter != function.signature->parameters.end())
+                                    type_id = parameter->type.value();
+                            }
+                        }
                     }
                 }
                 if (!type_id.empty())
@@ -429,6 +500,9 @@ public:
         for (const auto& [variable_id, rename] : context.variable_renames)
             if (variable_id.starts_with(function.key.entity.value() + "."))
                 artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        // Durable edits rebuild native C from the decoder, so reapply only uniquely mapped committed renames.
+        for (const auto& [native_name, selected_name] : committed_name_corrections)
+            artifact.source = replace_identifier(std::move(artifact.source), native_name, selected_name);
         for (const auto& [global_id, rename] : context.global_renames) {
             static_cast<void>(global_id);
             artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
@@ -952,8 +1026,17 @@ public:
                             if (parameter != function.signature->parameters.end())
                                 return parameter->type.value();
                         }
+                        const auto symbol_id = provenance->stable_symbol_identity.empty()
+                                                   ? function.key.entity.value() + ".local." +
+                                                         std::to_string(provenance->create_index)
+                                                   : local_symbol_id(function, provenance->stable_symbol_identity);
+                        if (const auto selected_type = local_type_override_for(symbol_id, *provenance))
+                            return selected_type;
+                        if (const auto* committed = committed_local_for(symbol_id, *provenance);
+                            committed != nullptr && committed->type_state == core::FactState::present)
+                            return committed->type.value();
                         const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                            return candidate.name == provenance->high_variable_name;
+                            return !candidate.committed && candidate.name == provenance->high_variable_name;
                         });
                         if (variable != function.variables.end())
                             return variable->type.value();
@@ -1244,15 +1327,29 @@ public:
                                 ? function.key.entity.value() + ".local." + std::to_string(varnode->create_index)
                                 : variable->id.value();
             }
+            const core::VariableDescription* committed_variable = nullptr;
+            if (!global && !parameter) {
+                committed_variable = committed_local_for(symbol_id, *varnode);
+                if (committed_variable != nullptr)
+                    symbol_id = committed_variable->id.value();
+            }
             const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
-            const auto symbol_name =
-                global ? (global_rename == context.global_renames.end()
-                              ? (data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name)
-                              : global_rename->second.second)
-                       : (variable_rename == context.variable_renames.end() ? varnode->high_variable_name
-                                                                            : variable_rename->second.second);
+            auto symbol_name = varnode->high_variable_name;
+            if (global) {
+                if (global_rename != context.global_renames.end())
+                    symbol_name = global_rename->second.second;
+                else if (data_symbol != nullptr)
+                    symbol_name = data_symbol->name;
+            } else if (variable_rename != context.variable_renames.end()) {
+                // A live overlay wins during the current edit; otherwise keep the committed spelling over native text.
+                symbol_name = variable_rename->second.second;
+            } else if (!parameter && committed_variable != nullptr &&
+                       committed_variable->name_state == core::FactState::present &&
+                       !committed_variable->name.empty()) {
+                symbol_name = committed_variable->name;
+            }
             if (global)
                 context.global_symbol_names.try_emplace(
                     symbol_id, data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name);

@@ -551,6 +551,12 @@ private:
                     "SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? "
                     "ORDER BY space,address_key,entity_id LIMIT ? OFFSET ?;",
                     "instruction", "ListingStateChanged"};
+            case Kind::data_objects:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='data_object';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='data_object' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "data_object", "DataObjectStateChanged"};
             case Kind::symbols:
                 return PageQuery{
                     "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='symbol';",
@@ -575,8 +581,6 @@ private:
                     "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
                     "AND aggregate_kind='type_file' ORDER BY entity_id LIMIT ? OFFSET ?;",
                     "type_file", "TypeFileStateChanged"};
-            case Kind::data_objects:
-                break;
         }
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                  "SQLite project query has an unknown enumeration family"));

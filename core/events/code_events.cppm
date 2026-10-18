@@ -5,15 +5,101 @@ export module recode.core.events.code;
 import std;
 import recode.core.events.event;
 import recode.core.digest;
+import recode.core.diagnostics;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
 import recode.core.processor_context;
 
+namespace recode::core::events::code_event_detail {
+
+/// Parses an unsigned decimal listing field without accepting whitespace, signs, or trailing characters.
+/// @param fields Complete decoded event field map.
+/// @param key Exact field name to parse.
+/// @return Parsed value, or an event-corruption diagnostic when the field is absent or malformed.
+[[nodiscard]] inline Result<std::uint64_t> unsigned_field(const std::map<std::string, std::string>& fields,
+                                                          std::string_view key) {
+    const auto found = fields.find(std::string{key});
+    if (found == fields.end() || found->second.empty())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot is missing numeric field " + std::string{key}));
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(found->second.data(), found->second.data() + found->second.size(), value);
+    if (error != std::errc{} || end != found->second.data() + found->second.size())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot contains an invalid unsigned field"));
+    return value;
+}
+
+/// Parses a signed decimal operand-object field while preserving the full signed range.
+/// @param fields Complete decoded event field map.
+/// @param key Exact field name to parse.
+/// @return Parsed value, or an event-corruption diagnostic when the field is absent or malformed.
+[[nodiscard]] inline Result<std::int64_t> signed_field(const std::map<std::string, std::string>& fields,
+                                                       std::string_view key) {
+    const auto found = fields.find(std::string{key});
+    if (found == fields.end() || found->second.empty())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot is missing signed field " + std::string{key}));
+    std::int64_t value{};
+    const auto [end, error] = std::from_chars(found->second.data(), found->second.data() + found->second.size(), value);
+    if (error != std::errc{} || end != found->second.data() + found->second.size())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot contains an invalid signed field"));
+    return value;
+}
+
+/// Parses a strict one-character boolean field used by the listing wire format.
+/// @param fields Complete decoded event field map.
+/// @param key Exact field name to parse.
+/// @return Boolean value, or an event-corruption diagnostic when the field is absent or not `0`/`1`.
+[[nodiscard]] inline Result<bool> boolean_field(const std::map<std::string, std::string>& fields, std::string_view key) {
+    const auto found = fields.find(std::string{key});
+    if (found == fields.end() || (found->second != "0" && found->second != "1"))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot contains an invalid boolean field " + std::string{key}));
+    return found->second == "1";
+}
+
+/// Decodes a canonical even-length hexadecimal field into bytes.
+/// @param encoded Lowercase or uppercase hexadecimal representation.
+/// @return Decoded bytes, or an event-corruption diagnostic for malformed text.
+[[nodiscard]] inline Result<std::vector<std::uint8_t>> decode_hex(std::string_view encoded) {
+    if ((encoded.size() % 2U) != 0U)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot contains an odd-length hexadecimal field"));
+    const auto digit = [](char value) -> std::optional<std::uint8_t> {
+        if (value >= '0' && value <= '9')
+            return static_cast<std::uint8_t>(value - '0');
+        if (value >= 'a' && value <= 'f')
+            return static_cast<std::uint8_t>(value - 'a' + 10);
+        if (value >= 'A' && value <= 'F')
+            return static_cast<std::uint8_t>(value - 'A' + 10);
+        return std::nullopt;
+    };
+    std::vector<std::uint8_t> result;
+    result.reserve(encoded.size() / 2U);
+    for (std::size_t index{}; index < encoded.size(); index += 2U) {
+        const auto high = digit(encoded[index]);
+        const auto low = digit(encoded[index + 1U]);
+        if (!high || !low)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Listing snapshot contains invalid hexadecimal bytes"));
+        result.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
+    }
+    return result;
+}
+
+} // namespace recode::core::events::code_event_detail
+
 export namespace recode::core::events {
+
+/// Active schema for complete point-in-time instruction listing snapshots.
+inline constexpr std::uint32_t listing_state_event_schema_version{2U};
 
 /// Encodes binary instruction data into the delimiter-safe hexadecimal event representation.
 /// @param bytes Bytes to render as hexadecimal text.
+/// @return Lowercase hexadecimal text with two digits per byte.
 [[nodiscard]] inline std::string encode_hex(const std::vector<std::uint8_t>& bytes) {
     std::string result;
     result.reserve(bytes.size() * 2U);
@@ -26,53 +112,341 @@ export namespace recode::core::events {
     return result;
 }
 
-/// Encodes operand object facts required for deterministic Function ID hashing.
-/// @param operands Decoded operands to encode with the instruction event.
-[[nodiscard]] inline std::string encode_operands(const std::vector<InstructionOperand>& operands) {
-    std::string result;
-    for (std::size_t operand_index = 0; operand_index < operands.size(); ++operand_index) {
-        if (operand_index != 0)
-            result.push_back(';');
-        const auto& operand = operands[operand_index];
-        result += std::to_string(std::to_underlying(operand.kind));
-        result.push_back(':');
-        result += operand.scalar ? std::to_string(operand.scalar->value) : "_";
-        result.push_back(':');
-        for (std::size_t object_index = 0; object_index < operand.objects.size(); ++object_index) {
-            if (object_index != 0)
-                result.push_back(',');
+/// Encodes every non-derived instruction listing fact into a bounded key/value snapshot.
+/// @param instruction Decoded instruction whose typed operands and control-flow metadata must survive replay.
+/// @return Escaped schema-two payload shared by point events, chunk snapshots, and user instruction overrides.
+[[nodiscard]] inline std::string listing_state_payload(const Instruction& instruction) {
+    std::map<std::string, std::string> fields{
+        {"version", "2"},
+        {"id", instruction.key.entity.value()},
+        {"space", instruction.key.address.space.name()},
+        {"address", std::to_string(instruction.key.address.offset)},
+        {"length", std::to_string(instruction.length)},
+        {"mnemonic", instruction.mnemonic},
+        {"assembly", instruction.assembly},
+        {"bytes", encode_hex(instruction.bytes.values())},
+        {"instruction_mask", encode_hex(instruction.instruction_mask)},
+        {"architecture", instruction.architecture},
+        {"provenance", instruction.provenance},
+        {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
+        {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
+        {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
+        {"flow_target_present", instruction.flow.target ? "1" : "0"},
+        {"flow_target_space", instruction.flow.target ? instruction.flow.target->space.name() : ""},
+        {"flow_target", instruction.flow.target ? std::to_string(instruction.flow.target->offset) : ""},
+        {"flow_indirect_present", instruction.flow.indirect_target ? "1" : "0"},
+        {"flow_indirect_space", instruction.flow.indirect_target ? instruction.flow.indirect_target->space.name() : ""},
+        {"flow_indirect_offset", instruction.flow.indirect_target ? std::to_string(instruction.flow.indirect_target->offset) : ""},
+        {"flow_indirect_size", instruction.flow.indirect_target ? std::to_string(instruction.flow.indirect_target->size) : ""},
+        {"pcode_count", std::to_string(instruction.pcode.operations.size())},
+        {"operand_count", std::to_string(instruction.operands.size())}};
+    for (std::size_t index{}; index < instruction.operands.size(); ++index) {
+        const auto& operand = instruction.operands[index];
+        const auto prefix = "operand." + std::to_string(index) + ".";
+        const auto& scalar = operand.scalar;
+        const auto& address = operand.address;
+        const auto& reg = operand.register_value;
+        fields.emplace(prefix + "text", operand.text);
+        fields.emplace(prefix + "kind", std::to_string(std::to_underlying(operand.kind)));
+        fields.emplace(prefix + "scalar_present", scalar ? "1" : "0");
+        fields.emplace(prefix + "scalar_value", scalar ? std::to_string(scalar->value) : "");
+        fields.emplace(prefix + "scalar_width", scalar ? std::to_string(scalar->bit_width) : "");
+        fields.emplace(prefix + "scalar_signed", scalar ? (scalar->signed_value ? "1" : "0") : "");
+        fields.emplace(prefix + "scalar_address", scalar ? (scalar->address_value ? "1" : "0") : "");
+        fields.emplace(prefix + "scalar_relocated", scalar ? (scalar->relocated ? "1" : "0") : "");
+        fields.emplace(prefix + "address_present", address ? "1" : "0");
+        fields.emplace(prefix + "address_space", address ? address->space.name() : "");
+        fields.emplace(prefix + "address_offset", address ? std::to_string(address->offset) : "");
+        fields.emplace(prefix + "register_present", reg ? "1" : "0");
+        fields.emplace(prefix + "register_name", reg ? reg->name : "");
+        fields.emplace(prefix + "register_storage_space", reg ? reg->storage.space.name() : "");
+        fields.emplace(prefix + "register_storage_offset", reg ? std::to_string(reg->storage.offset) : "");
+        fields.emplace(prefix + "register_storage_size", reg ? std::to_string(reg->storage.size) : "");
+        fields.emplace(prefix + "register_display_name", reg ? reg->display_name : "");
+        fields.emplace(prefix + "register_parent_present", reg && reg->parent ? "1" : "0");
+        fields.emplace(prefix + "register_parent", reg && reg->parent ? *reg->parent : "");
+        fields.emplace(prefix + "register_bit_offset", reg ? std::to_string(reg->bit_offset) : "");
+        fields.emplace(prefix + "register_bit_size", reg ? std::to_string(reg->bit_size) : "");
+        fields.emplace(prefix + "value_mask", encode_hex(operand.value_mask));
+        fields.emplace(prefix + "object_count", std::to_string(operand.objects.size()));
+        for (std::size_t object_index{}; object_index < operand.objects.size(); ++object_index) {
             const auto& object = operand.objects[object_index];
-            result += std::to_string(std::to_underlying(object.kind));
-            result.push_back(':');
-            result += std::to_string(object.value);
-            result += object.whole_scalar ? ":1" : ":0";
-            result += object.address_scalar ? ":1" : ":0";
-            result += object.relocated ? ":1" : ":0";
+            const auto object_prefix = prefix + "object." + std::to_string(object_index) + ".";
+            fields.emplace(object_prefix + "kind", std::to_string(std::to_underlying(object.kind)));
+            fields.emplace(object_prefix + "value", std::to_string(object.value));
+            fields.emplace(object_prefix + "whole_scalar", object.whole_scalar ? "1" : "0");
+            fields.emplace(object_prefix + "address_scalar", object.address_scalar ? "1" : "0");
+            fields.emplace(object_prefix + "relocated", object.relocated ? "1" : "0");
         }
     }
-    return result;
+    return encode_fields(fields);
 }
 
-/// Encodes the compatibility listing facts retained in both legacy point events and chunk record extensions.
-/// @param instruction Decoded instruction whose current query snapshot must remain byte-for-byte replayable.
-/// @return Escaped key/value payload shared by the legacy event and version-one chunk snapshot extension.
-[[nodiscard]] inline std::string listing_state_payload(const Instruction& instruction) {
-    return encode_fields({{"id", instruction.key.entity.value()},
-                          {"space", instruction.key.address.space.name()},
-                          {"address", std::to_string(instruction.key.address.offset)},
-                          {"length", std::to_string(instruction.length)},
-                          {"mnemonic", instruction.mnemonic},
-                          {"assembly", instruction.assembly},
-                          {"bytes", encode_hex(instruction.bytes.values())},
-                          {"instruction_mask", encode_hex(instruction.instruction_mask)},
-                          {"operands", encode_operands(instruction.operands)},
-                          {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
-                          {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
-                          {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
-                          {"flow_target", instruction.flow.target && instruction.flow.kind != FlowKind::return_op
-                                               ? std::to_string(instruction.flow.target->offset)
-                                               : ""},
-                          {"pcode_count", std::to_string(instruction.pcode.operations.size())}});
+/// Validates the exact schema-two instruction snapshot, including all optional operand and flow subrecords.
+/// @param fields Decoded key/value payload to validate before projection or SQLite materialization.
+/// @return True only when identifiers, values, bounded counts, enums, and exact field membership are valid.
+[[nodiscard]] inline bool has_supported_listing_state_fields_v2(
+    const std::map<std::string, std::string>& fields) {
+    static constexpr auto fixed_fields = std::to_array<std::string_view>({
+        "version", "id", "space", "address", "length", "mnemonic", "assembly", "bytes", "instruction_mask",
+        "architecture", "provenance", "flow_kind", "flow_fallthrough", "flow_terminal", "flow_target_present",
+        "flow_target_space", "flow_target", "flow_indirect_present", "flow_indirect_space", "flow_indirect_offset",
+        "flow_indirect_size", "pcode_count", "operand_count"});
+    const auto unsigned_value = [&](std::string_view key) -> std::optional<std::uint64_t> {
+        const auto found = fields.find(std::string{key});
+        if (found == fields.end() || found->second.empty())
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto [end, error] = std::from_chars(found->second.data(), found->second.data() + found->second.size(), value);
+        if (error != std::errc{} || end != found->second.data() + found->second.size())
+            return std::nullopt;
+        return value;
+    };
+    const auto flag = [&](std::string_view key) {
+        const auto found = fields.find(std::string{key});
+        return found != fields.end() && (found->second == "0" || found->second == "1");
+    };
+    const auto present = [&](std::string_view key) -> std::optional<bool> {
+        const auto found = fields.find(std::string{key});
+        if (found == fields.end() || (found->second != "0" && found->second != "1"))
+            return std::nullopt;
+        return found->second == "1";
+    };
+    const auto expected_text = [&](std::set<std::string>& expected, std::string_view prefix,
+                                   std::span<const std::string_view> suffixes) {
+        for (const auto suffix : suffixes)
+            expected.emplace(std::string{prefix} + std::string{suffix});
+    };
+    std::set<std::string> expected;
+    for (const auto key : fixed_fields)
+        expected.emplace(key);
+    if (!std::ranges::all_of(fixed_fields, [&](std::string_view key) { return fields.contains(std::string{key}); }) ||
+        fields.at("version") != "2" || fields.at("id").empty() || fields.at("space").empty() ||
+        !unsigned_value("address") || !unsigned_value("length") || *unsigned_value("length") == 0U ||
+        *unsigned_value("length") > 1'048'576U ||
+        !unsigned_value("pcode_count") || !unsigned_value("operand_count") || *unsigned_value("operand_count") > 256U ||
+        !unsigned_value("flow_kind") || *unsigned_value("flow_kind") > std::to_underlying(FlowKind::return_op) ||
+        !flag("flow_fallthrough") || !flag("flow_terminal") || !flag("flow_target_present") ||
+        !flag("flow_indirect_present"))
+        return false;
+    const auto target_present = present("flow_target_present");
+    const auto indirect_present = present("flow_indirect_present");
+    if (!target_present || !indirect_present ||
+        (*target_present ? fields.at("flow_target_space").empty() || !unsigned_value("flow_target")
+                         : !fields.at("flow_target_space").empty() || !fields.at("flow_target").empty()) ||
+        (*indirect_present ? fields.at("flow_indirect_space").empty() || !unsigned_value("flow_indirect_offset") ||
+                                 !unsigned_value("flow_indirect_size")
+                           : !fields.at("flow_indirect_space").empty() || !fields.at("flow_indirect_offset").empty() ||
+                                 !fields.at("flow_indirect_size").empty()))
+        return false;
+    const auto bytes = code_event_detail::decode_hex(fields.at("bytes"));
+    const auto mask = code_event_detail::decode_hex(fields.at("instruction_mask"));
+    if (!bytes || !mask)
+        return false;
+    static constexpr auto operand_fields = std::to_array<std::string_view>({
+        "text", "kind", "scalar_present", "scalar_value", "scalar_width", "scalar_signed", "scalar_address",
+        "scalar_relocated", "address_present", "address_space", "address_offset", "register_present", "register_name",
+        "register_storage_space", "register_storage_offset", "register_storage_size", "register_display_name",
+        "register_parent_present", "register_parent", "register_bit_offset", "register_bit_size", "value_mask",
+        "object_count"});
+    static constexpr auto object_fields = std::to_array<std::string_view>(
+        {"kind", "value", "whole_scalar", "address_scalar", "relocated"});
+    std::uint64_t total_object_count{};
+    for (std::uint64_t index{}; index < *unsigned_value("operand_count"); ++index) {
+        const auto prefix = "operand." + std::to_string(index) + ".";
+        expected_text(expected, prefix, operand_fields);
+        if (!std::ranges::all_of(operand_fields, [&](std::string_view suffix) {
+                return fields.contains(prefix + std::string{suffix});
+            }))
+            return false;
+        const auto kind = unsigned_value(prefix + "kind");
+        const auto scalar = present(prefix + "scalar_present");
+        const auto address = present(prefix + "address_present");
+        const auto reg = present(prefix + "register_present");
+        const auto parent = present(prefix + "register_parent_present");
+        const auto object_count = unsigned_value(prefix + "object_count");
+        if (!kind || *kind > std::to_underlying(OperandKind::address) || !scalar || !address || !reg || !parent ||
+            !object_count || *object_count > 1024U - total_object_count ||
+            !flag(prefix + "register_parent_present"))
+            return false;
+        total_object_count += *object_count;
+        if (*scalar) {
+            if (!unsigned_value(prefix + "scalar_value") || !unsigned_value(prefix + "scalar_width") ||
+                !flag(prefix + "scalar_signed") || !flag(prefix + "scalar_address") ||
+                !flag(prefix + "scalar_relocated"))
+                return false;
+        } else if (!fields.at(prefix + "scalar_value").empty() || !fields.at(prefix + "scalar_width").empty() ||
+                   !fields.at(prefix + "scalar_signed").empty() || !fields.at(prefix + "scalar_address").empty() ||
+                   !fields.at(prefix + "scalar_relocated").empty())
+            return false;
+        if (*address ? fields.at(prefix + "address_space").empty() || !unsigned_value(prefix + "address_offset")
+                     : !fields.at(prefix + "address_space").empty() || !fields.at(prefix + "address_offset").empty())
+            return false;
+        if (*reg) {
+            if (fields.at(prefix + "register_name").empty() || fields.at(prefix + "register_storage_space").empty() ||
+                !unsigned_value(prefix + "register_storage_offset") || !unsigned_value(prefix + "register_storage_size") ||
+                fields.at(prefix + "register_display_name").empty() || !unsigned_value(prefix + "register_bit_offset") ||
+                !unsigned_value(prefix + "register_bit_size") || (*parent && fields.at(prefix + "register_parent").empty()) ||
+                (!*parent && !fields.at(prefix + "register_parent").empty()))
+                return false;
+        } else {
+            for (const auto suffix : {"register_name", "register_storage_space", "register_storage_offset",
+                                      "register_storage_size", "register_display_name", "register_parent",
+                                      "register_bit_offset", "register_bit_size"})
+                if (!fields.at(prefix + suffix).empty())
+                    return false;
+            if (*parent)
+                return false;
+        }
+        if (!code_event_detail::decode_hex(fields.at(prefix + "value_mask")))
+            return false;
+        for (std::uint64_t object_index{}; object_index < *object_count; ++object_index) {
+            const auto object_prefix = prefix + "object." + std::to_string(object_index) + ".";
+            expected_text(expected, object_prefix, object_fields);
+            const auto object_kind = unsigned_value(object_prefix + "kind");
+            std::int64_t object_value{};
+            const auto value = fields.find(object_prefix + "value");
+            if (!object_kind || *object_kind > std::to_underlying(OperandObject::Kind::address) || value == fields.end())
+                return false;
+            const auto [end, error] = std::from_chars(value->second.data(), value->second.data() + value->second.size(),
+                                                      object_value);
+            static_cast<void>(object_value);
+            if (error != std::errc{} || end != value->second.data() + value->second.size() ||
+                !flag(object_prefix + "whole_scalar") || !flag(object_prefix + "address_scalar") ||
+                !flag(object_prefix + "relocated"))
+                return false;
+        }
+    }
+    return fields.size() == expected.size() &&
+           std::ranges::all_of(expected, [&](const auto& key) { return fields.contains(key); });
+}
+
+/// Rebuilds an instruction from a complete schema-two snapshot without relying on decoder availability.
+/// @param payload Escaped fields written by listing_state_payload.
+/// @param provenance_override Optional candidate provenance supplied by the owning immutable chunk record.
+/// @return Fully typed instruction facts, or an event-corruption diagnostic for unsupported or malformed fields.
+[[nodiscard]] inline Result<Instruction> decode_listing_state_payload(
+    std::string_view payload, std::optional<std::string_view> provenance_override = std::nullopt) {
+    const auto fields = decode_fields(payload);
+    if (!has_supported_listing_state_fields_v2(fields))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Listing snapshot schema or field set is unsupported"));
+    const auto unsigned_value = [&](std::string_view key) { return code_event_detail::unsigned_field(fields, key); };
+    const auto boolean_value = [&](std::string_view key) { return code_event_detail::boolean_field(fields, key); };
+    const auto text = [&](std::string_view key) -> const std::string& { return fields.at(std::string{key}); };
+    const auto address = unsigned_value("address");
+    const auto length = unsigned_value("length");
+    const auto flow_kind = unsigned_value("flow_kind");
+    const auto target_present = boolean_value("flow_target_present");
+    const auto indirect_present = boolean_value("flow_indirect_present");
+    const auto fallthrough = boolean_value("flow_fallthrough");
+    const auto terminal = boolean_value("flow_terminal");
+    const auto operand_count = unsigned_value("operand_count");
+    if (!address || !length || !flow_kind || !target_present || !indirect_present || !fallthrough || !terminal ||
+        !operand_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Listing snapshot header is malformed"));
+    Instruction instruction;
+    instruction.key = InstructionKey{EntityId{text("id")}, Address{AddressSpaceId{text("space")}, *address}};
+    instruction.length = static_cast<std::size_t>(*length);
+    instruction.mnemonic = text("mnemonic");
+    instruction.assembly = text("assembly");
+    instruction.architecture = text("architecture");
+    instruction.provenance = provenance_override ? std::string{*provenance_override} : text("provenance");
+    instruction.flow.kind = static_cast<FlowKind>(*flow_kind);
+    instruction.flow.has_fallthrough = *fallthrough;
+    instruction.flow.terminal = *terminal;
+    instruction.pcode.instruction = instruction.key.address;
+    auto bytes = code_event_detail::decode_hex(text("bytes"));
+    auto mask = code_event_detail::decode_hex(text("instruction_mask"));
+    if (!bytes || !mask)
+        return std::unexpected(!bytes ? bytes.error() : mask.error());
+    instruction.bytes = Bytes{std::move(*bytes)};
+    instruction.instruction_mask = std::move(*mask);
+    if (*target_present) {
+        const auto target = unsigned_value("flow_target");
+        if (!target)
+            return std::unexpected(target.error());
+        instruction.flow.target = Address{AddressSpaceId{text("flow_target_space")}, *target};
+    }
+    if (*indirect_present) {
+        const auto offset = unsigned_value("flow_indirect_offset");
+        const auto size = unsigned_value("flow_indirect_size");
+        if (!offset || !size || *size > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Indirect flow target is malformed"));
+        instruction.flow.indirect_target = StorageLocation{text("flow_indirect_space"), *offset,
+                                                           static_cast<std::uint32_t>(*size)};
+    }
+    instruction.operands.reserve(static_cast<std::size_t>(*operand_count));
+    for (std::uint64_t index{}; index < *operand_count; ++index) {
+        const auto prefix = "operand." + std::to_string(index) + ".";
+        const auto scalar_present = boolean_value(prefix + "scalar_present");
+        const auto address_present = boolean_value(prefix + "address_present");
+        const auto register_present = boolean_value(prefix + "register_present");
+        const auto parent_present = boolean_value(prefix + "register_parent_present");
+        const auto kind = unsigned_value(prefix + "kind");
+        const auto object_count = unsigned_value(prefix + "object_count");
+        if (!scalar_present || !address_present || !register_present || !parent_present || !kind || !object_count)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Listing operand header is malformed"));
+        InstructionOperand operand;
+        operand.text = text(prefix + "text");
+        operand.kind = static_cast<OperandKind>(*kind);
+        auto value_mask = code_event_detail::decode_hex(text(prefix + "value_mask"));
+        if (!value_mask)
+            return std::unexpected(value_mask.error());
+        operand.value_mask = std::move(*value_mask);
+        if (*scalar_present) {
+            const auto value = unsigned_value(prefix + "scalar_value");
+            const auto width = unsigned_value(prefix + "scalar_width");
+            const auto signed_value = boolean_value(prefix + "scalar_signed");
+            const auto address_value = boolean_value(prefix + "scalar_address");
+            const auto relocated = boolean_value(prefix + "scalar_relocated");
+            if (!value || !width || *width > std::numeric_limits<std::uint32_t>::max() || !signed_value ||
+                !address_value || !relocated)
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Listing scalar is malformed"));
+            operand.scalar = Scalar{*value, static_cast<std::uint32_t>(*width), *signed_value, *address_value, *relocated};
+        }
+        if (*address_present) {
+            const auto offset = unsigned_value(prefix + "address_offset");
+            if (!offset)
+                return std::unexpected(offset.error());
+            operand.address = Address{AddressSpaceId{text(prefix + "address_space")}, *offset};
+        }
+        if (*register_present) {
+            const auto offset = unsigned_value(prefix + "register_storage_offset");
+            const auto size = unsigned_value(prefix + "register_storage_size");
+            const auto bit_offset = unsigned_value(prefix + "register_bit_offset");
+            const auto bit_size = unsigned_value(prefix + "register_bit_size");
+            if (!offset || !size || *size > std::numeric_limits<std::uint32_t>::max() || !bit_offset ||
+                *bit_offset > std::numeric_limits<std::uint32_t>::max() || !bit_size ||
+                *bit_size > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Listing register value is malformed"));
+            RegisterDescriptor descriptor;
+            descriptor.name = text(prefix + "register_name");
+            descriptor.storage = StorageLocation{text(prefix + "register_storage_space"), *offset,
+                                                 static_cast<std::uint32_t>(*size)};
+            descriptor.display_name = text(prefix + "register_display_name");
+            if (*parent_present)
+                descriptor.parent = text(prefix + "register_parent");
+            descriptor.bit_offset = static_cast<std::uint32_t>(*bit_offset);
+            descriptor.bit_size = static_cast<std::uint32_t>(*bit_size);
+            operand.register_value = std::move(descriptor);
+        }
+        operand.objects.reserve(static_cast<std::size_t>(*object_count));
+        for (std::uint64_t object_index{}; object_index < *object_count; ++object_index) {
+            const auto object_prefix = prefix + "object." + std::to_string(object_index) + ".";
+            const auto object_kind = unsigned_value(object_prefix + "kind");
+            const auto object_value = code_event_detail::signed_field(fields, object_prefix + "value");
+            const auto whole = boolean_value(object_prefix + "whole_scalar");
+            const auto object_address = boolean_value(object_prefix + "address_scalar");
+            const auto relocated = boolean_value(object_prefix + "relocated");
+            if (!object_kind || !object_value || !whole || !object_address || !relocated)
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt, "Listing operand object is malformed"));
+            operand.objects.push_back(OperandObject{static_cast<OperandObject::Kind>(*object_kind), *object_value,
+                                                    *whole, *object_address, *relocated});
+        }
+        instruction.operands.push_back(std::move(operand));
+    }
+    return instruction;
 }
 
 /// Identifies the two supported scope publication contracts for durable instruction chunks.
@@ -313,14 +687,14 @@ struct InstructionOverride final {
     // A loader and later analyzer can publish different snapshots for one address; bind retries to both producer and
     // content so identical retries deduplicate while a later state update replaces the earlier projection value.
     const auto snapshot_identity = encode_fields({{"source_service", source_service}, {"payload", payload}});
-    const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v1-" +
+    const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v2-" +
                                  sha256_digest_hex(snapshot_identity);
     return EventDraft{
         project,
         "instruction",
         instruction.key.entity.value(),
         "ListingStateChanged",
-        1,
+        listing_state_event_schema_version,
         correlation,
         std::nullopt,
         source_service,

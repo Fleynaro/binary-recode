@@ -5,6 +5,7 @@ export module recode.core.events;
 export import recode.core.events.event;
 export import recode.core.events.project;
 export import recode.core.events.memory;
+export import recode.core.events.data_object;
 export import recode.core.events.code;
 export import recode.core.events.reference;
 export import recode.core.events.function;

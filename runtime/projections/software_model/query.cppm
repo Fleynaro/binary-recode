@@ -23,6 +23,8 @@ struct QueryContext final {
     const std::map<core::Address, core::Instruction>& instructions;
     /// Function candidates indexed by stable identity so overlapping candidates can share one entry address.
     const std::map<core::EntityId, core::FunctionSnapshot>& functions;
+    /// Typed data candidates indexed by stable entity identity so overlaps remain independently queryable.
+    const std::map<core::EntityId, core::DataObject>& data_objects;
     /// Mapped memory regions indexed by stable entity identity.
     const std::map<core::EntityId, core::MemoryRegion>& regions;
     /// Symbols indexed by stable entity identity.
@@ -165,10 +167,16 @@ public:
         return result;
     }
 
-    /// Returns current data objects; this model has no persisted data-object event family yet.
-    [[nodiscard]] static std::vector<core::DataObject> data_objects(
-        const QueryContext& /* Query context accepted for API consistency; no data-object projection exists yet. */) {
-        return {};
+    /// Returns all current typed-data candidates in stable entity-identity order.
+    /// @param context Read-only project query context for the requested data-object listing.
+    /// @return Every current candidate, including overlapping and explicitly selected interpretations.
+    [[nodiscard]] static std::vector<core::DataObject> data_objects(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::DataObject> result;
+        result.reserve(context.data_objects.size());
+        for (const auto& [unused, data] : context.data_objects)
+            result.push_back(data);
+        return result;
     }
 
     /// Returns a bounded page in the same order as the corresponding public instruction-range query.

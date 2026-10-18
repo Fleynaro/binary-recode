@@ -35,7 +35,7 @@ enum class InstructionChunkExtensionKind : std::uint16_t {
     unusual_flow_metadata = 2U,   ///< Indirect or architecture-specific flow facts outside the normal decoder result.
     flow_override = 3U,           ///< Explicit project or analysis correction to decoded control flow.
     user_override = 4U,           ///< User-authored listing fact that must survive re-decoding.
-    compatibility_projection_snapshot = 5U, ///< Exact legacy query fields retained until lazy decoder-backed reads.
+    listing_projection_snapshot = 5U, ///< Exact typed listing fields used by current bounded query readers.
 };
 
 /// Identifies a required semantic record property stored in the compact flags word.
