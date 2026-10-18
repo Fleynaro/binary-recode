@@ -8810,6 +8810,13 @@ TEST(GlobalDfgInventory, PagesMetadataUnderOneRevisionAndRejectsStaleContinuatio
         GlobalDfgFunctionInventoryPageRequest{{}, 0U});
     ASSERT_FALSE(invalid_page);
     EXPECT_EQ(invalid_page.error().code, DiagnosticCode::invalid_argument);
+    GlobalDfgFunctionInventoryPageRequest malformed_cursor_request;
+    malformed_cursor_request.limit = 1U;
+    malformed_cursor_request.cursor.service_instance = 1U;
+    const auto malformed_cursor = service.get_function_inventory_page(malformed_cursor_request);
+    ASSERT_FALSE(malformed_cursor);
+    EXPECT_EQ(malformed_cursor.error().code, DiagnosticCode::invalid_argument)
+        << "A default, uninitialized cursor cannot smuggle a service identity into a later query.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.service.function_inventory_page" && span.outcome == "ok" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
@@ -8818,6 +8825,57 @@ TEST(GlobalDfgInventory, PagesMetadataUnderOneRevisionAndRejectsStaleContinuatio
                           std::get<std::int64_t>(field.value) == 2;
                });
     }));
+}
+
+/// Verifies a continuation is tied to its originating service even when another instance has identical revisions.
+/// The same graph inventory can produce equal service-local counters, so the cursor must carry a separate ephemeral
+/// service identity to avoid continuing through a different source repository by accident.
+TEST(GlobalDfgInventory, RejectsForeignCursorWhenSourceRevisionsMatch) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService first_service;
+    GlobalDataFlowService second_service;
+    constexpr std::uint64_t first_entry = 0xB20000U;
+    for (std::size_t index = 0U; index < 2U; ++index) {
+        const auto entry = first_entry + static_cast<std::uint64_t>(index) * 0x100U;
+        const auto name = "inventory_foreign_cursor_" + std::to_string(index);
+        auto first_input = function_input(name, "ram", entry,
+                                          {one_operation_instruction(
+                                              name, "ram", entry,
+                                              operation(PcodeOpcode::return_op, std::nullopt,
+                                                        {storage("const", 0U)}),
+                                              return_flow())});
+        auto second_input = function_input(name, "ram", entry,
+                                           {one_operation_instruction(
+                                               name, "ram", entry,
+                                               operation(PcodeOpcode::return_op, std::nullopt,
+                                                         {storage("const", 0U)}),
+                                               return_flow())});
+        ASSERT_TRUE(first_service.build_function(first_input));
+        ASSERT_TRUE(second_service.build_function(second_input));
+    }
+
+    GlobalDfgFunctionInventoryPageRequest request;
+    request.limit = 1U;
+    const auto first_page = first_service.get_function_inventory_page(request);
+    const auto second_page = second_service.get_function_inventory_page(request);
+    ASSERT_TRUE(first_page);
+    ASSERT_TRUE(second_page);
+    ASSERT_TRUE(first_page->next_cursor);
+    ASSERT_TRUE(second_page->next_cursor);
+    EXPECT_EQ(first_page->target_snapshot_version, second_page->target_snapshot_version);
+    EXPECT_EQ(first_page->machine_data_snapshot_version, second_page->machine_data_snapshot_version);
+
+    const auto foreign_continuation = second_service.get_function_inventory_page(
+        GlobalDfgFunctionInventoryPageRequest{*first_page->next_cursor, 1U});
+    ASSERT_FALSE(foreign_continuation);
+    EXPECT_EQ(foreign_continuation.error().code, DiagnosticCode::conflict);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.function_inventory_page" && span.outcome == "error" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.inventory_cursor_foreign_service" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "The rejection records a bounded outcome without exposing the process-local service nonce.";
 }
 
 } // namespace recode::services::global_dfg::tests

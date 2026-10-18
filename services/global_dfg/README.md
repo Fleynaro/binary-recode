@@ -11,7 +11,8 @@ once after atomic publication. Direct calls can resolve regardless of batch inpu
 both outcomes retain the bounded success class for metric aggregation. Consumers can use `get_function_inventory_page`
 to enumerate bounded function metadata without copying
 or retaining graph-body handles. The first page captures target and machine-data revisions; its continuation cursor
-rejects later pages after either revision changes. Each entry includes the graph revision and basic operation/value/
+is bound to its originating service instance and rejects foreign-service use or later pages after either revision
+changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
 entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
 handles at once. Each immutable graph also carries a digest-only source-body manifest captured before the builder

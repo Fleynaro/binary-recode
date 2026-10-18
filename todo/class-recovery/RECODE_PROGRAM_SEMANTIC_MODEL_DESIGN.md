@@ -1425,14 +1425,18 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 ### P2 — Coherent Global DFG sessions and program access
 
-- [ ] Implement G02/G03/G05/G08 interfaces: paged metadata, bounded leases, target environment, machine data and cursors.
+- [x] Provide paged function metadata, version-qualified graph acquisition, revision-pinned machine-data reads, and bounded raw/value-flow cursors for G02/G05/G08; reject foreign inventory continuations even when service-local revisions match.
+- [x] Isolate context-qualified target overlays with independent epochs and residual uncertainty for G03; keep shared default target behavior unchanged.
+- [ ] Publish an explicit query target-environment contract and complete bounded graph-body lease accounting plus short-lock/cancellation integration across remaining PSM build sessions. Metadata cursors and query-page retention alone do not bound whole-build graph residency.
 - [x] Add resumable raw Global DFG slice-worklist pages with exact per-page route-table deltas, replay/snapshot checks, release, LRU/byte bounds, explicit frontiers, and telemetry.
 - [x] Add a transparent bit-range value-flow cursor that suspends and resumes transformation work instead of caching a completed result.
-- [ ] Add typed guard output G04 without breaking existing text-report compatibility.
+- [x] Add typed guard output G04 without breaking existing text-report compatibility; typed guards remain authoritative while rendered strings remain presentation-compatible.
 - [x] Add bounded structured traversal frontiers with node, bit-range, guard, call-route, certainty, stable reason, pagination, and legacy-reason compatibility (G09).
-- [ ] Keep shared default query behavior unchanged; separate overlay epoch and residual completeness.
+- [x] Keep shared default query behavior unchanged; separate overlay epoch and residual completeness.
 
-**Gate:** two analysis sessions can disagree on contextual targets without changing source SSA/default registry; raw traversal yields correct matched bindings and checked table reads.
+**Gate:** two analysis sessions can disagree on contextual targets without changing source SSA/default registry; raw traversal yields correct matched bindings and checked table reads. Existing overlay-isolation, cursor, typed-guard, and machine-data tests pass; a P2 follow-up remains for an explicit target-environment contract, bounded whole-build graph residency, and broader cancellation/short-lock coverage.
+
+2026-10-18 continuation: Global DFG function-inventory continuations now carry a process-local service identity in addition to target and machine-data revisions. A regression test creates matching inventories in two service instances and verifies the foreign cursor is rejected even when revision counters and continuation keys match. The full Global DFG suite and dependent Class Recovery VERIFY/Mermaid suites pass. The explicit target-environment contract, bounded whole-build graph residency, and broad build cancellation/short-lock coverage remain open P2 work.
 
 ### P3 — Automatic observations and value relations
 

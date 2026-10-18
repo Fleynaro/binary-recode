@@ -1522,6 +1522,8 @@ inline constexpr std::uint32_t global_dfg_max_function_inventory_page_size = 409
 struct GlobalDfgFunctionInventoryCursor final {
     /// True after the first page has captured the service revisions and continuation key.
     bool initialized{};
+    /// Process-local service identity; prevents a same-revision cursor from crossing service instances.
+    std::uint64_t service_instance{};
     /// Opaque deterministic key of the final function returned by the previous page.
     std::string after_function_key;
     /// Target/call revision captured by the first page; later pages must match it exactly.
@@ -1766,8 +1768,9 @@ public:
     /// Returns one revision-pinned page of graph metadata without copying or retaining body handles.
     /// @param request Page size and continuation returned by the prior page, if any.
     /// @return Deterministically ordered metadata, snapshot revisions, total count, and optional continuation.
-    /// @errors Returns invalid_argument for malformed cursors or page sizes and conflict when source revisions
-    /// change between pages. Use get_local_graph(entry.function, entry.graph_version) to acquire one body.
+    /// @errors Returns invalid_argument for malformed cursors or page sizes and conflict when a cursor belongs to
+    /// another service instance or source revisions change between pages. Use get_local_graph(entry.function,
+    /// entry.graph_version) to acquire one body.
     [[nodiscard]] virtual Result<GlobalDfgFunctionInventoryPage> get_function_inventory_page(
         const GlobalDfgFunctionInventoryPageRequest& request = {}) const = 0;
 

@@ -2227,12 +2227,24 @@ public:
             return std::unexpected(error);
         }
         const auto& cursor = request.cursor;
-        if ((!cursor.initialized && (!cursor.after_function_key.empty() || cursor.target_snapshot_version != 0U ||
+        if ((!cursor.initialized && (cursor.service_instance != 0U || !cursor.after_function_key.empty() ||
+                                     cursor.target_snapshot_version != 0U ||
                                      cursor.machine_data_snapshot_version != 0U)) ||
-            (cursor.initialized && cursor.after_function_key.empty())) {
+            (cursor.initialized && (cursor.service_instance == 0U || cursor.after_function_key.empty()))) {
             const auto error = Error::make(DiagnosticCode::invalid_argument,
                                            "Function inventory cursor is malformed");
             span.fail(error, "invalid_cursor");
+            return std::unexpected(error);
+        }
+        // Revision counters can coincide across independent services, so reject a foreign owner before comparing them.
+        if (cursor.initialized && cursor.service_instance != cursor_service_identity_) {
+            span.attribute("recode.global_dfg.inventory_cursor_foreign_service", true);
+            const auto error = Error::make(
+                DiagnosticCode::conflict, "Function inventory cursor belongs to another service instance",
+                "Restart the inventory against the service that created the cursor.");
+            span.fail(error, "foreign_inventory_cursor");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                      "reject_foreign_function_inventory_cursor", error);
             return std::unexpected(error);
         }
 
@@ -2273,8 +2285,11 @@ public:
         }
         if (position != functions_.end()) {
             page.next_cursor = GlobalDfgFunctionInventoryCursor{
-                true, std::move(last_key), target_snapshot_version_, machine_data_snapshot_version_};
+                true, cursor_service_identity_, std::move(last_key), target_snapshot_version_,
+                machine_data_snapshot_version_};
         }
+        if (cursor.initialized)
+            span.attribute("recode.global_dfg.inventory_cursor_foreign_service", false);
         span.attribute("recode.global_dfg.inventory_page_limit", static_cast<std::int64_t>(request.limit));
         span.attribute("recode.global_dfg.inventory_page_count",
                        static_cast<std::int64_t>(page.functions.size()));

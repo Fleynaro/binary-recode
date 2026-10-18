@@ -54,6 +54,11 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   `BoundedCursorCacheExpiresLeastRecentlyUsedSession` verifies session eviction reports an expired cursor instead of
   silently truncating the flow, while `ExplicitReleaseDiscardsRetainedResult` checks early memory release and
   idempotent cleanup.
+- `GlobalDfgInventory.PagesMetadataUnderOneRevisionAndRejectsStaleContinuation` checks bounded metadata paging,
+  revision pins, and graph-version acquisition. Its companion
+  `GlobalDfgInventory.RejectsForeignCursorWhenSourceRevisionsMatch` proves a continuation from a different service
+  is rejected even when both service instances have identical graph and image revision counters; telemetry records a
+  bounded foreign-cursor outcome without exposing the process-local nonce.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
