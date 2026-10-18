@@ -62,8 +62,8 @@ struct SourceMutationContext final {
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
     /// Callback that immediately decompiles and publishes one changed function's current source.
     std::function<JsonValue(std::string_view)> materialize_function_source;
-    /// Callback that retrieves generated source and mappings for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    /// Callback that retrieves a pinned generated source and mapping handle for a function.
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         function_signature_for_source;
@@ -143,10 +143,10 @@ public:
                 for (const auto& function : context.functions) {
                     if (function.key.entity.value() != owner_type_id)
                         continue;
-                    const auto& artifact = context.generated_function_artifact(function);
-                    if (!artifact.signature)
+                    const auto artifact = context.generated_function_artifact(function);
+                    if (!artifact || !artifact->signature)
                         throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
-                    auto signature = *artifact.signature;
+                    auto signature = *artifact->signature;
                     signature.return_type = core::DataTypeId{target};
                     const core::contracts::CommandRequest request{
                         core::CommandId{"rpc-set-return-type-" + id + "-" + std::to_string(context.source_version())},
@@ -250,23 +250,25 @@ public:
                 if (!function->signature && !context.local_type_signature_overrides.contains(function_id)) {
                     // Preserve the currently displayed ABI before a local storage type can widen native return
                     // inference; the same prototype then drives casts and remains stable through source rebuilds.
-                    const auto& baseline = context.generated_function_artifact(*function);
-                    if (baseline.signature)
-                        context.local_type_signature_overrides.emplace(function_id, *baseline.signature);
+                    const auto baseline = context.generated_function_artifact(*function);
+                    if (baseline && baseline->signature)
+                        context.local_type_signature_overrides.emplace(function_id, *baseline->signature);
                 }
                 const auto existing_binding = context.local_variable_type_bindings.find(id);
                 std::optional<core::VariableDescription> native_binding;
                 if (existing_binding != context.local_variable_type_bindings.end())
                     native_binding = existing_binding->second;
                 if (!native_binding) {
-                    const auto& artifact = context.generated_function_artifact(*function);
-                    if (const auto recovered = artifact.local_symbol_bindings.find(id);
-                        recovered != artifact.local_symbol_bindings.end())
+                    const auto artifact = context.generated_function_artifact(*function);
+                    if (!artifact)
+                        throw RpcError{-32001, "Generated function artifact was evicted before the local edit could pin it"};
+                    if (const auto recovered = artifact->local_symbol_bindings.find(id);
+                        recovered != artifact->local_symbol_bindings.end())
                         native_binding = recovered->second;
                     const JsonValue* storage_value = nullptr;
                     if (!native_binding) {
                         // Most locals have a selectable High-Pcode value; declaration-only arrays use captured scope storage.
-                        for (const auto& value : artifact.high_pcode_values) {
+                        for (const auto& value : artifact->high_pcode_values) {
                             if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
                                 continue;
                             const auto& space = value.at("space").string();
@@ -817,8 +819,8 @@ public:
             const auto owner = std::ranges::find(context.functions, owner_id,
                                                  [](const auto& function) { return function.key.entity.value(); });
             if (owner != context.functions.end()) {
-                const auto* artifact = context.repository.find_artifact(context.source_artifact_cache_key(*owner));
-                if (artifact != nullptr) {
+                const auto artifact = context.repository.find_artifact(context.source_artifact_cache_key(*owner));
+                if (artifact) {
                     // This opt-in snapshot captures the final artifact after process-local rename overlays.
                     const auto& source = artifact->source;
                     constexpr std::size_t snapshot_limit = 64U * 1024U;

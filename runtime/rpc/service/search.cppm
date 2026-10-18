@@ -18,8 +18,8 @@ namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
-using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
-using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 /// Supplies canonical query values and narrow presentation/debugger callbacks to search endpoints.
@@ -42,12 +42,12 @@ struct SearchRpcContext final {
     std::function<std::string(const core::Address&)> address_string;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
-    /// Callback that returns cached generated globals without scheduling additional decompilation.
-    std::function<const std::map<std::string, GeneratedGlobalSymbol>&()> generated_global_symbols;
+    /// Callback that pins cached generated globals without scheduling additional decompilation.
+    std::function<GeneratedGlobalSymbolsHandle()> generated_global_symbols;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
     /// Callback that retrieves generated source and mappings for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that builds a source map for the generated function text.
     std::function<JsonValue(const core::FunctionSnapshot&, std::string_view)> generated_function_source_map;
     /// Callback that reports whether an identity names a generated global symbol.
@@ -315,23 +315,27 @@ public:
                                             {"address", context_.address_string(function.key.entry)}})}}));
         }
         if (filter == "all" || filter == "globals") {
-            for (const auto& [id, global] : context_.generated_global_symbols()) {
-                const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
-                const auto address_text = context_.address_string(address);
-                const auto key = global_location_key(global.space, global.address);
-                if (!query_matches(global.name + " " + id + " " + address_text))
-                    continue;
-                if (!indexed_global_locations.insert(key).second)
-                    continue;
-                add_result(object({{"id", id},
-                                   {"kind", "globals"},
-                                   {"entityKind", "globals"},
-                                   {"name", global.name},
-                                   {"detail", "global variable at " + address_text},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address_text}})}}));
+            const auto generated_globals = context_.generated_global_symbols();
+            if (generated_globals) {
+                // A retained handle keeps the global-symbol map and its budget lease alive through response assembly.
+                for (const auto& [id, global] : *generated_globals) {
+                    const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
+                    const auto address_text = context_.address_string(address);
+                    const auto key = global_location_key(global.space, global.address);
+                    if (!query_matches(global.name + " " + id + " " + address_text))
+                        continue;
+                    if (!indexed_global_locations.insert(key).second)
+                        continue;
+                    add_result(object({{"id", id},
+                                       {"kind", "globals"},
+                                       {"entityKind", "globals"},
+                                       {"name", global.name},
+                                       {"detail", "global variable at " + address_text},
+                                       {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", context_.image_id},
+                                                              {"address", address_text}})}}));
+                }
             }
         }
         if (query_view) {
@@ -755,8 +759,10 @@ public:
             const auto header_path =
                 (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
             // Direct artifact maps avoid rescanning the complete function index for each source document.
-            const auto& artifact = context_.generated_function_artifact(function);
-            append_document_references(source_path, "function-source", artifact.entries);
+            const auto artifact = context_.generated_function_artifact(function);
+            if (!artifact)
+                throw RpcError{-32001, "Generated function artifact could not be pinned for source search"};
+            append_document_references(source_path, "function-source", artifact->entries);
             const auto header_map = context_.generated_function_source_map(function, header_path);
             append_document_references(header_path, "function-header", header_map.at("entries").array());
         }

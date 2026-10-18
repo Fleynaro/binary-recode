@@ -6,6 +6,7 @@ export module recode.runtime.rpc.service.backend_state;
 import recode.core;
 import recode.runtime.api.project;
 import recode.runtime.rpc.json;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -76,10 +77,19 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
         std::string image_id{"no-image"};
         /// Preferred image base recorded for this query index state.
         std::uint64_t preferred_image_base{};
-        /// Cached instruction p-code responses indexed by address text.
-        mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache;
-        /// Cache-key insertion order used to evict the oldest instruction p-code response.
-        mutable std::deque<std::string> instruction_pcode_cache_order;
+        /// One immutable cached p-code response and its shared-budget lease.
+        struct CachedInstructionPcode final {
+            /// P-code operations retained for one canonical instruction address.
+            JsonValue::Array operations;
+            /// Process-wide decoded-instruction reservation held until this cache entry is erased.
+            recode::runtime::storage::CacheBudgetLease budget;
+            /// Position in the query state's least-recently-used key list.
+            std::list<std::string>::iterator recent_position;
+        };
+        /// Cached instruction p-code responses indexed by canonical address text.
+        mutable std::map<std::string, CachedInstructionPcode> instruction_pcode_cache;
+        /// Least-to-most recent key order used by byte- and entry-bounded p-code eviction.
+        mutable std::list<std::string> instruction_pcode_cache_order;
     };
 
     /// Owns UI-facing listing markers, settings, and stable service timestamps independently of canonical facts.

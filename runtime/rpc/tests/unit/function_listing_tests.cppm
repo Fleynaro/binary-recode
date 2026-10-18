@@ -7,6 +7,7 @@ module;
 export module recode.runtime.rpc.tests.function_listing;
 
 import recode.runtime.rpc.tests;
+import recode.runtime.rpc.service.source.generated_source_repository;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -147,12 +148,14 @@ TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
     };
     /// @return The current deterministic artifact version used by the fixture.
     const auto current_source_version = [&source_revision] { return source_revision; };
+    /// Pins the fixture's stable High-Pcode artifact for the entire RPC endpoint call.
+    const auto pinned_artifact = std::make_shared<const source::GeneratedFunctionArtifact>(artifact);
     /// @param requested_function Function snapshot whose artifact was requested; this fixture has one function.
     /// @return The High P-Code artifact with exact CFG and phi provenance.
     const auto high_pcode_artifact =
-        [&artifact](const core::FunctionSnapshot& requested_function) -> const source::GeneratedFunctionArtifact& {
+        [pinned_artifact](const core::FunctionSnapshot& requested_function) -> source::GeneratedArtifactHandle {
         static_cast<void>(requested_function);
-        return artifact;
+        return pinned_artifact;
     };
     rpc_service::FunctionRpcContext context{
         .functions = functions,

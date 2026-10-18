@@ -32,7 +32,7 @@ struct SourceResolutionContext final {
     /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
     /// Callback that retrieves generated source and mappings for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
     /// Callback that renders the selected type descriptors as a generated file.
@@ -66,10 +66,12 @@ public:
             if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
                 continue;
             const auto& function = context_.functions[function_index];
-            const auto& artifact = context_.generated_function_artifact(function);
+            const auto artifact = context_.generated_function_artifact(function);
+            if (!artifact)
+                throw RpcError{-32001, "Generated function artifact could not be pinned for address resolution"};
             const JsonValue* best_range = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
-            for (const auto& mapping : artifact.instruction_mappings) {
+            for (const auto& mapping : artifact->instruction_mappings) {
                 const auto& addresses = mapping.at("addresses").array();
                 if (!std::ranges::any_of(addresses, [&](const auto& candidate) {
                         return candidate.is_string() && candidate.string() == serialized_address;
@@ -83,7 +85,7 @@ public:
                 }
             }
             if (best_range == nullptr) {
-                for (const auto& mapping : artifact.instruction_coverage_mappings) {
+                for (const auto& mapping : artifact->instruction_coverage_mappings) {
                     if (mapping.at("address").string() == serialized_address) {
                         best_range = &mapping.at("range");
                         break;

@@ -273,8 +273,8 @@ struct SourceTreeContext final {
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
     /// Prepares any uncached function artifacts after type and stale-global reconciliation.
     std::function<void()> prepare_function_artifacts;
-    /// Returns the cached/generated function artifact for one canonical function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> function_artifact;
+    /// Returns a lifetime-pinned cached/generated function artifact for one canonical function.
+    std::function<std::shared_ptr<const GeneratedFunctionArtifact>(const core::FunctionSnapshot&)> function_artifact;
     /// Reports whether one generated artifact already exists in the process-local cache.
     std::function<bool(const core::FunctionSnapshot&)> function_artifact_available;
     /// Reports whether the function source and header pair was already published to disk.
@@ -444,10 +444,12 @@ public:
             if (!artifact_available && context.allow_single_missing_artifact_repair && repaired_artifact_count == 0U) {
                 // Recover one cache entry lost to a concurrent model refresh without converting a tree read into a
                 // batch.
-                const auto& artifact = context.function_artifact(function);
-                GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+                const auto artifact = context.function_artifact(function);
+                if (!artifact)
+                    throw RpcError{-32001, "Generated function artifact was evicted before the source tree could pin it"};
+                GeneratedSourceRepository::write_generated(source_path, artifact->source, error);
                 GeneratedSourceRepository::write_generated(header_path,
-                                                           context.render_function_header(function, artifact), error);
+                                                           context.render_function_header(function, *artifact), error);
                 artifact_available = true;
                 repaired_current_artifact = true;
                 ++repaired_artifact_count;
@@ -455,10 +457,12 @@ public:
             }
             if (artifact_available && !files_materialized && !repaired_current_artifact) {
                 ++function_artifacts_materialized;
-                const auto& artifact = context.function_artifact(function);
-                GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+                const auto artifact = context.function_artifact(function);
+                if (!artifact)
+                    throw RpcError{-32001, "Generated function artifact was evicted before the source tree could pin it"};
+                GeneratedSourceRepository::write_generated(source_path, artifact->source, error);
                 GeneratedSourceRepository::write_generated(header_path,
-                                                           context.render_function_header(function, artifact), error);
+                                                           context.render_function_header(function, *artifact), error);
             } else if (!artifact_available && !context.function_materialization_pending &&
                        context.function_generation.errors.empty() && !context.function_files_are_current) {
                 throw RpcError{-32001, "A completed generated-source snapshot is missing a function artifact: " +

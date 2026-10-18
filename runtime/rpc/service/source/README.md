@@ -91,9 +91,11 @@ low-priority worker and generation-status endpoint.
 - [`generated_source_repository.cppm`](generated_source_repository.cppm) owns
   cached artifacts, derived global-symbol snapshots, stable function source
   paths, the versioned function-completion manifest, generated-file write and
-  permission helpers, and generated-root cleanup. Calls are serialized by the
-  composing RPC service, and borrowed artifact references expire on cache
-  invalidation.
+  permission helpers, and generated-root cleanup. Artifact and global-symbol
+  views carry shared budget leases through immutable handles, so LRU eviction
+  and invalidation remove only the repository's reference while active readers
+  keep both bytes and accounting alive. The composing RPC service serializes
+  repository access under its request/state locks.
 - [`text_builder.cppm`](text_builder.cppm) owns deterministic type-header and
   global-header C++ text generation. Its context borrows canonical type-file
   bindings and type-resolution/rendering callbacks for one synchronous call;
@@ -141,7 +143,7 @@ low-priority worker and generation-status endpoint.
 `TypeRendering` is stateless. Its recursive operations borrow a resolver callback
 for the duration of a call, retain no descriptors, and break cycles by stable
 type identity. `GeneratedSourceRepository` stores immutable artifact values and the
-derived global-symbol map, defines address-stable function file paths, owns
+derived global-symbol map under the shared cache budget, defines address-stable function file paths, owns
 temporary-file publication and permission transitions, and validates a
 source-versioned manifest before reusing files from a prior editor session. It
 does not query project state or produce source text. `GeneratedSourceTreeService`

@@ -155,6 +155,14 @@ enum class ListingQueryDirection : std::uint8_t {
     reverse
 };
 
+/// Selects the cache priority for a listing read so bulk scans preserve interactive cache capacity.
+enum class QueryAccessPattern : std::uint8_t {
+    /// User-facing reads may populate caches and use the complete interactive budget.
+    interactive,
+    /// One-off sequential reads avoid cache promotion and preserve a resident share for interactive work.
+    sequential_scan
+};
+
 /// Retains the publication identity needed to distinguish alternative decodes at one address.
 struct ListingQueryRecord final {
     /// Complete decoded compatibility value for this one candidate boundary.
@@ -749,14 +757,17 @@ public:
     /// @param limit Maximum candidate count; must be from 1 through 512.
     /// @param direction Ascending or descending address/candidate traversal.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
     /// @return Stable total and bounded alternatives, or unsupported, cancellation, or storage diagnostics.
     [[nodiscard]] virtual Result<ListingQueryPage> listing_page(std::size_t offset, std::size_t limit,
                                                                  ListingQueryDirection direction,
-                                                                 std::stop_token cancellation = {}) const {
+                                                                 std::stop_token cancellation = {},
+                                                                 QueryAccessPattern access = QueryAccessPattern::interactive) const {
         static_cast<void>(offset);
         static_cast<void>(limit);
         static_cast<void>(direction);
         static_cast<void>(cancellation);
+        static_cast<void>(access);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
                                            "This project query provider cannot page chunk-backed listing candidates"));
     }
@@ -764,11 +775,14 @@ public:
     /// Reads a bounded address-space-specific interval without collapsing alternative boundaries.
     /// @param range Inclusive address and page selection contract; `start_offset` must not exceed its end.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
     /// @return Stable matching count and bounded candidates, or unsupported, cancellation, or storage diagnostics.
     [[nodiscard]] virtual Result<ListingQueryPage> listing_range_page(const ListingQueryRange& range,
-                                                                       std::stop_token cancellation = {}) const {
+                                                                       std::stop_token cancellation = {},
+                                                                       QueryAccessPattern access = QueryAccessPattern::interactive) const {
         static_cast<void>(range);
         static_cast<void>(cancellation);
+        static_cast<void>(access);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
                                            "This project query provider cannot page chunk-backed address ranges"));
     }
@@ -776,11 +790,14 @@ public:
     /// Finds every active instruction candidate covering one byte or reports its known undecoded gap.
     /// @param address Exact address to inspect, including its address-space identity.
     /// @param cancellation Cooperative stop request checked before object reads and while inspecting records.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
     /// @return All overlapping candidate boundaries or a gap within a known scope, or a storage diagnostic.
     [[nodiscard]] virtual Result<ListingAddressLookup> lookup_listing_address(Address address,
-                                                                                std::stop_token cancellation = {}) const {
+                                                                                std::stop_token cancellation = {},
+                                                                                QueryAccessPattern access = QueryAccessPattern::interactive) const {
         static_cast<void>(address);
         static_cast<void>(cancellation);
+        static_cast<void>(access);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
                                            "This project query provider cannot resolve chunk-backed listing addresses"));
     }

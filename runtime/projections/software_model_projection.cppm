@@ -939,35 +939,41 @@ public:
     /// @param limit Maximum candidate count; the provider rejects values above 512.
     /// @param direction Ascending or descending address/candidate traversal.
     /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @param access Cache priority forwarded to SQLite-backed listing reads; the legacy fallback ignores it.
     /// @return Stable count and bounded candidate values, or a storage, validation, or cancellation diagnostic.
     [[nodiscard]] core::Result<core::contracts::ListingQueryPage>
     listing_page(std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
-                 std::stop_token cancellation = {}) const override {
+                 std::stop_token cancellation = {},
+                 core::contracts::QueryAccessPattern access = core::contracts::QueryAccessPattern::interactive) const override {
         auto query = listing_query_handle();
         if (!query)
             return std::unexpected(query.error());
-        return (*query)->page(offset, limit, direction, cancellation);
+        return (*query)->page(offset, limit, direction, cancellation, access);
     }
 
     /// Returns one bounded page for an exact address-space range, preserving all alternatives and overlaps.
     /// @param range Inclusive address and page selection contract.
     /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @param access Cache priority forwarded to SQLite-backed listing reads; the legacy fallback ignores it.
     /// @return Stable matching count and bounded candidates, or a storage, validation, or cancellation diagnostic.
     [[nodiscard]] core::Result<core::contracts::ListingQueryPage>
     listing_range_page(const core::contracts::ListingQueryRange& range,
-                       std::stop_token cancellation = {}) const override {
+                       std::stop_token cancellation = {},
+                       core::contracts::QueryAccessPattern access = core::contracts::QueryAccessPattern::interactive) const override {
         auto query = listing_query_handle();
         if (!query)
             return std::unexpected(query.error());
-        return (*query)->range_page(range, cancellation);
+        return (*query)->range_page(range, cancellation, access);
     }
 
     /// Finds every chunk candidate covering an address and reports a known local undecoded gap.
     /// @param address Exact address-space identity and unsigned offset to inspect.
     /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @param access Cache priority forwarded to SQLite-backed listing reads; the legacy fallback ignores it.
     /// @return Alternatives or known gap bounds, or a storage or cancellation diagnostic.
     [[nodiscard]] core::Result<core::contracts::ListingAddressLookup>
-    lookup_listing_address(core::Address address, std::stop_token cancellation = {}) const override {
+    lookup_listing_address(core::Address address, std::stop_token cancellation = {},
+                           core::contracts::QueryAccessPattern access = core::contracts::QueryAccessPattern::interactive) const override {
         if (!reference_store_) {
             core::contracts::ListingAddressLookup result;
             result.address = address;
@@ -982,7 +988,7 @@ public:
         auto query = listing_query_handle();
         if (!query)
             return std::unexpected(query.error());
-        return (*query)->lookup(address, cancellation);
+        return (*query)->lookup(address, cancellation, access);
     }
 
     /// Returns a copy of one function at its entry.

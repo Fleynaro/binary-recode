@@ -7,6 +7,8 @@ module;
 export module recode.runtime.rpc.tests.generated_source_repository;
 
 import recode.runtime.rpc.tests;
+import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.storage.cache_budget;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -17,6 +19,7 @@ namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
+namespace storage = recode::runtime::storage;
 
 namespace {
 
@@ -39,13 +42,13 @@ TEST(RuntimeRpcArtifactChangeSet, SerializesExistingSourceMutationFields) {
 TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFunction) {
     source::GeneratedSourceRepository repository;
     int factory_calls = 0;
-    const auto& first = repository.get_or_create_artifact("FUN_1000:7", [&] {
+    const auto first = repository.get_or_create_artifact("FUN_1000:7", [&] {
         ++factory_calls;
         source::GeneratedFunctionArtifact artifact;
         artifact.source = "int first();";
         return artifact;
     });
-    const auto& cached = repository.get_or_create_artifact("FUN_1000:7", [&] {
+    const auto cached = repository.get_or_create_artifact("FUN_1000:7", [&] {
         ++factory_calls;
         return source::GeneratedFunctionArtifact{};
     });
@@ -55,13 +58,84 @@ TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFuncti
     }));
 
     EXPECT_EQ(factory_calls, 2);
-    EXPECT_EQ(&first, &cached);
-    EXPECT_EQ(first.source, "int first();");
+    EXPECT_EQ(first.get(), cached.get());
+    EXPECT_EQ(first->source, "int first();");
 
     repository.invalidate_function("FUN_1000");
 
     EXPECT_FALSE(repository.contains_artifact("FUN_1000:7"));
     EXPECT_TRUE(repository.contains_artifact("FUN_10000:7"));
+}
+
+/// Verifies pressure refuses unaccounted retention, while pinned handles survive explicit invalidation and later eviction.
+TEST(RuntimeRpcGeneratedSourceRepository, KeepsPinnedArtifactsChargedAcrossPressureAndInvalidation) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
+    limits.category_limits[generated_category].resident_bytes = 1024U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+
+    /// Produces a bounded test artifact whose source alone nearly fills the small injected cache budget.
+    const auto make_large_artifact = [](char fill) {
+        source::GeneratedFunctionArtifact artifact;
+        artifact.source.assign(600U * 1024U, fill);
+        return artifact;
+    };
+    auto first = repository.get_or_create_artifact("FUN_1000:1", [&] { return make_large_artifact('a'); });
+    ASSERT_TRUE(first);
+    EXPECT_THROW(static_cast<void>(repository.get_or_create_artifact(
+                     "FUN_2000:1", [&] { return make_large_artifact('b'); })),
+                 std::exception);
+    EXPECT_EQ(first->source.front(), 'a');
+    EXPECT_EQ(manager->snapshot().by_category[generated_category].resident_bytes,
+              first->source.capacity() + first->high_pcode.capacity() + sizeof(*first) + 512U);
+
+    first.reset();
+    auto second = repository.get_or_create_artifact("FUN_2000:1", [&] { return make_large_artifact('b'); });
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(repository.contains_artifact("FUN_1000:1"));
+    EXPECT_TRUE(repository.contains_artifact("FUN_2000:1"));
+    repository.invalidate_function("FUN_2000");
+    EXPECT_FALSE(repository.contains_artifact("FUN_2000:1"));
+    EXPECT_EQ(second->source.front(), 'b');
+    EXPECT_GT(manager->snapshot().by_category[generated_category].resident_bytes, 0U);
+
+    second.reset();
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
+}
+
+/// Verifies global-symbol handles keep derived map storage charged after the repository clears its current view.
+TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderReleasesTheSnapshot) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("global-1", source::GeneratedGlobalSymbol{
+                                     .id = "global-1",
+                                     .name = "current_global",
+                                     .type_id = "u32",
+                                     .space = "ram",
+                                     .address = 0x1000U,
+                                     .size = 4U});
+
+    repository.set_generated_global_symbols(std::move(symbols));
+    auto pinned = repository.generated_global_symbols();
+    ASSERT_TRUE(pinned);
+    ASSERT_TRUE(pinned->contains("global-1"));
+    const auto retained_bytes = manager->snapshot().total.resident_bytes;
+    EXPECT_GT(retained_bytes, 0U);
+
+    repository.clear_generated_global_symbols();
+    EXPECT_FALSE(repository.generated_global_symbols());
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, retained_bytes);
+    EXPECT_EQ(pinned->at("global-1").name, "current_global");
+
+    pinned.reset();
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
 }
 
 /// Verifies generated paths depend on the entry address and accept normalized frontend document paths.

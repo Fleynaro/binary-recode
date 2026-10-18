@@ -5,6 +5,7 @@ if(BUILD_TESTING)
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             analysis_scheduler_runtime_tests.cppm
             analysis_input_tests.cppm
+            cache_budget_tests.cppm
             event_history_description_tests.cppm
             event_projection_runtime_tests.cppm
             event_store_runtime_tests.cppm

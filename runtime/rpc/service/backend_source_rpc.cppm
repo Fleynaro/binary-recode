@@ -380,7 +380,7 @@ public:
                     if (!completed)
                         throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
                 },
-            .function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
+            .function_artifact = [this](const auto& function) -> source::GeneratedArtifactHandle {
                 return generated_function_artifact(function);
             },
             .function_artifact_available =
@@ -527,7 +527,7 @@ public:
                         continue;
                     }
                     try {
-                        const auto& artifact = generated_function_artifact(function, &**decompilation);
+                        const auto artifact = generated_function_artifact(function, &**decompilation);
                         const auto generated_root =
                             std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
                         const auto source_path =
@@ -537,9 +537,9 @@ public:
                             generated_root /
                             source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
                         std::error_code error;
-                        source::GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+                        source::GeneratedSourceRepository::write_generated(source_path, artifact->source, error);
                         source::GeneratedSourceRepository::write_generated(
-                            header_path, generated_function_header(function, artifact.source, artifact.signature),
+                            header_path, generated_function_header(function, artifact->source, artifact->signature),
                             error);
                         context_.source_state.materialized_function_ids.insert(function.key.entity.value());
                         ++context_.source_state.generation_completed_functions;
@@ -781,14 +781,19 @@ public:
     [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
     collect_generated_global_symbols(bool cached_only = false) const {
         std::map<std::string, GeneratedGlobalSymbol> symbols;
+        if (cached_only) {
+            // Retain symbols gathered in earlier generation batches after their heavier function artifacts leave the LRU.
+            if (const auto retained = context_.source_state.repository.generated_global_symbols())
+                symbols = *retained;
+        }
         for (const auto& function : context_.query_state.functions) {
-            const GeneratedFunctionArtifact* artifact{};
+            source::GeneratedArtifactHandle artifact;
             if (cached_only) {
                 artifact = context_.source_state.repository.find_artifact(source_artifact_cache_key(function));
-                if (artifact == nullptr)
+                if (!artifact)
                     continue;
             } else {
-                artifact = &generated_function_artifact(function);
+                artifact = generated_function_artifact(function);
             }
             for (const auto& source_symbol : artifact->globals) {
                 auto symbol = source_symbol;
@@ -950,17 +955,17 @@ public:
     /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
     /// @param function Function identity or snapshot to process.
     /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
-    [[nodiscard]] const GeneratedFunctionArtifact&
+    [[nodiscard]] source::GeneratedArtifactHandle
     generated_function_artifact(const core::FunctionSnapshot& function,
                                 const core::Decompilation* supplied_decompilation = nullptr,
                                 bool* cache_hit = nullptr) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = source_artifact_cache_key(function);
-        if (const auto* cached = context_.source_state.repository.find_artifact(cache_key); cached != nullptr) {
+        if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
             if (cache_hit != nullptr)
                 *cache_hit = true;
-            return *cached;
+            return cached;
         }
         if (!context_.project_state.facade)
             throw RpcError{-32001, "No project is open"};
@@ -1116,27 +1121,29 @@ public:
         JsonValue::Array entries;
         JsonValue::Array mappings;
         JsonValue::Array coverage_mappings;
-        const auto& artifact = generated_function_artifact(function);
+        const auto artifact = generated_function_artifact(function);
+        if (!artifact)
+            throw RpcError{-32001, "Generated function artifact could not be pinned for source-map generation"};
         if (std::filesystem::path(path).extension() == ".h") {
-            const auto header = generated_function_header(function, artifact.source, artifact.signature);
-            const auto comments = artifact.signature ? function_comment_text(*artifact.signature) : std::string{};
+            const auto header = generated_function_header(function, artifact->source, artifact->signature);
+            const auto comments = artifact->signature ? function_comment_text(*artifact->signature) : std::string{};
             const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
             const auto declaration_search_start =
                 comments_offset == std::string::npos ? 0U : comments_offset + comments.size();
-            if (artifact.signature) {
-                append_function_comment_entries(entries, function, *artifact.signature, header);
+            if (artifact->signature) {
+                append_function_comment_entries(entries, function, *artifact->signature, header);
             }
             append_function_prototype_name_entry(entries, function, header, declaration_search_start);
-            append_function_signature_type_entries(entries, function, header, artifact.signature,
+            append_function_signature_type_entries(entries, function, header, artifact->signature,
                                                    declaration_search_start, true);
             append_function_prototype_range_entry(entries, function, header, declaration_search_start);
         } else {
-            entries = artifact.entries;
+            entries = artifact->entries;
             // Refresh the declaration parameter ranges from the signature snapshot as a stable F2 fallback.
-            append_function_parameter_name_entries(entries, function, artifact.source,
-                                                   artifact.signature ? artifact.signature : function.signature);
-            mappings = artifact.instruction_mappings;
-            coverage_mappings = artifact.instruction_coverage_mappings;
+            append_function_parameter_name_entries(entries, function, artifact->source,
+                                                   artifact->signature ? artifact->signature : function.signature);
+            mappings = artifact->instruction_mappings;
+            coverage_mappings = artifact->instruction_coverage_mappings;
         }
         JsonValue::Object response{{"documentPath", std::string{path}},
                                    {"sourceVersion", static_cast<std::int64_t>(source_version())},
@@ -1144,7 +1151,7 @@ public:
                                    {"instructionMappings", std::move(mappings)},
                                    {"instructionCoverageMappings", std::move(coverage_mappings)}};
         if (include_high_pcode_source_nodes && std::filesystem::path(path).extension() == ".cpp")
-            response.emplace("highPcodeSourceNodes", artifact.high_pcode_source_nodes);
+            response.emplace("highPcodeSourceNodes", artifact->high_pcode_source_nodes);
         return JsonValue{std::move(response)};
     }
 
@@ -1174,9 +1181,12 @@ public:
                 },
             .global_entries =
                 [this] {
-                    if (context_.source_state.repository.generated_global_symbols().empty())
+                    auto symbols = context_.source_state.repository.generated_global_symbols();
+                    if (!symbols || symbols->empty()) {
                         context_.source_state.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
-                    return generated_global_source_entries(context_.source_state.repository.generated_global_symbols());
+                        symbols = context_.source_state.repository.generated_global_symbols();
+                    }
+                    return generated_global_source_entries(*symbols);
                 },
             .function_entries =
                 [this](const auto& function, std::string_view document_path, bool include_pcode) {
@@ -1196,7 +1206,7 @@ public:
             .parse_address = [this](std::string_view address) { return context_.parse_address(address); },
             .address_string = [this](const core::Address& address) { return context_.address_string(address); },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
-                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
+                -> source::GeneratedArtifactHandle { return generated_function_artifact(function); },
             .source_map =
                 [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
             .render_type_file = [this](const std::vector<core::DataTypeDescriptor>& types,
@@ -1594,7 +1604,9 @@ public:
         try {
             // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
             // the project-wide source worker may continue filling the rest of the tree at background priority.
-            const auto& artifact = generated_function_artifact(*function);
+            const auto artifact = generated_function_artifact(*function);
+            if (!artifact)
+                throw RpcError{-32001, "Generated function artifact could not be pinned for source materialization"};
             const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
             const auto source_relative =
                 source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
@@ -1603,12 +1615,12 @@ public:
             const auto source_path = generated_root / source_relative;
             const auto header_path = generated_root / header_relative;
             std::error_code source_error;
-            source::GeneratedSourceRepository::write_generated(source_path, artifact.source, source_error);
+            source::GeneratedSourceRepository::write_generated(source_path, artifact->source, source_error);
             if (source_error)
                 throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
             std::error_code header_error;
             source::GeneratedSourceRepository::write_generated(
-                header_path, generated_function_header(*function, artifact.source, artifact.signature), header_error);
+                header_path, generated_function_header(*function, artifact->source, artifact->signature), header_error);
             if (header_error)
                 throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
 
@@ -1662,7 +1674,7 @@ public:
                     // Local type edits must publish their affected function without waiting for the project worker.
                     return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
                 },
-                .generated_function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
+                .generated_function_artifact = [this](const auto& function) -> source::GeneratedArtifactHandle {
                     return generated_function_artifact(function);
                 },
                 .function_signature_for_source =

@@ -6,15 +6,182 @@ import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.storage.cache_budget;
+import recode.observability.telemetry;
 import recode.runtime.rpc.protocol.error;
 import std;
 
+namespace generated_source_repository_detail {
+
+using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+
+/// Adds estimated allocation bytes without allowing malformed or enormous artifacts to wrap the budget counter.
+/// @param current Partial byte estimate accumulated from an artifact value.
+/// @param additional Newly measured capacity or object overhead.
+/// @return Saturated byte estimate suitable for a later budget rejection.
+[[nodiscard]] std::uint64_t saturating_add(std::uint64_t current, std::uint64_t additional) noexcept {
+    return additional > std::numeric_limits<std::uint64_t>::max() - current
+               ? std::numeric_limits<std::uint64_t>::max()
+               : current + additional;
+}
+
+/// Estimates dynamic JSON storage recursively without serializing or copying the artifact.
+/// @param value Existing immutable JSON node owned by the generated artifact.
+/// @param depth Current nesting depth, capped so corrupt or adversarial trees cannot exhaust the stack.
+/// @return Approximate node, container, key, and string allocation bytes; saturation means the value is inadmissible.
+[[nodiscard]] std::uint64_t estimate_json_bytes(const recode::runtime::rpc::JsonValue& value, std::size_t depth = 0U) {
+    using Json = recode::runtime::rpc::JsonValue;
+    if (depth > 64U)
+        return std::numeric_limits<std::uint64_t>::max();
+    auto bytes = static_cast<std::uint64_t>(sizeof(Json));
+    return std::visit(
+        [&](const auto& storage) {
+            using Value = std::decay_t<decltype(storage)>;
+            if constexpr (std::is_same_v<Value, std::string>) {
+                return saturating_add(bytes, static_cast<std::uint64_t>(storage.capacity()));
+            } else if constexpr (std::is_same_v<Value, Json::Array>) {
+                bytes = saturating_add(bytes, static_cast<std::uint64_t>(storage.capacity()) * sizeof(Json));
+                for (const auto& child : storage)
+                    bytes = saturating_add(bytes, estimate_json_bytes(child, depth + 1U));
+                return bytes;
+            } else if constexpr (std::is_same_v<Value, Json::Object>) {
+                using Entry = Json::Object::value_type;
+                bytes = saturating_add(bytes, static_cast<std::uint64_t>(storage.size()) * (sizeof(Entry) + 48U));
+                for (const auto& [key, child] : storage) {
+                    bytes = saturating_add(bytes, static_cast<std::uint64_t>(key.capacity()));
+                    bytes = saturating_add(bytes, estimate_json_bytes(child, depth + 1U));
+                }
+                return bytes;
+            } else {
+                return bytes;
+            }
+        },
+        value.storage());
+}
+
+/// Estimates variable identity, strings, and ABI storage pieces retained by one generated artifact.
+/// @param variable Immutable variable binding copied into the generated source and high-Pcode views.
+/// @return Conservative byte charge for its fixed object and dynamic text/storage vectors.
+[[nodiscard]] std::uint64_t estimate_variable_bytes(const recode::core::VariableDescription& variable) noexcept {
+    auto bytes = static_cast<std::uint64_t>(sizeof(variable) + 192U);
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(variable.id.value().size()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(variable.name.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(variable.type.value().size()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(variable.source.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(variable.storage.pieces.capacity()) *
+                                     (sizeof(recode::core::StorageLocation) + 96U));
+    return bytes;
+}
+
+/// Estimates the bytes owned by a function signature, including parameter text and ABI storage pieces.
+/// @param signature Canonical signature retained with the generated source artifact.
+/// @return Conservative resident-byte charge for the signature tree.
+[[nodiscard]] std::uint64_t estimate_signature_bytes(const recode::core::FunctionSignature& signature) noexcept {
+    auto bytes = static_cast<std::uint64_t>(sizeof(signature) + 256U);
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.comment.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.return_type.value().size()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.return_storage.capacity()) *
+                                     (sizeof(recode::core::StorageLocation) + 96U));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.calling_convention.name.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.calling_convention.compiler_spec_id.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.source.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(signature.parameters.capacity()) *
+                                     sizeof(recode::core::FunctionParameter));
+    for (const auto& parameter : signature.parameters) {
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(parameter.name.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(parameter.type.value().size()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(parameter.comment.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(parameter.id.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(parameter.storage.capacity()) *
+                                         (sizeof(recode::core::StorageLocation) + 96U));
+    }
+    return bytes;
+}
+
+/// Estimates the owned allocations of one complete generated function artifact without creating a serialized copy.
+/// @param artifact Immutable generated source, graph, and navigation snapshot retained by the source repository.
+/// @return Conservative estimate used for admission; saturation causes the repository to reject the artifact.
+[[nodiscard]] std::uint64_t estimate_artifact_bytes(const GeneratedFunctionArtifact& artifact) {
+    auto bytes = static_cast<std::uint64_t>(sizeof(artifact) + 512U);
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(artifact.source.capacity()));
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(artifact.high_pcode.capacity()));
+    if (artifact.signature)
+        bytes = saturating_add(bytes, estimate_signature_bytes(*artifact.signature));
+    const auto add_json_array = [&](const recode::runtime::rpc::JsonValue::Array& array) {
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(array.capacity()) *
+                                         sizeof(recode::runtime::rpc::JsonValue));
+        for (const auto& value : array)
+            bytes = saturating_add(bytes, estimate_json_bytes(value));
+    };
+    add_json_array(artifact.high_pcode_operations);
+    add_json_array(artifact.high_pcode_values);
+    add_json_array(artifact.high_pcode_local_variables);
+    add_json_array(artifact.high_pcode_instructions);
+    add_json_array(artifact.high_control_flow_blocks);
+    add_json_array(artifact.high_control_flow_edges);
+    add_json_array(artifact.high_pcode_source_nodes);
+    add_json_array(artifact.entries);
+    add_json_array(artifact.instruction_mappings);
+    add_json_array(artifact.instruction_coverage_mappings);
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(artifact.local_symbol_bindings.size()) *
+                                     (sizeof(std::pair<const std::string, recode::core::VariableDescription>) + 64U));
+    for (const auto& [key, variable] : artifact.local_symbol_bindings) {
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(key.capacity()));
+        bytes = saturating_add(bytes, estimate_variable_bytes(variable));
+    }
+    bytes = saturating_add(bytes, static_cast<std::uint64_t>(artifact.globals.capacity()) *
+                                     sizeof(GeneratedGlobalSymbol));
+    for (const auto& global : artifact.globals) {
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.id.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.name.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.type_id.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.space.capacity()));
+    }
+    return bytes;
+}
+
+/// Estimates the map nodes, identities, names, types, and spaces in a derived global-symbol snapshot.
+/// @param symbols Complete symbol map proposed for process-local source lookup.
+/// @return Conservative resident-byte charge for all retained map entries and their text.
+[[nodiscard]] std::uint64_t estimate_global_symbols_bytes(
+    const std::map<std::string, GeneratedGlobalSymbol>& symbols) noexcept {
+    auto bytes = static_cast<std::uint64_t>(symbols.size()) *
+                 (sizeof(std::pair<const std::string, GeneratedGlobalSymbol>) + 64U);
+    for (const auto& [key, symbol] : symbols) {
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(key.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.id.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.name.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.type_id.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.space.capacity()));
+    }
+    return bytes;
+}
+
+} // namespace generated_source_repository_detail
+
 export namespace recode::runtime::rpc::service::source {
 
+namespace telemetry = recode::observability::telemetry;
+
+/// Pins one immutable generated function artifact independently from its repository LRU entry.
+using GeneratedArtifactHandle = std::shared_ptr<const GeneratedFunctionArtifact>;
+
+/// Pins one immutable global-symbol snapshot independently from the repository's current view.
+using GeneratedGlobalSymbolsHandle = std::shared_ptr<const std::map<std::string, GeneratedGlobalSymbol>>;
+
 /// Owns process-local generated function artifacts and derived global-symbol snapshots.
-/// The RPC service serializes access; cached references remain valid until the matching entry is erased.
+/// The RPC service serializes repository access; returned shared handles keep immutable data and budget leases alive after eviction.
 class GeneratedSourceRepository final {
 public:
+    /// Binds this repository to the process-wide cache budget or an isolated test budget.
+    /// @param cache_budget Shared ledger used to bound generated artifacts and global-symbol snapshots; null selects the process default.
+    explicit GeneratedSourceRepository(
+        std::shared_ptr<recode::runtime::storage::CacheBudgetManager> cache_budget =
+            recode::runtime::storage::shared_runtime_cache_budget())
+        : cache_budget_(cache_budget ? std::move(cache_budget)
+                                     : recode::runtime::storage::shared_runtime_cache_budget()) {}
+
     /// Returns the stable Ghidra-style source basename derived only from a function entry address.
     /// @param function Canonical function snapshot whose display name must not affect generated paths.
     /// @return Uppercase hexadecimal basename without an address prefix, such as `FUN_140001000`.
@@ -141,61 +308,161 @@ public:
         return normalized == absolute;
     }
 
-    /// Finds one cached artifact by its stable function-and-revision key.
+    /// Finds and pins one cached artifact by its stable function-and-revision key.
     /// @param key Stable cache key produced by the source generation caller.
-    /// @return A borrowed artifact pointer, or null when the key is not cached.
-    [[nodiscard]] const GeneratedFunctionArtifact* find_artifact(std::string_view key) const {
+    /// @return Shared immutable handle, or empty when the key is not cached; the handle survives LRU eviction.
+    [[nodiscard]] GeneratedArtifactHandle find_artifact(std::string_view key) const {
         const auto artifact = artifacts_.find(std::string{key});
-        return artifact == artifacts_.end() ? nullptr : &artifact->second;
+        if (artifact == artifacts_.end())
+            return {};
+        touch_artifact(artifact);
+        return make_artifact_handle(artifact->second);
     }
 
     /// Reports whether the repository has an artifact for a stable function-and-revision key.
     /// @param key Stable cache key produced by the source generation caller.
     /// @return True when the artifact is already cached.
     [[nodiscard]] bool contains_artifact(std::string_view key) const {
-        return artifacts_.contains(std::string{key});
+        return static_cast<bool>(find_artifact(key));
     }
 
-    /// Returns a cached artifact or generates and stores it exactly once for the current serialized caller.
+    /// Returns a cached artifact or generates one shared, budgeted immutable handle for the current serialized caller.
     /// @param key Stable cache key produced by the source generation caller.
     /// @param factory Produces the artifact only when no matching entry exists; exceptions leave the cache unchanged.
-    /// @return A borrowed artifact reference valid until that cache entry is erased.
-    [[nodiscard]] const GeneratedFunctionArtifact&
+    /// @return Shared artifact handle that remains valid when its cache entry is later evicted.
+    /// @throws RpcError when the generated artifact alone exceeds its category budget or process admission is full.
+    [[nodiscard]] GeneratedArtifactHandle
     get_or_create_artifact(std::string key, std::function<GeneratedFunctionArtifact()> factory) const {
-        if (const auto cached = artifacts_.find(key); cached != artifacts_.end())
-            return cached->second;
-        auto [artifact, inserted] = artifacts_.try_emplace(std::move(key), factory());
-        static_cast<void>(inserted);
-        return artifact->second;
+        if (const auto cached = find_artifact(key))
+            return cached;
+        auto entry = std::make_shared<CachedArtifact>();
+        entry->value = factory();
+        entry->resident_bytes = generated_source_repository_detail::estimate_artifact_bytes(entry->value);
+        const auto limits = cache_budget_->limits();
+        constexpr auto generated_category_index =
+            static_cast<std::size_t>(recode::runtime::storage::CacheCategory::generated_artifacts);
+        const auto category_limit = limits.category_limits[generated_category_index].resident_bytes;
+        if (entry->resident_bytes > category_limit) {
+            const auto reported_bytes = std::min<std::uint64_t>(
+                entry->resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+            telemetry::log(
+                telemetry::Severity::warning, "source", "Generated function artifact exceeded its cache category limit",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"generated_artifacts"}},
+                           telemetry::Field{"recode.cache.requested_resident_bytes",
+                                            static_cast<std::int64_t>(reported_bytes)}});
+            throw RpcError{-32001,
+                           "Generated function source and graph data exceed the runtime cache budget; request a "
+                           "smaller function artifact or close another project before retrying."};
+        }
+
+        auto budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
+                                                 {entry->resident_bytes, 0U, 0U},
+                                                 recode::runtime::storage::CacheAccessPattern::interactive);
+        // Evict only entries with no active shared handle; pinned source-map or mutation requests keep their charge.
+        while (!budget && evict_one_unpinned_artifact())
+            budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
+                                                {entry->resident_bytes, 0U, 0U},
+                                                recode::runtime::storage::CacheAccessPattern::interactive);
+        if (!budget) {
+            const auto reported_bytes = std::min<std::uint64_t>(
+                entry->resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+            telemetry::log(
+                telemetry::Severity::warning, "source", "Generated function artifact was rejected by shared cache pressure",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"generated_artifacts"}},
+                           telemetry::Field{"recode.cache.requested_resident_bytes",
+                                            static_cast<std::int64_t>(reported_bytes)}});
+            throw RpcError{-32001,
+                           "The shared runtime cache budget is full for generated function data; finish or cancel "
+                           "other large reads, reduce concurrent project activity, or retry this function."};
+        }
+        entry->budget = std::move(*budget);
+
+        constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
+        constexpr std::size_t maximum_cached_artifact_count{128U};
+        const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes;
+        while (local_cache_eligible && !recent_artifact_keys_.empty() &&
+               (artifacts_.size() >= maximum_cached_artifact_count ||
+                cached_artifact_bytes_ > maximum_cached_artifact_bytes - entry->resident_bytes)) {
+            if (!evict_one_unpinned_artifact())
+                break;
+        }
+        if (local_cache_eligible && artifacts_.size() < maximum_cached_artifact_count &&
+            cached_artifact_bytes_ <= maximum_cached_artifact_bytes - entry->resident_bytes) {
+            recent_artifact_keys_.push_front(key);
+            entry->recent_position = recent_artifact_keys_.begin();
+            entry->in_lru = true;
+            cached_artifact_bytes_ += entry->resident_bytes;
+            artifacts_.emplace(std::move(key), entry);
+        }
+        return make_artifact_handle(entry);
     }
 
     /// Removes every generated function artifact while retaining process-local source overlays.
     void clear_artifacts() const noexcept {
         artifacts_.clear();
+        recent_artifact_keys_.clear();
+        cached_artifact_bytes_ = 0U;
     }
 
     /// Removes cached artifacts for one function across every canonical revision.
     /// @param function_id Stable function entity ID followed by the cache-key delimiter.
     void invalidate_function(std::string_view function_id) const {
         const auto prefix = std::string{function_id} + ":";
-        std::erase_if(artifacts_, [&](const auto& artifact) { return artifact.first.starts_with(prefix); });
+        for (auto artifact = artifacts_.begin(); artifact != artifacts_.end();) {
+            if (!artifact->first.starts_with(prefix)) {
+                ++artifact;
+                continue;
+            }
+            cached_artifact_bytes_ -= artifact->second->resident_bytes;
+            recent_artifact_keys_.erase(artifact->second->recent_position);
+            artifact = artifacts_.erase(artifact);
+        }
     }
 
-    /// Returns the most recently derived global-symbol view without copying it.
-    /// @return A borrowed map whose lifetime is tied to this repository.
-    [[nodiscard]] const std::map<std::string, GeneratedGlobalSymbol>& generated_global_symbols() const noexcept {
+    /// Returns a pinned global-symbol view whose cache charge survives replacement while a caller reads it.
+    /// @return Immutable handle to the current snapshot, or empty after it has been cleared.
+    [[nodiscard]] GeneratedGlobalSymbolsHandle generated_global_symbols() const noexcept {
         return generated_global_symbols_;
     }
 
     /// Replaces the cached global-symbol view after a source artifact scan.
     /// @param symbols Complete symbol map derived from the current generated function artifacts.
+    /// @throws RpcError when the aggregate symbol view exceeds its configured budget.
     void set_generated_global_symbols(std::map<std::string, GeneratedGlobalSymbol> symbols) const {
-        generated_global_symbols_ = std::move(symbols);
+        const auto resident_bytes = generated_source_repository_detail::estimate_global_symbols_bytes(symbols);
+        const auto charged_bytes = generated_source_repository_detail::saturating_add(
+            resident_bytes, sizeof(CachedGlobalSymbols));
+        auto budget = cache_budget_->try_reserve(
+            recode::runtime::storage::CacheCategory::generated_global_symbols, {charged_bytes, 0U, 0U},
+            recode::runtime::storage::CacheAccessPattern::interactive);
+        // Replace an unpinned snapshot only when it is the reason admission failed; active readers keep its lease.
+        if (!budget && generated_global_symbols_ && generated_global_symbols_.use_count() == 1L) {
+            generated_global_symbols_.reset();
+            budget = cache_budget_->try_reserve(
+                recode::runtime::storage::CacheCategory::generated_global_symbols, {charged_bytes, 0U, 0U},
+                recode::runtime::storage::CacheAccessPattern::interactive);
+        }
+        if (!budget) {
+            const auto reported_bytes = std::min<std::uint64_t>(
+                charged_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+            telemetry::log(
+                telemetry::Severity::warning, "source", "Generated global-symbol snapshot exceeded its cache budget",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"generated_global_symbols"}},
+                           telemetry::Field{"recode.cache.requested_resident_bytes",
+                                            static_cast<std::int64_t>(reported_bytes)}});
+            throw RpcError{-32001,
+                           "The global generated-symbol snapshot exceeds the shared runtime cache budget; reduce the "
+                           "selected project scope or retry after other cache entries are released."};
+        }
+        auto retained = std::make_shared<CachedGlobalSymbols>();
+        retained->value = std::move(symbols);
+        retained->budget = std::move(*budget);
+        generated_global_symbols_ = GeneratedGlobalSymbolsHandle{retained, &retained->value};
     }
 
     /// Clears the derived global-symbol view after the canonical query snapshot changes.
     void clear_generated_global_symbols() const noexcept {
-        generated_global_symbols_.clear();
+        generated_global_symbols_.reset();
     }
 
     /// Publishes one generated file through the existing temporary-file and rename fallback.
@@ -373,10 +640,78 @@ public:
     }
 
 private:
-    /// Generated function artifacts cached by their stable cache keys.
-    mutable std::map<std::string, GeneratedFunctionArtifact> artifacts_;
-    /// Generated global symbols indexed by their stable identities.
-    mutable std::map<std::string, GeneratedGlobalSymbol> generated_global_symbols_;
+    /// Couples one immutable artifact to its shared budget charge and optional LRU position.
+    /// The shared control block is aliased by returned handles so evicted artifacts remain accounted while in use.
+    struct CachedArtifact final {
+        /// Generated source, graph DTOs, and navigation data owned by the cache entry.
+        GeneratedFunctionArtifact value;
+        /// Process-wide charge retained until the cache entry and every returned handle are released.
+        recode::runtime::storage::CacheBudgetLease budget;
+        /// Conservative resident-byte estimate used by the repository's local LRU limit.
+        std::uint64_t resident_bytes{};
+        /// Recency node owned by `recent_artifact_keys_` when `in_lru` is true.
+        std::list<std::string>::iterator recent_position{};
+        /// Whether the map currently retains this value as a reusable LRU entry.
+        bool in_lru{};
+    };
+
+    /// Couples one immutable global-symbol snapshot to its shared cache charge.
+    /// Aliasing handles keep both the map and reservation alive after repository replacement or invalidation.
+    struct CachedGlobalSymbols final {
+        /// Complete derived global-symbol lookup map for one canonical source snapshot.
+        std::map<std::string, GeneratedGlobalSymbol> value;
+        /// Process-wide reservation held until the repository and every active query handle release the map.
+        recode::runtime::storage::CacheBudgetLease budget;
+    };
+
+    /// Map type for immutable artifact entries and their aliasing pin handles.
+    using ArtifactMap = std::map<std::string, std::shared_ptr<CachedArtifact>>;
+
+    /// Creates an aliasing shared pointer that keeps both artifact storage and its budget lease alive.
+    /// @param entry Shared cache value owning the immutable artifact and accounting reservation.
+    /// @return Const artifact pointer whose owner control block is the complete `CachedArtifact`.
+    [[nodiscard]] static GeneratedArtifactHandle make_artifact_handle(const std::shared_ptr<CachedArtifact>& entry) {
+        return GeneratedArtifactHandle{entry, &entry->value};
+    }
+
+    /// Promotes a retained artifact to the most-recently-used position without allocating a new list node.
+    /// @param artifact Existing map entry with a valid LRU iterator.
+    void touch_artifact(const ArtifactMap::const_iterator& artifact) const {
+        if (!artifact->second->in_lru)
+            return;
+        recent_artifact_keys_.splice(recent_artifact_keys_.begin(), recent_artifact_keys_,
+                                     artifact->second->recent_position);
+        artifact->second->recent_position = recent_artifact_keys_.begin();
+    }
+
+    /// Removes one least-recently-used artifact only when no caller currently pins its handle.
+    /// @return True when one reusable entry was evicted and its budget lease can be released.
+    [[nodiscard]] bool evict_one_unpinned_artifact() const {
+        for (auto recent = recent_artifact_keys_.rbegin(); recent != recent_artifact_keys_.rend(); ++recent) {
+            const auto artifact = artifacts_.find(*recent);
+            if (artifact == artifacts_.end())
+                continue;
+            if (artifact->second.use_count() != 1L)
+                continue;
+            const auto recency_node = std::next(recent).base();
+            recent_artifact_keys_.erase(recency_node);
+            cached_artifact_bytes_ -= artifact->second->resident_bytes;
+            artifacts_.erase(artifact);
+            return true;
+        }
+        return false;
+    }
+
+    /// Process-wide coordinator shared with revision-pinned listing caches.
+    std::shared_ptr<recode::runtime::storage::CacheBudgetManager> cache_budget_;
+    /// Generated function artifacts retained by their stable function-and-revision keys.
+    mutable ArtifactMap artifacts_;
+    /// Newest-first artifact keys used for bounded LRU admission and eviction.
+    mutable std::list<std::string> recent_artifact_keys_;
+    /// Estimated resident bytes held by entries present in `artifacts_`, excluding externally pinned evictions.
+    mutable std::uint64_t cached_artifact_bytes_{};
+    /// Current derived global-symbol snapshot with shared ownership and budget tracking.
+    mutable GeneratedGlobalSymbolsHandle generated_global_symbols_;
 };
 
 } // namespace recode::runtime::rpc::service::source

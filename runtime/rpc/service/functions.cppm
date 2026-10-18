@@ -21,6 +21,7 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
@@ -66,7 +67,7 @@ struct FunctionRpcContext final {
     /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
     /// Callback that retrieves the generated high-P-code artifact for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> high_pcode_artifact;
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> high_pcode_artifact;
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
@@ -681,16 +682,18 @@ public:
                 throw RpcError{-32602, "mode must be either full or simplified"};
 
             const auto& function = context_.find_function(function_id);
-            const auto& artifact = context_.high_pcode_artifact(function);
+            const auto artifact = context_.high_pcode_artifact(function);
+            if (!artifact)
+                throw RpcError{-32001, "Generated High-Pcode artifact could not be pinned for this request"};
             auto graph = object({
                 {"functionId", function.key.entity.value()},
                 {"version", static_cast<std::int64_t>(context_.source_version())},
-                {"text", artifact.high_pcode},
-                {"operations", artifact.high_pcode_operations},
-                {"values", artifact.high_pcode_values},
-                {"instructions", artifact.high_pcode_instructions},
-                {"highControlFlowBlocks", artifact.high_control_flow_blocks},
-                {"highControlFlowEdges", artifact.high_control_flow_edges},
+                {"text", artifact->high_pcode},
+                {"operations", artifact->high_pcode_operations},
+                {"values", artifact->high_pcode_values},
+                {"instructions", artifact->high_pcode_instructions},
+                {"highControlFlowBlocks", artifact->high_control_flow_blocks},
+                {"highControlFlowEdges", artifact->high_control_flow_edges},
                 {"mode", "full"},
             });
             const auto original_operation_count = graph.at("operations").array().size();
@@ -736,9 +739,9 @@ public:
 
             // Keep source symbols beside SSA values in either graph mode; this includes recovered arrays that do
             // not emit a selectable Clang variable token and therefore cannot be reconstructed from values alone.
-            graph.object().emplace("localVariables", artifact.high_pcode_local_variables);
+            graph.object().emplace("localVariables", artifact->high_pcode_local_variables);
             span.attribute("recode.high_pcode.local_variable_count",
-                           static_cast<std::int64_t>(artifact.high_pcode_local_variables.size()));
+                           static_cast<std::int64_t>(artifact->high_pcode_local_variables.size()));
 
             span.attribute("recode.high_pcode.output_operation_count",
                            static_cast<std::int64_t>(graph.at("operations").array().size()));

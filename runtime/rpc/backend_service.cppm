@@ -12,6 +12,7 @@ import recode.observability.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.methods;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.functions;
@@ -24,8 +25,6 @@ import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
-import recode.runtime.rpc.service.source.generated_global_symbol;
-import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
@@ -66,8 +65,7 @@ using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
-using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
-using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 } // namespace recode::runtime::rpc
@@ -362,6 +360,76 @@ public:
 private:
     /// Maximum number of instruction p-code responses retained in the backend cache.
     static constexpr std::size_t instruction_pcode_cache_limit = 4096U;
+
+    /// Adds cache-estimate components without allowing oversized JSON to wrap its byte charge.
+    /// @param current Partial resident-byte estimate.
+    /// @param additional Newly measured allocation capacity or object overhead.
+    /// @return Saturated total suitable for budget rejection when the estimate overflows.
+    [[nodiscard]] static std::uint64_t saturating_cache_bytes(std::uint64_t current,
+                                                              std::uint64_t additional) noexcept {
+        return additional > std::numeric_limits<std::uint64_t>::max() - current
+                   ? std::numeric_limits<std::uint64_t>::max()
+                   : current + additional;
+    }
+
+    /// Estimates nested JSON storage without serializing or copying the cached p-code response.
+    /// @param value Existing immutable JSON value retained by one p-code operation.
+    /// @param depth Current nesting level; values deeper than the protocol-supported estimate are inadmissible.
+    /// @return Estimated resident bytes for JSON nodes, container capacity, keys, and strings.
+    [[nodiscard]] static std::uint64_t estimate_cache_json_bytes(const JsonValue& value, std::size_t depth = 0U) {
+        // A deeply nested response is not safely measurable within this bounded recursive estimate.
+        if (depth > 64U)
+            return std::numeric_limits<std::uint64_t>::max();
+        auto bytes = static_cast<std::uint64_t>(sizeof(JsonValue));
+        return std::visit(
+            [&](const auto& stored) {
+                using Stored = std::decay_t<decltype(stored)>;
+                if constexpr (std::is_same_v<Stored, std::string>) {
+                    return saturating_cache_bytes(bytes, static_cast<std::uint64_t>(stored.capacity()));
+                } else if constexpr (std::is_same_v<Stored, JsonValue::Array>) {
+                    bytes = saturating_cache_bytes(
+                        bytes, static_cast<std::uint64_t>(stored.capacity()) * sizeof(JsonValue));
+                    for (const auto& child : stored)
+                        bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(child, depth + 1U));
+                    return bytes;
+                } else if constexpr (std::is_same_v<Stored, JsonValue::Object>) {
+                    using Entry = JsonValue::Object::value_type;
+                    bytes = saturating_cache_bytes(
+                        bytes, static_cast<std::uint64_t>(stored.size()) * (sizeof(Entry) + 48U));
+                    for (const auto& [key, child] : stored) {
+                        bytes = saturating_cache_bytes(bytes, static_cast<std::uint64_t>(key.capacity()));
+                        bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(child, depth + 1U));
+                    }
+                    return bytes;
+                } else {
+                    return bytes;
+                }
+            },
+            value.storage());
+    }
+
+    /// Estimates the retained operation array and nested JSON owned by one p-code cache entry.
+    /// @param operations P-code response that may be copied into the bounded local LRU.
+    /// @return Conservative resident-byte charge including array capacity and entry overhead.
+    [[nodiscard]] static std::uint64_t estimate_instruction_pcode_cache_bytes(const JsonValue::Array& operations) {
+        auto bytes = static_cast<std::uint64_t>(sizeof(operations) + 128U);
+        bytes = saturating_cache_bytes(bytes,
+                                       static_cast<std::uint64_t>(operations.capacity()) * sizeof(JsonValue));
+        for (const auto& operation : operations)
+            bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(operation));
+        return bytes;
+    }
+
+    /// Evicts the coldest local p-code response so its RAII lease releases shared resident capacity.
+    /// @return True when one key was removed, otherwise false when the local cache was already empty.
+    bool evict_one_instruction_pcode() const {
+        auto& order = query_state_.instruction_pcode_cache_order;
+        if (order.empty())
+            return false;
+        query_state_.instruction_pcode_cache.erase(order.front());
+        order.pop_front();
+        return true;
+    }
 
     /// Creates the Windows TTD adapter while keeping the backend service dependent on the generic recorder contract.
     [[nodiscard]] static std::shared_ptr<core::contracts::ITraceRecorder> create_trace_recorder() {
@@ -1090,8 +1158,12 @@ private:
         const auto key = address_string(instruction.key.address);
         if (!bypass_cache) {
             if (const auto cached = query_state_.instruction_pcode_cache.find(key);
-                cached != query_state_.instruction_pcode_cache.end())
-                return cached->second;
+                cached != query_state_.instruction_pcode_cache.end()) {
+                auto& order = query_state_.instruction_pcode_cache_order;
+                order.splice(order.end(), order, cached->second.recent_position);
+                cached->second.recent_position = std::prev(order.end());
+                return cached->second.operations;
+            }
         }
 
         JsonValue::Array result;
@@ -1115,12 +1187,42 @@ private:
         }
 
         if (!bypass_cache) {
-            if (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit) {
-                query_state_.instruction_pcode_cache.erase(query_state_.instruction_pcode_cache_order.front());
-                query_state_.instruction_pcode_cache_order.pop_front();
+            const auto cache_budget = recode::runtime::storage::shared_runtime_cache_budget();
+            constexpr auto decoded_category = static_cast<std::size_t>(
+                recode::runtime::storage::CacheCategory::decoded_instructions);
+            const auto resident_bytes = estimate_instruction_pcode_cache_bytes(result);
+            const auto limits = cache_budget->limits();
+            // Oversized p-code remains available to this response but is never copied into the optional cache.
+            if (resident_bytes <= limits.category_limits[decoded_category].resident_bytes) {
+                auto budget = cache_budget->try_reserve(
+                    recode::runtime::storage::CacheCategory::decoded_instructions,
+                    recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
+                    recode::runtime::storage::CacheAccessPattern::interactive);
+                // Reclaim only this optional response cache; canonical listing and generated artifacts keep priority.
+                while (!budget && evict_one_instruction_pcode())
+                    budget = cache_budget->try_reserve(
+                        recode::runtime::storage::CacheCategory::decoded_instructions,
+                        recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
+                        recode::runtime::storage::CacheAccessPattern::interactive);
+                while (budget && query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit)
+                    static_cast<void>(evict_one_instruction_pcode());
+                if (budget) {
+                    auto& order = query_state_.instruction_pcode_cache_order;
+                    order.push_back(key);
+                    auto recent_position = std::prev(order.end());
+                    auto [entry, inserted] = query_state_.instruction_pcode_cache.emplace(
+                        key, service::BackendQueryState::CachedInstructionPcode{
+                                 .operations = result,
+                                 .budget = std::move(*budget),
+                                 .recent_position = recent_position});
+                    if (!inserted) {
+                        order.erase(recent_position);
+                        auto& current_order = query_state_.instruction_pcode_cache_order;
+                        current_order.splice(current_order.end(), current_order, entry->second.recent_position);
+                        entry->second.recent_position = std::prev(current_order.end());
+                    }
+                }
             }
-            query_state_.instruction_pcode_cache_order.push_back(key);
-            query_state_.instruction_pcode_cache.emplace(key, result);
         }
         return result;
     }
@@ -1881,10 +1983,14 @@ private:
             .source_revision = source_state_.source_revision,
             .generated_source =
                 [this](const core::FunctionSnapshot& function, bool& cache_hit) {
-                    return source_rpc_.generated_function_artifact(function, nullptr, &cache_hit).source;
+                    const auto artifact = source_rpc_.generated_function_artifact(function, nullptr, &cache_hit);
+                    if (!artifact)
+                        throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
+                    return artifact->source;
                 },
             .source_version = [this] { return source_rpc_.source_version(); },
-            .high_pcode_artifact = [this](const core::FunctionSnapshot& function) -> const GeneratedFunctionArtifact& {
+            .high_pcode_artifact = [this](const core::FunctionSnapshot& function)
+                -> source::GeneratedArtifactHandle {
                 return source_rpc_.generated_function_artifact(function);
             },
             .recover_signature =
@@ -1925,27 +2031,33 @@ private:
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .address_string = [](const core::Address& address) { return address_string(address); },
             .type_name = [this](std::string_view id) { return source_rpc_.type_name_for_id(id); },
-            .generated_global_symbols = [this]() -> const std::map<std::string, GeneratedGlobalSymbol>& {
+            .generated_global_symbols = [this]() -> GeneratedGlobalSymbolsHandle {
                 // Rebuild the lightweight map from already-created artifacts so symbol lookup never triggers decompilation.
-                if (source_state_.repository.generated_global_symbols().empty())
+                auto generated_globals = source_state_.repository.generated_global_symbols();
+                if (!generated_globals || generated_globals->empty()) {
                     source_state_.repository.set_generated_global_symbols(source_rpc_.collect_generated_global_symbols(true));
-                return source_state_.repository.generated_global_symbols();
+                    generated_globals = source_state_.repository.generated_global_symbols();
+                }
+                return generated_globals;
             },
             .source_map =
                 [this](std::string_view path) { return source_rpc_.source_map(object({{"documentPath", std::string{path}}})); },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
-                -> const GeneratedFunctionArtifact& { return source_rpc_.generated_function_artifact(function); },
+                -> source::GeneratedArtifactHandle { return source_rpc_.generated_function_artifact(function); },
             .generated_function_source_map =
                 [this](const core::FunctionSnapshot& function, std::string_view path) {
                     return source_rpc_.generated_function_source_map(function, path);
                 },
             .is_generated_global_symbol =
                 [this](std::string_view id) {
-                    if (source_state_.repository.generated_global_symbols().empty())
+                    auto generated_globals = source_state_.repository.generated_global_symbols();
+                    if (!generated_globals || generated_globals->empty()) {
                         source_state_.repository.set_generated_global_symbols(source_rpc_.collect_generated_global_symbols(true));
+                        generated_globals = source_state_.repository.generated_global_symbols();
+                    }
                     const std::string symbol_id{id};
                     return source_state_.global_symbol_names.contains(symbol_id) ||
-                           source_state_.repository.generated_global_symbols().contains(symbol_id);
+                           (generated_globals && generated_globals->contains(symbol_id));
                 },
             .live_sessions = [this] { return debug_sessions_.handle("debug/sessions", object({})); },
             .live_watchpoints =

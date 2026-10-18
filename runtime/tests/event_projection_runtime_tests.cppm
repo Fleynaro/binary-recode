@@ -356,6 +356,14 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     EXPECT_EQ(first_page->total_count, 2U);
     ASSERT_EQ(first_page->records.size(), 1U);
     EXPECT_EQ(first_page->records.front().instruction.key.address.offset, instruction_address);
+    // A low-priority scan receives identical rows while bypassing interactive LRU promotion and decoded-value caching.
+    const auto scan_page = projection->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward, {},
+        core::contracts::QueryAccessPattern::sequential_scan);
+    ASSERT_TRUE(scan_page) << (scan_page ? "" : scan_page.error().message);
+    ASSERT_EQ(scan_page->records.size(), 1U);
+    EXPECT_EQ(scan_page->records.front().instruction.key.address.offset,
+              first_page->records.front().instruction.key.address.offset);
     const auto listing_connection = storage::SqliteConnection::open_readonly(database_path);
     ASSERT_TRUE(listing_connection);
     const auto duplicated_instruction_rows = (*listing_connection)->scalar_u64("SELECT COUNT(*) FROM instructions;");

@@ -104,8 +104,10 @@ private:
         constexpr std::size_t count_page_size{1U};
         if (kind == core::contracts::ProjectModelEnumerationKind::instructions) {
             // Chunk-backed publications are the authoritative instruction source after row duplication is removed.
+            // This background invariant read only needs the total, so it must not promote or evict UI-hot listing groups.
             const auto candidates = snapshot.query->listing_page(
-                0U, count_page_size, core::contracts::ListingQueryDirection::forward);
+                0U, count_page_size, core::contracts::ListingQueryDirection::forward, {},
+                core::contracts::QueryAccessPattern::sequential_scan);
             if (!candidates)
                 return std::unexpected(candidates.error());
             if (candidates->total_count != 0U)
