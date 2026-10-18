@@ -7,8 +7,8 @@ A branch-selected pointer from two distinct register arguments reaches one commo
 | Item | Value |
 |---|---|
 | Program identity | `stress-phi-owner-v1` |
-| Model identity | `psm-model-sha256-v19-7bbacccacaea089dd11c86c57515a43075076d64cd3c7fe612d186a7e32cd613` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-e25dc2a6986b2fbadd5b30508b10cb03d1f4b5f5bffd8d76bf7cb5ecafdaa5e0` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A branch-selected pointer from two distinct register arguments reaches one commo
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 1 / 7 / 0 |
+| Relations / fields / type uses / frontiers | 14 / 1 / 9 / 0 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -148,17 +148,19 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
-| `O9 (phi_owner / V1)` | boolean | 8 bits | must | - | `O0 (phi_owner / op1)` |
-| `O14 (phi_owner / V6)` | integer | 32 bits | must | - | `O0 (phi_owner / op1)` |
-| `O9 (phi_owner / V1)` | boolean | 8 bits | must | - | `O1 (phi_owner / op2)` |
-| `O12 (phi_owner / V4)` | data pointer | 64 bits | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
-| `O20 (phi_owner / V12)` | data pointer | 64 bits | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | lower alternative | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O7 (phi_owner / op8)` |
+| `O9 (phi_owner / V1)` | boolean | 8 bits | lower alternative | must | - | `O0 (phi_owner / op1)` |
+| `O14 (phi_owner / V6)` | integer | 32 bits | upper requirement | must | - | `O0 (phi_owner / op1)` |
+| `O9 (phi_owner / V1)` | boolean | 8 bits | upper requirement | must | - | `O1 (phi_owner / op2)` |
+| `O12 (phi_owner / V4)` | data pointer | 64 bits | lower alternative | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
+| `O20 (phi_owner / V12)` | data pointer | 64 bits | upper requirement | must | C4 / `((true && register:64:4 != const:1:4) &#124;&#124; (true && register:64:4 == const:1:4))` | `O6 (phi_owner / op7)` |
 
 ## Typed guard atoms
 

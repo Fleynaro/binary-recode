@@ -109,7 +109,7 @@ struct CapturedSpanRecord final {
     std::string outcome;
     /// Monotonic wall-clock duration in milliseconds.
     double duration_ms{};
-    /// Decompiler, function, result, and error attributes retained under a fixed per-span cap.
+    /// Selected service, decompiler, function, result, and error attributes retained under a fixed per-span cap.
     std::vector<Field> attributes;
 };
 
@@ -1274,7 +1274,10 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
             *existing = std::move(field);
             return;
         }
-        if (span.captured_attributes.size() >= 64U)
+        // Program Semantic Model build spans expose many aggregate counters; keep the test seam bounded while
+        // retaining enough of that service-level summary for assertions on its late-stage diagnostics.
+        constexpr std::size_t maximum_captured_attributes_per_span = 128U;
+        if (span.captured_attributes.size() >= maximum_captured_attributes_per_span)
             return;
         span.captured_attributes.push_back(std::move(field));
     } catch (...) {

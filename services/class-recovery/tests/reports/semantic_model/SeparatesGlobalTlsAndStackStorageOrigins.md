@@ -7,8 +7,8 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v19-88c3135e46969ad0a1a9b2c44a7d0b7be730242b6b57cd098e6e15a3170c1e85` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-bcac663458247102eecf56411b9f7f5cda5acb48a9a1049bbea12f9bb6d1b30f` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Memory accesses / transparent queries | 7 / 5 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 55 / 7 / 12 / 3 |
+| Relations / fields / type uses / frontiers | 55 / 7 / 20 / 3 |
 | Source instructions / exact encodings / observed bytes | 25 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -385,22 +385,30 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
-| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
-| `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | must | - | `O9 (stack_frame_flags_writer / op4)` |
-| `O34 (stack_frame_flags_reader / V4)` | integer | 64 bits | must | - | `O29 (stack_frame_flags_reader / op4)` |
-| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O13 (stack_frame_flags_writer / V3)` | data pointer | 64 bits | must | C1 / `true` | `O9 (stack_frame_flags_writer / op4)` |
-| `O34 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | must | C3 / `true` | `O29 (stack_frame_flags_reader / op4)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | lower alternative | must | - | `O9 (stack_frame_flags_writer / op4)` |
+| `O34 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | must | - | `O29 (stack_frame_flags_reader / op4)` |
+| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
+| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O13 (stack_frame_flags_writer / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O9 (stack_frame_flags_writer / op4)` |
+| `O34 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O29 (stack_frame_flags_reader / op4)` |
 
 ## Typed guard atoms
 

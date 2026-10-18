@@ -7,8 +7,8 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Item | Value |
 |---|---|
 | Program identity | `automatic-value-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-f7084fb80884cfb11c9cd3b8dd7561fa5fe3942b20c05db9443bfae18b5ece43` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-f4304c89d45adab1875feeee33d011c924ee0a7b5d5a274fab12c3d2aee69e01` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -115,14 +115,14 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O4 (counter_update / V2)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
-| `O3 (counter_update / V1)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | must | - | `O2 (counter_update / op3)` |
-| `O6 (counter_update / V4)` | integer | 32 bits | must | - | `O0 (counter_update / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | must | - | `O1 (counter_update / op2)` |
+| `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | must | - | `O1 (counter_update / op2)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | must | - | `O2 (counter_update / op3)` |
+| `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | must | - | `O0 (counter_update / op1)` |
 
 ## Typed guard atoms
 

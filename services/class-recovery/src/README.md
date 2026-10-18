@@ -47,11 +47,13 @@ semantic model.
   callee evidence for later solver stages.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
-  matched call arguments/returns, and explicit callback bindings. Facts retain invocation context and weakest
-  transfer certainty; computed dependencies and partial bit lanes never establish identity. The bounded walk reports
-  context mismatches, evidence counts, and depth frontiers through aggregate OpenTelemetry telemetry.
-- The rule set advances to v19 because contextual type-flow facts change the generated model; model identity v17
-  separates these outputs from v18 snapshots while older v18 generations retain their prior identity rules.
+  matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed
+  value transfer; upper consumer requirements flow backward. Facts retain invocation context and weakest transfer
+  certainty; computed dependencies and partial bit lanes never establish identity. Legacy snapshots retain their
+  pre-directional symmetric behavior, while new snapshots serialize the bound polarity explicitly. The bounded walk
+  reports direction-specific counts, context mismatches, and depth frontiers through aggregate OpenTelemetry telemetry.
+- The rule set advances to v20 because directional type bounds change generated facts; model identity v18 separates
+  these outputs from v19 models while older generations retain their prior identity rules.
 - The service obtains one revision-pinned Global DFG machine-data manifest per build. It stores exact and
   relocation-normalized region digests, maps complete ranges and relocation endpoints to module RVAs when possible,
   records absolute fallbacks, and derives a module image ID only after every byte in the provider-declared image range
@@ -61,8 +63,9 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v29 value-only model
-  generations and reads schemas v2-v29 independently of source graph residency. Schema v29 persists region-relative
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v30 value-only model
+  generations and reads schemas v2-v30 independently of source graph residency. Schema v30 persists lower/upper
+  type-bound polarity; v2-v29 rows migrate as legacy symmetric observations. Schema v29 persists region-relative
   pointer coordinates and escape coordinates; schema v28 rows migrate with their unavailable byte offsets left unknown.
   Schema v27 persists explicit machine-use roles with range/context/certainty provenance and relation indexes; schemas
   v2-v26 reload with no fabricated role rows.
@@ -84,7 +87,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v29 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v30 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

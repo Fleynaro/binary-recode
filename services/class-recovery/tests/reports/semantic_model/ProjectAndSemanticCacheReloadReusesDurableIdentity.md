@@ -7,8 +7,8 @@ The Global DFG source snapshot and the semantic model were loaded by fresh servi
 | Item | Value |
 |---|---|
 | Program identity | `graph-and-semantic-cache-reload-v1` |
-| Model identity | `psm-model-sha256-v19-e2b3fa97f3b82c8ea539c018c455e7196f9a1e6c2973a87d44a9094750e20060` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-0878993852b50ae6e7302a97e97e372897bb9840e4e798fec8c25275844d1a9d` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The Global DFG source snapshot and the semantic model were loaded by fresh servi
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 27 / 3 / 6 / 0 |
+| Relations / fields / type uses / frontiers | 27 / 3 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -210,16 +210,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
-| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
-| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
-| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O7 (reload_reader_two / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O4 (reload_reader_two / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (reload_reader_two / op2)` |
+| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O18 (reload_reader_three / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O15 (reload_reader_three / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (reload_reader_three / op2)` |
+| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O29 (reload_reader_one / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
+| `O26 (reload_reader_one / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (reload_reader_one / op2)` |
 
 ## Typed guard atoms
 

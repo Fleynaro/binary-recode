@@ -359,7 +359,7 @@ TEST(ClassRecoveryOpaqueCallbackIntegration, KeepsRegistryUnknownUntilOneScopedR
     // Schema 25 must retain provider provenance because these edges have no synchronous machine call frame.
     const auto encoded_callback_model = class_recovery->encode_snapshot(contracted_model);
     ASSERT_TRUE(encoded_callback_model) << encoded_callback_model.error().message;
-    EXPECT_NE(encoded_callback_model->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded_callback_model->find("\"schema\":30"), std::string::npos);
     const auto decoded_callback_model = class_recovery->decode_snapshot(*encoded_callback_model);
     ASSERT_TRUE(decoded_callback_model) << decoded_callback_model.error().message;
     for (const auto kind : {SemanticRelationKind::external_callback_capture,

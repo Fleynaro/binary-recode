@@ -7,8 +7,8 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v19-44f03d914b24633013cbe2b2aea53c8f5dc9c51e0f37db30bfdc2acdcbc7c735` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-987c4178242f2767097aa24a0310b0c0f4b4805e0b870676eeaae45dd12bf71e` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Memory accesses / transparent queries | 11 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 100 / 11 / 36 / 1 |
+| Relations / fields / type uses / frontiers | 100 / 11 / 53 / 1 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -376,46 +376,63 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O27 (vbtable_diamond_shared_virtual_base / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (vbtable_diamond_shared_virtual_base / op2)` |
-| `O29 (vbtable_diamond_shared_virtual_base / V3)` | data pointer | 64 bits | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
-| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | 64 bits | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
-| `O31 (vbtable_diamond_shared_virtual_base / V5)` | data pointer | 64 bits | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
-| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
-| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
-| `O37 (vbtable_diamond_shared_virtual_base / V11)` | data pointer | 64 bits | must | C0 / `true` | `O11 (vbtable_diamond_shared_virtual_base / op12)` |
-| `O39 (vbtable_diamond_shared_virtual_base / V13)` | data pointer | 64 bits | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
-| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | 64 bits | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
-| `O41 (vbtable_diamond_shared_virtual_base / V15)` | data pointer | 64 bits | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
-| `O44 (vbtable_diamond_shared_virtual_base / V18)` | data pointer | 64 bits | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
-| `O45 (vbtable_diamond_shared_virtual_base / V19)` | data pointer | 64 bits | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
-| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
-| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
-| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | 64 bits | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
-| `O48 (vbtable_diamond_shared_virtual_base / V22)` | data pointer | 64 bits | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
-| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
-| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
-| `O49 (vbtable_diamond_shared_virtual_base / V23)` | code pointer | unspecified | must | - | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
-| `O51 (vbtable_diamond_shared_virtual_base / V25)` | data pointer | 64 bits | must | C0 / `true` | `O0 (vbtable_diamond_shared_virtual_base / op1)` |
-| `O50 (vbtable_diamond_shared_virtual_base / V24)` | data pointer | 64 bits | must | C0 / `true` | `O24 (vbtable_diamond_shared_virtual_base / op25)` |
-| `O50 (vbtable_diamond_shared_virtual_base / V24)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
-| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
-| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O24 (vbtable_diamond_shared_virtual_base / op25)` |
-| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | may | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
-| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | may | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
-| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | may | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
-| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | may | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
-| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | may | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
-| `O50 (vbtable_diamond_shared_virtual_base / V24)` | data pointer | 64 bits | may | C0 / `true` | `O24 (vbtable_diamond_shared_virtual_base / op25)` |
-| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O8 (vbtable_diamond_shared_virtual_base / op9)` |
-| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O20 (vbtable_diamond_shared_virtual_base / op21)` |
-| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O58 (virtual_base_shared_value / op1)` |
-| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | unspecified | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
-| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | unspecified | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
-| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | unspecified | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O27 (vbtable_diamond_shared_virtual_base / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (vbtable_diamond_shared_virtual_base / op2)` |
+| `O27 (vbtable_diamond_shared_virtual_base / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (vbtable_diamond_shared_virtual_base / op2)` |
+| `O29 (vbtable_diamond_shared_virtual_base / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
+| `O29 (vbtable_diamond_shared_virtual_base / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
+| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
+| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
+| `O31 (vbtable_diamond_shared_virtual_base / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
+| `O31 (vbtable_diamond_shared_virtual_base / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (vbtable_diamond_shared_virtual_base / op6)` |
+| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
+| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
+| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
+| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O9 (vbtable_diamond_shared_virtual_base / op10)` |
+| `O37 (vbtable_diamond_shared_virtual_base / V11)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O11 (vbtable_diamond_shared_virtual_base / op12)` |
+| `O37 (vbtable_diamond_shared_virtual_base / V11)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O11 (vbtable_diamond_shared_virtual_base / op12)` |
+| `O39 (vbtable_diamond_shared_virtual_base / V13)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
+| `O39 (vbtable_diamond_shared_virtual_base / V13)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
+| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
+| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
+| `O41 (vbtable_diamond_shared_virtual_base / V15)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
+| `O41 (vbtable_diamond_shared_virtual_base / V15)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O15 (vbtable_diamond_shared_virtual_base / op16)` |
+| `O44 (vbtable_diamond_shared_virtual_base / V18)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
+| `O44 (vbtable_diamond_shared_virtual_base / V18)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
+| `O45 (vbtable_diamond_shared_virtual_base / V19)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
+| `O45 (vbtable_diamond_shared_virtual_base / V19)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O19 (vbtable_diamond_shared_virtual_base / op20)` |
+| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
+| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
+| `O48 (vbtable_diamond_shared_virtual_base / V22)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
+| `O48 (vbtable_diamond_shared_virtual_base / V22)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O23 (vbtable_diamond_shared_virtual_base / op24)` |
+| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
+| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
+| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
+| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
+| `O49 (vbtable_diamond_shared_virtual_base / V23)` | code pointer | unspecified | upper requirement | must | - | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
+| `O51 (vbtable_diamond_shared_virtual_base / V25)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O0 (vbtable_diamond_shared_virtual_base / op1)` |
+| `O50 (vbtable_diamond_shared_virtual_base / V24)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O24 (vbtable_diamond_shared_virtual_base / op25)` |
+| `O50 (vbtable_diamond_shared_virtual_base / V24)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
+| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O25 (vbtable_diamond_shared_virtual_base / op26)` |
+| `O34 (vbtable_diamond_shared_virtual_base / V8)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O24 (vbtable_diamond_shared_virtual_base / op25)` |
+| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O59 (virtual_base_shared_value / op2)` |
+| `O35 (vbtable_diamond_shared_virtual_base / V9)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O8 (vbtable_diamond_shared_virtual_base / op9)` |
+| `O46 (vbtable_diamond_shared_virtual_base / V20)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O20 (vbtable_diamond_shared_virtual_base / op21)` |
+| `O62 (virtual_base_shared_value / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O58 (virtual_base_shared_value / op1)` |
+| `O65 (virtual_base_shared_value / V4)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | `O58 (virtual_base_shared_value / op1)` |
+| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
+| `O30 (vbtable_diamond_shared_virtual_base / V4)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O3 (vbtable_diamond_shared_virtual_base / op4)` |
+| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
+| `O40 (vbtable_diamond_shared_virtual_base / V14)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O13 (vbtable_diamond_shared_virtual_base / op14)` |
+| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
+| `O47 (vbtable_diamond_shared_virtual_base / V21)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O21 (vbtable_diamond_shared_virtual_base / op22)` |
 
 ## Invocation-context field views
 

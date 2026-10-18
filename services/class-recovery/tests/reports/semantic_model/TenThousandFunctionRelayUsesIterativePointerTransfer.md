@@ -7,8 +7,8 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v19-33d9d8ba5ebabbbac6bad99b83e420fbd9d78da709dd532a92bf0864935555c8` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-96fef9865611e298b65d5939cb8d52d7b381e9f4f0e49dbe00c8806ba0b00b6e` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 9999 / 0 |
-| Relations / fields / type uses / frontiers | 50006 / 1 / 49999 / 0 |
+| Relations / fields / type uses / frontiers | 40005 / 1 / 20002 / 0 |
 | Source instructions / exact encodings / observed bytes | 29998 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 | Detail rows per section | Up to 128; oversized sections are evenly sampled |
@@ -708,135 +708,135 @@ Origins identify the machine-supported storage region for each candidate view. A
 | Object view | Origin | Address | Function activation scope | Strength |
 |---:|---|---|---|---|
 | G0 | unknown origin | - | - | unknown |
+| G78 | unknown origin | - | - | unknown |
 | G157 | unknown origin | - | - | unknown |
+| G236 | unknown origin | - | - | unknown |
 | G314 | unknown origin | - | - | unknown |
+| G393 | unknown origin | - | - | unknown |
 | G472 | unknown origin | - | - | unknown |
+| G551 | unknown origin | - | - | unknown |
 | G629 | unknown origin | - | - | unknown |
+| G708 | unknown origin | - | - | unknown |
 | G787 | unknown origin | - | - | unknown |
+| G866 | unknown origin | - | - | unknown |
 | G944 | unknown origin | - | - | unknown |
+| G1023 | unknown origin | - | - | unknown |
 | G1102 | unknown origin | - | - | unknown |
+| G1181 | unknown origin | - | - | unknown |
 | G1259 | unknown origin | - | - | unknown |
+| G1338 | unknown origin | - | - | unknown |
 | G1417 | unknown origin | - | - | unknown |
+| G1496 | unknown origin | - | - | unknown |
 | G1574 | unknown origin | - | - | unknown |
+| G1653 | unknown origin | - | - | unknown |
 | G1732 | unknown origin | - | - | unknown |
+| G1811 | unknown origin | - | - | unknown |
 | G1889 | unknown origin | - | - | unknown |
+| G1968 | unknown origin | - | - | unknown |
 | G2047 | unknown origin | - | - | unknown |
+| G2125 | unknown origin | - | - | unknown |
 | G2204 | unknown origin | - | - | unknown |
+| G2283 | unknown origin | - | - | unknown |
 | G2362 | unknown origin | - | - | unknown |
+| G2440 | unknown origin | - | - | unknown |
 | G2519 | unknown origin | - | - | unknown |
+| G2598 | unknown origin | - | - | unknown |
 | G2677 | unknown origin | - | - | unknown |
+| G2755 | unknown origin | - | - | unknown |
 | G2834 | unknown origin | - | - | unknown |
-| G2991 | unknown origin | - | - | unknown |
+| G2913 | unknown origin | - | - | unknown |
+| G2992 | unknown origin | - | - | unknown |
+| G3070 | unknown origin | - | - | unknown |
 | G3149 | unknown origin | - | - | unknown |
-| G3306 | unknown origin | - | - | unknown |
+| G3228 | unknown origin | - | - | unknown |
+| G3307 | unknown origin | - | - | unknown |
+| G3385 | unknown origin | - | - | unknown |
 | G3464 | unknown origin | - | - | unknown |
-| G3621 | unknown origin | - | - | unknown |
+| G3543 | unknown origin | - | - | unknown |
+| G3622 | unknown origin | - | - | unknown |
+| G3700 | unknown origin | - | - | unknown |
 | G3779 | unknown origin | - | - | unknown |
-| G3936 | unknown origin | - | - | unknown |
+| G3858 | unknown origin | - | - | unknown |
+| G3937 | unknown origin | - | - | unknown |
+| G4015 | unknown origin | - | - | unknown |
 | G4094 | unknown origin | - | - | unknown |
+| G4173 | unknown origin | - | - | unknown |
 | G4251 | unknown origin | - | - | unknown |
+| G4330 | unknown origin | - | - | unknown |
 | G4409 | unknown origin | - | - | unknown |
+| G4488 | unknown origin | - | - | unknown |
 | G4566 | unknown origin | - | - | unknown |
+| G4645 | unknown origin | - | - | unknown |
 | G4724 | unknown origin | - | - | unknown |
+| G4803 | unknown origin | - | - | unknown |
 | G4881 | unknown origin | - | - | unknown |
+| G4960 | unknown origin | - | - | unknown |
 | G5039 | unknown origin | - | - | unknown |
+| G5118 | unknown origin | - | - | unknown |
 | G5196 | unknown origin | - | - | unknown |
+| G5275 | unknown origin | - | - | unknown |
 | G5354 | unknown origin | - | - | unknown |
+| G5433 | unknown origin | - | - | unknown |
 | G5511 | unknown origin | - | - | unknown |
+| G5590 | unknown origin | - | - | unknown |
 | G5669 | unknown origin | - | - | unknown |
+| G5748 | unknown origin | - | - | unknown |
 | G5826 | unknown origin | - | - | unknown |
-| G5983 | unknown origin | - | - | unknown |
+| G5905 | unknown origin | - | - | unknown |
+| G5984 | unknown origin | - | - | unknown |
+| G6062 | unknown origin | - | - | unknown |
 | G6141 | unknown origin | - | - | unknown |
-| G6298 | unknown origin | - | - | unknown |
+| G6220 | unknown origin | - | - | unknown |
+| G6299 | unknown origin | - | - | unknown |
+| G6377 | unknown origin | - | - | unknown |
 | G6456 | unknown origin | - | - | unknown |
-| G6613 | unknown origin | - | - | unknown |
+| G6535 | unknown origin | - | - | unknown |
+| G6614 | unknown origin | - | - | unknown |
+| G6692 | unknown origin | - | - | unknown |
 | G6771 | unknown origin | - | - | unknown |
-| G6928 | unknown origin | - | - | unknown |
+| G6850 | unknown origin | - | - | unknown |
+| G6929 | unknown origin | - | - | unknown |
+| G7007 | unknown origin | - | - | unknown |
 | G7086 | unknown origin | - | - | unknown |
-| G7243 | unknown origin | - | - | unknown |
+| G7165 | unknown origin | - | - | unknown |
+| G7244 | unknown origin | - | - | unknown |
+| G7322 | unknown origin | - | - | unknown |
 | G7401 | unknown origin | - | - | unknown |
-| G7558 | unknown origin | - | - | unknown |
+| G7480 | unknown origin | - | - | unknown |
+| G7559 | unknown origin | - | - | unknown |
+| G7637 | unknown origin | - | - | unknown |
 | G7716 | unknown origin | - | - | unknown |
-| G7873 | unknown origin | - | - | unknown |
+| G7795 | unknown origin | - | - | unknown |
+| G7874 | unknown origin | - | - | unknown |
+| G7952 | unknown origin | - | - | unknown |
 | G8031 | unknown origin | - | - | unknown |
+| G8110 | unknown origin | - | - | unknown |
 | G8188 | unknown origin | - | - | unknown |
+| G8267 | unknown origin | - | - | unknown |
 | G8346 | unknown origin | - | - | unknown |
+| G8425 | unknown origin | - | - | unknown |
 | G8503 | unknown origin | - | - | unknown |
-| G8660 | unknown origin | - | - | unknown |
+| G8582 | unknown origin | - | - | unknown |
+| G8661 | unknown origin | - | - | unknown |
+| G8740 | unknown origin | - | - | unknown |
 | G8818 | unknown origin | - | - | unknown |
-| G8975 | unknown origin | - | - | unknown |
+| G8897 | unknown origin | - | - | unknown |
+| G8976 | unknown origin | - | - | unknown |
+| G9055 | unknown origin | - | - | unknown |
 | G9133 | unknown origin | - | - | unknown |
-| G9290 | unknown origin | - | - | unknown |
+| G9212 | unknown origin | - | - | unknown |
+| G9291 | unknown origin | - | - | unknown |
+| G9370 | unknown origin | - | - | unknown |
 | G9448 | unknown origin | - | - | unknown |
-| G9605 | unknown origin | - | - | unknown |
+| G9527 | unknown origin | - | - | unknown |
+| G9606 | unknown origin | - | - | unknown |
+| G9685 | unknown origin | - | - | unknown |
 | G9763 | unknown origin | - | - | unknown |
-| G9920 | unknown origin | - | - | unknown |
-| G10078 | unknown origin | - | - | unknown |
-| G10235 | unknown origin | - | - | unknown |
-| G10393 | unknown origin | - | - | unknown |
-| G10550 | unknown origin | - | - | unknown |
-| G10708 | unknown origin | - | - | unknown |
-| G10865 | unknown origin | - | - | unknown |
-| G11023 | unknown origin | - | - | unknown |
-| G11180 | unknown origin | - | - | unknown |
-| G11338 | unknown origin | - | - | unknown |
-| G11495 | unknown origin | - | - | unknown |
-| G11652 | unknown origin | - | - | unknown |
-| G11810 | unknown origin | - | - | unknown |
-| G11967 | unknown origin | - | - | unknown |
-| G12125 | unknown origin | - | - | unknown |
-| G12282 | unknown origin | - | - | unknown |
-| G12440 | unknown origin | - | - | unknown |
-| G12597 | unknown origin | - | - | unknown |
-| G12755 | unknown origin | - | - | unknown |
-| G12912 | unknown origin | - | - | unknown |
-| G13070 | unknown origin | - | - | unknown |
-| G13227 | unknown origin | - | - | unknown |
-| G13385 | unknown origin | - | - | unknown |
-| G13542 | unknown origin | - | - | unknown |
-| G13700 | unknown origin | - | - | unknown |
-| G13857 | unknown origin | - | - | unknown |
-| G14015 | unknown origin | - | - | unknown |
-| G14172 | unknown origin | - | - | unknown |
-| G14329 | unknown origin | - | - | unknown |
-| G14487 | unknown origin | - | - | unknown |
-| G14644 | unknown origin | - | - | unknown |
-| G14802 | unknown origin | - | - | unknown |
-| G14959 | unknown origin | - | - | unknown |
-| G15117 | unknown origin | - | - | unknown |
-| G15274 | unknown origin | - | - | unknown |
-| G15432 | unknown origin | - | - | unknown |
-| G15589 | unknown origin | - | - | unknown |
-| G15747 | unknown origin | - | - | unknown |
-| G15904 | unknown origin | - | - | unknown |
-| G16062 | unknown origin | - | - | unknown |
-| G16219 | unknown origin | - | - | unknown |
-| G16377 | unknown origin | - | - | unknown |
-| G16534 | unknown origin | - | - | unknown |
-| G16692 | unknown origin | - | - | unknown |
-| G16849 | unknown origin | - | - | unknown |
-| G17007 | unknown origin | - | - | unknown |
-| G17164 | unknown origin | - | - | unknown |
-| G17321 | unknown origin | - | - | unknown |
-| G17479 | unknown origin | - | - | unknown |
-| G17636 | unknown origin | - | - | unknown |
-| G17794 | unknown origin | - | - | unknown |
-| G17951 | unknown origin | - | - | unknown |
-| G18109 | unknown origin | - | - | unknown |
-| G18266 | unknown origin | - | - | unknown |
-| G18424 | unknown origin | - | - | unknown |
-| G18581 | unknown origin | - | - | unknown |
-| G18739 | unknown origin | - | - | unknown |
-| G18896 | unknown origin | - | - | unknown |
-| G19054 | unknown origin | - | - | unknown |
-| G19211 | unknown origin | - | - | unknown |
-| G19369 | unknown origin | - | - | unknown |
-| G19526 | unknown origin | - | - | unknown |
-| G19684 | unknown origin | - | - | unknown |
-| G19841 | unknown origin | - | - | unknown |
-| G19999 | unknown origin | - | - | unknown |
+| G9842 | unknown origin | - | - | unknown |
+| G9921 | unknown origin | - | - | unknown |
+| G10000 | unknown origin | - | - | unknown |
 
-_Showing 128 evenly sampled rows out of 20000; model counts and test assertions cover the complete result._
+_Showing 128 evenly sampled rows out of 10001; model counts and test assertions cover the complete result._
 
 ## Current memory state at access points
 
@@ -848,140 +848,140 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O61117 (relay_9999 / V4)` | data pointer | 64 bits | must | C0 / `true` | `O61111 (relay_9999 / op2)` |
-| `O2742 (F391 / V3)` | code pointer | unspecified | must | - | `O2738 (F391 / op2)` |
-| `O5500 (F785 / V3)` | code pointer | unspecified | must | - | `O5496 (F785 / op2)` |
-| `O8258 (F1179 / V3)` | code pointer | unspecified | must | - | `O8254 (F1179 / op2)` |
-| `O11009 (F1572 / V3)` | code pointer | unspecified | must | - | `O11005 (F1572 / op2)` |
-| `O13767 (F1966 / V3)` | code pointer | unspecified | must | - | `O13763 (F1966 / op2)` |
-| `O16525 (F2360 / V3)` | code pointer | unspecified | must | - | `O16521 (F2360 / op2)` |
-| `O19276 (F2753 / V3)` | code pointer | unspecified | must | - | `O19272 (F2753 / op2)` |
-| `O22034 (F3147 / V3)` | code pointer | unspecified | must | - | `O22030 (F3147 / op2)` |
-| `O24792 (F3541 / V3)` | code pointer | unspecified | must | - | `O24788 (F3541 / op2)` |
-| `O27543 (F3934 / V3)` | code pointer | unspecified | must | - | `O27539 (F3934 / op2)` |
-| `O30301 (F4328 / V3)` | code pointer | unspecified | must | - | `O30297 (F4328 / op2)` |
-| `O33059 (F4722 / V3)` | code pointer | unspecified | must | - | `O33055 (F4722 / op2)` |
-| `O35810 (F5115 / V3)` | code pointer | unspecified | must | - | `O35806 (F5115 / op2)` |
-| `O38568 (F5509 / V3)` | code pointer | unspecified | must | - | `O38564 (F5509 / op2)` |
-| `O41326 (F5903 / V3)` | code pointer | unspecified | must | - | `O41322 (F5903 / op2)` |
-| `O44077 (F6296 / V3)` | code pointer | unspecified | must | - | `O44073 (F6296 / op2)` |
-| `O46835 (F6690 / V3)` | code pointer | unspecified | must | - | `O46831 (F6690 / op2)` |
-| `O49593 (F7084 / V3)` | code pointer | unspecified | must | - | `O49589 (F7084 / op2)` |
-| `O52351 (F7478 / V3)` | code pointer | unspecified | must | - | `O52347 (F7478 / op2)` |
-| `O55102 (F7871 / V3)` | code pointer | unspecified | must | - | `O55098 (F7871 / op2)` |
-| `O57860 (F8265 / V3)` | code pointer | unspecified | must | - | `O57856 (F8265 / op2)` |
-| `O60618 (F8659 / V3)` | code pointer | unspecified | must | - | `O60614 (F8659 / op2)` |
-| `O63380 (F9053 / V3)` | code pointer | unspecified | must | - | `O63376 (F9053 / op2)` |
-| `O66138 (F9447 / V3)` | code pointer | unspecified | must | - | `O66134 (F9447 / op2)` |
-| `O68896 (F9841 / V3)` | code pointer | unspecified | must | - | `O68892 (F9841 / op2)` |
-| `O62370 (F8909 / V1)` | data pointer | 64 bits | may | C8909 / `callsite(psm-function-sha256-v1-e4a59032ced6e3a2a46f24989c026891b849f56002c20da71db88d045ab83a50,op=2) && (true)` | `O62367 (F8909 / op1)` |
-| `O39749 (F5678 / V1)` | data pointer | 64 bits | may | C6119 / `callsite(psm-function-sha256-v1-9cbe0607d5fbbb6199b21038538722300782745555e0d064f44e345632510725,op=2) && (true)` | `O39746 (F5678 / op1)` |
-| `O41653 (F5950 / V1)` | data pointer | 64 bits | may | C5951 / `callsite(psm-function-sha256-v1-9862f74d2d0f7ecb617786a74686bd40c5457d730e12c1b93f7d89fbbcd95106,op=2) && (true)` | `O41650 (F5950 / op1)` |
-| `O13808 (F1972 / V2)` | data pointer | 64 bits | may | C1973 / `callsite(psm-function-sha256-v1-33af108ac9f6e3a90ce3b6fcb619647773d0482c69cfc518c8ae9e92f9cff629,op=2) && (true)` | `O13805 (F1972 / op2)` |
-| `O58159 (F8308 / V1)` | data pointer | 64 bits | may | C1024 / `callsite(psm-function-sha256-v1-1b88d820e4397c480a07954415dbbe9fa624f3ee8d015989e48c8576386eab62,op=2) && (true)` | `O58156 (F8308 / op1)` |
-| `O22936 (F3276 / V2)` | data pointer | 64 bits | may | C4443 / `callsite(psm-function-sha256-v1-71952f05ee0c2c1e07d47f5f2a46949a926a8bc18b342d6582cdba97deff51ea,op=2) && (true)` | `O31095 (F4442 / op2)` |
-| `O29747 (F4249 / V2)` | data pointer | 64 bits | may | C4811 / `callsite(psm-function-sha256-v1-7b8c9c72ab93bc17d743f45c634dd6df6c6e570fb91feaeeb6e31fb5c1f71b35,op=2) && (true)` | `O33671 (F4810 / op2)` |
-| `O46168 (F6595 / V1)` | data pointer | 64 bits | may | C6596 / `callsite(psm-function-sha256-v1-a8e71f0a784cee7f3e7325574ea41855d0501ddb89b99bacb63affafc2c44f31,op=2) && (true)` | `O46165 (F6595 / op1)` |
-| `O38945 (F5563 / V2)` | data pointer | 64 bits | may | C8098 / `callsite(psm-function-sha256-v1-cfb799d419c1dba58e965351d600e2c9eae70ca58a3aff36919e372b3debe20c,op=2) && (true)` | `O56680 (F8097 / op2)` |
-| `O9453 (F1350 / V1)` | data pointer | 64 bits | may | C2343 / `callsite(psm-function-sha256-v1-3d8af017367f9ea9fdfda2c4edb176b9a246c57e89fdc528c23bda54481ee82f,op=2) && (true)` | `O9450 (F1350 / op1)` |
-| `O2412 (F344 / V2)` | data pointer | 64 bits | may | C669 / `callsite(psm-function-sha256-v1-1114ccea01ce7925fff07d7eda564534ad8397b7b1fd8f61bd1ccf877ad32bd7,op=2) && (true)` | `O4677 (F668 / op2)` |
-| `O28682 (F4097 / V1)` | data pointer | 64 bits | may | C4601 / `callsite(psm-function-sha256-v1-757224429be590f3583f8d546fdfad98b101d7f684481c8ac85fdfcf7a344b1e,op=2) && (true)` | `O28679 (F4097 / op1)` |
-| `O45413 (F6487 / V2)` | data pointer | 64 bits | may | C6488 / `callsite(psm-function-sha256-v1-a5faabf09d85ce6a72bf8bb274723f122465d168ff3ba8870815de7fd5dd0539,op=2) && (true)` | `O45410 (F6487 / op2)` |
-| `O48871 (F6981 / V2)` | data pointer | 64 bits | may | C9884 / `callsite(psm-function-sha256-v1-fcfc7cae5bd469bdd7dd368e742059df3d1ce5ec6168daa858e14cbd260f11ad,op=2) && (true)` | `O69193 (F9884 / op2)` |
-| `O5807 (F829 / V2)` | data pointer | 64 bits | may | C830 / `callsite(psm-function-sha256-v1-16264f76db66b2ee58958aef531114e91d12b438156d54c6a0e0863179b9011d,op=2) && (true)` | `O5804 (F829 / op2)` |
-| `O41380 (F5911 / V1)` | data pointer | 64 bits | may | C9372 / `callsite(psm-function-sha256-v1-f0df98d9206227b5c02521cd18627b3a8176719ee12fd94934e540b8904239d6,op=2) && (true)` | `O41377 (F5911 / op1)` |
-| `O38895 (F5556 / V1)` | data pointer | 64 bits | may | C5557 / `callsite(psm-function-sha256-v1-8e37dc34a41469a56ecfd598aeb426d0110b096c806038b563acb492df43e7ac,op=2) && (true)` | `O38892 (F5556 / op1)` |
-| `O10252 (F1464 / V2)` | data pointer | 64 bits | may | C1465 / `callsite(psm-function-sha256-v1-272864574b17eb81966bf80f678040dd3bc70271ea4094ca4207864a8aa7c031,op=2) && (true)` | `O10249 (F1464 / op2)` |
-| `O22417 (F3202 / V1)` | data pointer | 64 bits | may | C7657 / `callsite(psm-function-sha256-v1-c3bd2a5cf2421a6f0dab57e864b29cf5a14ca4b7a420cacf7432c0e81879117f,op=2) && (true)` | `O22414 (F3202 / op1)` |
-| `O67998 (F9713 / V1)` | data pointer | 64 bits | may | C9713 / `callsite(psm-function-sha256-v1-f87fac0d299a368f916b9796e3f266239380a901f8c90909f3a84822ba374a37,op=2) && (true)` | `O67995 (F9713 / op1)` |
-| `O18861 (F2694 / V1)` | data pointer | 64 bits | may | C6144 / `callsite(psm-function-sha256-v1-9d9326cf468822cd19fcf3bb234c25824a2ff5db7e1f2d7032dc22b06879cee1,op=2) && (true)` | `O18858 (F2694 / op1)` |
-| `O5050 (F721 / V1)` | data pointer | 64 bits | may | C722 / `callsite(psm-function-sha256-v1-12b41f4aa55c18a5b6befd72e7219d5e91146d82f7d171d953b2e7be4dba9e0e,op=2) && (true)` | `O5047 (F721 / op1)` |
-| `O30538 (F4362 / V2)` | data pointer | 64 bits | may | C4363 / `callsite(psm-function-sha256-v1-6f706c3b72e602eebdb8dddbea3f97a40ec8a1589f2dab718ee532eeaddf0304,op=2) && (true)` | `O30535 (F4362 / op2)` |
-| `O21423 (F3060 / V1)` | data pointer | 64 bits | may | C3061 / `callsite(psm-function-sha256-v1-4dc594df111d56953cc68208017305407faf3c8dc981b5f4d311e54cd533a941,op=2) && (true)` | `O21420 (F3060 / op1)` |
-| `O59224 (F8460 / V2)` | data pointer | 64 bits | may | C8461 / `callsite(psm-function-sha256-v1-d935c5a2d0b79b585502db8e6fb7ef817700a9d3c62c5a9a748d5b93442ba024,op=2) && (true)` | `O59221 (F8460 / op2)` |
-| `O8592 (F1227 / V1)` | data pointer | 64 bits | may | C6108 / `callsite(psm-function-sha256-v1-9c596fda66d4ee9d356cb4e2a0cea4d1e52bf87df3aab106c26fe40c1ff90eb2,op=2) && (true)` | `O8589 (F1227 / op1)` |
-| `O47065 (F6723 / V2)` | data pointer | 64 bits | may | C561 / `callsite(psm-function-sha256-v1-0e3cb8667dde064abac3791634badb3dec2e96195e440fa05549f3d85c3aa015,op=2) && (true)` | `O3921 (F560 / op2)` |
-| `O3328 (F475 / V1)` | data pointer | 64 bits | may | C7206 / `callsite(psm-function-sha256-v1-b853257f6929d957030a45bfa599925d59171f0c0447a8ca3609d76c8c5db6a6,op=2) && (true)` | `O3325 (F475 / op1)` |
-| `O30075 (F4296 / V1)` | data pointer | 64 bits | may | C4297 / `callsite(psm-function-sha256-v1-6decff7c37a719b55af34e11c713cad74bf8c8c87f8b14511cc28d47e42fca91,op=2) && (true)` | `O30072 (F4296 / op1)` |
-| `O830 (F118 / V2)` | data pointer | 64 bits | may | C119 / `callsite(psm-function-sha256-v1-0302d79935e5f929137f7845cb50d8eaa7d0918e056a668ff93fea7d4641ab04,op=2) && (true)` | `O827 (F118 / op2)` |
-| `O64750 (F9249 / V1)` | data pointer | 64 bits | may | C3933 / `callsite(psm-function-sha256-v1-6473ffa553cd761ad116e120f0ae43e3d8e228390e2ee0d8a031468ffeb3e478,op=2) && (true)` | `O64747 (F9249 / op1)` |
-| `O50159 (F7165 / V2)` | data pointer | 64 bits | may | C1800 / `callsite(psm-function-sha256-v1-2ee7331e44edb0ab2727e71414344c891ae0ea96dc6820b68072f530c47e07e0,op=2) && (true)` | `O12594 (F1799 / op2)` |
-| `O15508 (F2215 / V1)` | data pointer | 64 bits | may | C3716 / `callsite(psm-function-sha256-v1-5f1a2fb0552b0c9935a459ad3a80f06197c5d639f6e26f935a11656208be8ebb,op=2) && (true)` | `O15505 (F2215 / op1)` |
-| `O50249 (F7178 / V1)` | data pointer | 64 bits | may | C7179 / `callsite(psm-function-sha256-v1-b79a09ca60b64d1c0234302f4270363975938849d563801dfb4dad0769498ffe,op=2) && (true)` | `O50246 (F7178 / op1)` |
-| `O47310 (F6758 / V2)` | data pointer | 64 bits | may | C8930 / `callsite(psm-function-sha256-v1-e5128c577500f62d5ba19af3d9f3da60fe490e78fbadfeaf9da0d6fb787b4633,op=2) && (true)` | `O62515 (F8930 / op2)` |
-| `O44628 (F6375 / V1)` | data pointer | 64 bits | may | C6376 / `callsite(psm-function-sha256-v1-a3384eb68cb89fe0baeab68ffc0f3571515bd4a3000fe6907b896906728d0050,op=2) && (true)` | `O44625 (F6375 / op1)` |
-| `O29887 (F4269 / V2)` | data pointer | 64 bits | may | C4270 / `callsite(psm-function-sha256-v1-6d4ba42bd74486ea868e796e2d10c80a81835fcc23b78f7e0237da850857fb8b,op=2) && (true)` | `O29884 (F4269 / op2)` |
-| `O31874 (F4553 / V1)` | data pointer | 64 bits | may | C6091 / `callsite(psm-function-sha256-v1-9bf082caf5e3423cce26ec4912e4c7fe327325f73f0d757380426db31fa1fc1b,op=2) && (true)` | `O31871 (F4553 / op1)` |
-| `O31328 (F4475 / V1)` | data pointer | 64 bits | may | C4476 / `callsite(psm-function-sha256-v1-726c0c96f1c66cd9827c3622381c010f3f4e284c08ddb3d15fb515ce494005ba,op=2) && (true)` | `O31325 (F4475 / op1)` |
-| `O15684 (F2240 / V2)` | data pointer | 64 bits | may | C2241 / `callsite(psm-function-sha256-v1-3ab316c7d87b73181d126184b524152931fa0997100beb09ebacdd8a9f38dc1a,op=2) && (true)` | `O15681 (F2240 / op2)` |
-| `O34695 (F4956 / V1)` | data pointer | 64 bits | may | C4957 / `callsite(psm-function-sha256-v1-7f3abb76b8688192764a8974a21a9998df038faf262af4099bf21893eefd755a,op=2) && (true)` | `O34692 (F4956 / op1)` |
-| `O46785 (F6683 / V2)` | data pointer | 64 bits | may | C6684 / `callsite(psm-function-sha256-v1-ab1670222409179f09411084c393dd0f40b3eb471f10f1cc60952568a02241f1,op=2) && (true)` | `O46782 (F6683 / op2)` |
-| `O20870 (F2981 / V1)` | data pointer | 64 bits | may | C2982 / `callsite(psm-function-sha256-v1-4bcfc33b0ec38fed551d0b6d97d8e70dab7f7cab163087eb08470f6c61150459,op=2) && (true)` | `O20867 (F2981 / op1)` |
-| `O12394 (F1770 / V2)` | data pointer | 64 bits | may | C1771 / `callsite(psm-function-sha256-v1-2e3cb43a322461cf52fa5eb425c7c626ac72e519c36f1edcf9f76e2f1dcc91a0,op=2) && (true)` | `O12391 (F1770 / op2)` |
-| `O66661 (F9522 / V1)` | data pointer | 64 bits | may | C1473 / `callsite(psm-function-sha256-v1-27579d3b6ff33f8d291de97b7dba48830b50350ba0548cbc98f4978bd4eb82ce,op=2) && (true)` | `O66658 (F9522 / op1)` |
-| `O10091 (F1441 / V2)` | data pointer | 64 bits | may | C1049 / `callsite(psm-function-sha256-v1-1c038e6502f28f6928438f25ed1fc2a28d501be9248354e8214acdecb78e2993,op=2) && (true)` | `O7337 (F1048 / op2)` |
-| `O494 (F70 / V2)` | data pointer | 64 bits | may | C8568 / `callsite(psm-function-sha256-v1-dc28ad44f0e345bdf507aca530b436d1da07a7db9ced7bac4104724abbb1c017,op=2) && (true)` | `O59970 (F8567 / op2)` |
-| `O40044 (F5720 / V2)` | data pointer | 64 bits | may | C685 / `callsite(psm-function-sha256-v1-119fff18edc4dbc4705c250d7b98d15191f4d78aa8868187721295a3d550ed44,op=2) && (true)` | `O4789 (F684 / op2)` |
-| `O49459 (F7065 / V2)` | data pointer | 64 bits | may | C7066 / `callsite(psm-function-sha256-v1-b49e3ba72714ce90eacc3d26d062072b86a4cc484425ef5f6e3b0d4fef3ade17,op=2) && (true)` | `O49456 (F7065 / op2)` |
-| `O44250 (F6321 / V1)` | data pointer | 64 bits | may | C6322 / `callsite(psm-function-sha256-v1-a1d1e37a012e08c939ad51bc66fbf9c5d2bba5c01786620c211b730251b193ce,op=2) && (true)` | `O44247 (F6321 / op1)` |
-| `O8530 (F1218 / V2)` | data pointer | 64 bits | may | C1219 / `callsite(psm-function-sha256-v1-209ecaa30284f197d4b521da32829f21194718f191decfd5d90645c4be742b48,op=2) && (true)` | `O8527 (F1218 / op2)` |
-| `O6213 (F887 / V2)` | data pointer | 64 bits | may | C3396 / `callsite(psm-function-sha256-v1-56a86ca041ce29b78c8c8de3473814cd08d9ad851aebca1acbfe240dbcae7a61,op=2) && (true)` | `O23766 (F3395 / op2)` |
-| `O12702 (F1814 / V2)` | data pointer | 64 bits | may | C1784 / `callsite(psm-function-sha256-v1-2e8f88ff1caa2a846174cd4196901f93954a15c0736f1c1f56d03011685d9b43,op=2) && (true)` | `O12482 (F1783 / op2)` |
-| `O2937 (F419 / V2)` | data pointer | 64 bits | may | C6406 / `callsite(psm-function-sha256-v1-a402b6aad5f3e48bc0adb05b77cabc10726ef877630ee1ce045a4023e8a177e4,op=2) && (true)` | `O44836 (F6405 / op2)` |
-| `O15536 (F2219 / V1)` | data pointer | 64 bits | may | C231 / `callsite(psm-function-sha256-v1-05bdc3293d5eb2f5f4fef15ae1d37db077475e849416651f0edbbc0d846ab0fd,op=2) && (true)` | `O15533 (F2219 / op1)` |
-| `O39358 (F5622 / V2)` | data pointer | 64 bits | may | C5623 / `callsite(psm-function-sha256-v1-8ff658ca53268ccaef45eb98289226ae74397580eea2d2b1fcab619cac93d063,op=2) && (true)` | `O39355 (F5622 / op2)` |
-| `O22088 (F3155 / V1)` | data pointer | 64 bits | may | C3156 / `callsite(psm-function-sha256-v1-4fc2f27646d77ab615ea3a5627e5c4f3f26a404ddca98c3871fd7df2f28750aa,op=2) && (true)` | `O22085 (F3155 / op1)` |
-| `O62573 (F8938 / V1)` | data pointer | 64 bits | may | C8938 / `callsite(psm-function-sha256-v1-e544b08aed452e3bbb986ae2a32c449eb0b24b792d286dfc104c71f9b6cf8817,op=2) && (true)` | `O62570 (F8938 / op1)` |
-| `O21675 (F3096 / V1)` | data pointer | 64 bits | may | C9720 / `callsite(psm-function-sha256-v1-f8925841602c478947fc85edea5aa46a3c84294b0feab9baefa75a11706e16b1,op=2) && (true)` | `O21672 (F3096 / op1)` |
-| `O55317 (F7902 / V1)` | data pointer | 64 bits | may | C7903 / `callsite(psm-function-sha256-v1-caae5cb60c5851154c35da81caecd588d4182f454e65e3e2dd8f2251c756c52b,op=2) && (true)` | `O55314 (F7902 / op1)` |
-| `O69861 (F9979 / V2)` | data pointer | 64 bits | may | C9979 / `callsite(psm-function-sha256-v1-ffa353fee24f8a7fd23695163c86f8296456767d87a803509f6175566dc89c3e,op=2) && (true)` | `O69858 (F9979 / op2)` |
-| `O25875 (F3696 / V1)` | data pointer | 64 bits | may | C3697 / `callsite(psm-function-sha256-v1-5ec923da24a17a43d3bbbf5ae6ea7946bf4d0677d92433adf3db51e0f26c2e4b,op=2) && (true)` | `O25872 (F3696 / op1)` |
-| `O39302 (F5614 / V2)` | data pointer | 64 bits | may | C5615 / `callsite(psm-function-sha256-v1-8fd400ecc8e419ccca89cab7c8c7c7cd2c0d9646adc4676da1fd6e4b184fd85a,op=2) && (true)` | `O39299 (F5614 / op2)` |
-| `O59630 (F8518 / V2)` | data pointer | 64 bits | may | C8519 / `callsite(psm-function-sha256-v1-daed9e7c7813206189eaaffa5eb04590a747940ccd8d595f80befc284a7a9501,op=2) && (true)` | `O59627 (F8518 / op2)` |
-| `O56081 (F8011 / V2)` | data pointer | 64 bits | may | C5953 / `callsite(psm-function-sha256-v1-98718a00face7314ffe127f243051adf34a84b649d1e28161d72d580800eed9c,op=2) && (true)` | `O41665 (F5952 / op2)` |
-| `O31048 (F4435 / V1)` | data pointer | 64 bits | may | C9481 / `callsite(psm-function-sha256-v1-f3729d0d6bcf0e5e66e2907599d175437d07ed9d6ad69c8fc5cc56f280e59bce,op=2) && (true)` | `O31045 (F4435 / op1)` |
-| `O67628 (F9660 / V2)` | data pointer | 64 bits | may | C110 / `callsite(psm-function-sha256-v1-02cfc4f581245e7bcac1ec713e0f00f61d5036849e8c7c0e11888ac1553a5bc8,op=2) && (true)` | `O764 (F109 / op2)` |
-| `O39883 (F5697 / V2)` | data pointer | 64 bits | may | C5698 / `callsite(psm-function-sha256-v1-91b801258ef31ec4629e4fd69159844433e37b19aaf0cabc16aeef39e4c5a8fe,op=2) && (true)` | `O39880 (F5697 / op2)` |
-| `O12925 (F1846 / V1)` | data pointer | 64 bits | may | C1847 / `callsite(psm-function-sha256-v1-304b2efed9b256f454847eaa752a5ccedb06379cf45536e8aa9a2fabc2221dc5,op=2) && (true)` | `O12922 (F1846 / op1)` |
-| `O15117 (F2159 / V2)` | data pointer | 64 bits | may | C2160 / `callsite(psm-function-sha256-v1-38998070c46234ec5b0a581abea5dace98da62b8a75d3f4f39bb22c04297fb19,op=2) && (true)` | `O15114 (F2159 / op2)` |
-| `O3426 (F489 / V1)` | data pointer | 64 bits | may | C3480 / `callsite(psm-function-sha256-v1-58e59fe5b8d3e6321b9a07f9457010c41afa81a944384cbb26b032d683cdb820,op=2) && (true)` | `O3423 (F489 / op1)` |
-| `O25630 (F3661 / V1)` | data pointer | 64 bits | may | C3662 / `callsite(psm-function-sha256-v1-5daf84ee9938baa2839e627d827445f5a4f832dbb9e312ea1b580212bd03abe6,op=2) && (true)` | `O25627 (F3661 / op1)` |
-| `O48339 (F6905 / V2)` | data pointer | 64 bits | may | C6906 / `callsite(psm-function-sha256-v1-b03cc77b1e3dcf34a5e30ec888b22b5b4cba907ed007c8682dc6005a77ab80fb,op=2) && (true)` | `O48336 (F6905 / op2)` |
-| `O69804 (F9971 / V1)` | data pointer | 64 bits | may | C986 / `callsite(psm-function-sha256-v1-1a942fef2bdcefdf24a21d2ad2f054dcb7b24e386a0c487f8d55ebc8a10e4ef6,op=2) && (true)` | `O69801 (F9971 / op1)` |
-| `O68622 (F9802 / V2)` | data pointer | 64 bits | may | C9802 / `callsite(psm-function-sha256-v1-fa88bca9f7d227ebafbe6e6e8eeac77d95096532e7d8e3461a42bba5e5493a2e,op=2) && (true)` | `O68619 (F9802 / op2)` |
-| `O40295 (F5756 / V1)` | data pointer | 64 bits | may | C6123 / `callsite(psm-function-sha256-v1-9cccac3345eea91de7a294ab620c8c635369fc3be92478815d57053caf0338ad,op=2) && (true)` | `O40292 (F5756 / op1)` |
-| `O33141 (F4734 / V1)` | data pointer | 64 bits | may | C4735 / `callsite(psm-function-sha256-v1-791a3a52d9827256589965445686390a39fe4060013a9bc4d6e0e587427f4cb0,op=2) && (true)` | `O33138 (F4734 / op1)` |
-| `O41206 (F5886 / V2)` | data pointer | 64 bits | may | C9551 / `callsite(psm-function-sha256-v1-f4fc2e923812610a59e469f115b31c68ed9b39b42494f872932c00fec0500f47,op=2) && (true)` | `O66862 (F9551 / op2)` |
-| `O24091 (F3441 / V2)` | data pointer | 64 bits | may | C3442 / `callsite(psm-function-sha256-v1-57f372724dbb783afa9413f01faeca75b0b8fc37aac936638a41ae953490ed06,op=2) && (true)` | `O24088 (F3441 / op2)` |
-| `O37895 (F5413 / V2)` | data pointer | 64 bits | may | C5414 / `callsite(psm-function-sha256-v1-8a5914b799ebade2b9ed9e493463b0d08222601f3b88fae3a7486b150c3e62b8,op=2) && (true)` | `O37892 (F5413 / op2)` |
-| `O13135 (F1876 / V1)` | data pointer | 64 bits | may | C1868 / `callsite(psm-function-sha256-v1-30de0fc34a7b07b229a6717b81db320e0de0270c244ed3782f0fe34c915beaf7,op=2) && (true)` | `O13132 (F1876 / op1)` |
-| `O8117 (F1159 / V2)` | data pointer | 64 bits | may | C5258 / `callsite(psm-function-sha256-v1-865112cf0d1ee5740ac3901fe4421c014fba9e1c85f3ef3cbff502cef02ef0f7,op=2) && (true)` | `O36800 (F5257 / op2)` |
-| `O5604 (F800 / V2)` | data pointer | 64 bits | may | C7304 / `callsite(psm-function-sha256-v1-bac08a57d2e0f5f87eb4ca5a04742399fcd80be72d41590db58764c0ab043aa9,op=2) && (true)` | `O51122 (F7303 / op2)` |
-| `O44782 (F6397 / V1)` | data pointer | 64 bits | may | C6398 / `callsite(psm-function-sha256-v1-a3dacc966c7b6441ac9c00f7d77843b2966ddbbdf1dbe87790e83401e465de39,op=2) && (true)` | `O44779 (F6397 / op1)` |
-| `O30390 (F4341 / V1)` | data pointer | 64 bits | may | C9454 / `callsite(psm-function-sha256-v1-f2d2a807f4d50258c8cf9e0da37ef7e9098e583dc809cb039b1c925c817ccf94,op=2) && (true)` | `O30387 (F4341 / op1)` |
-| `O49521 (F7074 / V1)` | data pointer | 64 bits | may | C7075 / `callsite(psm-function-sha256-v1-b50f2ba93430d9e2d1ed26f221ee6130250a0aee4f066056e9dd70f181b1d22f,op=2) && (true)` | `O49518 (F7074 / op1)` |
-| `O8600 (F1228 / V2)` | data pointer | 64 bits | may | C2204 / `callsite(psm-function-sha256-v1-39c6622af98ec05e9fb87e7567fe385161fbb7b30b22d669c0237eecdc6abe2e,op=2) && (true)` | `O15422 (F2203 / op2)` |
-| `O12785 (F1826 / V1)` | data pointer | 64 bits | may | C1827 / `callsite(psm-function-sha256-v1-2f9c0d6ef161c3c0fd181d7488ae957d1cb27ca307a881c8472d4244b681cd82,op=2) && (true)` | `O12782 (F1826 / op1)` |
-| `O11596 (F1656 / V2)` | data pointer | 64 bits | may | C1753 / `callsite(psm-function-sha256-v1-2de6be1fe6fae2b90931e394965c3d5c8cd37970291a79002b025b78c10569c5,op=2) && (true)` | `O12265 (F1752 / op2)` |
-| `O2482 (F354 / V2)` | data pointer | 64 bits | may | C7666 / `callsite(psm-function-sha256-v1-c3ef421ec36d1e1a91000d16613321180f85bdaf53b123462e39c4893c06a592,op=2) && (true)` | `O53656 (F7665 / op2)` |
-| `O47729 (F6818 / V1)` | data pointer | 64 bits | may | C6819 / `callsite(psm-function-sha256-v1-ae32b1733796b0151f33bcd6d32e4c2b3164baff472a0160b1bc5b7b4e74e1b0,op=2) && (true)` | `O47726 (F6818 / op1)` |
-| `O41829 (F5975 / V2)` | data pointer | 64 bits | may | C5976 / `callsite(psm-function-sha256-v1-990a02b92a1bfaf9cbd7890f7e3ff0139c2130fe2477ab89ab10790c9443b38c,op=2) && (true)` | `O41826 (F5975 / op2)` |
-| `O19267 (F2752 / V1)` | data pointer | 64 bits | may | C2753 / `callsite(psm-function-sha256-v1-471addca382b0af25f0badb9c85cea3b41b13cfe70bb8b13cd75567330c5e8e8,op=2) && (true)` | `O19264 (F2752 / op1)` |
-| `O17322 (F2474 / V2)` | data pointer | 64 bits | may | C2475 / `callsite(psm-function-sha256-v1-40c9ee986ac88cd1d9d61f1cc43d761475e908a43ffaf14c9869d88689a96313,op=2) && (true)` | `O17319 (F2474 / op2)` |
-| `O27359 (F3908 / V1)` | data pointer | 64 bits | may | C3909 / `callsite(psm-function-sha256-v1-63ee605208dd801e881d03a34f6a148e398f684559d14078524cd751205e56ae,op=2) && (true)` | `O27356 (F3908 / op1)` |
-| `O62084 (F8868 / V2)` | data pointer | 64 bits | may | C3517 / `callsite(psm-function-sha256-v1-59976f906eea9d7295a7325585832885bfa5ebe7eefd6c4a0452d31ff82239d3,op=2) && (true)` | `O24613 (F3516 / op2)` |
-| `O46567 (F6652 / V1)` | data pointer | 64 bits | may | C6575 / `callsite(psm-function-sha256-v1-a8552fe14c354463451dc71b42bea084a3c7daa26943d4c50d526f8a79d5d4c8,op=2) && (true)` | `O46564 (F6652 / op1)` |
-| `O62006 (F8857 / V1)` | data pointer | 64 bits | may | C8857 / `callsite(psm-function-sha256-v1-e37edd040f80d49250b2806c1682ea94eb941a8c54b223df936a3343223b01fd,op=2) && (true)` | `O62003 (F8857 / op1)` |
-| `O67089 (F9583 / V2)` | data pointer | 64 bits | may | C9583 / `callsite(psm-function-sha256-v1-f5d38c26a6e5021ef33ee44338b64da06d31a51f321e7b22144dae0e2d71994f,op=2) && (true)` | `O67086 (F9583 / op2)` |
-| `O8123 (F1160 / V1)` | data pointer | 64 bits | may | C1161 / `callsite(psm-function-sha256-v1-1ecb43af7de73dc2282829016cd86d93b9ffbc697d611e7064166b1e64a853ee,op=2) && (true)` | `O8120 (F1160 / op1)` |
-| `O52329 (F7475 / V2)` | data pointer | 64 bits | may | C5854 / `callsite(psm-function-sha256-v1-95e9e64caa8a42141c3168304cecd8c82a46da65d8d18263f5b4c17b9f149cc8,op=2) && (true)` | `O40972 (F5853 / op2)` |
-| `O61114 (relay_9999 / V1)` | data pointer | 64 bits | may | C5515 / `callsite(psm-function-sha256-v1-8d0f618fb5bc0f04789e835e7368f52f394a034b4b1b89bac1691deabf5152ee,op=2) && (true)` | `O61110 (relay_9999 / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O61117 (relay_9999 / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O61111 (relay_9999 / op2)` |
+| `O1076 (F153 / V3)` | code pointer | unspecified | upper requirement | must | - | `O1072 (F153 / op2)` |
+| `O2175 (F310 / V3)` | code pointer | unspecified | upper requirement | must | - | `O2171 (F310 / op2)` |
+| `O3281 (F468 / V3)` | code pointer | unspecified | upper requirement | must | - | `O3277 (F468 / op2)` |
+| `O4380 (F625 / V3)` | code pointer | unspecified | upper requirement | must | - | `O4376 (F625 / op2)` |
+| `O5486 (F783 / V3)` | code pointer | unspecified | upper requirement | must | - | `O5482 (F783 / op2)` |
+| `O6585 (F940 / V3)` | code pointer | unspecified | upper requirement | must | - | `O6581 (F940 / op2)` |
+| `O7691 (F1098 / V3)` | code pointer | unspecified | upper requirement | must | - | `O7687 (F1098 / op2)` |
+| `O8790 (F1255 / V3)` | code pointer | unspecified | upper requirement | must | - | `O8786 (F1255 / op2)` |
+| `O9896 (F1413 / V3)` | code pointer | unspecified | upper requirement | must | - | `O9892 (F1413 / op2)` |
+| `O10995 (F1570 / V3)` | code pointer | unspecified | upper requirement | must | - | `O10991 (F1570 / op2)` |
+| `O12101 (F1728 / V3)` | code pointer | unspecified | upper requirement | must | - | `O12097 (F1728 / op2)` |
+| `O13200 (F1885 / V3)` | code pointer | unspecified | upper requirement | must | - | `O13196 (F1885 / op2)` |
+| `O14306 (F2043 / V3)` | code pointer | unspecified | upper requirement | must | - | `O14302 (F2043 / op2)` |
+| `O15405 (F2200 / V3)` | code pointer | unspecified | upper requirement | must | - | `O15401 (F2200 / op2)` |
+| `O16511 (F2358 / V3)` | code pointer | unspecified | upper requirement | must | - | `O16507 (F2358 / op2)` |
+| `O17610 (F2515 / V3)` | code pointer | unspecified | upper requirement | must | - | `O17606 (F2515 / op2)` |
+| `O18716 (F2673 / V3)` | code pointer | unspecified | upper requirement | must | - | `O18712 (F2673 / op2)` |
+| `O19815 (F2830 / V3)` | code pointer | unspecified | upper requirement | must | - | `O19811 (F2830 / op2)` |
+| `O20921 (F2988 / V3)` | code pointer | unspecified | upper requirement | must | - | `O20917 (F2988 / op2)` |
+| `O22020 (F3145 / V3)` | code pointer | unspecified | upper requirement | must | - | `O22016 (F3145 / op2)` |
+| `O23126 (F3303 / V3)` | code pointer | unspecified | upper requirement | must | - | `O23122 (F3303 / op2)` |
+| `O24225 (F3460 / V3)` | code pointer | unspecified | upper requirement | must | - | `O24221 (F3460 / op2)` |
+| `O25331 (F3618 / V3)` | code pointer | unspecified | upper requirement | must | - | `O25327 (F3618 / op2)` |
+| `O26430 (F3775 / V3)` | code pointer | unspecified | upper requirement | must | - | `O26426 (F3775 / op2)` |
+| `O27536 (F3933 / V3)` | code pointer | unspecified | upper requirement | must | - | `O27532 (F3933 / op2)` |
+| `O28635 (F4090 / V3)` | code pointer | unspecified | upper requirement | must | - | `O28631 (F4090 / op2)` |
+| `O29741 (F4248 / V3)` | code pointer | unspecified | upper requirement | must | - | `O29737 (F4248 / op2)` |
+| `O30840 (F4405 / V3)` | code pointer | unspecified | upper requirement | must | - | `O30836 (F4405 / op2)` |
+| `O31946 (F4563 / V3)` | code pointer | unspecified | upper requirement | must | - | `O31942 (F4563 / op2)` |
+| `O33045 (F4720 / V3)` | code pointer | unspecified | upper requirement | must | - | `O33041 (F4720 / op2)` |
+| `O34151 (F4878 / V3)` | code pointer | unspecified | upper requirement | must | - | `O34147 (F4878 / op2)` |
+| `O35250 (F5035 / V3)` | code pointer | unspecified | upper requirement | must | - | `O35246 (F5035 / op2)` |
+| `O36356 (F5193 / V3)` | code pointer | unspecified | upper requirement | must | - | `O36352 (F5193 / op2)` |
+| `O37455 (F5350 / V3)` | code pointer | unspecified | upper requirement | must | - | `O37451 (F5350 / op2)` |
+| `O38561 (F5508 / V3)` | code pointer | unspecified | upper requirement | must | - | `O38557 (F5508 / op2)` |
+| `O39660 (F5665 / V3)` | code pointer | unspecified | upper requirement | must | - | `O39656 (F5665 / op2)` |
+| `O40766 (F5823 / V3)` | code pointer | unspecified | upper requirement | must | - | `O40762 (F5823 / op2)` |
+| `O41865 (F5980 / V3)` | code pointer | unspecified | upper requirement | must | - | `O41861 (F5980 / op2)` |
+| `O42971 (F6138 / V3)` | code pointer | unspecified | upper requirement | must | - | `O42967 (F6138 / op2)` |
+| `O44070 (F6295 / V3)` | code pointer | unspecified | upper requirement | must | - | `O44066 (F6295 / op2)` |
+| `O45176 (F6453 / V3)` | code pointer | unspecified | upper requirement | must | - | `O45172 (F6453 / op2)` |
+| `O46275 (F6610 / V3)` | code pointer | unspecified | upper requirement | must | - | `O46271 (F6610 / op2)` |
+| `O47374 (F6767 / V3)` | code pointer | unspecified | upper requirement | must | - | `O47370 (F6767 / op2)` |
+| `O48480 (F6925 / V3)` | code pointer | unspecified | upper requirement | must | - | `O48476 (F6925 / op2)` |
+| `O49579 (F7082 / V3)` | code pointer | unspecified | upper requirement | must | - | `O49575 (F7082 / op2)` |
+| `O50685 (F7240 / V3)` | code pointer | unspecified | upper requirement | must | - | `O50681 (F7240 / op2)` |
+| `O51784 (F7397 / V3)` | code pointer | unspecified | upper requirement | must | - | `O51780 (F7397 / op2)` |
+| `O52890 (F7555 / V3)` | code pointer | unspecified | upper requirement | must | - | `O52886 (F7555 / op2)` |
+| `O53989 (F7712 / V3)` | code pointer | unspecified | upper requirement | must | - | `O53985 (F7712 / op2)` |
+| `O55095 (F7870 / V3)` | code pointer | unspecified | upper requirement | must | - | `O55091 (F7870 / op2)` |
+| `O56194 (F8027 / V3)` | code pointer | unspecified | upper requirement | must | - | `O56190 (F8027 / op2)` |
+| `O57300 (F8185 / V3)` | code pointer | unspecified | upper requirement | must | - | `O57296 (F8185 / op2)` |
+| `O58399 (F8342 / V3)` | code pointer | unspecified | upper requirement | must | - | `O58395 (F8342 / op2)` |
+| `O59505 (F8500 / V3)` | code pointer | unspecified | upper requirement | must | - | `O59501 (F8500 / op2)` |
+| `O60604 (F8657 / V3)` | code pointer | unspecified | upper requirement | must | - | `O60600 (F8657 / op2)` |
+| `O61721 (F8816 / V3)` | code pointer | unspecified | upper requirement | must | - | `O61717 (F8816 / op2)` |
+| `O62820 (F8973 / V3)` | code pointer | unspecified | upper requirement | must | - | `O62816 (F8973 / op2)` |
+| `O63926 (F9131 / V3)` | code pointer | unspecified | upper requirement | must | - | `O63922 (F9131 / op2)` |
+| `O65025 (F9288 / V3)` | code pointer | unspecified | upper requirement | must | - | `O65021 (F9288 / op2)` |
+| `O66131 (F9446 / V3)` | code pointer | unspecified | upper requirement | must | - | `O66127 (F9446 / op2)` |
+| `O67230 (F9603 / V3)` | code pointer | unspecified | upper requirement | must | - | `O67226 (F9603 / op2)` |
+| `O68336 (F9761 / V3)` | code pointer | unspecified | upper requirement | must | - | `O68332 (F9761 / op2)` |
+| `O69435 (F9918 / V3)` | code pointer | unspecified | upper requirement | must | - | `O69431 (F9918 / op2)` |
+| `O45861 (F6551 / V2)` | data pointer | 64 bits | upper requirement | may | C6552 / `callsite(psm-function-sha256-v1-a7a9fdba88ed973c127b3c554798507fbb50354bc4a0f327fa8a55ed7dbd35e3,op=2) && (true)` | `O45858 (F6551 / op2)` |
+| `O45672 (F6524 / V2)` | data pointer | 64 bits | upper requirement | may | C6525 / `callsite(psm-function-sha256-v1-a6ec8850c573bdbd453a83bf6c332bbcc5bcfa29a205165be65e4ef1644a9c10,op=2) && (true)` | `O45669 (F6524 / op2)` |
+| `O45798 (F6542 / V2)` | data pointer | 64 bits | upper requirement | may | C6543 / `callsite(psm-function-sha256-v1-a77554fd5d14c234239edbe8448515134eb7caa71b2c6eb51984af2dd5803ea8,op=2) && (true)` | `O45795 (F6542 / op2)` |
+| `O52161 (F7451 / V2)` | data pointer | 64 bits | upper requirement | may | C7452 / `callsite(psm-function-sha256-v1-be914d1ff8494e0aa36808b803d73532f2381786e6f57203aed9918c68ebe817,op=2) && (true)` | `O52158 (F7451 / op2)` |
+| `O60232 (F8604 / V2)` | data pointer | 64 bits | upper requirement | may | C8605 / `callsite(psm-function-sha256-v1-dd5585e6377a90427c79e355408a391a3cffb2ad87d595215d0b538264d9bb8f,op=2) && (true)` | `O60229 (F8604 / op2)` |
+| `O53645 (F7663 / V2)` | data pointer | 64 bits | upper requirement | may | C7664 / `callsite(psm-function-sha256-v1-c3ee10fcb274fae9fd98fb1b12c036684b65f46c91edaf283c865403ada7099a,op=2) && (true)` | `O53642 (F7663 / op2)` |
+| `O13850 (F1978 / V2)` | data pointer | 64 bits | upper requirement | may | C1979 / `callsite(psm-function-sha256-v1-33ea196bcbb74499681a9501774f3d02bf82703d9a84f02000fdaee51ab68d2d,op=2) && (true)` | `O13847 (F1978 / op2)` |
+| `O1404 (F200 / V2)` | data pointer | 64 bits | upper requirement | may | C201 / `callsite(psm-function-sha256-v1-04e7a17c9fe274b77502b88363aa7ca520bba6ab747545565978dad0573d0f6a,op=2) && (true)` | `O1401 (F200 / op2)` |
+| `O48871 (F6981 / V2)` | data pointer | 64 bits | upper requirement | may | C6982 / `callsite(psm-function-sha256-v1-b271bbbe61d20456fb3ebb1417099447875bf24a6a2fc46f43b10972d4a78f2c,op=2) && (true)` | `O48868 (F6981 / op2)` |
+| `O58545 (F8363 / V2)` | data pointer | 64 bits | upper requirement | may | C8364 / `callsite(psm-function-sha256-v1-d6c4016a7dd70d376ed7593c44e616ae2af141b254967e205051ea1a5eb814f3,op=2) && (true)` | `O58542 (F8363 / op2)` |
+| `O58083 (F8297 / V2)` | data pointer | 64 bits | upper requirement | may | C8298 / `callsite(psm-function-sha256-v1-d4d965f3efb5322fa29709d3c6dd9578e1e0409dc598bded368b60915ab8f925,op=2) && (true)` | `O58080 (F8297 / op2)` |
+| `O37727 (F5389 / V2)` | data pointer | 64 bits | upper requirement | may | C5390 / `callsite(psm-function-sha256-v1-89fc7f4a9cf1b75ca8f31e1a0ca8a99e6fd2dd1f4abacfcad6014b8c2690668f,op=2) && (true)` | `O37724 (F5389 / op2)` |
+| `O52483 (F7497 / V2)` | data pointer | 64 bits | upper requirement | may | C7498 / `callsite(psm-function-sha256-v1-bfb5de919b2d48d81ecb0e6355cae69290f44549024df9d1a9974adc3f0291ad,op=2) && (true)` | `O52480 (F7497 / op2)` |
+| `O49445 (F7063 / V2)` | data pointer | 64 bits | upper requirement | may | C7064 / `callsite(psm-function-sha256-v1-b496aa236042da6e881a513dc0b00aade79a067aba42aa39f95973d917f9dbef,op=2) && (true)` | `O49442 (F7063 / op2)` |
+| `O56060 (F8008 / V2)` | data pointer | 64 bits | upper requirement | may | C8009 / `callsite(psm-function-sha256-v1-cd29de4980206ba32f70a788a4e2812b5ead252ad2a03673d1b4f53c3b4ac56b,op=2) && (true)` | `O56057 (F8008 / op2)` |
+| `O44734 (F6390 / V2)` | data pointer | 64 bits | upper requirement | may | C6391 / `callsite(psm-function-sha256-v1-a3a8587742359607963a0f71334caa694320ced7775023cfdd8aa4cc81031a03,op=2) && (true)` | `O44731 (F6390 / op2)` |
+| `O8033 (F1147 / V2)` | data pointer | 64 bits | upper requirement | may | C1148 / `callsite(psm-function-sha256-v1-1e61628e74023ccc600912753ab814c814b94bae5107910fee30b7c8ec594ac3,op=2) && (true)` | `O8030 (F1147 / op2)` |
+| `O25267 (F3609 / V2)` | data pointer | 64 bits | upper requirement | may | C3610 / `callsite(psm-function-sha256-v1-5c408c0767e4f124acc69005ce86dbf14a00ebd136fd1986452cc836da11eb1f,op=2) && (true)` | `O25264 (F3609 / op2)` |
+| `O26506 (F3786 / V2)` | data pointer | 64 bits | upper requirement | may | C3787 / `callsite(psm-function-sha256-v1-60d7ef7b2e96d3bb281099651dc52a427f2214c17e3280d41345b47371178e40,op=2) && (true)` | `O26503 (F3786 / op2)` |
+| `O4211 (F601 / V2)` | data pointer | 64 bits | upper requirement | may | C602 / `callsite(psm-function-sha256-v1-0f5c9ba39e980681883fb88387ab3514e7e2b20bf4de21783e70f9bddb64bcb7,op=2) && (true)` | `O4208 (F601 / op2)` |
+| `O25295 (F3613 / V2)` | data pointer | 64 bits | upper requirement | may | C3614 / `callsite(psm-function-sha256-v1-5c44e3638c374feff25976859324a44cdf57e4bd44830e9bd12927c72a8f88a6,op=2) && (true)` | `O25292 (F3613 / op2)` |
+| `O32855 (F4693 / V2)` | data pointer | 64 bits | upper requirement | may | C4694 / `callsite(psm-function-sha256-v1-77fbbea0e35f6c64d5c78b8f4144cc094610cd12dcbeb50f6b41b56de4cc0783,op=2) && (true)` | `O32852 (F4693 / op2)` |
+| `O52259 (F7465 / V2)` | data pointer | 64 bits | upper requirement | may | C7466 / `callsite(psm-function-sha256-v1-bf05a0733b1f39cefed1a2222323f7c8feaa6725b84f22dfbafe0d3b6de677c7,op=2) && (true)` | `O52256 (F7465 / op2)` |
+| `O31875 (F4553 / V2)` | data pointer | 64 bits | upper requirement | may | C4554 / `callsite(psm-function-sha256-v1-7422edaf04ae97168db56ead265f92a3840f97c8e5c887ac9ced347433b53056,op=2) && (true)` | `O31872 (F4553 / op2)` |
+| `O24497 (F3499 / V2)` | data pointer | 64 bits | upper requirement | may | C3500 / `callsite(psm-function-sha256-v1-593d288b814e72290b597fec96f82b2133b41ce4d2c80051409e2892acaa1433,op=2) && (true)` | `O24494 (F3499 / op2)` |
+| `O11708 (F1672 / V2)` | data pointer | 64 bits | upper requirement | may | C1673 / `callsite(psm-function-sha256-v1-2c3a9c07badbf5a88990afc12e8e1e925bd05056d679c84d1bb3975c7a429de7,op=2) && (true)` | `O11705 (F1672 / op2)` |
+| `O57411 (F8201 / V2)` | data pointer | 64 bits | upper requirement | may | C8202 / `callsite(psm-function-sha256-v1-d28662bbeeb518db3a7e7948d887ed0a8b9d1ea6e18b7e7ac8d18727b99da987,op=2) && (true)` | `O57408 (F8201 / op2)` |
+| `O18036 (F2576 / V2)` | data pointer | 64 bits | upper requirement | may | C2577 / `callsite(psm-function-sha256-v1-43478970313028f54c70761804970ddea4dec9823402107502778e3a2ef383eb,op=2) && (true)` | `O18033 (F2576 / op2)` |
+| `O10651 (F1521 / V2)` | data pointer | 64 bits | upper requirement | may | C1522 / `callsite(psm-function-sha256-v1-28978175f148c4dd9077a6f81a0183a8aa1fccde8b2b4fbdd240cdb20bceaef1,op=2) && (true)` | `O10648 (F1521 / op2)` |
+| `O62497 (F8927 / V2)` | data pointer | 64 bits | upper requirement | may | C8927 / `callsite(psm-function-sha256-v1-e503ef3dd21fe3e3d894f1ebc2b48317091a64e8ae56e0166a85f5c4972e7a4f,op=2) && (true)` | `O62494 (F8927 / op2)` |
+| `O18806 (F2686 / V2)` | data pointer | 64 bits | upper requirement | may | C2687 / `callsite(psm-function-sha256-v1-458f929e7a6d9231ae432cda513d82b936530c95b9d264a4e46302e8ed75ed96,op=2) && (true)` | `O18803 (F2686 / op2)` |
+| `O16174 (F2310 / V2)` | data pointer | 64 bits | upper requirement | may | C2311 / `callsite(psm-function-sha256-v1-3c99ec42a6d10c546f1c8f50f28a050a05d9086050433118fdab25d67b4efcd2,op=2) && (true)` | `O16171 (F2310 / op2)` |
+| `O51979 (F7425 / V2)` | data pointer | 64 bits | upper requirement | may | C7426 / `callsite(psm-function-sha256-v1-bdf9eddde4b12e8e337bd4c63de66748b907d980d7c4824a4e8534299fba793f,op=2) && (true)` | `O51976 (F7425 / op2)` |
+| `O2937 (F419 / V2)` | data pointer | 64 bits | upper requirement | may | C420 / `callsite(psm-function-sha256-v1-0a88bc05af8591ecf44145631a2b1b3dc989304d54c046b06e6eb4395eb4bb7b,op=2) && (true)` | `O2934 (F419 / op2)` |
+| `O368 (F52 / V2)` | data pointer | 64 bits | upper requirement | may | C53 / `callsite(psm-function-sha256-v1-017e256049392543b6f50ee768fedfa6cf29d5a238021030619bd113d4c01355,op=2) && (true)` | `O365 (F52 / op2)` |
+| `O10574 (F1510 / V2)` | data pointer | 64 bits | upper requirement | may | C1511 / `callsite(psm-function-sha256-v1-2857226d2aebc1d9cd5468d6cec12177f1299a9fc7d49e0d21e08aa7431d7a5f,op=2) && (true)` | `O10571 (F1510 / op2)` |
+| `O22320 (F3188 / V2)` | data pointer | 64 bits | upper requirement | may | C3189 / `callsite(psm-function-sha256-v1-50a5c7cac7d4856f679023306f3f2e1580ccd0e8ea34bb230af3f7338c810eac,op=2) && (true)` | `O22317 (F3188 / op2)` |
+| `O67432 (F9632 / V2)` | data pointer | 64 bits | upper requirement | may | C9632 / `callsite(psm-function-sha256-v1-f7007e4840ba90017b4e1545a882733eb585a8b13a2b4d87c41511b817a97e9e,op=2) && (true)` | `O67429 (F9632 / op2)` |
+| `O16888 (F2412 / V2)` | data pointer | 64 bits | upper requirement | may | C2413 / `callsite(psm-function-sha256-v1-3f65ddb2ce4b9926e5e9240c438112172e8a4a59699c2a7a343f7354231505ac,op=2) && (true)` | `O16885 (F2412 / op2)` |
+| `O33135 (F4733 / V2)` | data pointer | 64 bits | upper requirement | may | C4734 / `callsite(psm-function-sha256-v1-791130cdfedbe70f4ea8b2891fead1ccbfec804e2e02ae412cf035784eef9e19,op=2) && (true)` | `O33132 (F4733 / op2)` |
+| `O8313 (F1187 / V2)` | data pointer | 64 bits | upper requirement | may | C1188 / `callsite(psm-function-sha256-v1-1f9ab4e64365e4b20fc794d59770aeab79917f7e6feb5a30edda15dbf4231795,op=2) && (true)` | `O8310 (F1187 / op2)` |
+| `O4029 (F575 / V2)` | data pointer | 64 bits | upper requirement | may | C576 / `callsite(psm-function-sha256-v1-0ea30d4f934c785206a16328a5fc0bd629b0e5cb9705559f7d4319cfe2a4badd,op=2) && (true)` | `O4026 (F575 / op2)` |
+| `O55367 (F7909 / V2)` | data pointer | 64 bits | upper requirement | may | C7910 / `callsite(psm-function-sha256-v1-cacbfdd74a0e04cf9a06a093d0b46622e8b793c0d01aee8d4d746b29cbb15022,op=2) && (true)` | `O55364 (F7909 / op2)` |
+| `O22012 (F3144 / V2)` | data pointer | 64 bits | upper requirement | may | C3145 / `callsite(psm-function-sha256-v1-4f8112dcc8f6f0e4a44104ecf291c3b09af4e83aed5ef5d259ddea9ad643262b,op=2) && (true)` | `O22009 (F3144 / op2)` |
+| `O57810 (F8258 / V2)` | data pointer | 64 bits | upper requirement | may | C8259 / `callsite(psm-function-sha256-v1-d3cf4b2e57ec7f9d2d7c07be0b5af1454b3be130ef1a31cc2ddec704082db1a1,op=2) && (true)` | `O57807 (F8258 / op2)` |
+| `O26562 (F3794 / V2)` | data pointer | 64 bits | upper requirement | may | C3795 / `callsite(psm-function-sha256-v1-611bfdd665de6113a2aff8abcc13e6813a591576fb11b3073622becbd12a2ecd,op=2) && (true)` | `O26559 (F3794 / op2)` |
+| `O60218 (F8602 / V2)` | data pointer | 64 bits | upper requirement | may | C8603 / `callsite(psm-function-sha256-v1-dd4aac31ea82ea98e049517b33efdd51dc051a6ebadafd936e83024aed175922,op=2) && (true)` | `O60215 (F8602 / op2)` |
+| `O6745 (F963 / V2)` | data pointer | 64 bits | upper requirement | may | C964 / `callsite(psm-function-sha256-v1-19c606ab67bdd1c35da88e60be1149a582764d56dc1088bf7c745a1577ba2ef0,op=2) && (true)` | `O6742 (F963 / op2)` |
+| `O41206 (F5886 / V2)` | data pointer | 64 bits | upper requirement | may | C5887 / `callsite(psm-function-sha256-v1-96b968f85b4682101f1d3d140350a0f5d1185570125ddd4c1d0f0a6aaf4bd6c0,op=2) && (true)` | `O41203 (F5886 / op2)` |
+| `O7802 (F1114 / V2)` | data pointer | 64 bits | upper requirement | may | C1115 / `callsite(psm-function-sha256-v1-1d84d1bec5d4d6b176e55e2bae10e99ab5429335aa5e1fd5a0f18a7aa2f984b1,op=2) && (true)` | `O7799 (F1114 / op2)` |
+| `O65388 (F9340 / V2)` | data pointer | 64 bits | upper requirement | may | C9340 / `callsite(psm-function-sha256-v1-eff120e5aa313bb74e20516fb149d82aa886334c98e156ff7e9996c0686d2b78,op=2) && (true)` | `O65385 (F9340 / op2)` |
+| `O13157 (F1879 / V2)` | data pointer | 64 bits | upper requirement | may | C1880 / `callsite(psm-function-sha256-v1-3113b12632df6a0ecc8ceb1e0aaea9b9a94ca368a5c9683aff2d5bd972f507e0,op=2) && (true)` | `O13154 (F1879 / op2)` |
+| `O55612 (F7944 / V2)` | data pointer | 64 bits | upper requirement | may | C7945 / `callsite(psm-function-sha256-v1-cba7e1d8b426b413c008d21c7963e9a343f109f56362d46a7de230888dab1b56,op=2) && (true)` | `O55609 (F7944 / op2)` |
+| `O37216 (F5316 / V2)` | data pointer | 64 bits | upper requirement | may | C5317 / `callsite(psm-function-sha256-v1-881f0f17850785062f600c05d3f8f26e097ae12047de7484dd0751a6ddf0bb7d,op=2) && (true)` | `O37213 (F5316 / op2)` |
+| `O13241 (F1891 / V2)` | data pointer | 64 bits | upper requirement | may | C1892 / `callsite(psm-function-sha256-v1-315725392834bf7a45721e8b437c919156a59bd1adce80a68c4f532817268dab,op=2) && (true)` | `O13238 (F1891 / op2)` |
+| `O41871 (F5981 / V2)` | data pointer | 64 bits | upper requirement | may | C5982 / `callsite(psm-function-sha256-v1-9931e276ba40c63dad1cb7d4ce50071a2033a6d3329a64adeb82deae241d0f4d,op=2) && (true)` | `O41868 (F5981 / op2)` |
+| `O48052 (F6864 / V2)` | data pointer | 64 bits | upper requirement | may | C6865 / `callsite(psm-function-sha256-v1-af33afabbb8eb2399b48968562895fef9ddd1a70aa012713d0b39ae827059582,op=2) && (true)` | `O48049 (F6864 / op2)` |
+| `O9202 (F1314 / V2)` | data pointer | 64 bits | upper requirement | may | C1315 / `callsite(psm-function-sha256-v1-22fd5b9cf22ae589a3d2a5d0abe5d84a018aedd539383576da1dd973840965bc,op=2) && (true)` | `O9199 (F1314 / op2)` |
+| `O32001 (F4571 / V2)` | data pointer | 64 bits | upper requirement | may | C4572 / `callsite(psm-function-sha256-v1-74bd036fd07e74a9c67c50ab76f4c62267c6a73d1bd1e51f2eae6c58a6ad3d11,op=2) && (true)` | `O31998 (F4571 / op2)` |
+| `O57712 (F8244 / V2)` | data pointer | 64 bits | upper requirement | may | C8245 / `callsite(psm-function-sha256-v1-d370b9dc6f88846a6b7dfac1ff4b39523b4d60e15c31ba67df3a3a7ae309a19b,op=2) && (true)` | `O57709 (F8244 / op2)` |
+| `O63946 (F9134 / V2)` | data pointer | 64 bits | upper requirement | may | C9134 / `callsite(psm-function-sha256-v1-ea89ef57523d631b3a9687db64257859f703aee81b6c86568c08dd3e2fa4a39c,op=2) && (true)` | `O63943 (F9134 / op2)` |
+| `O31196 (F4456 / V2)` | data pointer | 64 bits | upper requirement | may | C4457 / `callsite(psm-function-sha256-v1-71e231f1a6dd75d47df392129a07f88507d85094076cfb3f1dede28d4b259e10,op=2) && (true)` | `O31193 (F4456 / op2)` |
+| `O21081 (F3011 / V2)` | data pointer | 64 bits | upper requirement | may | C3012 / `callsite(psm-function-sha256-v1-4c8a8d098f073355e35b372e90b6ba9b9064aa5f7cf5ca44219f2e85447cc494,op=2) && (true)` | `O21078 (F3011 / op2)` |
+| `O20339 (relay_0 / V2)` | data pointer | 64 bits | upper requirement | may | C2906 / `callsite(psm-function-sha256-v1-4a3a6d915269d8af25e423724907c09975264b295c6b8bdb8ba1370e89814c0c,op=2) && (true)` | `O20336 (relay_0 / op2)` |
 
-_Showing 128 evenly sampled rows out of 49999; model counts and test assertions cover the complete result._
+_Showing 128 evenly sampled rows out of 20002; model counts and test assertions cover the complete result._
 
 ## Invocation-context field views
 
@@ -1130,523 +1130,523 @@ _Showing 128 evenly sampled rows out of 10001; model counts and test assertions 
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
-The diagram and following table show 128 evenly sampled relations out of 50006; all relations remain included in the manifest counts and assertions.
+The diagram and following table show 128 evenly sampled relations out of 40005; all relations remain included in the manifest counts and assertions.
 
 ```mermaid
 flowchart LR
-  O816["F116 / V2"]
-  O1117["F159 / V2"]
-  O2188["F312 / V2"]
-  O2201["F314 / V1"]
-  O2202["F314 / V2"]
-  O2335["F333 / V2"]
+  O263["F37 / V2"]
+  O326["F46 / V2"]
+  O1061["F151 / V2"]
+  O1187["F169 / V2"]
+  O1362["F194 / V2"]
+  O1516["F216 / V2"]
+  O1656["F236 / V2"]
+  O2090["F298 / V2"]
+  O2194["F313 / V1"]
+  O2195["F313 / V2"]
   O2377["F339 / V2"]
-  O2747["F392 / V1"]
-  O2748["F392 / V2"]
+  O2468["F352 / V2"]
+  O3182["F454 / V2"]
+  O3252["F464 / V2"]
   O3567["F509 / V2"]
-  O3875["F553 / V2"]
-  O4330["F618 / V2"]
-  O4876["F696 / V2"]
-  O4946["F706 / V2"]
-  O4959["F708 / V1"]
-  O4960["F708 / V2"]
-  O5233["F747 / V2"]
-  O5505["F786 / V1"]
-  O5506["F786 / V2"]
-  O6325["F903 / V2"]
+  O3861["F551 / V2"]
+  O4399["F628 / V1"]
+  O4400["F628 / V2"]
+  O4561["F651 / V2"]
+  O4673["F667 / V2"]
+  O5772["F824 / V2"]
+  O6066["F866 / V2"]
+  O6604["F943 / V1"]
+  O6605["F943 / V2"]
   O6626["F946 / V2"]
-  O7704["F1100 / V2"]
-  O7717["F1102 / V1"]
-  O7718["F1102 / V2"]
-  O8263["F1180 / V1"]
-  O8264["F1180 / V2"]
-  O8544["F1220 / V2"]
-  O9020["F1288 / V2"]
+  O6878["F982 / V2"]
+  O7067["F1009 / V2"]
+  O7354["F1050 / V2"]
+  O7977["F1139 / V2"]
+  O8271["F1181 / V2"]
+  O8299["F1185 / V2"]
+  O8607["F1229 / V2"]
+  O8809["F1258 / V1"]
+  O8810["F1258 / V2"]
+  O8985["F1283 / V2"]
+  O9027["F1289 / V2"]
   O9083["F1297 / V2"]
-  O9307["F1329 / V2"]
-  O9384["F1340 / V2"]
-  O9510["F1358 / V2"]
   O9678["F1382 / V2"]
-  O10462["F1494 / V2"]
-  O10475["F1496 / V1"]
+  O10182["F1454 / V2"]
   O10476["F1496 / V2"]
+  O10483["F1497 / V2"]
   O11014["F1573 / V1"]
   O11015["F1573 / V2"]
+  O11288["F1612 / V2"]
   O11505["F1643 / V2"]
-  O11589["F1655 / V2"]
-  O11841["F1691 / V2"]
-  O12044["F1720 / V2"]
-  O12142["F1734 / V2"]
-  O13024["F1860 / V2"]
-  O13045["F1863 / V2"]
-  O13213["F1887 / V2"]
-  O13226["F1889 / V1"]
-  O13227["F1889 / V2"]
-  O13577["F1939 / V2"]
-  O13598["F1942 / V2"]
-  O13772["F1967 / V1"]
-  O13773["F1967 / V2"]
+  O12086["F1726 / V2"]
+  O12387["F1769 / V2"]
+  O12576["F1796 / V2"]
+  O12681["F1811 / V2"]
+  O13219["F1888 / V1"]
+  O13220["F1888 / V2"]
+  O13493["F1927 / V2"]
   O14592["F2084 / V2"]
-  O14900["F2128 / V2"]
-  O15292["F2184 / V2"]
-  O15740["F2248 / V2"]
-  O15859["F2265 / V2"]
-  O15971["F2281 / V2"]
-  O15984["F2283 / V1"]
-  O15985["F2283 / V2"]
-  O16530["F2361 / V1"]
-  O16531["F2361 / V2"]
-  O17350["F2478 / V2"]
-  O17651["F2521 / V2"]
+  O14886["F2126 / V2"]
+  O15424["F2203 / V1"]
+  O15425["F2203 / V2"]
+  O15698["F2242 / V2"]
+  O16223["F2317 / V2"]
+  O16797["F2399 / V2"]
+  O17091["F2441 / V2"]
+  O17629["F2518 / V1"]
+  O17630["F2518 / V2"]
+  O17658["F2522 / V2"]
   O17903["F2557 / V2"]
-  O18729["F2675 / V2"]
-  O18742["F2677 / V1"]
-  O18743["F2677 / V2"]
-  O19288["F2755 / V1"]
-  O19289["F2755 / V2"]
+  O17910["F2558 / V2"]
+  O18344["F2620 / V2"]
+  O18638["F2662 / V2"]
+  O19002["F2714 / V2"]
+  O19142["F2734 / V2"]
+  O19296["F2756 / V2"]
+  O19834["F2833 / V1"]
+  O19835["F2833 / V2"]
   O20108["F2872 / V2"]
-  O20409["F2915 / V2"]
-  O21487["F3069 / V2"]
-  O21500["F3071 / V1"]
+  O21207["F3029 / V2"]
   O21501["F3071 / V2"]
   O22039["F3148 / V1"]
   O22040["F3148 / V2"]
-  O22866["F3266 / V2"]
-  O23153["F3307 / V2"]
-  O23167["F3309 / V2"]
-  O23216["F3316 / V2"]
+  O22145["F3163 / V2"]
+  O22313["F3187 / V2"]
+  O22495["F3213 / V2"]
+  O23412["F3344 / V2"]
+  O23664["F3380 / V2"]
+  O23706["F3386 / V2"]
+  O23860["F3408 / V2"]
   O24238["F3462 / V2"]
-  O24251["F3464 / V1"]
-  O24252["F3464 / V2"]
-  O24749["F3535 / V2"]
-  O24797["F3542 / V1"]
-  O24798["F3542 / V2"]
-  O25330["F3618 / V2"]
-  O25470["F3638 / V2"]
+  O24244["F3463 / V1"]
+  O24245["F3463 / V2"]
+  O24518["F3502 / V2"]
+  O25043["F3577 / V2"]
+  O25421["F3631 / V2"]
   O25617["F3659 / V2"]
   O25785["F3683 / V2"]
-  O25925["F3703 / V2"]
-  O26996["F3856 / V2"]
-  O27009["F3858 / V1"]
-  O27010["F3858 / V2"]
-  O27555["F3936 / V1"]
-  O27556["F3936 / V2"]
-  O28375["F4053 / V2"]
-  O28676["F4096 / V2"]
-  O29754["F4250 / V2"]
-  O29767["F4252 / V1"]
-  O29768["F4252 / V2"]
-  O30313["F4330 / V1"]
-  O30314["F4330 / V2"]
+  O25911["F3701 / V2"]
+  O26449["F3778 / V1"]
+  O26450["F3778 / V2"]
+  O26723["F3817 / V2"]
+  O27822["F3974 / V2"]
+  O28116["F4016 / V2"]
+  O28654["F4093 / V1"]
+  O28655["F4093 / V2"]
+  O28928["F4132 / V2"]
+  O29313["F4187 / V2"]
+  O29971["F4281 / V2"]
+  O30027["F4289 / V2"]
+  O30321["F4331 / V2"]
+  O30859["F4408 / V1"]
+  O30860["F4408 / V2"]
   O31133["F4447 / V2"]
-  O31287["F4469 / V2"]
-  O31434["F4490 / V2"]
-  O31735["F4533 / V2"]
   O32232["F4604 / V2"]
   O32463["F4637 / V2"]
-  O32512["F4644 / V2"]
-  O32525["F4646 / V1"]
   O32526["F4646 / V2"]
   O32799["F4685 / V2"]
   O33064["F4723 / V1"]
   O33065["F4723 / V2"]
-  O33226["F4746 / V2"]
-  O33891["F4841 / V2"]
-  O34192["F4884 / V2"]
-  O34402["F4914 / V2"]
-  O35263["F5037 / V2"]
-  O35276["F5039 / V1"]
-  O35277["F5039 / V2"]
-  O35424["F5060 / V2"]
-  O35487["F5069 / V2"]
-  O35822["F5117 / V1"]
-  O35823["F5117 / V2"]
+  O33338["F4762 / V2"]
+  O34171["F4881 / V2"]
+  O34437["F4919 / V2"]
+  O34731["F4961 / V2"]
+  O35269["F5038 / V1"]
+  O35270["F5038 / V2"]
+  O35543["F5077 / V2"]
+  O36278["F5182 / V2"]
   O36642["F5234 / V2"]
-  O36950["F5278 / V2"]
-  O38021["F5431 / V2"]
-  O38034["F5433 / V1"]
-  O38035["F5433 / V2"]
-  O38580["F5511 / V1"]
-  O38581["F5511 / V2"]
-  O39400["F5628 / V2"]
-  O39701["F5671 / V2"]
-  O39743["F5677 / V2"]
-  O40702["F5814 / V2"]
-  O40779["F5825 / V2"]
-  O40792["F5827 / V1"]
-  O40793["F5827 / V2"]
-  O41338["F5905 / V1"]
-  O41339["F5905 / V2"]
-  O41633["F5947 / V2"]
-  O42088["F6012 / V2"]
+  O36936["F5276 / V2"]
+  O37090["F5298 / V2"]
+  O37153["F5307 / V2"]
+  O37474["F5353 / V1"]
+  O37475["F5353 / V2"]
+  O37748["F5392 / V2"]
+  O38469["F5495 / V2"]
+  O38847["F5549 / V2"]
+  O39141["F5591 / V2"]
+  O39679["F5668 / V1"]
+  O39680["F5668 / V2"]
+  O39953["F5707 / V2"]
+  O40464["F5780 / V2"]
+  O41052["F5864 / V2"]
+  O41346["F5906 / V2"]
+  O41374["F5910 / V2"]
+  O41381["F5911 / V2"]
+  O41884["F5983 / V1"]
+  O41885["F5983 / V2"]
+  O41899["F5985 / V2"]
+  O41997["F5999 / V2"]
   O42158["F6022 / V2"]
-  O42263["F6037 / V2"]
-  O42326["F6046 / V2"]
-  O42459["F6065 / V2"]
-  O42578["F6082 / V2"]
-  O43502["F6214 / V2"]
-  O43537["F6219 / V2"]
-  O43550["F6221 / V1"]
+  O43222["F6174 / V2"]
+  O43257["F6179 / V2"]
   O43551["F6221 / V2"]
   O44089["F6298 / V1"]
   O44090["F6298 / V2"]
-  O44132["F6304 / V2"]
-  O44559["F6365 / V2"]
-  O44909["F6415 / V2"]
-  O45217["F6459 / V2"]
-  O46288["F6612 / V2"]
-  O46301["F6614 / V1"]
-  O46302["F6614 / V2"]
-  O46847["F6692 / V1"]
-  O46848["F6692 / V2"]
+  O44363["F6337 / V2"]
+  O44692["F6384 / V2"]
+  O45462["F6494 / V2"]
+  O45525["F6503 / V2"]
+  O45595["F6513 / V2"]
+  O45756["F6536 / V2"]
+  O46294["F6613 / V1"]
+  O46295["F6613 / V2"]
+  O46568["F6652 / V2"]
+  O47331["F6761 / V2"]
+  O47359["F6765 / V2"]
   O47667["F6809 / V2"]
-  O47751["F6821 / V2"]
-  O47975["F6853 / V2"]
+  O47961["F6851 / V2"]
   O48402["F6914 / V2"]
-  O48451["F6921 / V2"]
-  O49046["F7006 / V2"]
-  O49053["F7007 / V2"]
-  O49059["F7008 / V1"]
-  O49060["F7008 / V2"]
-  O49605["F7086 / V1"]
-  O49606["F7086 / V2"]
-  O49634["F7090 / V2"]
-  O50425["F7203 / V2"]
-  O50460["F7208 / V2"]
-  O50726["F7246 / V2"]
+  O48499["F6928 / V1"]
+  O48500["F6928 / V2"]
+  O48773["F6967 / V2"]
+  O49095["F7013 / V2"]
+  O49872["F7124 / V2"]
+  O50166["F7166 / V2"]
+  O50544["F7220 / V2"]
+  O50704["F7243 / V1"]
+  O50705["F7243 / V2"]
+  O50978["F7282 / V2"]
   O51755["F7393 / V2"]
-  O51804["F7400 / V2"]
-  O51817["F7402 / V1"]
-  O51818["F7402 / V2"]
-  O51958["F7422 / V2"]
   O52007["F7429 / V2"]
-  O52363["F7480 / V1"]
-  O52364["F7480 / V2"]
+  O52077["F7439 / V2"]
+  O52294["F7470 / V2"]
+  O52371["F7481 / V2"]
+  O52909["F7558 / V1"]
+  O52910["F7558 / V2"]
+  O53071["F7581 / V2"]
   O53183["F7597 / V2"]
-  O53484["F7640 / V2"]
-  O54562["F7794 / V2"]
-  O54575["F7796 / V1"]
+  O53351["F7621 / V2"]
+  O53876["F7696 / V2"]
+  O53890["F7698 / V2"]
+  O53981["F7711 / V2"]
+  O54282["F7754 / V2"]
+  O54401["F7771 / V2"]
+  O54464["F7780 / V2"]
   O54576["F7796 / V2"]
-  O55017["F7859 / V2"]
-  O55024["F7860 / V2"]
+  O54982["F7854 / V2"]
   O55114["F7873 / V1"]
   O55115["F7873 / V2"]
-  O55934["F7990 / V2"]
-  O56242["F8034 / V2"]
-  O56396["F8056 / V2"]
-  O56501["F8071 / V2"]
-  O57313["F8187 / V2"]
-  O57326["F8189 / V1"]
-  O57327["F8189 / V2"]
-  O57872["F8267 / V1"]
-  O57873["F8267 / V2"]
+  O55227["F7889 / V2"]
+  O55388["F7912 / V2"]
+  O56263["F8037 / V2"]
+  O56487["F8069 / V2"]
+  O56781["F8111 / V2"]
+  O57319["F8188 / V1"]
+  O57320["F8188 / V2"]
+  O57593["F8227 / V2"]
   O58692["F8384 / V2"]
-  O59000["F8428 / V2"]
-  O60071["F8581 / V2"]
-  O60084["F8583 / V1"]
-  O60085["F8583 / V2"]
-  O60302["F8614 / V2"]
-  O60323["F8617 / V2"]
-  O60630["F8661 / V1"]
-  O60631["F8661 / V2"]
-  O60638["F8662 / V2"]
-  O60806["F8686 / V2"]
-  O60925["F8703 / V2"]
+  O58986["F8426 / V2"]
+  O59084["F8440 / V2"]
+  O59524["F8503 / V1"]
+  O59525["F8503 / V2"]
+  O59630["F8518 / V2"]
+  O59798["F8542 / V2"]
+  O59854["F8550 / V2"]
+  O60043["F8577 / V2"]
+  O60897["F8699 / V2"]
+  O61044["F8720 / V2"]
   O61114["F8730 / V1"]
   O61117["F8730 / V4"]
+  O61181["F8739 / V2"]
+  O61202["F8742 / V2"]
   O61342["F8762 / V2"]
-  O61461["F8779 / V2"]
-  O61664["F8808 / V2"]
-  O61762["F8822 / V2"]
-  O62840["F8976 / V2"]
-  O62853["F8978 / V1"]
-  O62854["F8978 / V2"]
+  O61705["F8814 / V1"]
+  O61706["F8814 / V2"]
+  O61832["F8832 / V2"]
+  O62014["F8858 / V2"]
   O62882["F8982 / V2"]
-  O63218["F9030 / V2"]
-  O63364["F9051 / V1"]
-  O63365["F9051 / V2"]
-  O63386["F9054 / V2"]
-  O63841["F9119 / V2"]
-  O63995["F9141 / V2"]
+  O62959["F8993 / V2"]
+  O63113["F9015 / V2"]
+  O63407["F9057 / V2"]
+  O63694["F9098 / V2"]
+  O63799["F9113 / V2"]
+  O63910["F9129 / V1"]
+  O63911["F9129 / V2"]
   O64219["F9173 / V2"]
-  O64520["F9216 / V2"]
-  O65171["F9309 / V2"]
+  O64436["F9204 / V2"]
   O65318["F9330 / V2"]
-  O65598["F9370 / V2"]
-  O65611["F9372 / V1"]
+  O65381["F9339 / V2"]
+  O65493["F9355 / V2"]
   O65612["F9372 / V2"]
+  O65934["F9418 / V2"]
   O66115["F9444 / V1"]
   O66116["F9444 / V2"]
+  O66424["F9488 / V2"]
   O66704["F9528 / V2"]
-  O66963["F9565 / V2"]
-  O66970["F9566 / V2"]
-  O67278["F9610 / V2"]
-  O68349["F9763 / V2"]
-  O68362["F9765 / V1"]
-  O68363["F9765 / V2"]
-  O68873["F9838 / V1"]
-  O68874["F9838 / V2"]
+  O67061["F9579 / V2"]
+  O67411["F9629 / V2"]
+  O67523["F9645 / V2"]
+  O67670["F9666 / V2"]
+  O67817["F9687 / V2"]
+  O67992["F9712 / V2"]
+  O68320["F9759 / V1"]
+  O68321["F9759 / V2"]
+  O68629["F9803 / V2"]
   O69728["F9960 / V2"]
+  O69819["F9973 / V2"]
+  O69875["F9981 / V2"]
   O61117 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O61111| O61114
-  O2748 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O2744| O2747
-  O5506 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O5502| O5505
-  O8264 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O8260| O8263
+  O2195 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O2191| O2194
+  O4400 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O4396| O4399
+  O6605 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O6601| O6604
+  O8810 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O8806| O8809
   O11015 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O11011| O11014
-  O13773 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O13769| O13772
-  O16531 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O16527| O16530
-  O19289 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O19285| O19288
+  O13220 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O13216| O13219
+  O15425 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O15421| O15424
+  O17630 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O17626| O17629
+  O19835 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O19831| O19834
   O22040 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O22036| O22039
-  O24798 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O24794| O24797
-  O27556 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O27552| O27555
-  O30314 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O30310| O30313
+  O24245 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O24241| O24244
+  O26450 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O26446| O26449
+  O28655 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O28651| O28654
+  O30860 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O30856| O30859
   O33065 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O33061| O33064
-  O35823 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O35819| O35822
-  O38581 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O38577| O38580
-  O41339 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O41335| O41338
+  O35270 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O35266| O35269
+  O37475 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O37471| O37474
+  O39680 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O39676| O39679
+  O41885 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O41881| O41884
   O44090 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O44086| O44089
-  O46848 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O46844| O46847
-  O49606 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O49602| O49605
-  O52364 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O52360| O52363
+  O46295 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O46291| O46294
+  O48500 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O48496| O48499
+  O50705 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O50701| O50704
+  O52910 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O52906| O52909
   O55115 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O55111| O55114
-  O57873 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O57869| O57872
-  O60631 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O60627| O60630
-  O63365 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O63361| O63364
+  O57320 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O57316| O57319
+  O59525 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O59521| O59524
+  O61706 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O61702| O61705
+  O63911 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O63907| O63910
   O66116 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O66112| O66115
-  O68874 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O68870| O68873
-  O816 -.->|call argument / call argument transfer / 0..64 to 0..64 / c117 / boundary O813| O12044
-  O2188 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c313 / boundary O2185| O8544
+  O68321 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O68317| O68320
+  O263 -.->|call argument / call argument transfer / 0..64 to 0..64 / c38 / boundary O260| O44692
+  O1362 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c195 / boundary O1359| O43222
+  O2468 -.->|call argument / call argument transfer / 0..64 to 0..64 / c353 / boundary O2465| O17658
   O3567 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c510 / boundary O3564| O32463
-  O4946 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c707 / boundary O4943| O47751
-  O6325 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c904 / boundary O6322| O65318
-  O7704 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1101 / boundary O7701| O2335
+  O4673 -.->|call argument / call argument transfer / 0..64 to 0..64 / c668 / boundary O4670| O2090
+  O5772 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c825 / boundary O5769| O29971
+  O6878 -.->|call argument / call argument transfer / 0..64 to 0..64 / c983 / boundary O6875| O40464
+  O7977 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1140 / boundary O7974| O9027
   O9083 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1298 / boundary O9080| O51755
-  O10462 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1495 / boundary O10459| O31735
-  O11841 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1692 / boundary O11838| O42263
-  O13213 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1888 / boundary O13210| O32232
+  O10182 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1455 / boundary O10179| O326
+  O11288 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1613 / boundary O11285| O3182
+  O12387 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1770 / boundary O12384| O65493
+  O13493 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1928 / boundary O13490| O22145
   O14592 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2085 / boundary O14589| O66704
-  O15971 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2282 / boundary O15968| O9510
-  O17350 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2479 / boundary O17347| O61664
-  O18729 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2676 / boundary O18726| O63995
+  O15698 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2243 / boundary O15695| O25421
+  O16797 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2400 / boundary O16794| O49095
+  O17903 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2558 / boundary O17900| O54464
+  O19002 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2715 / boundary O18999| O8299
   O20108 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2873 / boundary O20105| O24238
-  O21487 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3070 / boundary O21484| O63841
-  O22866 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3267 / boundary O22863| O11589
-  O24238 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3463 / boundary O24235| O15740
+  O21207 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3030 / boundary O21204| O6626
+  O22313 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3188 / boundary O22310| O25043
+  O23412 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3345 / boundary O23409| O47359
+  O24518 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3503 / boundary O24515| O53890
   O25617 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3660 / boundary O25614| O61342
-  O26996 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3857 / boundary O26993| O40702
-  O28375 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4054 / boundary O28372| O17903
-  O29754 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4251 / boundary O29751| O24749
+  O26723 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3818 / boundary O26720| O36278
+  O27822 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3975 / boundary O27819| O62959
+  O28928 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4133 / boundary O28925| O65934
+  O30027 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4290 / boundary O30024| O41997
   O31133 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4448 / boundary O31130| O11505
-  O32512 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4645 / boundary O32509| O9307
-  O33891 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4842 / boundary O33888| O44132
-  O35263 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5038 / boundary O35260| O60806
+  O32232 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4605 / boundary O32229| O38469
+  O33338 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4763 / boundary O33335| O67411
+  O34437 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4920 / boundary O34434| O54401
+  O35543 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5078 / boundary O35540| O59630
   O36642 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5235 / boundary O36639| O2377
-  O38021 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5432 / boundary O38018| O60302
-  O39400 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5629 / boundary O39397| O66963
-  O40779 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5826 / boundary O40776| O49634
+  O37748 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5393 / boundary O37745| O12086
+  O38847 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5550 / boundary O38844| O64436
+  O39953 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5708 / boundary O39950| O17910
+  O41052 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5865 / boundary O41049| O33338
   O42158 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6023 / boundary O42155| O62882
-  O43537 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6220 / boundary O43534| O13598
-  O44909 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6416 / boundary O44906| O25330
-  O46288 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6613 / boundary O46285| O13045
+  O43257 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6180 / boundary O43254| O4561
+  O44363 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6338 / boundary O44360| O23860
+  O45462 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6495 / boundary O45459| O22495
+  O46568 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6653 / boundary O46565| O37153
   O47667 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6810 / boundary O47664| O48402
-  O49046 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7007 / boundary O49043| O43502
-  O50425 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7204 / boundary O50422| O51958
-  O51804 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7401 / boundary O51801| O39743
+  O48773 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6968 / boundary O48770| O3252
+  O49872 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7125 / boundary O49869| O56263
+  O50978 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7283 / boundary O50975| O10483
+  O52077 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7440 / boundary O52074| O12576
   O53183 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7598 / boundary O53180| O32799
-  O54562 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7795 / boundary O54559| O60925
-  O55934 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7991 / boundary O55931| O9020
-  O57313 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c8188 / boundary O57310| O13024
+  O54282 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7755 / boundary O54279| O53876
+  O55388 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7913 / boundary O55385| O59854
+  O56487 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c8070 / boundary O56484| O61044
+  O57593 -.->|call argument / call argument transfer / 0..64 to 0..64 / c8228 / boundary O57590| O34171
   O58692 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c8385 / boundary O58689| O9678
-  O60071 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c8582 / boundary O60068| O25470
-  O61461 -.->|call argument / call argument transfer / 0..64 to 0..64 / c8779 / boundary O61458| O42326
-  O62840 -.->|call argument / call argument transfer / 0..64 to 0..64 / c8976 / boundary O62837| O56396
+  O59798 -.->|call argument / call argument transfer / 0..64 to 0..64 / c8543 / boundary O59795| O7354
+  O60897 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c8700 / boundary O60894| O45525
+  O62014 -.->|call argument / call argument transfer / 0..64 to 0..64 / c8858 / boundary O62011| O8985
+  O63113 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9015 / boundary O63110| O16223
   O64219 -.->|call argument / call argument transfer / 0..64 to 0..64 / c9173 / boundary O64216| O25785
-  O65598 -.->|call argument / call argument transfer / 0..64 to 0..64 / c9370 / boundary O65595| O56501
-  O66970 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9566 / boundary O66967| O44559
-  O68349 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9763 / boundary O68346| O49053
+  O65318 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9330 / boundary O65315| O47331
+  O66424 -.->|call argument / call argument transfer / 0..64 to 0..64 / c9488 / boundary O66421| O1061
+  O67523 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9645 / boundary O67520| O1187
+  O68629 -.->|call argument / call argument transfer / 0..64 to 0..64 / c9803 / boundary O68626| O7067
   O69728 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c9960 / boundary O69725| O52007
-  O2202 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O2198| O2201
-  O4960 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O4956| O4959
-  O7718 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O7714| O7717
-  O10476 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O10472| O10475
-  O13227 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O13223| O13226
-  O15985 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O15981| O15984
-  O18743 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O18739| O18742
-  O21501 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O21497| O21500
-  O24252 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O24248| O24251
-  O27010 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O27006| O27009
-  O29768 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O29764| O29767
-  O32526 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O32522| O32525
-  O35277 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O35273| O35276
-  O38035 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O38031| O38034
-  O40793 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O40789| O40792
-  O43551 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O43547| O43550
-  O46302 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O46298| O46301
-  O49060 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O49056| O49059
-  O51818 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O51814| O51817
-  O54576 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O54572| O54575
-  O57327 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O57323| O57326
-  O60085 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O60081| O60084
-  O62854 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O62850| O62853
-  O65612 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O65608| O65611
-  O68363 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O68359| O68362
-  O1117 -.->|same object / call argument transfer / 0..64 to 0..64 / c160 / boundary O1114| O35424
-  O3875 -.->|same object / call argument transfer / 0..64 to 0..64 / c554 / boundary O3872| O15859
-  O6626 -.->|same object / call argument transfer / 0..64 to 0..64 / c947 / boundary O6623| O50460
-  O9384 -.->|same object / call argument transfer / 0..64 to 0..64 / c1341 / boundary O9381| O35487
-  O12142 -.->|same object / call argument transfer / 0..64 to 0..64 / c1735 / boundary O12139| O60638
-  O14900 -.->|same object / call argument transfer / 0..64 to 0..64 / c2129 / boundary O14897| O63218
-  O17651 -.->|same object / call argument transfer / 0..64 to 0..64 / c2522 / boundary O17648| O55017
-  O20409 -.->|same object / call argument transfer / 0..64 to 0..64 / c2916 / boundary O20406| O63386
-  O23167 -.->|same object / call argument transfer / 0..64 to 0..64 / c3310 / boundary O23164| O34402
-  O25925 -.->|same object / call argument transfer / 0..64 to 0..64 / c3704 / boundary O25922| O15292
-  O28676 -.->|same object / call argument transfer / 0..64 to 0..64 / c4097 / boundary O28673| O23216
-  O31434 -.->|same object / call argument transfer / 0..64 to 0..64 / c4491 / boundary O31431| O42088
-  O34192 -.->|same object / call argument transfer / 0..64 to 0..64 / c4885 / boundary O34189| O13577
-  O36950 -.->|same object / call argument transfer / 0..64 to 0..64 / c5279 / boundary O36947| O65171
-  O39701 -.->|same object / call argument transfer / 0..64 to 0..64 / c5672 / boundary O39698| O31287
-  O42459 -.->|same object / call argument transfer / 0..64 to 0..64 / c6066 / boundary O42456| O23153
-  O45217 -.->|same object / call argument transfer / 0..64 to 0..64 / c6460 / boundary O45214| O48451
-  O47975 -.->|same object / call argument transfer / 0..64 to 0..64 / c6854 / boundary O47972| O4330
-  O50726 -.->|same object / call argument transfer / 0..64 to 0..64 / c7247 / boundary O50723| O4876
-  O53484 -.->|same object / call argument transfer / 0..64 to 0..64 / c7641 / boundary O53481| O42578
-  O56242 -.->|same object / call argument transfer / 0..64 to 0..64 / c8035 / boundary O56239| O5233
-  O59000 -.->|same object / call argument transfer / 0..64 to 0..64 / c8429 / boundary O58997| O60323
-  O61762 -.->|same object / call argument transfer / 0..64 to 0..64 / c8822 / boundary O61759| O41633
-  O64520 -.->|same object / call argument transfer / 0..64 to 0..64 / c9216 / boundary O64517| O55024
-  O67278 -.->|same object / call argument transfer / 0..64 to 0..64 / c9610 / boundary O67275| O33226
-  O61117 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c5515 / boundary O61110| O61114
+  O1656 -.->|same object / call argument transfer / 0..64 to 0..64 / c237 / boundary O1653| O53981
+  O3861 -.->|same object / call argument transfer / 0..64 to 0..64 / c552 / boundary O3858| O54982
+  O6066 -.->|same object / call argument transfer / 0..64 to 0..64 / c867 / boundary O6063| O53071
+  O8271 -.->|same object / call argument transfer / 0..64 to 0..64 / c1182 / boundary O8268| O67992
+  O10476 -.->|same object / call argument transfer / 0..64 to 0..64 / c1497 / boundary O10473| O1516
+  O12681 -.->|same object / call argument transfer / 0..64 to 0..64 / c1812 / boundary O12678| O63694
+  O14886 -.->|same object / call argument transfer / 0..64 to 0..64 / c2127 / boundary O14883| O63799
+  O17091 -.->|same object / call argument transfer / 0..64 to 0..64 / c2442 / boundary O17088| O69819
+  O19296 -.->|same object / call argument transfer / 0..64 to 0..64 / c2757 / boundary O19293| O29313
+  O21501 -.->|same object / call argument transfer / 0..64 to 0..64 / c3072 / boundary O21498| O61832
+  O23706 -.->|same object / call argument transfer / 0..64 to 0..64 / c3387 / boundary O23703| O19142
+  O25911 -.->|same object / call argument transfer / 0..64 to 0..64 / c3702 / boundary O25908| O67061
+  O28116 -.->|same object / call argument transfer / 0..64 to 0..64 / c4017 / boundary O28113| O69875
+  O30321 -.->|same object / call argument transfer / 0..64 to 0..64 / c4332 / boundary O30318| O61181
+  O32526 -.->|same object / call argument transfer / 0..64 to 0..64 / c4647 / boundary O32523| O8607
+  O34731 -.->|same object / call argument transfer / 0..64 to 0..64 / c4962 / boundary O34728| O41374
+  O36936 -.->|same object / call argument transfer / 0..64 to 0..64 / c5277 / boundary O36933| O55227
+  O39141 -.->|same object / call argument transfer / 0..64 to 0..64 / c5592 / boundary O39138| O37090
+  O41346 -.->|same object / call argument transfer / 0..64 to 0..64 / c5907 / boundary O41343| O53351
+  O43551 -.->|same object / call argument transfer / 0..64 to 0..64 / c6222 / boundary O43548| O45595
+  O45756 -.->|same object / call argument transfer / 0..64 to 0..64 / c6537 / boundary O45753| O60043
+  O47961 -.->|same object / call argument transfer / 0..64 to 0..64 / c6852 / boundary O47958| O65381
+  O50166 -.->|same object / call argument transfer / 0..64 to 0..64 / c7167 / boundary O50163| O50544
+  O52371 -.->|same object / call argument transfer / 0..64 to 0..64 / c7482 / boundary O52368| O23664
+  O54576 -.->|same object / call argument transfer / 0..64 to 0..64 / c7797 / boundary O54573| O18344
+  O56781 -.->|same object / call argument transfer / 0..64 to 0..64 / c8112 / boundary O56778| O59084
+  O58986 -.->|same object / call argument transfer / 0..64 to 0..64 / c8427 / boundary O58983| O41899
+  O61202 -.->|same object / call argument transfer / 0..64 to 0..64 / c8742 / boundary O61199| O67670
+  O63407 -.->|same object / call argument transfer / 0..64 to 0..64 / c9057 / boundary O63404| O52294
+  O65612 -.->|same object / call argument transfer / 0..64 to 0..64 / c9372 / boundary O65609| O41381
+  O67817 -.->|same object / call argument transfer / 0..64 to 0..64 / c9687 / boundary O67814| O18638
+  O61117 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O61110| O61114
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta +16 bytes | address calculation | O61117 | unspecified | O61114 | unspecified | 0 | `true` | must | 61111 |
-| exact bits | exact identity | O2748 | [0,64) | O2747 | [0,64) | - | `true` | must | 2744 |
-| exact bits | exact identity | O5506 | [0,64) | O5505 | [0,64) | - | `true` | must | 5502 |
-| exact bits | exact identity | O8264 | [0,64) | O8263 | [0,64) | - | `true` | must | 8260 |
+| exact bits | exact identity | O2195 | [0,64) | O2194 | [0,64) | - | `true` | must | 2191 |
+| exact bits | exact identity | O4400 | [0,64) | O4399 | [0,64) | - | `true` | must | 4396 |
+| exact bits | exact identity | O6605 | [0,64) | O6604 | [0,64) | - | `true` | must | 6601 |
+| exact bits | exact identity | O8810 | [0,64) | O8809 | [0,64) | - | `true` | must | 8806 |
 | exact bits | exact identity | O11015 | [0,64) | O11014 | [0,64) | - | `true` | must | 11011 |
-| exact bits | exact identity | O13773 | [0,64) | O13772 | [0,64) | - | `true` | must | 13769 |
-| exact bits | exact identity | O16531 | [0,64) | O16530 | [0,64) | - | `true` | must | 16527 |
-| exact bits | exact identity | O19289 | [0,64) | O19288 | [0,64) | - | `true` | must | 19285 |
+| exact bits | exact identity | O13220 | [0,64) | O13219 | [0,64) | - | `true` | must | 13216 |
+| exact bits | exact identity | O15425 | [0,64) | O15424 | [0,64) | - | `true` | must | 15421 |
+| exact bits | exact identity | O17630 | [0,64) | O17629 | [0,64) | - | `true` | must | 17626 |
+| exact bits | exact identity | O19835 | [0,64) | O19834 | [0,64) | - | `true` | must | 19831 |
 | exact bits | exact identity | O22040 | [0,64) | O22039 | [0,64) | - | `true` | must | 22036 |
-| exact bits | exact identity | O24798 | [0,64) | O24797 | [0,64) | - | `true` | must | 24794 |
-| exact bits | exact identity | O27556 | [0,64) | O27555 | [0,64) | - | `true` | must | 27552 |
-| exact bits | exact identity | O30314 | [0,64) | O30313 | [0,64) | - | `true` | must | 30310 |
+| exact bits | exact identity | O24245 | [0,64) | O24244 | [0,64) | - | `true` | must | 24241 |
+| exact bits | exact identity | O26450 | [0,64) | O26449 | [0,64) | - | `true` | must | 26446 |
+| exact bits | exact identity | O28655 | [0,64) | O28654 | [0,64) | - | `true` | must | 28651 |
+| exact bits | exact identity | O30860 | [0,64) | O30859 | [0,64) | - | `true` | must | 30856 |
 | exact bits | exact identity | O33065 | [0,64) | O33064 | [0,64) | - | `true` | must | 33061 |
-| exact bits | exact identity | O35823 | [0,64) | O35822 | [0,64) | - | `true` | must | 35819 |
-| exact bits | exact identity | O38581 | [0,64) | O38580 | [0,64) | - | `true` | must | 38577 |
-| exact bits | exact identity | O41339 | [0,64) | O41338 | [0,64) | - | `true` | must | 41335 |
+| exact bits | exact identity | O35270 | [0,64) | O35269 | [0,64) | - | `true` | must | 35266 |
+| exact bits | exact identity | O37475 | [0,64) | O37474 | [0,64) | - | `true` | must | 37471 |
+| exact bits | exact identity | O39680 | [0,64) | O39679 | [0,64) | - | `true` | must | 39676 |
+| exact bits | exact identity | O41885 | [0,64) | O41884 | [0,64) | - | `true` | must | 41881 |
 | exact bits | exact identity | O44090 | [0,64) | O44089 | [0,64) | - | `true` | must | 44086 |
-| exact bits | exact identity | O46848 | [0,64) | O46847 | [0,64) | - | `true` | must | 46844 |
-| exact bits | exact identity | O49606 | [0,64) | O49605 | [0,64) | - | `true` | must | 49602 |
-| exact bits | exact identity | O52364 | [0,64) | O52363 | [0,64) | - | `true` | must | 52360 |
+| exact bits | exact identity | O46295 | [0,64) | O46294 | [0,64) | - | `true` | must | 46291 |
+| exact bits | exact identity | O48500 | [0,64) | O48499 | [0,64) | - | `true` | must | 48496 |
+| exact bits | exact identity | O50705 | [0,64) | O50704 | [0,64) | - | `true` | must | 50701 |
+| exact bits | exact identity | O52910 | [0,64) | O52909 | [0,64) | - | `true` | must | 52906 |
 | exact bits | exact identity | O55115 | [0,64) | O55114 | [0,64) | - | `true` | must | 55111 |
-| exact bits | exact identity | O57873 | [0,64) | O57872 | [0,64) | - | `true` | must | 57869 |
-| exact bits | exact identity | O60631 | [0,64) | O60630 | [0,64) | - | `true` | must | 60627 |
-| exact bits | exact identity | O63365 | [0,64) | O63364 | [0,64) | - | `true` | must | 63361 |
+| exact bits | exact identity | O57320 | [0,64) | O57319 | [0,64) | - | `true` | must | 57316 |
+| exact bits | exact identity | O59525 | [0,64) | O59524 | [0,64) | - | `true` | must | 59521 |
+| exact bits | exact identity | O61706 | [0,64) | O61705 | [0,64) | - | `true` | must | 61702 |
+| exact bits | exact identity | O63911 | [0,64) | O63910 | [0,64) | - | `true` | must | 63907 |
 | exact bits | exact identity | O66116 | [0,64) | O66115 | [0,64) | - | `true` | must | 66112 |
-| exact bits | exact identity | O68874 | [0,64) | O68873 | [0,64) | - | `true` | must | 68870 |
-| call argument | call argument transfer | O816 | [0,64) | O12044 | [0,64) | 117 | `true` | may | 813 |
-| exact bits | call argument transfer | O2188 | [0,64) | O8544 | [0,64) | 313 | `true` | may | 2185 |
+| exact bits | exact identity | O68321 | [0,64) | O68320 | [0,64) | - | `true` | must | 68317 |
+| call argument | call argument transfer | O263 | [0,64) | O44692 | [0,64) | 38 | `true` | may | 260 |
+| exact bits | call argument transfer | O1362 | [0,64) | O43222 | [0,64) | 195 | `true` | may | 1359 |
+| call argument | call argument transfer | O2468 | [0,64) | O17658 | [0,64) | 353 | `true` | may | 2465 |
 | exact bits | call argument transfer | O3567 | [0,64) | O32463 | [0,64) | 510 | `true` | may | 3564 |
-| exact bits | call argument transfer | O4946 | [0,64) | O47751 | [0,64) | 707 | `true` | may | 4943 |
-| exact bits | call argument transfer | O6325 | [0,64) | O65318 | [0,64) | 904 | `true` | may | 6322 |
-| call argument | call argument transfer | O7704 | [0,64) | O2335 | [0,64) | 1101 | `true` | may | 7701 |
+| call argument | call argument transfer | O4673 | [0,64) | O2090 | [0,64) | 668 | `true` | may | 4670 |
+| exact bits | call argument transfer | O5772 | [0,64) | O29971 | [0,64) | 825 | `true` | may | 5769 |
+| call argument | call argument transfer | O6878 | [0,64) | O40464 | [0,64) | 983 | `true` | may | 6875 |
+| exact bits | call argument transfer | O7977 | [0,64) | O9027 | [0,64) | 1140 | `true` | may | 7974 |
 | call argument | call argument transfer | O9083 | [0,64) | O51755 | [0,64) | 1298 | `true` | may | 9080 |
-| call argument | call argument transfer | O10462 | [0,64) | O31735 | [0,64) | 1495 | `true` | may | 10459 |
-| call argument | call argument transfer | O11841 | [0,64) | O42263 | [0,64) | 1692 | `true` | may | 11838 |
-| exact bits | call argument transfer | O13213 | [0,64) | O32232 | [0,64) | 1888 | `true` | may | 13210 |
+| exact bits | call argument transfer | O10182 | [0,64) | O326 | [0,64) | 1455 | `true` | may | 10179 |
+| call argument | call argument transfer | O11288 | [0,64) | O3182 | [0,64) | 1613 | `true` | may | 11285 |
+| exact bits | call argument transfer | O12387 | [0,64) | O65493 | [0,64) | 1770 | `true` | may | 12384 |
+| call argument | call argument transfer | O13493 | [0,64) | O22145 | [0,64) | 1928 | `true` | may | 13490 |
 | exact bits | call argument transfer | O14592 | [0,64) | O66704 | [0,64) | 2085 | `true` | may | 14589 |
-| exact bits | call argument transfer | O15971 | [0,64) | O9510 | [0,64) | 2282 | `true` | may | 15968 |
-| exact bits | call argument transfer | O17350 | [0,64) | O61664 | [0,64) | 2479 | `true` | may | 17347 |
-| call argument | call argument transfer | O18729 | [0,64) | O63995 | [0,64) | 2676 | `true` | may | 18726 |
+| call argument | call argument transfer | O15698 | [0,64) | O25421 | [0,64) | 2243 | `true` | may | 15695 |
+| exact bits | call argument transfer | O16797 | [0,64) | O49095 | [0,64) | 2400 | `true` | may | 16794 |
+| call argument | call argument transfer | O17903 | [0,64) | O54464 | [0,64) | 2558 | `true` | may | 17900 |
+| exact bits | call argument transfer | O19002 | [0,64) | O8299 | [0,64) | 2715 | `true` | may | 18999 |
 | call argument | call argument transfer | O20108 | [0,64) | O24238 | [0,64) | 2873 | `true` | may | 20105 |
-| call argument | call argument transfer | O21487 | [0,64) | O63841 | [0,64) | 3070 | `true` | may | 21484 |
-| call argument | call argument transfer | O22866 | [0,64) | O11589 | [0,64) | 3267 | `true` | may | 22863 |
-| exact bits | call argument transfer | O24238 | [0,64) | O15740 | [0,64) | 3463 | `true` | may | 24235 |
+| exact bits | call argument transfer | O21207 | [0,64) | O6626 | [0,64) | 3030 | `true` | may | 21204 |
+| call argument | call argument transfer | O22313 | [0,64) | O25043 | [0,64) | 3188 | `true` | may | 22310 |
+| exact bits | call argument transfer | O23412 | [0,64) | O47359 | [0,64) | 3345 | `true` | may | 23409 |
+| call argument | call argument transfer | O24518 | [0,64) | O53890 | [0,64) | 3503 | `true` | may | 24515 |
 | exact bits | call argument transfer | O25617 | [0,64) | O61342 | [0,64) | 3660 | `true` | may | 25614 |
-| exact bits | call argument transfer | O26996 | [0,64) | O40702 | [0,64) | 3857 | `true` | may | 26993 |
-| exact bits | call argument transfer | O28375 | [0,64) | O17903 | [0,64) | 4054 | `true` | may | 28372 |
-| call argument | call argument transfer | O29754 | [0,64) | O24749 | [0,64) | 4251 | `true` | may | 29751 |
+| call argument | call argument transfer | O26723 | [0,64) | O36278 | [0,64) | 3818 | `true` | may | 26720 |
+| exact bits | call argument transfer | O27822 | [0,64) | O62959 | [0,64) | 3975 | `true` | may | 27819 |
+| call argument | call argument transfer | O28928 | [0,64) | O65934 | [0,64) | 4133 | `true` | may | 28925 |
+| exact bits | call argument transfer | O30027 | [0,64) | O41997 | [0,64) | 4290 | `true` | may | 30024 |
 | call argument | call argument transfer | O31133 | [0,64) | O11505 | [0,64) | 4448 | `true` | may | 31130 |
-| call argument | call argument transfer | O32512 | [0,64) | O9307 | [0,64) | 4645 | `true` | may | 32509 |
-| call argument | call argument transfer | O33891 | [0,64) | O44132 | [0,64) | 4842 | `true` | may | 33888 |
-| exact bits | call argument transfer | O35263 | [0,64) | O60806 | [0,64) | 5038 | `true` | may | 35260 |
+| exact bits | call argument transfer | O32232 | [0,64) | O38469 | [0,64) | 4605 | `true` | may | 32229 |
+| call argument | call argument transfer | O33338 | [0,64) | O67411 | [0,64) | 4763 | `true` | may | 33335 |
+| exact bits | call argument transfer | O34437 | [0,64) | O54401 | [0,64) | 4920 | `true` | may | 34434 |
+| call argument | call argument transfer | O35543 | [0,64) | O59630 | [0,64) | 5078 | `true` | may | 35540 |
 | exact bits | call argument transfer | O36642 | [0,64) | O2377 | [0,64) | 5235 | `true` | may | 36639 |
-| exact bits | call argument transfer | O38021 | [0,64) | O60302 | [0,64) | 5432 | `true` | may | 38018 |
-| call argument | call argument transfer | O39400 | [0,64) | O66963 | [0,64) | 5629 | `true` | may | 39397 |
-| call argument | call argument transfer | O40779 | [0,64) | O49634 | [0,64) | 5826 | `true` | may | 40776 |
+| call argument | call argument transfer | O37748 | [0,64) | O12086 | [0,64) | 5393 | `true` | may | 37745 |
+| exact bits | call argument transfer | O38847 | [0,64) | O64436 | [0,64) | 5550 | `true` | may | 38844 |
+| call argument | call argument transfer | O39953 | [0,64) | O17910 | [0,64) | 5708 | `true` | may | 39950 |
+| exact bits | call argument transfer | O41052 | [0,64) | O33338 | [0,64) | 5865 | `true` | may | 41049 |
 | call argument | call argument transfer | O42158 | [0,64) | O62882 | [0,64) | 6023 | `true` | may | 42155 |
-| call argument | call argument transfer | O43537 | [0,64) | O13598 | [0,64) | 6220 | `true` | may | 43534 |
-| exact bits | call argument transfer | O44909 | [0,64) | O25330 | [0,64) | 6416 | `true` | may | 44906 |
-| exact bits | call argument transfer | O46288 | [0,64) | O13045 | [0,64) | 6613 | `true` | may | 46285 |
+| exact bits | call argument transfer | O43257 | [0,64) | O4561 | [0,64) | 6180 | `true` | may | 43254 |
+| call argument | call argument transfer | O44363 | [0,64) | O23860 | [0,64) | 6338 | `true` | may | 44360 |
+| exact bits | call argument transfer | O45462 | [0,64) | O22495 | [0,64) | 6495 | `true` | may | 45459 |
+| call argument | call argument transfer | O46568 | [0,64) | O37153 | [0,64) | 6653 | `true` | may | 46565 |
 | exact bits | call argument transfer | O47667 | [0,64) | O48402 | [0,64) | 6810 | `true` | may | 47664 |
-| exact bits | call argument transfer | O49046 | [0,64) | O43502 | [0,64) | 7007 | `true` | may | 49043 |
-| call argument | call argument transfer | O50425 | [0,64) | O51958 | [0,64) | 7204 | `true` | may | 50422 |
-| call argument | call argument transfer | O51804 | [0,64) | O39743 | [0,64) | 7401 | `true` | may | 51801 |
+| call argument | call argument transfer | O48773 | [0,64) | O3252 | [0,64) | 6968 | `true` | may | 48770 |
+| exact bits | call argument transfer | O49872 | [0,64) | O56263 | [0,64) | 7125 | `true` | may | 49869 |
+| call argument | call argument transfer | O50978 | [0,64) | O10483 | [0,64) | 7283 | `true` | may | 50975 |
+| exact bits | call argument transfer | O52077 | [0,64) | O12576 | [0,64) | 7440 | `true` | may | 52074 |
 | call argument | call argument transfer | O53183 | [0,64) | O32799 | [0,64) | 7598 | `true` | may | 53180 |
-| call argument | call argument transfer | O54562 | [0,64) | O60925 | [0,64) | 7795 | `true` | may | 54559 |
-| exact bits | call argument transfer | O55934 | [0,64) | O9020 | [0,64) | 7991 | `true` | may | 55931 |
-| exact bits | call argument transfer | O57313 | [0,64) | O13024 | [0,64) | 8188 | `true` | may | 57310 |
+| exact bits | call argument transfer | O54282 | [0,64) | O53876 | [0,64) | 7755 | `true` | may | 54279 |
+| call argument | call argument transfer | O55388 | [0,64) | O59854 | [0,64) | 7913 | `true` | may | 55385 |
+| exact bits | call argument transfer | O56487 | [0,64) | O61044 | [0,64) | 8070 | `true` | may | 56484 |
+| call argument | call argument transfer | O57593 | [0,64) | O34171 | [0,64) | 8228 | `true` | may | 57590 |
 | exact bits | call argument transfer | O58692 | [0,64) | O9678 | [0,64) | 8385 | `true` | may | 58689 |
-| exact bits | call argument transfer | O60071 | [0,64) | O25470 | [0,64) | 8582 | `true` | may | 60068 |
-| call argument | call argument transfer | O61461 | [0,64) | O42326 | [0,64) | 8779 | `true` | may | 61458 |
-| call argument | call argument transfer | O62840 | [0,64) | O56396 | [0,64) | 8976 | `true` | may | 62837 |
+| call argument | call argument transfer | O59798 | [0,64) | O7354 | [0,64) | 8543 | `true` | may | 59795 |
+| exact bits | call argument transfer | O60897 | [0,64) | O45525 | [0,64) | 8700 | `true` | may | 60894 |
+| call argument | call argument transfer | O62014 | [0,64) | O8985 | [0,64) | 8858 | `true` | may | 62011 |
+| exact bits | call argument transfer | O63113 | [0,64) | O16223 | [0,64) | 9015 | `true` | may | 63110 |
 | call argument | call argument transfer | O64219 | [0,64) | O25785 | [0,64) | 9173 | `true` | may | 64216 |
-| call argument | call argument transfer | O65598 | [0,64) | O56501 | [0,64) | 9370 | `true` | may | 65595 |
-| exact bits | call argument transfer | O66970 | [0,64) | O44559 | [0,64) | 9566 | `true` | may | 66967 |
-| exact bits | call argument transfer | O68349 | [0,64) | O49053 | [0,64) | 9763 | `true` | may | 68346 |
+| exact bits | call argument transfer | O65318 | [0,64) | O47331 | [0,64) | 9330 | `true` | may | 65315 |
+| call argument | call argument transfer | O66424 | [0,64) | O1061 | [0,64) | 9488 | `true` | may | 66421 |
+| exact bits | call argument transfer | O67523 | [0,64) | O1187 | [0,64) | 9645 | `true` | may | 67520 |
+| call argument | call argument transfer | O68629 | [0,64) | O7067 | [0,64) | 9803 | `true` | may | 68626 |
 | exact bits | call argument transfer | O69728 | [0,64) | O52007 | [0,64) | 9960 | `true` | may | 69725 |
-| same object | exact identity | O2202 | [0,64) | O2201 | [0,64) | - | `true` | must | 2198 |
-| same object | exact identity | O4960 | [0,64) | O4959 | [0,64) | - | `true` | must | 4956 |
-| same object | exact identity | O7718 | [0,64) | O7717 | [0,64) | - | `true` | must | 7714 |
-| same object | exact identity | O10476 | [0,64) | O10475 | [0,64) | - | `true` | must | 10472 |
-| same object | exact identity | O13227 | [0,64) | O13226 | [0,64) | - | `true` | must | 13223 |
-| same object | exact identity | O15985 | [0,64) | O15984 | [0,64) | - | `true` | must | 15981 |
-| same object | exact identity | O18743 | [0,64) | O18742 | [0,64) | - | `true` | must | 18739 |
-| same object | exact identity | O21501 | [0,64) | O21500 | [0,64) | - | `true` | must | 21497 |
-| same object | exact identity | O24252 | [0,64) | O24251 | [0,64) | - | `true` | must | 24248 |
-| same object | exact identity | O27010 | [0,64) | O27009 | [0,64) | - | `true` | must | 27006 |
-| same object | exact identity | O29768 | [0,64) | O29767 | [0,64) | - | `true` | must | 29764 |
-| same object | exact identity | O32526 | [0,64) | O32525 | [0,64) | - | `true` | must | 32522 |
-| same object | exact identity | O35277 | [0,64) | O35276 | [0,64) | - | `true` | must | 35273 |
-| same object | exact identity | O38035 | [0,64) | O38034 | [0,64) | - | `true` | must | 38031 |
-| same object | exact identity | O40793 | [0,64) | O40792 | [0,64) | - | `true` | must | 40789 |
-| same object | exact identity | O43551 | [0,64) | O43550 | [0,64) | - | `true` | must | 43547 |
-| same object | exact identity | O46302 | [0,64) | O46301 | [0,64) | - | `true` | must | 46298 |
-| same object | exact identity | O49060 | [0,64) | O49059 | [0,64) | - | `true` | must | 49056 |
-| same object | exact identity | O51818 | [0,64) | O51817 | [0,64) | - | `true` | must | 51814 |
-| same object | exact identity | O54576 | [0,64) | O54575 | [0,64) | - | `true` | must | 54572 |
-| same object | exact identity | O57327 | [0,64) | O57326 | [0,64) | - | `true` | must | 57323 |
-| same object | exact identity | O60085 | [0,64) | O60084 | [0,64) | - | `true` | must | 60081 |
-| same object | exact identity | O62854 | [0,64) | O62853 | [0,64) | - | `true` | must | 62850 |
-| same object | exact identity | O65612 | [0,64) | O65611 | [0,64) | - | `true` | must | 65608 |
-| same object | exact identity | O68363 | [0,64) | O68362 | [0,64) | - | `true` | must | 68359 |
-| same object | call argument transfer | O1117 | [0,64) | O35424 | [0,64) | 160 | `true` | may | 1114 |
-| same object | call argument transfer | O3875 | [0,64) | O15859 | [0,64) | 554 | `true` | may | 3872 |
-| same object | call argument transfer | O6626 | [0,64) | O50460 | [0,64) | 947 | `true` | may | 6623 |
-| same object | call argument transfer | O9384 | [0,64) | O35487 | [0,64) | 1341 | `true` | may | 9381 |
-| same object | call argument transfer | O12142 | [0,64) | O60638 | [0,64) | 1735 | `true` | may | 12139 |
-| same object | call argument transfer | O14900 | [0,64) | O63218 | [0,64) | 2129 | `true` | may | 14897 |
-| same object | call argument transfer | O17651 | [0,64) | O55017 | [0,64) | 2522 | `true` | may | 17648 |
-| same object | call argument transfer | O20409 | [0,64) | O63386 | [0,64) | 2916 | `true` | may | 20406 |
-| same object | call argument transfer | O23167 | [0,64) | O34402 | [0,64) | 3310 | `true` | may | 23164 |
-| same object | call argument transfer | O25925 | [0,64) | O15292 | [0,64) | 3704 | `true` | may | 25922 |
-| same object | call argument transfer | O28676 | [0,64) | O23216 | [0,64) | 4097 | `true` | may | 28673 |
-| same object | call argument transfer | O31434 | [0,64) | O42088 | [0,64) | 4491 | `true` | may | 31431 |
-| same object | call argument transfer | O34192 | [0,64) | O13577 | [0,64) | 4885 | `true` | may | 34189 |
-| same object | call argument transfer | O36950 | [0,64) | O65171 | [0,64) | 5279 | `true` | may | 36947 |
-| same object | call argument transfer | O39701 | [0,64) | O31287 | [0,64) | 5672 | `true` | may | 39698 |
-| same object | call argument transfer | O42459 | [0,64) | O23153 | [0,64) | 6066 | `true` | may | 42456 |
-| same object | call argument transfer | O45217 | [0,64) | O48451 | [0,64) | 6460 | `true` | may | 45214 |
-| same object | call argument transfer | O47975 | [0,64) | O4330 | [0,64) | 6854 | `true` | may | 47972 |
-| same object | call argument transfer | O50726 | [0,64) | O4876 | [0,64) | 7247 | `true` | may | 50723 |
-| same object | call argument transfer | O53484 | [0,64) | O42578 | [0,64) | 7641 | `true` | may | 53481 |
-| same object | call argument transfer | O56242 | [0,64) | O5233 | [0,64) | 8035 | `true` | may | 56239 |
-| same object | call argument transfer | O59000 | [0,64) | O60323 | [0,64) | 8429 | `true` | may | 58997 |
-| same object | call argument transfer | O61762 | [0,64) | O41633 | [0,64) | 8822 | `true` | may | 61759 |
-| same object | call argument transfer | O64520 | [0,64) | O55024 | [0,64) | 9216 | `true` | may | 64517 |
-| same object | call argument transfer | O67278 | [0,64) | O33226 | [0,64) | 9610 | `true` | may | 67275 |
-| subobject / delta +16 bytes | address calculation | O61117 | unspecified | O61114 | unspecified | 5515 | `callsite(psm-function-sha256-v1-8d0f618fb5bc0f04789e835e7368f52f394a034b4b1b89bac1691deabf5152ee,op=2) && (true)` | may | 61110 |
+| same object | call argument transfer | O1656 | [0,64) | O53981 | [0,64) | 237 | `true` | may | 1653 |
+| same object | call argument transfer | O3861 | [0,64) | O54982 | [0,64) | 552 | `true` | may | 3858 |
+| same object | call argument transfer | O6066 | [0,64) | O53071 | [0,64) | 867 | `true` | may | 6063 |
+| same object | call argument transfer | O8271 | [0,64) | O67992 | [0,64) | 1182 | `true` | may | 8268 |
+| same object | call argument transfer | O10476 | [0,64) | O1516 | [0,64) | 1497 | `true` | may | 10473 |
+| same object | call argument transfer | O12681 | [0,64) | O63694 | [0,64) | 1812 | `true` | may | 12678 |
+| same object | call argument transfer | O14886 | [0,64) | O63799 | [0,64) | 2127 | `true` | may | 14883 |
+| same object | call argument transfer | O17091 | [0,64) | O69819 | [0,64) | 2442 | `true` | may | 17088 |
+| same object | call argument transfer | O19296 | [0,64) | O29313 | [0,64) | 2757 | `true` | may | 19293 |
+| same object | call argument transfer | O21501 | [0,64) | O61832 | [0,64) | 3072 | `true` | may | 21498 |
+| same object | call argument transfer | O23706 | [0,64) | O19142 | [0,64) | 3387 | `true` | may | 23703 |
+| same object | call argument transfer | O25911 | [0,64) | O67061 | [0,64) | 3702 | `true` | may | 25908 |
+| same object | call argument transfer | O28116 | [0,64) | O69875 | [0,64) | 4017 | `true` | may | 28113 |
+| same object | call argument transfer | O30321 | [0,64) | O61181 | [0,64) | 4332 | `true` | may | 30318 |
+| same object | call argument transfer | O32526 | [0,64) | O8607 | [0,64) | 4647 | `true` | may | 32523 |
+| same object | call argument transfer | O34731 | [0,64) | O41374 | [0,64) | 4962 | `true` | may | 34728 |
+| same object | call argument transfer | O36936 | [0,64) | O55227 | [0,64) | 5277 | `true` | may | 36933 |
+| same object | call argument transfer | O39141 | [0,64) | O37090 | [0,64) | 5592 | `true` | may | 39138 |
+| same object | call argument transfer | O41346 | [0,64) | O53351 | [0,64) | 5907 | `true` | may | 41343 |
+| same object | call argument transfer | O43551 | [0,64) | O45595 | [0,64) | 6222 | `true` | may | 43548 |
+| same object | call argument transfer | O45756 | [0,64) | O60043 | [0,64) | 6537 | `true` | may | 45753 |
+| same object | call argument transfer | O47961 | [0,64) | O65381 | [0,64) | 6852 | `true` | may | 47958 |
+| same object | call argument transfer | O50166 | [0,64) | O50544 | [0,64) | 7167 | `true` | may | 50163 |
+| same object | call argument transfer | O52371 | [0,64) | O23664 | [0,64) | 7482 | `true` | may | 52368 |
+| same object | call argument transfer | O54576 | [0,64) | O18344 | [0,64) | 7797 | `true` | may | 54573 |
+| same object | call argument transfer | O56781 | [0,64) | O59084 | [0,64) | 8112 | `true` | may | 56778 |
+| same object | call argument transfer | O58986 | [0,64) | O41899 | [0,64) | 8427 | `true` | may | 58983 |
+| same object | call argument transfer | O61202 | [0,64) | O67670 | [0,64) | 8742 | `true` | may | 61199 |
+| same object | call argument transfer | O63407 | [0,64) | O52294 | [0,64) | 9057 | `true` | may | 63404 |
+| same object | call argument transfer | O65612 | [0,64) | O41381 | [0,64) | 9372 | `true` | may | 65609 |
+| same object | call argument transfer | O67817 | [0,64) | O18638 | [0,64) | 9687 | `true` | may | 67814 |
+| subobject / delta +16 bytes | address calculation | O61117 | unspecified | O61114 | unspecified | 0 | `true` | must | 61110 |
 
 ## Independent machine oracle
 

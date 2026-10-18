@@ -7,8 +7,8 @@ The CALLIND expression names a code address for which this program view has no i
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v19-45c634a01adcb54ae8c4910a257febf4f43a8c3ebf7780515e12b73f6acc78e8` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-95dd9d6c110bf39a8d8aa306691d2e8f5a3c5770c38e6c3bab8767121b422b32` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -147,11 +147,11 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | must | - | `O1 (late_body_dispatch_caller / op2)` |
 
 ## Typed guard atoms
 

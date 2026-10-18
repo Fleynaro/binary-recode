@@ -7,8 +7,8 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v19-6a68e9c133b243775264e0fb022bd401e27d78d3c2298ccebb8269bed02b1dd8` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-cc872b1936cce0a07fedadba57086766aeeb7b21f6371cd3ad583fdbf53332bc` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 61 / 7 / 31 / 2 |
+| Relations / fields / type uses / frontiers | 55 / 7 / 30 / 2 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -468,41 +468,40 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O17 (mi_get_id / V4)` | data pointer | 64 bits | must | C0 / `true` | `O11 (mi_get_id / op2)` |
-| `O14 (mi_get_id / V1)` | data pointer | 64 bits | must | C0 / `true` | `O11 (mi_get_id / op2)` |
-| `O28 (mi_primary_virtual_call / V2)` | data pointer | 64 bits | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
-| `O29 (mi_primary_virtual_call / V3)` | data pointer | 64 bits | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
-| `O41 (mi_secondary_virtual_call / V2)` | data pointer | 64 bits | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
-| `O42 (mi_secondary_virtual_call / V3)` | data pointer | 64 bits | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
-| `O54 (mi_get_health / V4)` | data pointer | 64 bits | must | C3 / `true` | `O48 (mi_get_health / op2)` |
-| `O51 (mi_get_health / V1)` | data pointer | 64 bits | must | C3 / `true` | `O48 (mi_get_health / op2)` |
-| `O8 (mi_secondary_get_health_thunk / V5)` | code pointer | unspecified | must | - | `O2 (mi_secondary_get_health_thunk / op3)` |
-| `O30 (mi_primary_virtual_call / V4)` | code pointer | unspecified | must | - | `O25 (mi_primary_virtual_call / op5)` |
-| `O43 (mi_secondary_virtual_call / V4)` | code pointer | unspecified | must | - | `O38 (mi_secondary_virtual_call / op5)` |
-| `O27 (mi_primary_virtual_call / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O25 (mi_primary_virtual_call / op5)` |
-| `O5 (mi_secondary_get_health_thunk / V2)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O2 (mi_secondary_get_health_thunk / op3)` |
-| `O31 (mi_primary_virtual_call / V5)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O21 (mi_primary_virtual_call / op1)` |
-| `O17 (mi_get_id / V4)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O25 (mi_primary_virtual_call / op5)` |
-| `O4 (mi_secondary_get_health_thunk / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O1 (mi_secondary_get_health_thunk / op2)` |
-| `O54 (mi_get_health / V4)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O2 (mi_secondary_get_health_thunk / op3)` |
-| `O14 (mi_get_id / V1)` | data pointer | 64 bits | may | C0 / `true` | `O11 (mi_get_id / op2)` |
-| `O6 (mi_secondary_get_health_thunk / V3)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O2 (mi_secondary_get_health_thunk / op3)` |
-| `O51 (mi_get_health / V1)` | data pointer | 64 bits | may | C3 / `true` | `O48 (mi_get_health / op2)` |
-| `O17 (mi_get_id / V4)` | data pointer | 64 bits | may | C0 / `true` | `O11 (mi_get_id / op2)` |
-| `O40 (mi_secondary_virtual_call / V1)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O38 (mi_secondary_virtual_call / op5)` |
-| `O54 (mi_get_health / V4)` | data pointer | 64 bits | may | C3 / `true` | `O48 (mi_get_health / op2)` |
-| `O44 (mi_secondary_virtual_call / V5)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O34 (mi_secondary_virtual_call / op1)` |
-| `O6 (mi_secondary_get_health_thunk / V3)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O38 (mi_secondary_virtual_call / op5)` |
-| `O14 (mi_get_id / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O10 (mi_get_id / op1)` |
-| `O51 (mi_get_health / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O47 (mi_get_health / op1)` |
-| `O4 (mi_secondary_get_health_thunk / V1)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O0 (mi_secondary_get_health_thunk / op1)` |
-| `O5 (mi_secondary_get_health_thunk / V2)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O1 (mi_secondary_get_health_thunk / op2)` |
-| `O28 (mi_primary_virtual_call / V2)` | data pointer | unspecified | must | C1 / `true` | `O22 (mi_primary_virtual_call / op2)` |
-| `O41 (mi_secondary_virtual_call / V2)` | data pointer | unspecified | must | C2 / `true` | `O35 (mi_secondary_virtual_call / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O17 (mi_get_id / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O11 (mi_get_id / op2)` |
+| `O17 (mi_get_id / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O11 (mi_get_id / op2)` |
+| `O14 (mi_get_id / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O11 (mi_get_id / op2)` |
+| `O14 (mi_get_id / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O11 (mi_get_id / op2)` |
+| `O28 (mi_primary_virtual_call / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
+| `O28 (mi_primary_virtual_call / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
+| `O29 (mi_primary_virtual_call / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
+| `O29 (mi_primary_virtual_call / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (mi_primary_virtual_call / op4)` |
+| `O41 (mi_secondary_virtual_call / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
+| `O41 (mi_secondary_virtual_call / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
+| `O42 (mi_secondary_virtual_call / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
+| `O42 (mi_secondary_virtual_call / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O37 (mi_secondary_virtual_call / op4)` |
+| `O54 (mi_get_health / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O48 (mi_get_health / op2)` |
+| `O54 (mi_get_health / V4)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O48 (mi_get_health / op2)` |
+| `O51 (mi_get_health / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O48 (mi_get_health / op2)` |
+| `O51 (mi_get_health / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O48 (mi_get_health / op2)` |
+| `O8 (mi_secondary_get_health_thunk / V5)` | code pointer | unspecified | upper requirement | must | - | `O2 (mi_secondary_get_health_thunk / op3)` |
+| `O30 (mi_primary_virtual_call / V4)` | code pointer | unspecified | upper requirement | must | - | `O25 (mi_primary_virtual_call / op5)` |
+| `O43 (mi_secondary_virtual_call / V4)` | code pointer | unspecified | upper requirement | must | - | `O38 (mi_secondary_virtual_call / op5)` |
+| `O27 (mi_primary_virtual_call / V1)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O25 (mi_primary_virtual_call / op5)` |
+| `O5 (mi_secondary_get_health_thunk / V2)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O2 (mi_secondary_get_health_thunk / op3)` |
+| `O31 (mi_primary_virtual_call / V5)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | `O21 (mi_primary_virtual_call / op1)` |
+| `O4 (mi_secondary_get_health_thunk / V1)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O1 (mi_secondary_get_health_thunk / op2)` |
+| `O6 (mi_secondary_get_health_thunk / V3)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | `O2 (mi_secondary_get_health_thunk / op3)` |
+| `O40 (mi_secondary_virtual_call / V1)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O38 (mi_secondary_virtual_call / op5)` |
+| `O44 (mi_secondary_virtual_call / V5)` | data pointer | 64 bits | upper requirement | may | C6 / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | `O34 (mi_secondary_virtual_call / op1)` |
+| `O28 (mi_primary_virtual_call / V2)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O22 (mi_primary_virtual_call / op2)` |
+| `O28 (mi_primary_virtual_call / V2)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O22 (mi_primary_virtual_call / op2)` |
+| `O41 (mi_secondary_virtual_call / V2)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O35 (mi_secondary_virtual_call / op2)` |
+| `O41 (mi_secondary_virtual_call / V2)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O35 (mi_secondary_virtual_call / op2)` |
 
 ## Invocation-context field views
 
@@ -608,19 +607,13 @@ flowchart LR
   O54 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O48| O51
   O4 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O2| O6
   O6 -.->|address expression / delta -16 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O4
-  O6 -.->|address expression / delta -16 bytes / address calculation / unspecified to unspecified / c6 / boundary O0| O4
   O17 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O14
-  O17 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O10| O14
   O28 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O29
   O41 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O36| O42
   O54 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O47| O51
-  O54 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O47| O51
   O4 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O6
-  O4 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O0| O6
   O17 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O14
-  O17 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O10| O14
   O54 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O47| O51
-  O54 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O47| O51
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -673,19 +666,13 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O54 | unspecified | O51 | unspecified | 3 | `true` | must | 48 |
 | subobject / delta +16 bytes | address calculation | O4 | unspecified | O6 | unspecified | 4 | `true` | may | 2 |
 | address expression / delta -16 bytes | address calculation | O6 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | may | 0 |
-| address expression / delta -16 bytes | address calculation | O6 | unspecified | O4 | unspecified | 6 | `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | may | 0 |
 | address expression / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 0 | `true` | must | 10 |
-| address expression / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 5 | `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | may | 10 |
 | address expression / delta +0 bytes | address calculation | O28 | unspecified | O29 | unspecified | 1 | `true` | must | 23 |
 | address expression / delta +0 bytes | address calculation | O41 | unspecified | O42 | unspecified | 2 | `true` | must | 36 |
 | address expression / delta +32 bytes | address calculation | O54 | unspecified | O51 | unspecified | 3 | `true` | must | 47 |
-| address expression / delta +32 bytes | address calculation | O54 | unspecified | O51 | unspecified | 4 | `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | may | 47 |
 | subobject / delta +16 bytes | address calculation | O4 | unspecified | O6 | unspecified | 4 | `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | may | 0 |
-| subobject / delta +16 bytes | address calculation | O4 | unspecified | O6 | unspecified | 6 | `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` | may | 0 |
 | subobject / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 0 | `true` | must | 10 |
-| subobject / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 5 | `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` | may | 10 |
 | subobject / delta +32 bytes | address calculation | O54 | unspecified | O51 | unspecified | 3 | `true` | must | 47 |
-| subobject / delta +32 bytes | address calculation | O54 | unspecified | O51 | unspecified | 4 | `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` | may | 47 |
 
 ## Independent machine oracle
 

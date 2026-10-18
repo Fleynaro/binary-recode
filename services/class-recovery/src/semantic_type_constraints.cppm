@@ -27,7 +27,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     span.attribute("class_recovery.maximum_type_transfer_depth",
                    static_cast<std::int64_t>(maximum_transfer_depth));
     using TypeState = std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
-                                 SemanticEvidenceStrength>;
+                                 SemanticEvidenceStrength, SemanticTypeBoundKind>;
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     std::uint64_t transfer_relation_count{};
@@ -73,7 +73,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             model.occurrences[evidence.subject_occurrence].kind != SemanticNodeKind::value)
             continue;
         const TypeState state{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
-                              evidence.context_id, evidence.strength};
+                              evidence.context_id, evidence.strength, evidence.bound_kind};
         if (visited.insert(state).second) {
             depths.emplace(state, 0U);
             pending.push_back(state);
@@ -83,16 +83,27 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     std::vector<SemanticTypeEvidence> derived;
     std::set<std::uint32_t> depth_limited;
     std::uint64_t context_mismatch_count{};
+    std::uint64_t lower_alternative_evidence_count{};
+    std::uint64_t upper_requirement_evidence_count{};
+    std::uint64_t legacy_symmetric_evidence_count{};
     while (!pending.empty()) {
         const auto state = pending.front();
         pending.pop_front();
-        const auto [source, kind, width, source_context, source_strength] = state;
+        const auto [source, kind, width, source_context, source_strength, bound_kind] = state;
         const auto adjacency = transfer_adjacency.find(source);
         if (adjacency == transfer_adjacency.end())
             continue;
         for (const auto relation_index : adjacency->second) {
             const auto& relation = model.relations[relation_index];
             if (relation.source_bits->end_bit != width)
+                continue;
+
+            // Assignability is directional: produced lower alternatives move with the value, while consumer
+            // requirements move against it. Legacy rows retain the historical symmetric interpretation because
+            // their snapshots did not encode enough information to recover a direction safely.
+            const bool forward = relation.source_occurrence == source;
+            if ((bound_kind == SemanticTypeBoundKind::lower_alternative && !forward) ||
+                (bound_kind == SemanticTypeBoundKind::upper_requirement && forward))
                 continue;
 
             // A callsite-qualified fact can flow within that call route, but cannot be copied into a sibling
@@ -111,7 +122,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
                 strength = static_cast<SemanticEvidenceStrength>(std::max(
                     std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
 
-            const TypeState destination_state{destination, kind, width, context, strength};
+            const TypeState destination_state{destination, kind, width, context, strength, bound_kind};
             if (visited.contains(destination_state))
                 continue;
             const auto depth = depths.find(state);
@@ -129,7 +140,19 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             depths.emplace(destination_state, next_depth);
             const auto provenance = relation.boundary_occurrence.value_or(
                 relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
-            derived.push_back(SemanticTypeEvidence{destination, kind, width, provenance, strength, context});
+            derived.push_back(
+                SemanticTypeEvidence{destination, kind, width, provenance, strength, context, bound_kind});
+            switch (bound_kind) {
+                case SemanticTypeBoundKind::lower_alternative:
+                    ++lower_alternative_evidence_count;
+                    break;
+                case SemanticTypeBoundKind::upper_requirement:
+                    ++upper_requirement_evidence_count;
+                    break;
+                case SemanticTypeBoundKind::legacy_symmetric:
+                    ++legacy_symmetric_evidence_count;
+                    break;
+            }
             pending.push_back(destination_state);
         }
     }
@@ -139,6 +162,12 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     span.attribute("class_recovery.type_transfer_evidence_added", static_cast<std::int64_t>(derived.size()));
     span.attribute("class_recovery.type_transfer_context_mismatch_count",
                    static_cast<std::int64_t>(context_mismatch_count));
+    span.attribute("class_recovery.type_transfer_lower_alternative_count",
+                   static_cast<std::int64_t>(lower_alternative_evidence_count));
+    span.attribute("class_recovery.type_transfer_upper_requirement_count",
+                   static_cast<std::int64_t>(upper_requirement_evidence_count));
+    span.attribute("class_recovery.type_transfer_legacy_symmetric_count",
+                   static_cast<std::int64_t>(legacy_symmetric_evidence_count));
     span.attribute("class_recovery.type_transfer_depth_frontier_count",
                    static_cast<std::int64_t>(depth_limited.size()));
     span.result(depth_limited.empty() ? "ok" : "partial");
@@ -148,6 +177,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             "Propagated machine type uses through exact value and call alternatives",
             std::array{telemetry::Field{"derived_evidence_count", static_cast<std::int64_t>(derived.size())},
                        telemetry::Field{"context_mismatch_count", static_cast<std::int64_t>(context_mismatch_count)},
+                       telemetry::Field{"lower_alternative_count",
+                                        static_cast<std::int64_t>(lower_alternative_evidence_count)},
+                       telemetry::Field{"upper_requirement_count",
+                                        static_cast<std::int64_t>(upper_requirement_evidence_count)},
                        telemetry::Field{"depth_frontier_count", static_cast<std::int64_t>(depth_limited.size())}});
     }
 }

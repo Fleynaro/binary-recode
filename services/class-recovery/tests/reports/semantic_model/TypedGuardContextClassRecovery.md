@@ -7,8 +7,8 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-9b4226e19960b353be46cf7289e6eae8ae40786fa496f0a42fc3af2a4b80fda4` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-5180e0a516c24a56a004b89727b1d094990509dd1f479bc95162f5aa95835a43` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 46 / 4 / 24 / 0 |
+| Relations / fields / type uses / frontiers | 46 / 4 / 32 / 0 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -216,34 +216,42 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
-| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
-| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
-| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
-| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
-| `O31 (typed_guard_second / V1)` | data pointer | 64 bits | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
-| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
-| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
-| `O11 (typed_guard_first / V3)` | boolean | 8 bits | must | - | `O2 (typed_guard_first / op3)` |
-| `O10 (typed_guard_first / V2)` | integer | 32 bits | must | - | `O2 (typed_guard_first / op3)` |
-| `O11 (typed_guard_first / V3)` | boolean | 8 bits | must | - | `O3 (typed_guard_first / op4)` |
-| `O33 (typed_guard_second / V3)` | boolean | 8 bits | must | - | `O24 (typed_guard_second / op3)` |
-| `O32 (typed_guard_second / V2)` | integer | 32 bits | must | - | `O24 (typed_guard_second / op3)` |
-| `O33 (typed_guard_second / V3)` | boolean | 8 bits | must | - | `O25 (typed_guard_second / op4)` |
-| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O0 (typed_guard_first / op1)` |
-| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
-| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
-| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
-| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
-| `O31 (typed_guard_second / V1)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O22 (typed_guard_second / op1)` |
-| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
-| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
-| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
-| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
+| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
+| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
+| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
+| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
+| `O31 (typed_guard_second / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
+| `O31 (typed_guard_second / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
+| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
+| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
+| `O11 (typed_guard_first / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (typed_guard_first / op3)` |
+| `O10 (typed_guard_first / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (typed_guard_first / op3)` |
+| `O11 (typed_guard_first / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (typed_guard_first / op4)` |
+| `O33 (typed_guard_second / V3)` | boolean | 8 bits | lower alternative | must | - | `O24 (typed_guard_second / op3)` |
+| `O32 (typed_guard_second / V2)` | integer | 32 bits | upper requirement | must | - | `O24 (typed_guard_second / op3)` |
+| `O33 (typed_guard_second / V3)` | boolean | 8 bits | upper requirement | must | - | `O25 (typed_guard_second / op4)` |
+| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O0 (typed_guard_first / op1)` |
+| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | lower alternative | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
+| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | upper requirement | must | C6 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
+| `O15 (typed_guard_first / V7)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (typed_guard_first / op6)` |
+| `O31 (typed_guard_second / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O22 (typed_guard_second / op1)` |
+| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | lower alternative | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
+| `O34 (typed_guard_second / V4)` | data pointer | 64 bits | lower alternative | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | upper requirement | must | C10 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
+| `O37 (typed_guard_second / V7)` | data pointer | 64 bits | upper requirement | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O27 (typed_guard_second / op6)` |
 
 ## Typed guard atoms
 

@@ -7,8 +7,8 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v19-a7701f30d72586ef3d5a8adcb30826d46d0d49c71e63f38d80547667cb8ce261` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-52566fddc4028ca11e2ca6bff8fffec1b5c20187a9e247de9ed6453cdc62846c` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Memory accesses / transparent queries | 23 / 10 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 7 / 0 |
-| Relations / fields / type uses / frontiers | 185 / 23 / 138 / 20 |
+| Relations / fields / type uses / frontiers | 148 / 23 / 78 / 20 |
 | Source instructions / exact encodings / observed bytes | 66 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -778,9 +778,6 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G33 | unknown origin | - | - | unknown |
 | G34 | unknown origin | - | - | unknown |
 | G35 | unknown origin | - | - | unknown |
-| G36 | unknown origin | - | - | unknown |
-| G37 | unknown origin | - | - | unknown |
-| G38 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -792,148 +789,88 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O24 (release_object_wrapper / V1)` | code pointer | unspecified | must | - | `O22 (release_object_wrapper / op1)` |
-| `O40 (release_object_adapter / V1)` | code pointer | unspecified | must | - | `O38 (release_object_adapter / op1)` |
-| `O105 (construct_destroy_reuse_image / V3)` | code pointer | unspecified | must | - | `O70 (construct_destroy_reuse_image / op6)` |
-| `O110 (construct_destroy_reuse_image / V8)` | code pointer | unspecified | must | - | `O77 (construct_destroy_reuse_image / op13)` |
-| `O114 (construct_destroy_reuse_image / V12)` | code pointer | unspecified | must | - | `O83 (construct_destroy_reuse_image / op19)` |
-| `O118 (construct_destroy_reuse_image / V16)` | code pointer | unspecified | must | - | `O89 (construct_destroy_reuse_image / op25)` |
-| `O136 (construct_destroy_reuse_image / V34)` | code pointer | unspecified | must | - | `O93 (construct_destroy_reuse_image / op29)` |
-| `O127 (construct_destroy_reuse_image / V25)` | code pointer | unspecified | must | - | `O101 (construct_destroy_reuse_image / op37)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | must | C5 / `true` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | may | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | may | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | may | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | must | C5 / `true` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | must | C5 / `true` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | must | C5 / `true` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | must | C5 / `true` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | must | C5 / `true` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O25 (release_object_wrapper / V2)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O93 (construct_destroy_reuse_image / op29)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | may | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | may | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | may | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | may | C2 / `true` | `O28 (ped_virtual_query / op2)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | may | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
-| `O41 (release_object_adapter / V2)` | data pointer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-56fbf4dac2e343eac845355e72ca538170fcc31c927e70a738a8ae1050064efa,op=1) && (true)` | `O22 (release_object_wrapper / op1)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O93 (construct_destroy_reuse_image / op29)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | may | C6 / `true` | `O139 (entity_virtual_query / op2)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
-| `O25 (release_object_wrapper / V2)` | data pointer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-56fbf4dac2e343eac845355e72ca538170fcc31c927e70a738a8ae1050064efa,op=1) && (true)` | `O22 (release_object_wrapper / op1)` |
-| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O122 (construct_destroy_reuse_image / V20)` | data pointer | 64 bits | may | C5 / `true` | `O92 (construct_destroy_reuse_image / op28)` |
-| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O72 (construct_destroy_reuse_image / op8)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C5 / `true` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C5 / `true` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C5 / `true` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C5 / `true` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C5 / `true` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
-| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
-| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
-| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
-| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
-| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O0 (vehicle_virtual_destructor / op1)` |
-| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O11 (vehicle_virtual_query / op1)` |
-| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O27 (ped_virtual_query / op1)` |
-| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O43 (entity_virtual_destructor / op1)` |
-| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O138 (entity_virtual_query / op1)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O90 (construct_destroy_reuse_image / op26)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C12 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O95 (construct_destroy_reuse_image / op31)` |
-| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
-| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
-| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
-| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
-| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O7 (vehicle_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O4 (vehicle_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (vehicle_virtual_destructor / op2)` |
+| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O18 (vehicle_virtual_query / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O15 (vehicle_virtual_query / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (vehicle_virtual_query / op2)` |
+| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O34 (ped_virtual_query / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O31 (ped_virtual_query / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O28 (ped_virtual_query / op2)` |
+| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O50 (entity_virtual_destructor / V4)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O47 (entity_virtual_destructor / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O44 (entity_virtual_destructor / op2)` |
+| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O61 (stale_image_virtual_method / V4)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O58 (stale_image_virtual_method / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O55 (stale_image_virtual_method / op2)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O104 (construct_destroy_reuse_image / V2)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O68 (construct_destroy_reuse_image / op4)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O109 (construct_destroy_reuse_image / V7)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O75 (construct_destroy_reuse_image / op11)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O113 (construct_destroy_reuse_image / V11)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O81 (construct_destroy_reuse_image / op17)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O117 (construct_destroy_reuse_image / V15)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O87 (construct_destroy_reuse_image / op23)` |
+| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O120 (construct_destroy_reuse_image / V18)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
+| `O123 (construct_destroy_reuse_image / V21)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O96 (construct_destroy_reuse_image / op32)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | lower alternative | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O126 (construct_destroy_reuse_image / V24)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O99 (construct_destroy_reuse_image / op35)` |
+| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O145 (entity_virtual_query / V4)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O142 (entity_virtual_query / V1)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O139 (entity_virtual_query / op2)` |
+| `O24 (release_object_wrapper / V1)` | code pointer | unspecified | upper requirement | must | - | `O22 (release_object_wrapper / op1)` |
+| `O40 (release_object_adapter / V1)` | code pointer | unspecified | upper requirement | must | - | `O38 (release_object_adapter / op1)` |
+| `O105 (construct_destroy_reuse_image / V3)` | code pointer | unspecified | upper requirement | must | - | `O70 (construct_destroy_reuse_image / op6)` |
+| `O110 (construct_destroy_reuse_image / V8)` | code pointer | unspecified | upper requirement | must | - | `O77 (construct_destroy_reuse_image / op13)` |
+| `O114 (construct_destroy_reuse_image / V12)` | code pointer | unspecified | upper requirement | must | - | `O83 (construct_destroy_reuse_image / op19)` |
+| `O118 (construct_destroy_reuse_image / V16)` | code pointer | unspecified | upper requirement | must | - | `O89 (construct_destroy_reuse_image / op25)` |
+| `O136 (construct_destroy_reuse_image / V34)` | code pointer | unspecified | upper requirement | must | - | `O93 (construct_destroy_reuse_image / op29)` |
+| `O127 (construct_destroy_reuse_image / V25)` | code pointer | unspecified | upper requirement | must | - | `O101 (construct_destroy_reuse_image / op37)` |
+| `O115 (construct_destroy_reuse_image / V13)` | data pointer | 64 bits | upper requirement | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O83 (construct_destroy_reuse_image / op19)` |
+| `O111 (construct_destroy_reuse_image / V9)` | data pointer | 64 bits | upper requirement | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O77 (construct_destroy_reuse_image / op13)` |
+| `O128 (construct_destroy_reuse_image / V26)` | data pointer | 64 bits | upper requirement | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O101 (construct_destroy_reuse_image / op37)` |
+| `O119 (construct_destroy_reuse_image / V17)` | data pointer | 64 bits | upper requirement | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O89 (construct_destroy_reuse_image / op25)` |
+| `O107 (construct_destroy_reuse_image / V5)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O91 (construct_destroy_reuse_image / op27)` |
+| `O106 (construct_destroy_reuse_image / V4)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O70 (construct_destroy_reuse_image / op6)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | may | C10 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | `O82 (construct_destroy_reuse_image / op18)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | may | C9 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | `O76 (construct_destroy_reuse_image / op12)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | may | C13 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | `O100 (construct_destroy_reuse_image / op36)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | may | C11 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | `O88 (construct_destroy_reuse_image / op24)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | must | C5 / `true` | `O72 (construct_destroy_reuse_image / op8)` |
+| `O130 (construct_destroy_reuse_image / V28)` | data pointer | 64 bits | upper requirement | may | C8 / `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | `O69 (construct_destroy_reuse_image / op5)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
+| `O103 (construct_destroy_reuse_image / V1)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O66 (construct_destroy_reuse_image / op2)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
+| `O108 (construct_destroy_reuse_image / V6)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O73 (construct_destroy_reuse_image / op9)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
+| `O112 (construct_destroy_reuse_image / V10)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O79 (construct_destroy_reuse_image / op15)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
+| `O116 (construct_destroy_reuse_image / V14)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O85 (construct_destroy_reuse_image / op21)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | lower alternative | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
+| `O125 (construct_destroy_reuse_image / V23)` | data pointer | unspecified | upper requirement | must | C5 / `true` | `O97 (construct_destroy_reuse_image / op33)` |
 
 ## Invocation-context field views
 
@@ -1143,14 +1080,11 @@ flowchart LR
   O130 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O76| O111
   O130 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O82| O115
   O130 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O88| O119
-  O107 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O92| O122
   O130 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O100| O128
-  O25 -.->|same object / call argument transfer / 0..64 to 0..64 / c7 / boundary O22| O41
   O106 -.->|same object / call argument transfer / 0..64 to 0..64 / c8 / boundary O70| O145
   O111 -.->|same object / call argument transfer / 0..64 to 0..64 / c9 / boundary O77| O18
   O115 -.->|same object / call argument transfer / 0..64 to 0..64 / c10 / boundary O83| O7
   O119 -.->|same object / call argument transfer / 0..64 to 0..64 / c11 / boundary O89| O50
-  O122 -.->|same object / call argument transfer / 0..64 to 0..64 / c12 / boundary O93| O25
   O128 -.->|same object / call argument transfer / 0..64 to 0..64 / c13 / boundary O101| O34
   O7 -->|subobject / delta +40 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
   O18 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O12| O15
@@ -1164,63 +1098,29 @@ flowchart LR
   O125 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O99| O126
   O145 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O139| O142
   O7 -->|address expression / delta +40 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|address expression / delta +40 bytes / address calculation / unspecified to unspecified / c10 / boundary O0| O4
   O18 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O15
-  O18 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O11| O15
   O34 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O31
-  O34 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O27| O31
   O50 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O43| O47
-  O50 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c11 / boundary O43| O47
   O61 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O54| O58
   O103 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O67| O104
   O108 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O74| O109
   O112 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c5 / boundary O80| O113
   O116 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c5 / boundary O86| O117
   O107 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c11 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c12 / boundary O90| O120
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O90| O120
   O107 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c11 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c12 / boundary O95| O123
-  O107 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O95| O123
   O125 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O98| O126
   O145 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O138| O142
-  O145 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c8 / boundary O138| O142
   O7 -->|subobject / delta +40 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|subobject / delta +40 bytes / address calculation / unspecified to unspecified / c10 / boundary O0| O4
   O18 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O15
-  O18 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O11| O15
   O34 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O31
-  O34 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O27| O31
   O50 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O43| O47
-  O50 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c11 / boundary O43| O47
   O61 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O54| O58
   O103 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O67| O104
   O108 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O74| O109
   O107 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c11 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c12 / boundary O90| O120
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O90| O120
   O107 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c11 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c12 / boundary O95| O123
-  O107 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O95| O123
   O125 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c5 / boundary O98| O126
   O145 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O138| O142
-  O145 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c8 / boundary O138| O142
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -1332,14 +1232,11 @@ flowchart LR
 | same object | exact identity | O130 | [0,64) | O111 | [0,64) | - | `true` | must | 76 |
 | same object | exact identity | O130 | [0,64) | O115 | [0,64) | - | `true` | must | 82 |
 | same object | exact identity | O130 | [0,64) | O119 | [0,64) | - | `true` | must | 88 |
-| same object | exact identity | O107 | [0,64) | O122 | [0,64) | - | `true` | must | 92 |
 | same object | exact identity | O130 | [0,64) | O128 | [0,64) | - | `true` | must | 100 |
-| same object | call argument transfer | O25 | [0,64) | O41 | [0,64) | 7 | `true` | may | 22 |
 | same object | call argument transfer | O106 | [0,64) | O145 | [0,64) | 8 | `true` | may | 70 |
 | same object | call argument transfer | O111 | [0,64) | O18 | [0,64) | 9 | `true` | may | 77 |
 | same object | call argument transfer | O115 | [0,64) | O7 | [0,64) | 10 | `true` | may | 83 |
 | same object | call argument transfer | O119 | [0,64) | O50 | [0,64) | 11 | `true` | may | 89 |
-| same object | call argument transfer | O122 | [0,64) | O25 | [0,64) | 12 | `true` | may | 93 |
 | same object | call argument transfer | O128 | [0,64) | O34 | [0,64) | 13 | `true` | may | 101 |
 | subobject / delta +40 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +32 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 12 |
@@ -1353,63 +1250,29 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O125 | unspecified | O126 | unspecified | 5 | `true` | must | 99 |
 | subobject / delta +16 bytes | address calculation | O145 | unspecified | O142 | unspecified | 6 | `true` | must | 139 |
 | address expression / delta +40 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +40 bytes | address calculation | O7 | unspecified | O4 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 0 |
 | address expression / delta +32 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 11 |
-| address expression / delta +32 bytes | address calculation | O18 | unspecified | O15 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 11 |
 | address expression / delta +24 bytes | address calculation | O34 | unspecified | O31 | unspecified | 2 | `true` | must | 27 |
-| address expression / delta +24 bytes | address calculation | O34 | unspecified | O31 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 27 |
 | address expression / delta +16 bytes | address calculation | O50 | unspecified | O47 | unspecified | 3 | `true` | must | 43 |
-| address expression / delta +16 bytes | address calculation | O50 | unspecified | O47 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 43 |
 | address expression / delta +24 bytes | address calculation | O61 | unspecified | O58 | unspecified | 4 | `true` | must | 54 |
 | address expression / delta +8 bytes | address calculation | O103 | unspecified | O104 | unspecified | 5 | `true` | must | 67 |
 | address expression / delta +8 bytes | address calculation | O108 | unspecified | O109 | unspecified | 5 | `true` | must | 74 |
 | address expression / delta +0 bytes | address calculation | O112 | unspecified | O113 | unspecified | 5 | `true` | must | 80 |
 | address expression / delta +0 bytes | address calculation | O116 | unspecified | O117 | unspecified | 5 | `true` | must | 86 |
 | address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 5 | `true` | must | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 12 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | may | 90 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 90 |
 | address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 5 | `true` | must | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 12 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | may | 95 |
-| address expression / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 95 |
 | address expression / delta +8 bytes | address calculation | O125 | unspecified | O126 | unspecified | 5 | `true` | must | 98 |
 | address expression / delta +16 bytes | address calculation | O145 | unspecified | O142 | unspecified | 6 | `true` | must | 138 |
-| address expression / delta +16 bytes | address calculation | O145 | unspecified | O142 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 138 |
 | subobject / delta +40 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +40 bytes | address calculation | O7 | unspecified | O4 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 0 |
 | subobject / delta +32 bytes | address calculation | O18 | unspecified | O15 | unspecified | 1 | `true` | must | 11 |
-| subobject / delta +32 bytes | address calculation | O18 | unspecified | O15 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 11 |
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O31 | unspecified | 2 | `true` | must | 27 |
-| subobject / delta +24 bytes | address calculation | O34 | unspecified | O31 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 27 |
 | subobject / delta +16 bytes | address calculation | O50 | unspecified | O47 | unspecified | 3 | `true` | must | 43 |
-| subobject / delta +16 bytes | address calculation | O50 | unspecified | O47 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 43 |
 | subobject / delta +24 bytes | address calculation | O61 | unspecified | O58 | unspecified | 4 | `true` | must | 54 |
 | subobject / delta +8 bytes | address calculation | O103 | unspecified | O104 | unspecified | 5 | `true` | must | 67 |
 | subobject / delta +8 bytes | address calculation | O108 | unspecified | O109 | unspecified | 5 | `true` | must | 74 |
 | subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 5 | `true` | must | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 12 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | may | 90 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O120 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 90 |
 | subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 5 | `true` | must | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 9 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=13) && (true)` | may | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 10 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=19) && (true)` | may | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 11 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=25) && (true)` | may | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 12 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=29) && (true)` | may | 95 |
-| subobject / delta +32 bytes | address calculation | O107 | unspecified | O123 | unspecified | 13 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=37) && (true)` | may | 95 |
 | subobject / delta +8 bytes | address calculation | O125 | unspecified | O126 | unspecified | 5 | `true` | must | 98 |
 | subobject / delta +16 bytes | address calculation | O145 | unspecified | O142 | unspecified | 6 | `true` | must | 138 |
-| subobject / delta +16 bytes | address calculation | O145 | unspecified | O142 | unspecified | 8 | `callsite(psm-function-sha256-v1-d48ea80c248c3a879af58c3718c3e84f7e994c193d79d320c624fe2aac09ca95,op=6) && (true)` | may | 138 |
 
 ## Independent machine oracle
 

@@ -7,8 +7,8 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Item | Value |
 |---|---|
 | Program identity | `independent-field-support-v1` |
-| Model identity | `psm-model-sha256-v19-425ddbfe0d3eb476244545781f86f8e663d20408fce39e4972bbfb0f4e1c85cc` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-10d858326949429a78942fefa7005aa666f9bbe8cb22dd0ebd10f9e0e010e7fa` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 19 / 2 / 8 / 0 |
+| Relations / fields / type uses / frontiers | 19 / 2 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -132,18 +132,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
-| `O7 (two_field_support_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
-| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
-| `O9 (two_field_support_reader / V3)` | data pointer | 64 bits | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
-| `O11 (two_field_support_reader / V5)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
-| `O8 (two_field_support_reader / V2)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
-| `O10 (two_field_support_reader / V4)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
-| `O12 (two_field_support_reader / V6)` | integer | 32 bits | must | - | `O5 (two_field_support_reader / op6)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
+| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
+| `O7 (two_field_support_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
+| `O7 (two_field_support_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (two_field_support_reader / op2)` |
+| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
+| `O13 (two_field_support_reader / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
+| `O9 (two_field_support_reader / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
+| `O9 (two_field_support_reader / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (two_field_support_reader / op4)` |
+| `O11 (two_field_support_reader / V5)` | integer | 32 bits | lower alternative | must | - | `O4 (two_field_support_reader / op5)` |
+| `O8 (two_field_support_reader / V2)` | integer | 32 bits | upper requirement | must | - | `O4 (two_field_support_reader / op5)` |
+| `O10 (two_field_support_reader / V4)` | integer | 32 bits | upper requirement | must | - | `O4 (two_field_support_reader / op5)` |
+| `O12 (two_field_support_reader / V6)` | integer | 32 bits | lower alternative | must | - | `O5 (two_field_support_reader / op6)` |
 
 ## Typed guard atoms
 

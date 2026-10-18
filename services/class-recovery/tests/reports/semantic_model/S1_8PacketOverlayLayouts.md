@@ -7,8 +7,8 @@ This parser reads a 16-bit opcode at +0x02, then reads the same payload start at
 | Item | Value |
 |---|---|
 | Program identity | `s1-8-packet-overlay-layouts-v1` |
-| Model identity | `psm-model-sha256-v19-ecc4b2aa59ba8961e55639ee6f08b91dde651aa7ac6d981549d8efefac5ce093` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-907bd00cd779dc478b9f188a657d721be706d7d9d87e91c693b8b7a674de9ff2` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ This parser reads a 16-bit opcode at +0x02, then reads the same payload start at
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 3 / 26 / 0 |
+| Relations / fields / type uses / frontiers | 42 / 3 / 32 / 0 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -153,36 +153,42 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
-| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
-| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
-| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
-| `O17 (s1_8_packet_overlay / V3)` | boolean | 8 bits | must | - | `O2 (s1_8_packet_overlay / op3)` |
-| `O16 (s1_8_packet_overlay / V2)` | integer | 16 bits | must | - | `O2 (s1_8_packet_overlay / op3)` |
-| `O17 (s1_8_packet_overlay / V3)` | boolean | 8 bits | must | - | `O3 (s1_8_packet_overlay / op4)` |
-| `O18 (s1_8_packet_overlay / V4)` | boolean | 8 bits | must | - | `O4 (s1_8_packet_overlay / op5)` |
-| `O16 (s1_8_packet_overlay / V2)` | integer | 16 bits | must | - | `O4 (s1_8_packet_overlay / op5)` |
-| `O18 (s1_8_packet_overlay / V4)` | boolean | 8 bits | must | - | `O5 (s1_8_packet_overlay / op6)` |
-| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O0 (s1_8_packet_overlay / op1)` |
-| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O0 (s1_8_packet_overlay / op1)` |
-| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | must | C5 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
-| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
-| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | must | C7 / `(((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)) && ((true && value:v2[unique:slot1:2] == const:5:2))` | `O7 (s1_8_packet_overlay / op8)` |
-| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | must | C9 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
-| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | must | C10 / `((true && value:v2[unique:slot1:2] == const:5:2)) && (((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2))` | `O11 (s1_8_packet_overlay / op12)` |
-| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | must | C11 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C5 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C7 / `(((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)) && ((true && value:v2[unique:slot1:2] == const:5:2))` | `O7 (s1_8_packet_overlay / op8)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C9 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C10 / `((true && value:v2[unique:slot1:2] == const:5:2)) && (((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2))` | `O11 (s1_8_packet_overlay / op12)` |
-| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | must | C11 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
+| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
+| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (s1_8_packet_overlay / op2)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
+| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
+| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O8 (s1_8_packet_overlay / op9)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
+| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
+| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O12 (s1_8_packet_overlay / op13)` |
+| `O17 (s1_8_packet_overlay / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (s1_8_packet_overlay / op3)` |
+| `O16 (s1_8_packet_overlay / V2)` | integer | 16 bits | upper requirement | must | - | `O2 (s1_8_packet_overlay / op3)` |
+| `O17 (s1_8_packet_overlay / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (s1_8_packet_overlay / op4)` |
+| `O18 (s1_8_packet_overlay / V4)` | boolean | 8 bits | lower alternative | must | - | `O4 (s1_8_packet_overlay / op5)` |
+| `O16 (s1_8_packet_overlay / V2)` | integer | 16 bits | upper requirement | must | - | `O4 (s1_8_packet_overlay / op5)` |
+| `O18 (s1_8_packet_overlay / V4)` | boolean | 8 bits | upper requirement | must | - | `O5 (s1_8_packet_overlay / op6)` |
+| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O0 (s1_8_packet_overlay / op1)` |
+| `O15 (s1_8_packet_overlay / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O0 (s1_8_packet_overlay / op1)` |
+| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | lower alternative | must | C5 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
+| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | lower alternative | must | C6 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
+| `O19 (s1_8_packet_overlay / V5)` | data pointer | 64 bits | lower alternative | must | C7 / `(((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)) && ((true && value:v2[unique:slot1:2] == const:5:2))` | `O7 (s1_8_packet_overlay / op8)` |
+| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | lower alternative | must | C9 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
+| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | lower alternative | must | C10 / `((true && value:v2[unique:slot1:2] == const:5:2)) && (((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2))` | `O11 (s1_8_packet_overlay / op12)` |
+| `O22 (s1_8_packet_overlay / V8)` | data pointer | 64 bits | lower alternative | must | C11 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C5 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C6 / `(true && value:v2[unique:slot1:2] == const:5:2)` | `O7 (s1_8_packet_overlay / op8)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `(((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)) && ((true && value:v2[unique:slot1:2] == const:5:2))` | `O7 (s1_8_packet_overlay / op8)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C9 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C10 / `((true && value:v2[unique:slot1:2] == const:5:2)) && (((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2))` | `O11 (s1_8_packet_overlay / op12)` |
+| `O25 (s1_8_packet_overlay / V11)` | data pointer | 64 bits | upper requirement | must | C11 / `((true && value:v2[unique:slot1:2] != const:5:2) && value:v2[unique:slot1:2] == const:6:2)` | `O11 (s1_8_packet_overlay / op12)` |
 
 ## Typed guard atoms
 

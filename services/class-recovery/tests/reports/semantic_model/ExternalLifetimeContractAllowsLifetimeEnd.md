@@ -7,8 +7,8 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v19-1c8c5d318b9c8733e7d7b764daa86384cd0b8d0b99b5de7ee94e58b8f711772c` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-a75f0c00992c534ec236ba2aed8685abf191fc59d6b4d20a138a12ef4f8ed021` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The same external target has a complete summary that permits lifetime terminatio
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 6 / 2 |
+| Relations / fields / type uses / frontiers | 20 / 2 / 11 / 2 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -145,16 +145,21 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
-| `O10 (external_lifetime_contract_reader / V2)` | data pointer | 64 bits | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
-| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
-| `O13 (external_lifetime_contract_reader / V5)` | data pointer | 64 bits | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
-| `O19 (external_lifetime_contract_reader / V11)` | code pointer | unspecified | must | - | `O4 (external_lifetime_contract_reader / op5)` |
-| `O9 (external_lifetime_contract_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O0 (external_lifetime_contract_reader / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
+| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
+| `O10 (external_lifetime_contract_reader / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
+| `O10 (external_lifetime_contract_reader / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
+| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
+| `O16 (external_lifetime_contract_reader / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
+| `O13 (external_lifetime_contract_reader / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
+| `O13 (external_lifetime_contract_reader / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O6 (external_lifetime_contract_reader / op7)` |
+| `O19 (external_lifetime_contract_reader / V11)` | code pointer | unspecified | upper requirement | must | - | `O4 (external_lifetime_contract_reader / op5)` |
+| `O9 (external_lifetime_contract_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O0 (external_lifetime_contract_reader / op1)` |
+| `O9 (external_lifetime_contract_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (external_lifetime_contract_reader / op3)` |
 
 ## Typed guard atoms
 

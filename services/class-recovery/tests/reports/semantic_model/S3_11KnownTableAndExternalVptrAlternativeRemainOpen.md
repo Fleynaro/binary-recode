@@ -7,8 +7,8 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v19-4ecad7ea3447f4c98b05539135d9c88303eccdef37868d6a8d4ce533f4d975d2` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-9c28a0b60b606c77a57c9e10570e37fe3ec9dfd2a62c9b34f1ed0f7e86a27aee` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Memory accesses / transparent queries | 5 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 5 / 11 / 4 |
+| Relations / fields / type uses / frontiers | 20 / 5 / 16 / 4 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -271,21 +271,26 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O5 (fx_known_vehicle_method / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
-| `O3 (fx_known_vehicle_method / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
-| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
-| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
-| `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
-| `O24 (fx_known_or_external_vptr_dispatch / V5)` | integer | 64 bits | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
-| `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | must | - | `O10 (fx_known_or_external_vptr_dispatch / op2)` |
-| `O23 (fx_known_or_external_vptr_dispatch / V4)` | code pointer | unspecified | must | - | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
-| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
-| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
-| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | unspecified | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O15 (fx_known_or_external_vptr_dispatch / op7)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O5 (fx_known_vehicle_method / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
+| `O5 (fx_known_vehicle_method / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
+| `O3 (fx_known_vehicle_method / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
+| `O3 (fx_known_vehicle_method / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | lower alternative | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
+| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | lower alternative | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
+| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | upper requirement | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
+| `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | lower alternative | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
+| `O24 (fx_known_or_external_vptr_dispatch / V5)` | integer | 64 bits | upper requirement | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
+| `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | upper requirement | must | - | `O10 (fx_known_or_external_vptr_dispatch / op2)` |
+| `O23 (fx_known_or_external_vptr_dispatch / V4)` | code pointer | unspecified | upper requirement | must | - | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
+| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | lower alternative | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | unspecified | lower alternative | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O15 (fx_known_or_external_vptr_dispatch / op7)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | unspecified | upper requirement | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O15 (fx_known_or_external_vptr_dispatch / op7)` |
 
 ## Typed guard atoms
 

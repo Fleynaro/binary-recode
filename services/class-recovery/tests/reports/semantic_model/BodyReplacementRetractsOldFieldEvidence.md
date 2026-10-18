@@ -7,8 +7,8 @@ The same function identity first read offset +0x08, then its Low P-code body was
 | Item | Value |
 |---|---|
 | Program identity | `body-replacement-v1` |
-| Model identity | `psm-model-sha256-v19-e89eacb8211a6bde0e6591348d4302af9c5553f732b0fac66d10d9cc46af9db6` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-a3704e757fbefe9831a3afd9a0177acb257894f872ced8d96138bbc75f015e53` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The same function identity first read offset +0x08, then its Low P-code body was
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 9 / 1 / 2 / 0 |
+| Relations / fields / type uses / frontiers | 9 / 1 / 4 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -126,12 +126,14 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (replaceable_field_reader / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
-| `O4 (replaceable_field_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (replaceable_field_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+| `O7 (replaceable_field_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+| `O4 (replaceable_field_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+| `O4 (replaceable_field_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
 
 ## Typed guard atoms
 

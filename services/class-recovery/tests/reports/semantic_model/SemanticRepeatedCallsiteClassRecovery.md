@@ -7,8 +7,8 @@ The same local callee body is invoked twice with distinct RCX inputs; each call'
 | Item | Value |
 |---|---|
 | Program identity | `two-callsite-identity-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-1af69ff43b4b53c48302038357f3eb2b50b78e530eb74aa15cc8e1c283896024` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-02fb6a63a917c4c2063c09eb9b457e3349d7daacdf794ea1bd8e68cee0c9ce8e` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -174,12 +174,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | must | - | `O1 (repeated_callsite_caller / op2)` |
-| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | must | - | `O4 (repeated_callsite_caller / op5)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | must | - | `O1 (repeated_callsite_caller / op2)` |
+| `O14 (repeated_callsite_caller / V9)` | code pointer | unspecified | upper requirement | must | - | `O4 (repeated_callsite_caller / op5)` |
 
 ## Typed guard atoms
 

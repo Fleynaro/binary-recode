@@ -7,8 +7,8 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-slot-alternatives-v1` |
-| Model identity | `psm-model-sha256-v19-85d17073e082aec960c33a7cbe769e155c791c1cc766ac8292ab31ba86acbef5` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-161f7455b366886ff3c41fc17c83a7b61d391f7fc93ea92fe2f14aa51d10370e` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 17 / 4 / 7 / 4 |
+| Relations / fields / type uses / frontiers | 17 / 4 / 8 / 4 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -173,7 +173,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C1: true)<br/>data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
+| G0 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
 | G0 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C1: true) | `true` | must | machine observation |
 | G0 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C1: true) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
@@ -209,17 +209,18 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O10 (global_slot_reader / V1)` | data pointer | 64 bits | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
-| `O11 (global_slot_reader / V2)` | data pointer | 64 bits | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
-| `O4 (global_slot_writer_A / V3)` | data pointer | 64 bits | may | C1 / `true` | `O6 (global_slot_reader / op1)` |
-| `O21 (global_slot_writer_B / V3)` | data pointer | 64 bits | may | C1 / `true` | `O6 (global_slot_reader / op1)` |
-| `O10 (global_slot_reader / V1)` | data pointer | 64 bits | may | C1 / `true` | `O6 (global_slot_reader / op1)` |
-| `O11 (global_slot_reader / V2)` | data pointer | 64 bits | may | C1 / `true` | `O8 (global_slot_reader / op3)` |
-| `O10 (global_slot_reader / V1)` | data pointer | unspecified | must | C1 / `true` | `O6 (global_slot_reader / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O10 (global_slot_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
+| `O10 (global_slot_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
+| `O11 (global_slot_reader / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
+| `O11 (global_slot_reader / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O8 (global_slot_reader / op3)` |
+| `O4 (global_slot_writer_A / V3)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O6 (global_slot_reader / op1)` |
+| `O21 (global_slot_writer_B / V3)` | data pointer | 64 bits | upper requirement | may | C1 / `true` | `O6 (global_slot_reader / op1)` |
+| `O10 (global_slot_reader / V1)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O6 (global_slot_reader / op1)` |
+| `O10 (global_slot_reader / V1)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O6 (global_slot_reader / op1)` |
 
 ## Typed guard atoms
 

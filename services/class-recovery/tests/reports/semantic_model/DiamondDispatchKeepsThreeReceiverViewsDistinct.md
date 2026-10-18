@@ -7,8 +7,8 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v19-1a1cfcd0d8f97b50444b65320171142371f27d62b654a38354067204bc0a99fc` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-db53aac5b77c4b9917363f0cc8964950f98208fa57572dc1c51407053ba350f5` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Memory accesses / transparent queries | 8 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 99 / 8 / 62 / 3 |
+| Relations / fields / type uses / frontiers | 88 / 8 / 48 / 3 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -436,8 +436,6 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G16 | unknown origin | - | - | unknown |
 | G17 | unknown origin | - | - | unknown |
 | G18 | unknown origin | - | - | unknown |
-| G19 | unknown origin | - | - | unknown |
-| G20 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -449,72 +447,58 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | 64 bits | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
-| `O38 (diamond_dispatch_from_left_right_and_vbase / V5)` | data pointer | 64 bits | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
-| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
-| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | 64 bits | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
-| `O44 (diamond_dispatch_from_left_right_and_vbase / V11)` | data pointer | 64 bits | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
-| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
-| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | 64 bits | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
-| `O48 (diamond_dispatch_from_left_right_and_vbase / V15)` | data pointer | 64 bits | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
-| `O41 (diamond_dispatch_from_left_right_and_vbase / V8)` | data pointer | 64 bits | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
-| `O50 (diamond_dispatch_from_left_right_and_vbase / V17)` | data pointer | 64 bits | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
-| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | 64 bits | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
-| `O52 (diamond_dispatch_from_left_right_and_vbase / V19)` | data pointer | 64 bits | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
-| `O45 (diamond_dispatch_from_left_right_and_vbase / V12)` | code pointer | unspecified | must | - | `O28 (diamond_dispatch_from_left_right_and_vbase / op22)` |
-| `O49 (diamond_dispatch_from_left_right_and_vbase / V16)` | code pointer | unspecified | must | - | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
-| `O53 (diamond_dispatch_from_left_right_and_vbase / V20)` | code pointer | unspecified | must | - | `O32 (diamond_dispatch_from_left_right_and_vbase / op26)` |
-| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
-| `O56 (diamond_dispatch_from_left_right_and_vbase / V23)` | data pointer | 64 bits | must | C0 / `true` | `O31 (diamond_dispatch_from_left_right_and_vbase / op25)` |
-| `O55 (diamond_dispatch_from_left_right_and_vbase / V22)` | data pointer | 64 bits | must | C0 / `true` | `O29 (diamond_dispatch_from_left_right_and_vbase / op23)` |
-| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
-| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | must | C0 / `true` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
-| `O54 (diamond_dispatch_from_left_right_and_vbase / V21)` | data pointer | 64 bits | must | C0 / `true` | `O27 (diamond_dispatch_from_left_right_and_vbase / op21)` |
-| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
-| `O5 (diamond_shared_virtual_method / V3)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O32 (diamond_dispatch_from_left_right_and_vbase / op26)` |
-| `O5 (diamond_shared_virtual_method / V3)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
-| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | may | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | may | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
-| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
-| `O54 (diamond_dispatch_from_left_right_and_vbase / V21)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O27 (diamond_dispatch_from_left_right_and_vbase / op21)` |
-| `O5 (diamond_shared_virtual_method / V3)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O28 (diamond_dispatch_from_left_right_and_vbase / op22)` |
-| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | may | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | may | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | may | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
-| `O55 (diamond_dispatch_from_left_right_and_vbase / V22)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O29 (diamond_dispatch_from_left_right_and_vbase / op23)` |
-| `O3 (diamond_shared_virtual_method / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O0 (diamond_shared_virtual_method / op1)` |
-| `O54 (diamond_dispatch_from_left_right_and_vbase / V21)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O28 (diamond_dispatch_from_left_right_and_vbase / op22)` |
-| `O56 (diamond_dispatch_from_left_right_and_vbase / V23)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O32 (diamond_dispatch_from_left_right_and_vbase / op26)` |
-| `O3 (diamond_shared_virtual_method / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O0 (diamond_shared_virtual_method / op1)` |
-| `O55 (diamond_dispatch_from_left_right_and_vbase / V22)` | data pointer | 64 bits | may | C0 / `true` | `O29 (diamond_dispatch_from_left_right_and_vbase / op23)` |
-| `O3 (diamond_shared_virtual_method / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O0 (diamond_shared_virtual_method / op1)` |
-| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | may | C0 / `true` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
-| `O54 (diamond_dispatch_from_left_right_and_vbase / V21)` | data pointer | 64 bits | may | C0 / `true` | `O27 (diamond_dispatch_from_left_right_and_vbase / op21)` |
-| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O27 (diamond_dispatch_from_left_right_and_vbase / op21)` |
-| `O41 (diamond_dispatch_from_left_right_and_vbase / V8)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O31 (diamond_dispatch_from_left_right_and_vbase / op25)` |
-| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
-| `O50 (diamond_dispatch_from_left_right_and_vbase / V17)` | data pointer | 64 bits | may | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
-| `O41 (diamond_dispatch_from_left_right_and_vbase / V8)` | data pointer | 64 bits | may | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
-| `O56 (diamond_dispatch_from_left_right_and_vbase / V23)` | data pointer | 64 bits | may | C0 / `true` | `O31 (diamond_dispatch_from_left_right_and_vbase / op25)` |
-| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O9 (diamond_dispatch_from_left_right_and_vbase / op3)` |
-| `O50 (diamond_dispatch_from_left_right_and_vbase / V17)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O23 (diamond_dispatch_from_left_right_and_vbase / op17)` |
-| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O9 (diamond_dispatch_from_left_right_and_vbase / op3)` |
-| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O9 (diamond_dispatch_from_left_right_and_vbase / op3)` |
-| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O19 (diamond_dispatch_from_left_right_and_vbase / op13)` |
-| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O19 (diamond_dispatch_from_left_right_and_vbase / op13)` |
-| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O15 (diamond_dispatch_from_left_right_and_vbase / op9)` |
-| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O15 (diamond_dispatch_from_left_right_and_vbase / op9)` |
-| `O55 (diamond_dispatch_from_left_right_and_vbase / V22)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | `O29 (diamond_dispatch_from_left_right_and_vbase / op23)` |
-| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | unspecified | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
-| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | unspecified | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
-| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | unspecified | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
-| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | unspecified | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O36 (diamond_dispatch_from_left_right_and_vbase / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
+| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
+| `O38 (diamond_dispatch_from_left_right_and_vbase / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
+| `O38 (diamond_dispatch_from_left_right_and_vbase / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O12 (diamond_dispatch_from_left_right_and_vbase / op6)` |
+| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
+| `O42 (diamond_dispatch_from_left_right_and_vbase / V9)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
+| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
+| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
+| `O44 (diamond_dispatch_from_left_right_and_vbase / V11)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
+| `O44 (diamond_dispatch_from_left_right_and_vbase / V11)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O18 (diamond_dispatch_from_left_right_and_vbase / op12)` |
+| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
+| `O46 (diamond_dispatch_from_left_right_and_vbase / V13)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
+| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
+| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
+| `O48 (diamond_dispatch_from_left_right_and_vbase / V15)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
+| `O48 (diamond_dispatch_from_left_right_and_vbase / V15)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O22 (diamond_dispatch_from_left_right_and_vbase / op16)` |
+| `O41 (diamond_dispatch_from_left_right_and_vbase / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| `O41 (diamond_dispatch_from_left_right_and_vbase / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| `O50 (diamond_dispatch_from_left_right_and_vbase / V17)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| `O50 (diamond_dispatch_from_left_right_and_vbase / V17)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
+| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
+| `O52 (diamond_dispatch_from_left_right_and_vbase / V19)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
+| `O52 (diamond_dispatch_from_left_right_and_vbase / V19)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O26 (diamond_dispatch_from_left_right_and_vbase / op20)` |
+| `O45 (diamond_dispatch_from_left_right_and_vbase / V12)` | code pointer | unspecified | upper requirement | must | - | `O28 (diamond_dispatch_from_left_right_and_vbase / op22)` |
+| `O49 (diamond_dispatch_from_left_right_and_vbase / V16)` | code pointer | unspecified | upper requirement | must | - | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
+| `O53 (diamond_dispatch_from_left_right_and_vbase / V20)` | code pointer | unspecified | upper requirement | must | - | `O32 (diamond_dispatch_from_left_right_and_vbase / op26)` |
+| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
+| `O56 (diamond_dispatch_from_left_right_and_vbase / V23)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O31 (diamond_dispatch_from_left_right_and_vbase / op25)` |
+| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O30 (diamond_dispatch_from_left_right_and_vbase / op24)` |
+| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
+| `O5 (diamond_shared_virtual_method / V3)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O32 (diamond_dispatch_from_left_right_and_vbase / op26)` |
+| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
+| `O3 (diamond_shared_virtual_method / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | `O0 (diamond_shared_virtual_method / op1)` |
+| `O35 (diamond_dispatch_from_left_right_and_vbase / V2)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | `O9 (diamond_dispatch_from_left_right_and_vbase / op3)` |
+| `O34 (diamond_dispatch_from_left_right_and_vbase / V1)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O57 (diamond_dispatch_from_left_right_and_vbase / V24)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O7 (diamond_dispatch_from_left_right_and_vbase / op1)` |
+| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O37 (diamond_dispatch_from_left_right_and_vbase / V4)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O10 (diamond_dispatch_from_left_right_and_vbase / op4)` |
+| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
+| `O43 (diamond_dispatch_from_left_right_and_vbase / V10)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O16 (diamond_dispatch_from_left_right_and_vbase / op10)` |
+| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
+| `O47 (diamond_dispatch_from_left_right_and_vbase / V14)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O20 (diamond_dispatch_from_left_right_and_vbase / op14)` |
+| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
+| `O51 (diamond_dispatch_from_left_right_and_vbase / V18)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O24 (diamond_dispatch_from_left_right_and_vbase / op18)` |
 
 ## Typed guard atoms
 
@@ -628,11 +612,7 @@ flowchart LR
   O56 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O32| O5
   O5 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O0| O3
   O57 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O7| O34
-  O34 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O27| O54
-  O35 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O29| O55
   O41 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O31| O56
-  O54 -.->|same object / call argument transfer / 0..64 to 0..64 / c1 / boundary O28| O5
-  O55 -.->|same object / call argument transfer / 0..64 to 0..64 / c2 / boundary O30| O5
   O56 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O32| O5
   O34 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O35
   O35 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O36
@@ -640,28 +620,21 @@ flowchart LR
   O34 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O20| O35
   O34 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O30| O35
   O34 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O8| O35
-  O34 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O35
   O34 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O8| O35
   O35 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O36
-  O35 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O36
   O35 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O9| O36
   O37 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O11| O38
   O34 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O15| O42
-  O34 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c1 / boundary O15| O42
   O34 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O15| O42
   O43 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O17| O44
   O35 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O19| O46
-  O35 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c1 / boundary O19| O46
   O35 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O19| O46
   O47 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O21| O48
   O41 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O23| O50
-  O41 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c3 / boundary O23| O50
   O51 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O25| O52
   O34 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O8| O35
-  O34 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O35
   O34 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O8| O35
   O35 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O36
-  O35 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O36
   O35 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O9| O36
   O37 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O11| O38
 ```
@@ -731,11 +704,7 @@ flowchart LR
 | exact bits | call argument transfer | O56 | [0,64) | O5 | [0,64) | 3 | `true` | may | 32 |
 | same object | exact identity | O5 | [0,64) | O3 | [0,64) | - | `true` | must | 0 |
 | same object | exact identity | O57 | [0,64) | O34 | [0,64) | - | `true` | must | 7 |
-| same object | exact identity | O34 | [0,64) | O54 | [0,64) | - | `true` | must | 27 |
-| same object | exact identity | O35 | [0,64) | O55 | [0,64) | - | `true` | must | 29 |
 | same object | exact identity | O41 | [0,64) | O56 | [0,64) | - | `true` | must | 31 |
-| same object | call argument transfer | O54 | [0,64) | O5 | [0,64) | 1 | `true` | may | 28 |
-| same object | call argument transfer | O55 | [0,64) | O5 | [0,64) | 2 | `true` | may | 30 |
 | same object | call argument transfer | O56 | [0,64) | O5 | [0,64) | 3 | `true` | may | 32 |
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 0 | `true` | must | 10 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 0 | `true` | must | 10 |
@@ -743,28 +712,21 @@ flowchart LR
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 0 | `true` | must | 20 |
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 2 | `true` | may | 30 |
 | address expression / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 0 | `true` | must | 8 |
-| address expression / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 8 |
 | address expression / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 8 |
 | address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 0 | `true` | must | 9 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 9 |
 | address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 9 |
 | address expression / delta +4 bytes | address calculation | O37 | unspecified | O38 | unspecified | 0 | `true` | must | 11 |
 | address expression / delta +0 bytes | address calculation | O34 | unspecified | O42 | unspecified | 0 | `true` | must | 15 |
-| address expression / delta +0 bytes | address calculation | O34 | unspecified | O42 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 15 |
 | address expression / delta +0 bytes | address calculation | O34 | unspecified | O42 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 15 |
 | address expression / delta +0 bytes | address calculation | O43 | unspecified | O44 | unspecified | 0 | `true` | must | 17 |
 | address expression / delta +0 bytes | address calculation | O35 | unspecified | O46 | unspecified | 0 | `true` | must | 19 |
-| address expression / delta +0 bytes | address calculation | O35 | unspecified | O46 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 19 |
 | address expression / delta +0 bytes | address calculation | O35 | unspecified | O46 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 19 |
 | address expression / delta +0 bytes | address calculation | O47 | unspecified | O48 | unspecified | 0 | `true` | must | 21 |
 | address expression / delta +0 bytes | address calculation | O41 | unspecified | O50 | unspecified | 0 | `true` | must | 23 |
-| address expression / delta +0 bytes | address calculation | O41 | unspecified | O50 | unspecified | 3 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=26) && (true)` | may | 23 |
 | address expression / delta +0 bytes | address calculation | O51 | unspecified | O52 | unspecified | 0 | `true` | must | 25 |
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 0 | `true` | must | 8 |
-| subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 8 |
 | subobject / delta +24 bytes | address calculation | O34 | unspecified | O35 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 8 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 0 | `true` | must | 9 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 1 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=22) && (true)` | may | 9 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 2 | `callsite(psm-function-sha256-v1-e637f9d16c491053a55caa5b833fdf90e99ab1e44435674b0e5ffc4e87e49522,op=24) && (true)` | may | 9 |
 | subobject / delta +4 bytes | address calculation | O37 | unspecified | O38 | unspecified | 0 | `true` | must | 11 |
 
@@ -786,6 +748,6 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O22` / context C1: The call has an unresolved target alternative; known targets remain indexed separately.
+- **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O22`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O24` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O26` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.

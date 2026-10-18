@@ -228,6 +228,18 @@ namespace telemetry = recode::runtime::telemetry;
     return "unknown kind";
 }
 
+/// Renders whether one type-use row is a produced alternative or a consumer requirement.
+/// @param kind Persisted constraint polarity attached to the machine-supported type fact.
+/// @return Stable report label that makes assignment direction visible without source-type claims.
+[[nodiscard]] std::string_view semantic_type_bound_name(SemanticTypeBoundKind kind) {
+    switch (kind) {
+        case SemanticTypeBoundKind::legacy_symmetric: return "legacy symmetric";
+        case SemanticTypeBoundKind::lower_alternative: return "lower alternative";
+        case SemanticTypeBoundKind::upper_requirement: return "upper requirement";
+    }
+    return "unknown bound";
+}
+
 /// Renders an absent context sentinel as a dash so reports do not display an unsigned underflow value.
 /// @param context_id Dense context handle or the contract's max-value sentinel for no context.
 /// @return Context index or `-` when the relation is not context-qualified.
@@ -1560,11 +1572,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
         output << "| - | No exact current-state fact was established | - | - | - | - | - |\n";
     emit_sampling_note(model.memory_state_facts.size(), memory_state_indexes.size());
     output << "\n## Type-use evidence\n\n"
-              "Each row records a machine-supported interpretation use. Pointer rows constrain the address value; "
-              "they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses "
-              "separate.\n\n"
-              "| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |\n"
-              "|---|---|---:|---|---|---|\n";
+              "Each row records a machine-supported interpretation constraint. Lower alternatives follow value "
+              "transfers; upper requirements flow backward to producers. Legacy rows retain their historical "
+              "symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. "
+              "Context and provenance keep conditional or interprocedural uses separate.\n\n"
+              "| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |\n"
+              "|---|---|---:|---|---|---|---|\n";
     const auto type_evidence_indexes = sample_indexes(model.type_evidence.size());
     for (const auto index : type_evidence_indexes) {
         const auto& evidence = model.type_evidence[index];
@@ -1574,6 +1587,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << "` | "
                << semantic_type_kind_name(evidence.kind) << " | "
                << (evidence.bit_width == 0U ? "unspecified" : std::to_string(evidence.bit_width) + " bits")
+               << " | " << semantic_type_bound_name(evidence.bound_kind)
                << " | " << strength_name(evidence.strength) << " | ";
         if (evidence.context_id < model.contexts.size())
             output << "C" << evidence.context_id << " / `"
@@ -1586,7 +1600,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << "` |\n";
     }
     if (model.type_evidence.empty())
-        output << "| - | No typed machine-use evidence | - | unknown | - | - |\n";
+        output << "| - | No typed machine-use evidence | - | - | unknown | - | - |\n";
     emit_sampling_note(model.type_evidence.size(), type_evidence_indexes.size());
     std::vector<std::pair<std::uint32_t, std::uint32_t>> contextual_field_bindings;
     for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
@@ -2842,11 +2856,34 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Removes schema-v29 region coordinates to recreate the schema-v28 compatibility boundary.
-/// @param snapshot Deterministic schema-v29 JSON emitted by the current semantic snapshot encoder, or an older
+/// Removes schema-v30 type-bound metadata to recreate the schema-v29 compatibility boundary.
+/// @param snapshot Deterministic schema-v30 JSON emitted by the current semantic snapshot encoder, or an older
 ///        snapshot passed through by a chained migration helper.
-/// @return Schema-v28 bytes with no fabricated byte coordinates, or no value for a malformed v29 payload.
+/// @return Schema-v29 bytes with historical symmetric type observations, or no value for a malformed v30 payload.
+export [[nodiscard]] std::optional<std::string> schema_v29_snapshot_from_v30(std::string snapshot) {
+    constexpr std::string_view schema_marker{"\"schema\":30"};
+    if (snapshot.find(schema_marker) == std::string::npos)
+        return snapshot;
+    constexpr std::string_view current_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v20\""};
+    if (const auto rules_marker = snapshot.find(current_rules_marker); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, current_rules_marker.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v19\"");
+    else
+        return std::nullopt;
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":29");
+    return snapshot;
+}
+
+/// Removes schema-v29 region coordinates to recreate the schema-v28 compatibility boundary.
+/// @param snapshot Deterministic schema-v30-or-older JSON emitted by the semantic snapshot encoder.
+/// @return Schema-v28 bytes with no fabricated byte coordinates, or no value for a malformed v29-or-newer payload.
 export [[nodiscard]] std::optional<std::string> schema_v28_snapshot_from_v29(std::string snapshot) {
+    auto schema_v29 = schema_v29_snapshot_from_v30(std::move(snapshot));
+    if (!schema_v29)
+        return std::nullopt;
+    snapshot = std::move(*schema_v29);
     constexpr std::string_view schema_marker{"\"schema\":29"};
     if (snapshot.find(schema_marker) == std::string::npos)
         return snapshot;
@@ -3817,10 +3854,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v19\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v20\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v19\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v20\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -3950,7 +3987,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4240,7 +4277,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4389,7 +4426,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4578,7 +4615,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -4858,7 +4895,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -5424,7 +5461,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -5520,7 +5557,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -6050,7 +6087,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -6300,7 +6337,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -6435,7 +6472,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":30"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -6741,7 +6778,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":30"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -9408,9 +9445,9 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
                              "A call transfer alone does not prove source-language inheritance."});
 }
 
-/// Verifies that scalar and floating interpretations remain invocation-specific across one type-neutral helper.
-/// The callers place different machine types in the same RCX ABI slot, while the callee only copies the bits to RAX;
-/// propagation must retain each call route and must not unify the two actual values or their type alternatives.
+/// Verifies that produced alternatives flow into one helper while its integer-use requirement flows backward.
+/// The callers place different machine interpretations in the same RCX ABI slot; both alternatives must survive at
+/// the shared formal, and the helper requirement must return to each actual without leaking between call contexts.
 TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAcrossSharedHelper) {
     telemetry::SpanCaptureScope spans;
     using recode::services::global_dfg::tests::function_input;
@@ -9434,11 +9471,14 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
     const auto rax = storage("register", 0x00U, 8U);
     const auto target = storage("const", callee_entry, 8U);
 
-    // This helper deliberately performs no arithmetic or memory access that could choose a source-level type.
+    // The COPY preserves a return route, while INT_ADD supplies an upper integer-use requirement on the same formal.
     auto callee = function_input(
-        "type_neutral_relay", "ram", callee_entry,
-        {instruction("type_neutral_relay", recode::core::Address{recode::core::AddressSpaceId{"ram"}, callee_entry},
-                     {operation(PcodeOpcode::copy, rax, {rcx})}, return_flow())});
+        "typed_requirement_relay", "ram", callee_entry,
+        {instruction("typed_requirement_relay", recode::core::Address{recode::core::AddressSpaceId{"ram"}, callee_entry},
+                     {operation(PcodeOpcode::copy, rax, {rcx}),
+                      operation(PcodeOpcode::int_add, storage("unique", callee_entry + 0x100U, 8U),
+                                {rcx, storage("const", 1U, 8U)})},
+                     return_flow())});
     auto integer_caller = function_input(
         "integer_type_caller", "ram", integer_caller_entry,
         {instruction("integer_type_caller",
@@ -9504,60 +9544,139 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
     ASSERT_NE(*integer_context, *floating_context)
         << "A shared static formal must retain the two separate call contexts.";
 
-    const auto has_type = [&](SemanticTypeKind kind, std::uint32_t context) {
+    /// Checks one interpretation polarity at an exact model occurrence and invocation context.
+    /// @param occurrence Value occurrence whose type bound is inspected.
+    /// @param kind Machine-use category expected on that bound.
+    /// @param context Callsite or local context that must remain attached to the fact.
+    /// @param bound Lower alternative or upper requirement being asserted.
+    /// @return True when the complete occurrence/type/context/polarity tuple is present.
+    const auto has_type_at = [&](std::uint32_t occurrence, SemanticTypeKind kind, std::uint32_t context,
+                                 SemanticTypeBoundKind bound) {
         return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
-            return evidence.subject_occurrence == formal_index && evidence.kind == kind &&
-                   evidence.context_id == context;
+            return evidence.subject_occurrence == occurrence && evidence.kind == kind &&
+                   evidence.context_id == context && evidence.bound_kind == bound;
         });
     };
-    EXPECT_TRUE(has_type(SemanticTypeKind::integer, *integer_context))
-        << "The integer caller's exact RCX transfer must constrain the shared formal in that call context.";
-    EXPECT_TRUE(has_type(SemanticTypeKind::floating_point, *floating_context))
-        << "The floating caller's exact RCX transfer must constrain the same formal in its own context.";
-    EXPECT_FALSE(has_type(SemanticTypeKind::floating_point, *integer_context))
+    EXPECT_TRUE(has_type_at(formal_index, SemanticTypeKind::integer, *integer_context,
+                            SemanticTypeBoundKind::lower_alternative))
+        << "The integer caller's produced value must reach the shared formal in that call context.";
+    EXPECT_TRUE(has_type_at(formal_index, SemanticTypeKind::floating_point, *floating_context,
+                            SemanticTypeBoundKind::lower_alternative))
+        << "The floating caller's produced value must reach the same formal in its own context.";
+    EXPECT_TRUE(has_type_at(formal_index, SemanticTypeKind::integer,
+                            std::numeric_limits<std::uint32_t>::max(),
+                            SemanticTypeBoundKind::upper_requirement))
+        << "INT_ADD constrains the formal as an integer consumer independently of caller alternatives.";
+    /// Resolves one matched call's actual value from the shared formal and invocation context.
+    /// @param function_key Durable identity of the caller expected to own the actual value.
+    /// @param context Exact invocation context selected from the call-argument relation.
+    /// @return Caller-side source occurrence, or no value if the model lacks that binding.
+    const auto actual_for = [&](const auto& function_key, std::uint32_t context) -> std::optional<std::uint32_t> {
+        const auto relation = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& candidate) {
+            if (candidate.kind != SemanticRelationKind::call_argument ||
+                candidate.destination_occurrence != formal_index || candidate.context_id != context ||
+                candidate.source_occurrence >= model.occurrences.size())
+                return false;
+            const auto function_index = model.occurrences[candidate.source_occurrence].function_index;
+            return function_index < model.functions.size() &&
+                   model.functions[function_index].function == function_key;
+        });
+        return relation == model.relations.end() ? std::nullopt
+                                                 : std::optional<std::uint32_t>{relation->source_occurrence};
+    };
+    const auto integer_actual = actual_for(integer_caller.function.key, *integer_context);
+    const auto floating_actual = actual_for(floating_caller.function.key, *floating_context);
+    ASSERT_TRUE(integer_actual);
+    ASSERT_TRUE(floating_actual);
+    EXPECT_TRUE(has_type_at(*integer_actual, SemanticTypeKind::integer, *integer_context,
+                            SemanticTypeBoundKind::upper_requirement))
+        << "The callee's integer use requirement must flow backward to the integer callsite actual.";
+    EXPECT_TRUE(has_type_at(*floating_actual, SemanticTypeKind::integer, *floating_context,
+                            SemanticTypeBoundKind::upper_requirement))
+        << "The same generic requirement reaches the floating bit-pattern actual as a contextual conflict.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *floating_actual &&
+               evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative &&
+               (evidence.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                evidence.context_id == *floating_context);
+    })) << "The caller-local floating alternative remains on the actual while its integer requirement is contextual.";
+    EXPECT_FALSE(has_type_at(formal_index, SemanticTypeKind::floating_point, *integer_context,
+                             SemanticTypeBoundKind::lower_alternative))
         << "The floating interpretation must not leak across the other callsite's matched context.";
-    EXPECT_FALSE(has_type(SemanticTypeKind::integer, *floating_context))
+    EXPECT_FALSE(has_type_at(formal_index, SemanticTypeKind::integer, *floating_context,
+                             SemanticTypeBoundKind::lower_alternative))
         << "The integer interpretation must not leak across the other callsite's matched context.";
     EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::same_type &&
                ((relation.source_occurrence == formal_index && relation.destination_occurrence != formal_index) ||
                 (relation.destination_occurrence == formal_index && relation.source_occurrence != formal_index));
     })) << "Machine-use propagation provides contextual constraints, not nominal type equality.";
-    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+    /// Confirms an aggregate telemetry counter is present and nonzero on one solver pass.
+    /// @param span Captured type-constraint span emitted while building the model.
+    /// @param key Stable low-cardinality OpenTelemetry attribute name to inspect.
+    /// @return True when the attribute is an integer count greater than zero.
+    const auto has_positive_count = [](const auto& span, std::string_view key) {
+        return std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == key && std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) > 0;
+        });
+    };
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const auto& span) {
         return span.name == "class_recovery.value_type_constraints" &&
-               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
-                   return attribute.key == "class_recovery.type_transfer_evidence_added" &&
-                          std::holds_alternative<std::int64_t>(attribute.value) &&
-                          std::get<std::int64_t>(attribute.value) > 0;
-               });
+               has_positive_count(span, "class_recovery.type_transfer_evidence_added") &&
+               has_positive_count(span, "class_recovery.type_transfer_lower_alternative_count") &&
+               has_positive_count(span, "class_recovery.type_transfer_upper_requirement_count");
     })) << "The type-constraint pass reports bounded propagation without logging values or bytes.";
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
+    const auto current_model = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(current_model) << current_model.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.bound_kind == SemanticTypeBoundKind::lower_alternative;
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.bound_kind == SemanticTypeBoundKind::upper_requirement;
+    }));
+    const auto legacy_snapshot = schema_v29_snapshot_from_v30(*encoded);
+    ASSERT_TRUE(legacy_snapshot);
+    const auto legacy_model = service->decode_snapshot(*legacy_snapshot);
+    ASSERT_TRUE(legacy_model) << legacy_model.error().message;
+    EXPECT_FALSE((*legacy_model)->type_evidence.empty());
+    EXPECT_TRUE(std::ranges::all_of((*legacy_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.bound_kind == SemanticTypeBoundKind::legacy_symmetric;
+    })) << "A v29 snapshot cannot invent directional bounds that were not present in its original schema.";
 
     const std::vector<SemanticReportFunction> report_functions{
         {callee, *callee_graph,
-         "uint64_t type_neutral_relay(uint64_t bits) {\n"
+         "uint64_t typed_requirement_relay(uint64_t bits) {\n"
+         "    uint64_t ignored = bits + 1;\n"
          "    return bits;\n"
          "}"},
         {integer_caller, *integer_graph,
          "uint64_t integer_type_caller(uint64_t x) {\n"
          "    uint64_t bits = x + 1;\n"
-         "    return type_neutral_relay(bits);\n"
+         "    return typed_requirement_relay(bits);\n"
          "}"},
         {floating_caller, *floating_graph,
          "uint64_t floating_type_caller(double x) {\n"
          "    double bits = x + x;\n"
-         "    return type_neutral_relay(bits);\n"
+         "    return typed_requirement_relay(bits);\n"
          "}"},
     };
     verify_semantic_reports(
         *global_dfg, "ContextualScalarTypeAlternativesAcrossSharedHelper",
-        "Two callers transfer integer and floating-point bit patterns through the same type-neutral callee. The "
-        "semantic model must carry each machine-use interpretation along its own matched call context.",
+        "Two callers transfer integer and floating-point bit patterns through one helper whose body also requires "
+        "integer arithmetic. Lower alternatives flow into the formal; the upper use requirement flows back to each "
+        "actual with its own invocation context.",
         report_functions, model,
         {"The shared RCX formal receives an integer interpretation from one caller and a floating interpretation "
          "from the other.",
          "The two alternatives remain context-qualified and do not establish source-level type equality."},
-        {"Exact COPY, call-argument, and call-return relations provide the transfer route."},
-        {"A type observed on one caller route is not propagated into the sibling invocation context."});
+        {"The report distinguishes lower alternatives from upper requirements on the shared formal and its callers."},
+        {"A type bound observed on one caller route is not propagated into the sibling invocation context."});
 }
 
 /// Verifies the S1.1 stress-plan relay where one object crosses two transit functions without a synthetic RAX copy.

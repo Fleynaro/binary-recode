@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v19-7d254803b061973906d373d1e3698ba602f02ce279b533e0773819f70e9fecbf` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-a3b49d4639b6e3b166118530a80c37402fa42e00d5682dea8c393b4d2599d98f` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Memory accesses / transparent queries | 8 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 49 / 8 / 19 / 11 |
+| Relations / fields / type uses / frontiers | 49 / 8 / 27 / 11 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -343,29 +343,37 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O4 (late_may_target_mutator_B / V2)` | data pointer | 64 bits | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
-| `O3 (late_may_target_mutator_B / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
-| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
-| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
-| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
-| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
-| `O60 (late_may_target_driver / V24)` | data pointer | 64 bits | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
-| `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
-| `O40 (late_may_target_driver / V4)` | boolean | 8 bits | must | - | `O17 (late_may_target_driver / op4)` |
-| `O39 (late_may_target_driver / V3)` | integer | 32 bits | must | - | `O17 (late_may_target_driver / op4)` |
-| `O40 (late_may_target_driver / V4)` | boolean | 8 bits | must | - | `O18 (late_may_target_driver / op5)` |
-| `O45 (late_may_target_driver / V9)` | boolean | 8 bits | must | - | `O27 (late_may_target_driver / op14)` |
-| `O37 (late_may_target_driver / V1)` | integer | 64 bits | must | - | `O27 (late_may_target_driver / op14)` |
-| `O46 (late_may_target_driver / V10)` | integer | 64 bits | must | - | `O28 (late_may_target_driver / op15)` |
-| `O37 (late_may_target_driver / V1)` | integer | 64 bits | must | - | `O28 (late_may_target_driver / op15)` |
-| `O45 (late_may_target_driver / V9)` | boolean | 8 bits | must | - | `O30 (late_may_target_driver / op17)` |
-| `O61 (late_may_target_driver / V25)` | code pointer | unspecified | must | - | `O26 (late_may_target_driver / op13)` |
-| `O42 (late_may_target_driver / V6)` | data pointer | 64 bits | must | C2 / `true` | `O22 (late_may_target_driver / op9)` |
-| `O47 (late_may_target_driver / V11)` | integer | 64 bits | must | - | `O29 (late_may_target_driver / op16)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O4 (late_may_target_mutator_B / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
+| `O4 (late_may_target_mutator_B / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
+| `O3 (late_may_target_mutator_B / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
+| `O3 (late_may_target_mutator_B / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
+| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
+| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
+| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
+| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
+| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
+| `O52 (late_may_target_driver / V16)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
+| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
+| `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
+| `O60 (late_may_target_driver / V24)` | data pointer | 64 bits | lower alternative | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
+| `O60 (late_may_target_driver / V24)` | data pointer | 64 bits | upper requirement | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
+| `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | lower alternative | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
+| `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | upper requirement | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
+| `O40 (late_may_target_driver / V4)` | boolean | 8 bits | lower alternative | must | - | `O17 (late_may_target_driver / op4)` |
+| `O39 (late_may_target_driver / V3)` | integer | 32 bits | upper requirement | must | - | `O17 (late_may_target_driver / op4)` |
+| `O40 (late_may_target_driver / V4)` | boolean | 8 bits | upper requirement | must | - | `O18 (late_may_target_driver / op5)` |
+| `O45 (late_may_target_driver / V9)` | boolean | 8 bits | lower alternative | must | - | `O27 (late_may_target_driver / op14)` |
+| `O37 (late_may_target_driver / V1)` | integer | 64 bits | upper requirement | must | - | `O27 (late_may_target_driver / op14)` |
+| `O46 (late_may_target_driver / V10)` | integer | 64 bits | lower alternative | must | - | `O28 (late_may_target_driver / op15)` |
+| `O37 (late_may_target_driver / V1)` | integer | 64 bits | upper requirement | must | - | `O28 (late_may_target_driver / op15)` |
+| `O45 (late_may_target_driver / V9)` | boolean | 8 bits | upper requirement | must | - | `O30 (late_may_target_driver / op17)` |
+| `O61 (late_may_target_driver / V25)` | code pointer | unspecified | upper requirement | must | - | `O26 (late_may_target_driver / op13)` |
+| `O42 (late_may_target_driver / V6)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O22 (late_may_target_driver / op9)` |
+| `O47 (late_may_target_driver / V11)` | integer | 64 bits | lower alternative | must | - | `O29 (late_may_target_driver / op16)` |
 
 ## Invocation-context field views
 

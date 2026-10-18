@@ -7,8 +7,8 @@ A returning call has both its normal continuation and a provider-supplied except
 | Item | Value |
 |---|---|
 | Program identity | `exception-noreturn-routes-v1` |
-| Model identity | `psm-model-sha256-v19-24f4a20087feac3ba3af0b58f978c8af3dc127b7c8cd3977d601cc989ef8865f` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-d8c5a7392c8e190938b7df37c00caa5e274135873361c584c9ac84455c0f74da` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A returning call has both its normal continuation and a provider-supplied except
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 10 / 2 / 6 / 4 |
+| Relations / fields / type uses / frontiers | 10 / 2 / 10 / 4 |
 | Source instructions / exact encodings / observed bytes | 8 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -220,16 +220,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O19 (exception_noreturn_caller / V8)` | data pointer | 64 bits | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
-| `O13 (exception_noreturn_caller / V2)` | data pointer | 64 bits | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
-| `O12 (exception_noreturn_caller / V1)` | data pointer | 64 bits | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
-| `O15 (exception_noreturn_caller / V4)` | data pointer | 64 bits | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
-| `O17 (exception_noreturn_caller / V6)` | code pointer | unspecified | must | - | `O4 (exception_noreturn_caller / op1)` |
-| `O18 (exception_noreturn_caller / V7)` | code pointer | unspecified | must | - | `O5 (exception_noreturn_caller / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O19 (exception_noreturn_caller / V8)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
+| `O19 (exception_noreturn_caller / V8)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
+| `O13 (exception_noreturn_caller / V2)` | data pointer | 64 bits | lower alternative | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
+| `O13 (exception_noreturn_caller / V2)` | data pointer | 64 bits | upper requirement | unknown | C0 / `unreachable` | `O7 (exception_noreturn_caller / op4)` |
+| `O12 (exception_noreturn_caller / V1)` | data pointer | 64 bits | lower alternative | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
+| `O12 (exception_noreturn_caller / V1)` | data pointer | 64 bits | upper requirement | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
+| `O15 (exception_noreturn_caller / V4)` | data pointer | 64 bits | lower alternative | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
+| `O15 (exception_noreturn_caller / V4)` | data pointer | 64 bits | upper requirement | unknown | C1 / `unknown(cfg_path)` | `O10 (exception_noreturn_caller / op7)` |
+| `O17 (exception_noreturn_caller / V6)` | code pointer | unspecified | upper requirement | must | - | `O4 (exception_noreturn_caller / op1)` |
+| `O18 (exception_noreturn_caller / V7)` | code pointer | unspecified | upper requirement | must | - | `O5 (exception_noreturn_caller / op2)` |
 
 ## Typed guard atoms
 

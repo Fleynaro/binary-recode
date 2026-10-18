@@ -7,8 +7,8 @@ A pointer slot and the object reached through its loaded contents produce distin
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-slot-child-v1` |
-| Model identity | `psm-model-sha256-v19-6f72d4a0e9d55bc716894f10dfc64c5d1ba93f93a41033852c8b45e99ee4e13a` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-9ec42db099e2591a7c0f417a76d9e9cfb05106ab89b8ebcf147bcd68b1a40895` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A pointer slot and the object reached through its loaded contents produce distin
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 2 / 5 / 0 |
+| Relations / fields / type uses / frontiers | 14 / 2 / 10 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -123,15 +123,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O9 (pointer_slot_child / V5)` | data pointer | 64 bits | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
-| `O5 (pointer_slot_child / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
-| `O6 (pointer_slot_child / V2)` | data pointer | 64 bits | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
-| `O7 (pointer_slot_child / V3)` | data pointer | 64 bits | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
-| `O6 (pointer_slot_child / V2)` | data pointer | unspecified | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O9 (pointer_slot_child / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| `O9 (pointer_slot_child / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| `O5 (pointer_slot_child / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| `O5 (pointer_slot_child / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| `O6 (pointer_slot_child / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
+| `O6 (pointer_slot_child / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
+| `O7 (pointer_slot_child / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
+| `O7 (pointer_slot_child / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (pointer_slot_child / op4)` |
+| `O6 (pointer_slot_child / V2)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
+| `O6 (pointer_slot_child / V2)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O1 (pointer_slot_child / op2)` |
 
 ## Typed guard atoms
 

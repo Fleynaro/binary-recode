@@ -7,8 +7,8 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v19-f36b58f5fa90a501e64593592bbad067f0c5770617e16c426ee30f7d28348c8e` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-7a8b0cd621617d6d375820173c3672382cb71fe4b73aa62860b803c3656950c4` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Memory accesses / transparent queries | 4 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 27 / 4 / 17 / 1 |
+| Relations / fields / type uses / frontiers | 27 / 4 / 25 / 1 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -166,27 +166,35 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
-| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
-| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
-| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
-| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
-| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
-| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
-| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
-| `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | must | - | `O3 (conditional_alias_tag / op4)` |
-| `O16 (conditional_alias_tag / V2)` | integer | 32 bits | must | - | `O3 (conditional_alias_tag / op4)` |
-| `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | must | - | `O4 (conditional_alias_tag / op5)` |
-| `O28 (conditional_alias_tag / V14)` | boolean | 8 bits | must | - | `O6 (conditional_alias_tag / op7)` |
-| `O18 (conditional_alias_tag / V4)` | data pointer | 64 bits | must | C0 / `true` | `O8 (conditional_alias_tag / op9)` |
-| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
-| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
-| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
-| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
+| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
+| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
+| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
+| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
+| `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
+| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
+| `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
+| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | lower alternative | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | upper requirement | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | lower alternative | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | upper requirement | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | lower alternative | must | - | `O3 (conditional_alias_tag / op4)` |
+| `O16 (conditional_alias_tag / V2)` | integer | 32 bits | upper requirement | must | - | `O3 (conditional_alias_tag / op4)` |
+| `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | upper requirement | must | - | `O4 (conditional_alias_tag / op5)` |
+| `O28 (conditional_alias_tag / V14)` | boolean | 8 bits | upper requirement | must | - | `O6 (conditional_alias_tag / op7)` |
+| `O18 (conditional_alias_tag / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O8 (conditional_alias_tag / op9)` |
+| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | lower alternative | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
+| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | upper requirement | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
+| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | lower alternative | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
+| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | upper requirement | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
 
 ## Typed guard atoms
 

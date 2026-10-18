@@ -7,8 +7,8 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Item | Value |
 |---|---|
 | Program identity | `signed-unsigned-ordering-guards-v1` |
-| Model identity | `psm-model-sha256-v19-4d5a3239381775240f68c50ab5935c1d75aa741e7ec551c3704b5b936b89d700` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-958eecc6d82873613e277c48b367dfdf565ca573858d8ab1956f4f51a23a107e` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 46 / 4 / 24 / 2 |
+| Relations / fields / type uses / frontiers | 46 / 4 / 32 / 2 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -197,34 +197,42 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
-| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
-| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
-| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
-| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
-| `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
-| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
-| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
-| `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
-| `O10 (unsigned_fallthrough_guard / V2)` | integer | 32 bits | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
-| `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | must | - | `O3 (unsigned_fallthrough_guard / op4)` |
-| `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | must | - | `O24 (signed_ordering_guard / op3)` |
-| `O32 (signed_ordering_guard / V2)` | integer | 32 bits | must | - | `O24 (signed_ordering_guard / op3)` |
-| `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | must | - | `O25 (signed_ordering_guard / op4)` |
-| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O0 (unsigned_fallthrough_guard / op1)` |
-| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
-| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
-| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | must | C6 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
-| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
-| `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O22 (signed_ordering_guard / op1)` |
-| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | must | C10 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
-| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
-| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | must | C10 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
-| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
+| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
+| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
+| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
+| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
+| `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
+| `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
+| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
+| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
+| `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
+| `O10 (unsigned_fallthrough_guard / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
+| `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (unsigned_fallthrough_guard / op4)` |
+| `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | lower alternative | must | - | `O24 (signed_ordering_guard / op3)` |
+| `O32 (signed_ordering_guard / V2)` | integer | 32 bits | upper requirement | must | - | `O24 (signed_ordering_guard / op3)` |
+| `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | upper requirement | must | - | `O25 (signed_ordering_guard / op4)` |
+| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O0 (unsigned_fallthrough_guard / op1)` |
+| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | lower alternative | must | C6 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
+| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | upper requirement | must | C6 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
+| `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O4 (unsigned_fallthrough_guard / op5)` |
+| `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O22 (signed_ordering_guard / op1)` |
+| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | lower alternative | must | C10 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
+| `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | lower alternative | must | C11 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | upper requirement | must | C10 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
+| `O37 (signed_ordering_guard / V7)` | data pointer | 64 bits | upper requirement | must | C11 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O27 (signed_ordering_guard / op6)` |
 
 ## Typed guard atoms
 

@@ -7,8 +7,8 @@ S3.1 stage T6_UnknownAgain: T6 retracts every candidate and reopens the residual
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v19-568d271725e9a7655624ff95f9bbb5e2d29a3b523771c39c89d222cee00f50de` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-646568e0f13dd0384da155aaae1847456ac3411b41960dd216d1e3edc6a1da0c` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ S3.1 stage T6_UnknownAgain: T6 retracts every candidate and reopens the residual
 | Memory accesses / transparent queries | 7 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 50 / 7 / 21 / 4 |
+| Relations / fields / type uses / frontiers | 50 / 7 / 36 / 4 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -309,31 +309,46 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O5 (fx_action_A / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (fx_action_A / op2)` |
-| `O3 (fx_action_A / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (fx_action_A / op2)` |
-| `O17 (fx_action_C / V4)` | data pointer | 64 bits | must | C1 / `true` | `O10 (fx_action_C / op2)` |
-| `O14 (fx_action_C / V1)` | data pointer | 64 bits | must | C1 / `true` | `O10 (fx_action_C / op2)` |
-| `O17 (fx_action_C / V4)` | data pointer | 64 bits | must | C1 / `true` | `O12 (fx_action_C / op4)` |
-| `O15 (fx_action_C / V2)` | data pointer | 64 bits | must | C1 / `true` | `O12 (fx_action_C / op4)` |
-| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
-| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
-| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
-| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
-| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
-| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
-| `O53 (fx_action_B / V3)` | data pointer | 64 bits | must | C4 / `true` | `O49 (fx_action_B / op2)` |
-| `O51 (fx_action_B / V1)` | data pointer | 64 bits | must | C4 / `true` | `O49 (fx_action_B / op2)` |
-| `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
-| `O37 (fx_dynamic_action_dispatch / V4)` | integer | 32 bits | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
-| `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | must | - | `O28 (fx_dynamic_action_dispatch / op6)` |
-| `O47 (fx_dynamic_action_dispatch / V14)` | code pointer | unspecified | must | - | `O30 (fx_dynamic_action_dispatch / op8)` |
-| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | must | C2 / `true` | `O23 (fx_dynamic_action_dispatch / op1)` |
-| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | must | C10 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | must | C10 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O5 (fx_action_A / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_action_A / op2)` |
+| `O5 (fx_action_A / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_action_A / op2)` |
+| `O3 (fx_action_A / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (fx_action_A / op2)` |
+| `O3 (fx_action_A / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (fx_action_A / op2)` |
+| `O17 (fx_action_C / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (fx_action_C / op2)` |
+| `O17 (fx_action_C / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (fx_action_C / op2)` |
+| `O14 (fx_action_C / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (fx_action_C / op2)` |
+| `O14 (fx_action_C / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (fx_action_C / op2)` |
+| `O17 (fx_action_C / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (fx_action_C / op4)` |
+| `O17 (fx_action_C / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (fx_action_C / op4)` |
+| `O15 (fx_action_C / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (fx_action_C / op4)` |
+| `O15 (fx_action_C / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (fx_action_C / op4)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
+| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
+| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
+| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
+| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
+| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
+| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | upper requirement | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
+| `O53 (fx_action_B / V3)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O49 (fx_action_B / op2)` |
+| `O53 (fx_action_B / V3)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O49 (fx_action_B / op2)` |
+| `O51 (fx_action_B / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `true` | `O49 (fx_action_B / op2)` |
+| `O51 (fx_action_B / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `true` | `O49 (fx_action_B / op2)` |
+| `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | lower alternative | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
+| `O37 (fx_dynamic_action_dispatch / V4)` | integer | 32 bits | upper requirement | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
+| `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | upper requirement | must | - | `O28 (fx_dynamic_action_dispatch / op6)` |
+| `O47 (fx_dynamic_action_dispatch / V14)` | code pointer | unspecified | upper requirement | must | - | `O30 (fx_dynamic_action_dispatch / op8)` |
+| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (fx_dynamic_action_dispatch / op1)` |
+| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
+| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | must | C10 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | must | C10 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
 
 ## Typed guard atoms
 

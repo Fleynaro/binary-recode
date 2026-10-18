@@ -7,8 +7,8 @@ An adjustor thunk subtracts 0x10 from its RCX receiver, passes the adjusted poin
 | Item | Value |
 |---|---|
 | Program identity | `m14-interprocedural-adjustor-v1` |
-| Model identity | `psm-model-sha256-v19-6180648af8ea43415629eb7d4cb687d091d47ccda40b5ba44484fc7ea0e6fd67` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-d073fbda90b6db47bf378884d6abcd63e114c4529cc620bd63286af80effaaf0` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ An adjustor thunk subtracts 0x10 from its RCX receiver, passes the adjusted poin
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 21 / 2 / 10 / 0 |
+| Relations / fields / type uses / frontiers | 19 / 2 / 8 / 0 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -174,20 +174,18 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O17 (m14_adjustor_thunk / V5)` | code pointer | unspecified | must | - | `O11 (m14_adjustor_thunk / op3)` |
-| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | may | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
-| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O0 (m14_adjusted_base_method / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O5 (m14_adjusted_base_method / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O3 (m14_adjusted_base_method / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (m14_adjusted_base_method / op2)` |
+| `O17 (m14_adjustor_thunk / V5)` | code pointer | unspecified | upper requirement | must | - | `O11 (m14_adjustor_thunk / op3)` |
+| `O14 (m14_adjustor_thunk / V2)` | data pointer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
+| `O13 (m14_adjustor_thunk / V1)` | data pointer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O10 (m14_adjustor_thunk / op2)` |
+| `O15 (m14_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | `O11 (m14_adjustor_thunk / op3)` |
 
 ## Invocation-context field views
 
@@ -236,10 +234,8 @@ flowchart LR
   O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O13 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O15
   O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
-  O5 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O0| O3
   O15 -.->|address expression / delta -16 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O13
   O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
-  O5 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O0| O3
   O13 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O15
 ```
 
@@ -261,10 +257,8 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +16 bytes | address calculation | O13 | unspecified | O15 | unspecified | 1 | `true` | may | 11 |
 | address expression / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 1 | `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | may | 0 |
 | address expression / delta -16 bytes | address calculation | O15 | unspecified | O13 | unspecified | 1 | `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | may | 9 |
 | subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 1 | `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | may | 0 |
 | subobject / delta +16 bytes | address calculation | O13 | unspecified | O15 | unspecified | 1 | `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` | may | 9 |
 
 ## Independent machine oracle

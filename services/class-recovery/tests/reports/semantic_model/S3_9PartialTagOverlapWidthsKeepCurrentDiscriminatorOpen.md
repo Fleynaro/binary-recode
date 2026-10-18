@@ -7,8 +7,8 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v19-d91c3b463bfb74fbc78fe4f609831e026728b165469a2e87fde9d3c855baf3e7` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-883f2638b49ac1a25229fc50ca9827f2acd9a8cbca989b377b006d207498884f` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Memory accesses / transparent queries | 15 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 150 / 15 / 105 / 6 |
+| Relations / fields / type uses / frontiers | 150 / 15 / 135 / 6 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -330,115 +330,145 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
-| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
-| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
-| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
-| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
-| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
-| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
-| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
-| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
-| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
-| `O18 (partial_tag_overlap_2_bytes / V3)` | boolean | 8 bits | must | - | `O2 (partial_tag_overlap_2_bytes / op3)` |
-| `O17 (partial_tag_overlap_2_bytes / V2)` | integer | 32 bits | must | - | `O2 (partial_tag_overlap_2_bytes / op3)` |
-| `O18 (partial_tag_overlap_2_bytes / V3)` | boolean | 8 bits | must | - | `O3 (partial_tag_overlap_2_bytes / op4)` |
-| `O23 (partial_tag_overlap_2_bytes / V8)` | boolean | 8 bits | must | - | `O10 (partial_tag_overlap_2_bytes / op11)` |
-| `O22 (partial_tag_overlap_2_bytes / V7)` | integer | 32 bits | must | - | `O10 (partial_tag_overlap_2_bytes / op11)` |
-| `O23 (partial_tag_overlap_2_bytes / V8)` | boolean | 8 bits | must | - | `O11 (partial_tag_overlap_2_bytes / op12)` |
-| `O54 (partial_tag_overlap_1_byte / V3)` | boolean | 8 bits | must | - | `O38 (partial_tag_overlap_1_byte / op3)` |
-| `O53 (partial_tag_overlap_1_byte / V2)` | integer | 32 bits | must | - | `O38 (partial_tag_overlap_1_byte / op3)` |
-| `O54 (partial_tag_overlap_1_byte / V3)` | boolean | 8 bits | must | - | `O39 (partial_tag_overlap_1_byte / op4)` |
-| `O59 (partial_tag_overlap_1_byte / V8)` | boolean | 8 bits | must | - | `O46 (partial_tag_overlap_1_byte / op11)` |
-| `O58 (partial_tag_overlap_1_byte / V7)` | integer | 32 bits | must | - | `O46 (partial_tag_overlap_1_byte / op11)` |
-| `O59 (partial_tag_overlap_1_byte / V8)` | boolean | 8 bits | must | - | `O47 (partial_tag_overlap_1_byte / op12)` |
-| `O90 (partial_tag_overlap_4_bytes / V3)` | boolean | 8 bits | must | - | `O74 (partial_tag_overlap_4_bytes / op3)` |
-| `O89 (partial_tag_overlap_4_bytes / V2)` | integer | 32 bits | must | - | `O74 (partial_tag_overlap_4_bytes / op3)` |
-| `O90 (partial_tag_overlap_4_bytes / V3)` | boolean | 8 bits | must | - | `O75 (partial_tag_overlap_4_bytes / op4)` |
-| `O95 (partial_tag_overlap_4_bytes / V8)` | boolean | 8 bits | must | - | `O82 (partial_tag_overlap_4_bytes / op11)` |
-| `O94 (partial_tag_overlap_4_bytes / V7)` | integer | 32 bits | must | - | `O82 (partial_tag_overlap_4_bytes / op11)` |
-| `O95 (partial_tag_overlap_4_bytes / V8)` | boolean | 8 bits | must | - | `O83 (partial_tag_overlap_4_bytes / op12)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O0 (partial_tag_overlap_2_bytes / op1)` |
-| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | must | C16 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | must | C17 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | must | C19 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | must | C20 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | must | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | must | C13 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | must | C13 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O5 (partial_tag_overlap_2_bytes / op6)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C16 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C17 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O7 (partial_tag_overlap_2_bytes / op8)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C19 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C20 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O36 (partial_tag_overlap_1_byte / op1)` |
-| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | must | C28 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | must | C29 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | must | C30 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | must | C32 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | must | C33 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | must | C34 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | must | C24 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | must | C25 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | must | C26 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C24 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C25 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | must | C26 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O41 (partial_tag_overlap_1_byte / op6)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C28 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C29 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C30 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O43 (partial_tag_overlap_1_byte / op8)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C32 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C33 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | must | C34 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O72 (partial_tag_overlap_4_bytes / op1)` |
-| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | must | C41 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | must | C42 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | must | C43 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | must | C45 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
-| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | must | C46 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O85 (partial_tag_overlap_4_bytes / op14)` |
-| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | must | C47 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
-| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | must | C37 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | must | C38 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | must | C39 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C37 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C38 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | must | C39 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O77 (partial_tag_overlap_4_bytes / op6)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C41 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C42 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C43 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O79 (partial_tag_overlap_4_bytes / op8)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C45 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C46 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O85 (partial_tag_overlap_4_bytes / op14)` |
-| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | must | C47 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (partial_tag_overlap_2_bytes / op2)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
+| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
+| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (partial_tag_overlap_2_bytes / op7)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
+| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
+| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (partial_tag_overlap_2_bytes / op9)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O9 (partial_tag_overlap_2_bytes / op10)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
+| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
+| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | upper requirement | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O14 (partial_tag_overlap_2_bytes / op15)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O37 (partial_tag_overlap_1_byte / op2)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
+| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
+| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O42 (partial_tag_overlap_1_byte / op7)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
+| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
+| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O44 (partial_tag_overlap_1_byte / op9)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | lower alternative | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | upper requirement | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O45 (partial_tag_overlap_1_byte / op10)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
+| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
+| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | upper requirement | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O50 (partial_tag_overlap_1_byte / op15)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C6 / `true` | `O73 (partial_tag_overlap_4_bytes / op2)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
+| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
+| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O78 (partial_tag_overlap_4_bytes / op7)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
+| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
+| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O80 (partial_tag_overlap_4_bytes / op9)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C7 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O81 (partial_tag_overlap_4_bytes / op10)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | lower alternative | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
+| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
+| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | upper requirement | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O86 (partial_tag_overlap_4_bytes / op15)` |
+| `O18 (partial_tag_overlap_2_bytes / V3)` | boolean | 8 bits | lower alternative | must | - | `O2 (partial_tag_overlap_2_bytes / op3)` |
+| `O17 (partial_tag_overlap_2_bytes / V2)` | integer | 32 bits | upper requirement | must | - | `O2 (partial_tag_overlap_2_bytes / op3)` |
+| `O18 (partial_tag_overlap_2_bytes / V3)` | boolean | 8 bits | upper requirement | must | - | `O3 (partial_tag_overlap_2_bytes / op4)` |
+| `O23 (partial_tag_overlap_2_bytes / V8)` | boolean | 8 bits | lower alternative | must | - | `O10 (partial_tag_overlap_2_bytes / op11)` |
+| `O22 (partial_tag_overlap_2_bytes / V7)` | integer | 32 bits | upper requirement | must | - | `O10 (partial_tag_overlap_2_bytes / op11)` |
+| `O23 (partial_tag_overlap_2_bytes / V8)` | boolean | 8 bits | upper requirement | must | - | `O11 (partial_tag_overlap_2_bytes / op12)` |
+| `O54 (partial_tag_overlap_1_byte / V3)` | boolean | 8 bits | lower alternative | must | - | `O38 (partial_tag_overlap_1_byte / op3)` |
+| `O53 (partial_tag_overlap_1_byte / V2)` | integer | 32 bits | upper requirement | must | - | `O38 (partial_tag_overlap_1_byte / op3)` |
+| `O54 (partial_tag_overlap_1_byte / V3)` | boolean | 8 bits | upper requirement | must | - | `O39 (partial_tag_overlap_1_byte / op4)` |
+| `O59 (partial_tag_overlap_1_byte / V8)` | boolean | 8 bits | lower alternative | must | - | `O46 (partial_tag_overlap_1_byte / op11)` |
+| `O58 (partial_tag_overlap_1_byte / V7)` | integer | 32 bits | upper requirement | must | - | `O46 (partial_tag_overlap_1_byte / op11)` |
+| `O59 (partial_tag_overlap_1_byte / V8)` | boolean | 8 bits | upper requirement | must | - | `O47 (partial_tag_overlap_1_byte / op12)` |
+| `O90 (partial_tag_overlap_4_bytes / V3)` | boolean | 8 bits | lower alternative | must | - | `O74 (partial_tag_overlap_4_bytes / op3)` |
+| `O89 (partial_tag_overlap_4_bytes / V2)` | integer | 32 bits | upper requirement | must | - | `O74 (partial_tag_overlap_4_bytes / op3)` |
+| `O90 (partial_tag_overlap_4_bytes / V3)` | boolean | 8 bits | upper requirement | must | - | `O75 (partial_tag_overlap_4_bytes / op4)` |
+| `O95 (partial_tag_overlap_4_bytes / V8)` | boolean | 8 bits | lower alternative | must | - | `O82 (partial_tag_overlap_4_bytes / op11)` |
+| `O94 (partial_tag_overlap_4_bytes / V7)` | integer | 32 bits | upper requirement | must | - | `O82 (partial_tag_overlap_4_bytes / op11)` |
+| `O95 (partial_tag_overlap_4_bytes / V8)` | boolean | 8 bits | upper requirement | must | - | `O83 (partial_tag_overlap_4_bytes / op12)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O0 (partial_tag_overlap_2_bytes / op1)` |
+| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C16 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O20 (partial_tag_overlap_2_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C17 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C19 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C20 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O24 (partial_tag_overlap_2_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O19 (partial_tag_overlap_2_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C13 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C11 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O16 (partial_tag_overlap_2_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C13 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O5 (partial_tag_overlap_2_bytes / op6)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C15 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C16 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C17 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O7 (partial_tag_overlap_2_bytes / op8)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C19 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C20 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O26 (partial_tag_overlap_2_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C21 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O13 (partial_tag_overlap_2_bytes / op14)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | lower alternative | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O36 (partial_tag_overlap_1_byte / op1)` |
+| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | lower alternative | must | C28 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | lower alternative | must | C29 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O56 (partial_tag_overlap_1_byte / V5)` | data pointer | 64 bits | lower alternative | must | C30 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | lower alternative | must | C32 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | lower alternative | must | C33 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O60 (partial_tag_overlap_1_byte / V9)` | data pointer | 64 bits | lower alternative | must | C34 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | lower alternative | must | C24 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | lower alternative | must | C25 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O55 (partial_tag_overlap_1_byte / V4)` | data pointer | 64 bits | lower alternative | must | C26 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | upper requirement | must | C24 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | upper requirement | must | C25 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O52 (partial_tag_overlap_1_byte / V1)` | data pointer | 64 bits | upper requirement | must | C26 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O41 (partial_tag_overlap_1_byte / op6)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C28 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C29 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C30 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O43 (partial_tag_overlap_1_byte / op8)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C32 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C33 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O62 (partial_tag_overlap_1_byte / V11)` | data pointer | 64 bits | upper requirement | must | C34 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O49 (partial_tag_overlap_1_byte / op14)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | lower alternative | must | C8 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O72 (partial_tag_overlap_4_bytes / op1)` |
+| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C41 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C42 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O92 (partial_tag_overlap_4_bytes / V5)` | data pointer | 64 bits | lower alternative | must | C43 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C45 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C46 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| `O96 (partial_tag_overlap_4_bytes / V9)` | data pointer | 64 bits | lower alternative | must | C47 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C37 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C38 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O91 (partial_tag_overlap_4_bytes / V4)` | data pointer | 64 bits | lower alternative | must | C39 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C37 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C38 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O88 (partial_tag_overlap_4_bytes / V1)` | data pointer | 64 bits | upper requirement | must | C39 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O77 (partial_tag_overlap_4_bytes / op6)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C41 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C42 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C43 / `(((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)) && ((true && value:v2[unique:slot1:4] == const:1:4))` | `O79 (partial_tag_overlap_4_bytes / op8)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C45 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C46 / `((true && value:v2[unique:slot1:4] == const:1:4)) && (((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4))` | `O85 (partial_tag_overlap_4_bytes / op14)` |
+| `O98 (partial_tag_overlap_4_bytes / V11)` | data pointer | 64 bits | upper requirement | must | C47 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v7[unique:slot6:4] == const:2:4)` | `O85 (partial_tag_overlap_4_bytes / op14)` |
 
 ## Typed guard atoms
 

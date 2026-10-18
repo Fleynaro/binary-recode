@@ -7,8 +7,8 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v19-e3c9529b38c7897eb4e5687f9497c03a2b3e125b663102ac4ffe105b417fba4c` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-b771d3cb61f0b95db46daba7d6def40fe3cc725b4ccff44d98ae3db25fb33344` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Memory accesses / transparent queries | 9 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 61 / 10 / 33 / 11 |
+| Relations / fields / type uses / frontiers | 59 / 10 / 44 / 11 |
 | Source instructions / exact encodings / observed bytes | 28 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -457,43 +457,54 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (primary_field_method / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (primary_field_method / op2)` |
-| `O4 (primary_field_method / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (primary_field_method / op2)` |
-| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
-| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
-| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | must | C2 / `true` | `O34 (complete_object_secondary_dispatch / op3)` |
-| `O49 (complete_object_secondary_dispatch / V2)` | data pointer | 64 bits | must | C2 / `true` | `O36 (complete_object_secondary_dispatch / op5)` |
-| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | 64 bits | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
-| `O51 (complete_object_secondary_dispatch / V4)` | data pointer | 64 bits | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
-| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
-| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | 64 bits | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
-| `O55 (complete_object_secondary_dispatch / V8)` | data pointer | 64 bits | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
-| `O19 (secondary_receiver_adjusting_thunk / V5)` | code pointer | unspecified | must | - | `O13 (secondary_receiver_adjusting_thunk / op3)` |
-| `O52 (complete_object_secondary_dispatch / V5)` | code pointer | unspecified | must | - | `O41 (complete_object_secondary_dispatch / op10)` |
-| `O56 (complete_object_secondary_dispatch / V9)` | code pointer | unspecified | must | - | `O46 (complete_object_secondary_dispatch / op15)` |
-| `O53 (complete_object_secondary_dispatch / V6)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O41 (complete_object_secondary_dispatch / op10)` |
-| `O16 (secondary_receiver_adjusting_thunk / V2)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
-| `O57 (complete_object_secondary_dispatch / V10)` | data pointer | 64 bits | must | C2 / `true` | `O45 (complete_object_secondary_dispatch / op14)` |
-| `O59 (complete_object_secondary_dispatch / V12)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O40 (complete_object_secondary_dispatch / op9)` |
-| `O7 (primary_field_method / V4)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O41 (complete_object_secondary_dispatch / op10)` |
-| `O15 (secondary_receiver_adjusting_thunk / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O12 (secondary_receiver_adjusting_thunk / op2)` |
-| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
-| `O17 (secondary_receiver_adjusting_thunk / V3)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O46 (complete_object_secondary_dispatch / op15)` |
-| `O4 (primary_field_method / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (primary_field_method / op2)` |
-| `O17 (secondary_receiver_adjusting_thunk / V3)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
-| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | may | C1 / `true` | `O22 (complete_object_health_method / op2)` |
-| `O57 (complete_object_secondary_dispatch / V10)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O46 (complete_object_secondary_dispatch / op15)` |
-| `O7 (primary_field_method / V4)` | data pointer | 64 bits | may | C0 / `true` | `O1 (primary_field_method / op2)` |
-| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | may | C1 / `true` | `O22 (complete_object_health_method / op2)` |
-| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O45 (complete_object_secondary_dispatch / op14)` |
-| `O4 (primary_field_method / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O0 (primary_field_method / op1)` |
-| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O21 (complete_object_health_method / op1)` |
-| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | unspecified | must | C2 / `true` | `O37 (complete_object_secondary_dispatch / op6)` |
-| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | unspecified | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (primary_field_method / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (primary_field_method / op2)` |
+| `O7 (primary_field_method / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (primary_field_method / op2)` |
+| `O4 (primary_field_method / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (primary_field_method / op2)` |
+| `O4 (primary_field_method / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (primary_field_method / op2)` |
+| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
+| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
+| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
+| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O22 (complete_object_health_method / op2)` |
+| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O34 (complete_object_secondary_dispatch / op3)` |
+| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O34 (complete_object_secondary_dispatch / op3)` |
+| `O49 (complete_object_secondary_dispatch / V2)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O36 (complete_object_secondary_dispatch / op5)` |
+| `O49 (complete_object_secondary_dispatch / V2)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O36 (complete_object_secondary_dispatch / op5)` |
+| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
+| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
+| `O51 (complete_object_secondary_dispatch / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
+| `O51 (complete_object_secondary_dispatch / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O39 (complete_object_secondary_dispatch / op8)` |
+| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
+| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
+| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
+| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
+| `O55 (complete_object_secondary_dispatch / V8)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
+| `O55 (complete_object_secondary_dispatch / V8)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O44 (complete_object_secondary_dispatch / op13)` |
+| `O19 (secondary_receiver_adjusting_thunk / V5)` | code pointer | unspecified | upper requirement | must | - | `O13 (secondary_receiver_adjusting_thunk / op3)` |
+| `O52 (complete_object_secondary_dispatch / V5)` | code pointer | unspecified | upper requirement | must | - | `O41 (complete_object_secondary_dispatch / op10)` |
+| `O56 (complete_object_secondary_dispatch / V9)` | code pointer | unspecified | upper requirement | must | - | `O46 (complete_object_secondary_dispatch / op15)` |
+| `O53 (complete_object_secondary_dispatch / V6)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O41 (complete_object_secondary_dispatch / op10)` |
+| `O16 (secondary_receiver_adjusting_thunk / V2)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
+| `O57 (complete_object_secondary_dispatch / V10)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O45 (complete_object_secondary_dispatch / op14)` |
+| `O59 (complete_object_secondary_dispatch / V12)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | `O40 (complete_object_secondary_dispatch / op9)` |
+| `O15 (secondary_receiver_adjusting_thunk / V1)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O12 (secondary_receiver_adjusting_thunk / op2)` |
+| `O17 (secondary_receiver_adjusting_thunk / V3)` | data pointer | 64 bits | lower alternative | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O46 (complete_object_secondary_dispatch / op15)` |
+| `O17 (secondary_receiver_adjusting_thunk / V3)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
+| `O15 (secondary_receiver_adjusting_thunk / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
+| `O57 (complete_object_secondary_dispatch / V10)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O46 (complete_object_secondary_dispatch / op15)` |
+| `O16 (secondary_receiver_adjusting_thunk / V2)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O12 (secondary_receiver_adjusting_thunk / op2)` |
+| `O48 (complete_object_secondary_dispatch / V1)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` | `O45 (complete_object_secondary_dispatch / op14)` |
+| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O13 (secondary_receiver_adjusting_thunk / op3)` |
+| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O22 (complete_object_health_method / op2)` |
+| `O25 (complete_object_health_method / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O21 (complete_object_health_method / op1)` |
+| `O28 (complete_object_health_method / V4)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | `O21 (complete_object_health_method / op1)` |
+| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O37 (complete_object_secondary_dispatch / op6)` |
+| `O50 (complete_object_secondary_dispatch / V3)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O37 (complete_object_secondary_dispatch / op6)` |
+| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | unspecified | lower alternative | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
+| `O54 (complete_object_secondary_dispatch / V7)` | data pointer | unspecified | upper requirement | must | C2 / `true` | `O42 (complete_object_secondary_dispatch / op11)` |
 
 ## Invocation-context field views
 
@@ -604,13 +615,11 @@ flowchart LR
   O28 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O22| O25
   O15 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O13| O17
   O7 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O4
   O28 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O25
   O28 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O21| O25
   O50 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O38| O51
   O54 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O43| O55
   O7 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O4
   O28 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O25
   O28 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O21| O25
 ```
@@ -669,13 +678,11 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O25 | unspecified | 1 | `true` | must | 22 |
 | subobject / delta +16 bytes | address calculation | O15 | unspecified | O17 | unspecified | 3 | `true` | may | 13 |
 | address expression / delta +8 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +8 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | may | 0 |
 | address expression / delta +32 bytes | address calculation | O28 | unspecified | O25 | unspecified | 1 | `true` | must | 21 |
 | address expression / delta +32 bytes | address calculation | O28 | unspecified | O25 | unspecified | 3 | `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | may | 21 |
 | address expression / delta +0 bytes | address calculation | O50 | unspecified | O51 | unspecified | 2 | `true` | must | 38 |
 | address expression / delta +0 bytes | address calculation | O54 | unspecified | O55 | unspecified | 2 | `true` | must | 43 |
 | subobject / delta +8 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +8 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` | may | 0 |
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O25 | unspecified | 1 | `true` | must | 21 |
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O25 | unspecified | 3 | `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` | may | 21 |
 

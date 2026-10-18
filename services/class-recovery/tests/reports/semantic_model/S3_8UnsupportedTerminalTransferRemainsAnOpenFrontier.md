@@ -7,8 +7,8 @@ A precise +0x08 field read executes before an opaque terminal transfer. The prov
 | Item | Value |
 |---|---|
 | Program identity | `s3-8-unsupported-terminal-transfer-frontier` |
-| Model identity | `psm-model-sha256-v19-ac1feb4fb3a1c818a991d73a9cc1e2b770efb6621120c0dcbabd93e70c6672b1` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-9c1af869207c412f95ddfa6a6d28af697045880b58fcbacdb28aa4b1072ec9e4` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A precise +0x08 field read executes before an opaque terminal transfer. The prov
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 2 / 4 / 3 |
+| Relations / fields / type uses / frontiers | 14 / 2 / 8 / 3 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -136,14 +136,18 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
-| `O6 (unsupported_terminal_transfer / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
-| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
-| `O8 (unsupported_terminal_transfer / V3)` | data pointer | 64 bits | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
+| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
+| `O6 (unsupported_terminal_transfer / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
+| `O6 (unsupported_terminal_transfer / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unsupported_terminal_transfer / op2)` |
+| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | lower alternative | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
+| `O10 (unsupported_terminal_transfer / V5)` | data pointer | 64 bits | upper requirement | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
+| `O8 (unsupported_terminal_transfer / V3)` | data pointer | 64 bits | lower alternative | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
+| `O8 (unsupported_terminal_transfer / V3)` | data pointer | 64 bits | upper requirement | unknown | C1 / `unknown(cfg_path)` | `O4 (unsupported_terminal_transfer / op5)` |
 
 ## Typed guard atoms
 

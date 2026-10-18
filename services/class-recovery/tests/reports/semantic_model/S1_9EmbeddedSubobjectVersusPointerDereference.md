@@ -7,8 +7,8 @@ The fixture reads an inline Transform field through (owner+0x08)+0x10+0x04, read
 | Item | Value |
 |---|---|
 | Program identity | `s1-9-embedded-versus-pointer-v1` |
-| Model identity | `psm-model-sha256-v19-777f47d2c4b723913026f25b2435a022db00025c41bb9a493e467137d9e05f95` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-122927612630a5f8667af1cfdb62bbf88bf16f230720f0e45795523665881bc0` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The fixture reads an inline Transform field through (owner+0x08)+0x10+0x04, read
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 66 / 5 / 25 / 0 |
+| Relations / fields / type uses / frontiers | 64 / 5 / 33 / 0 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -246,35 +246,43 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O17 (s1_9_transform_reader / V4)` | data pointer | 64 bits | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
-| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
-| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
-| `O34 (s1_9_embedded_pointer_reader / V3)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
-| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
-| `O36 (s1_9_embedded_pointer_reader / V5)` | data pointer | 64 bits | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
-| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | 64 bits | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
-| `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
-| `O8 (s1_9_call_embedded_transform / V5)` | code pointer | unspecified | must | - | `O2 (s1_9_call_embedded_transform / op3)` |
-| `O16 (s1_9_transform_reader / V3)` | floating point | 32 bits | must | - | `O12 (s1_9_transform_reader / op3)` |
-| `O15 (s1_9_transform_reader / V2)` | floating point | 32 bits | must | - | `O12 (s1_9_transform_reader / op3)` |
-| `O41 (s1_9_embedded_pointer_reader / V10)` | floating point | 32 bits | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
-| `O35 (s1_9_embedded_pointer_reader / V4)` | floating point | 32 bits | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
-| `O40 (s1_9_embedded_pointer_reader / V9)` | floating point | 32 bits | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
-| `O5 (s1_9_call_embedded_transform / V2)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O2 (s1_9_call_embedded_transform / op3)` |
-| `O32 (s1_9_embedded_pointer_reader / V1)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
-| `O33 (s1_9_embedded_pointer_reader / V2)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
-| `O38 (s1_9_embedded_pointer_reader / V7)` | data pointer | 64 bits | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
-| `O4 (s1_9_call_embedded_transform / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O1 (s1_9_call_embedded_transform / op2)` |
-| `O17 (s1_9_transform_reader / V4)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O2 (s1_9_call_embedded_transform / op3)` |
-| `O6 (s1_9_call_embedded_transform / V3)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O2 (s1_9_call_embedded_transform / op3)` |
-| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | may | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
-| `O17 (s1_9_transform_reader / V4)` | data pointer | 64 bits | may | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
-| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O10 (s1_9_transform_reader / op1)` |
-| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | unspecified | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O17 (s1_9_transform_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
+| `O17 (s1_9_transform_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
+| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
+| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
+| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O34 (s1_9_embedded_pointer_reader / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O34 (s1_9_embedded_pointer_reader / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| `O42 (s1_9_embedded_pointer_reader / V11)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| `O36 (s1_9_embedded_pointer_reader / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| `O36 (s1_9_embedded_pointer_reader / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O8 (s1_9_call_embedded_transform / V5)` | code pointer | unspecified | upper requirement | must | - | `O2 (s1_9_call_embedded_transform / op3)` |
+| `O16 (s1_9_transform_reader / V3)` | floating point | 32 bits | lower alternative | must | - | `O12 (s1_9_transform_reader / op3)` |
+| `O15 (s1_9_transform_reader / V2)` | floating point | 32 bits | upper requirement | must | - | `O12 (s1_9_transform_reader / op3)` |
+| `O41 (s1_9_embedded_pointer_reader / V10)` | floating point | 32 bits | lower alternative | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
+| `O35 (s1_9_embedded_pointer_reader / V4)` | floating point | 32 bits | upper requirement | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
+| `O40 (s1_9_embedded_pointer_reader / V9)` | floating point | 32 bits | upper requirement | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
+| `O5 (s1_9_call_embedded_transform / V2)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O2 (s1_9_call_embedded_transform / op3)` |
+| `O32 (s1_9_embedded_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O33 (s1_9_embedded_pointer_reader / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O38 (s1_9_embedded_pointer_reader / V7)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O38 (s1_9_embedded_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
+| `O4 (s1_9_call_embedded_transform / V1)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O1 (s1_9_call_embedded_transform / op2)` |
+| `O33 (s1_9_embedded_pointer_reader / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O32 (s1_9_embedded_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
+| `O6 (s1_9_call_embedded_transform / V3)` | data pointer | 64 bits | upper requirement | may | C2 / `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | `O2 (s1_9_call_embedded_transform / op3)` |
+| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
+| `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
 
 ## Invocation-context field views
 
@@ -374,7 +382,6 @@ flowchart LR
   O6 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O2| O4
   O6 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O0| O4
   O17 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O14
-  O17 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O10| O14
   O42 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O32
   O32 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O22| O33
   O33 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O34
@@ -383,7 +390,6 @@ flowchart LR
   O38 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O28| O39
   O6 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O0| O4
   O17 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O14
-  O17 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O10| O14
   O42 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O32
   O32 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O22| O33
   O33 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O34
@@ -444,7 +450,6 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O6 | unspecified | O4 | unspecified | 2 | `true` | may | 2 |
 | address expression / delta +8 bytes | address calculation | O6 | unspecified | O4 | unspecified | 2 | `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | may | 0 |
 | address expression / delta +16 bytes | address calculation | O17 | unspecified | O14 | unspecified | 0 | `true` | must | 10 |
-| address expression / delta +16 bytes | address calculation | O17 | unspecified | O14 | unspecified | 2 | `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | may | 10 |
 | address expression / delta +8 bytes | address calculation | O42 | unspecified | O32 | unspecified | 1 | `true` | must | 21 |
 | address expression / delta +16 bytes | address calculation | O32 | unspecified | O33 | unspecified | 1 | `true` | must | 22 |
 | address expression / delta +4 bytes | address calculation | O33 | unspecified | O34 | unspecified | 1 | `true` | must | 23 |
@@ -453,7 +458,6 @@ flowchart LR
 | address expression / delta +4 bytes | address calculation | O38 | unspecified | O39 | unspecified | 1 | `true` | must | 28 |
 | subobject / delta +8 bytes | address calculation | O6 | unspecified | O4 | unspecified | 2 | `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | may | 0 |
 | subobject / delta +16 bytes | address calculation | O17 | unspecified | O14 | unspecified | 0 | `true` | must | 10 |
-| subobject / delta +16 bytes | address calculation | O17 | unspecified | O14 | unspecified | 2 | `callsite(psm-function-sha256-v1-2be24ad89641acc355b4437aaf88814cb6785cf054ef4bb2b735a9b61e6c9f2b,op=3) && (true)` | may | 10 |
 | subobject / delta +8 bytes | address calculation | O42 | unspecified | O32 | unspecified | 1 | `true` | must | 21 |
 | subobject / delta +16 bytes | address calculation | O32 | unspecified | O33 | unspecified | 1 | `true` | must | 22 |
 | subobject / delta +4 bytes | address calculation | O33 | unspecified | O34 | unspecified | 1 | `true` | must | 23 |

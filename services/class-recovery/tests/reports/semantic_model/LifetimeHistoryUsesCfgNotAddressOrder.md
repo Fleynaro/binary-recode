@@ -7,8 +7,8 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v19-a132f429b74592da4f994bfe0e77ff13b99218f5e4a9736b043f4ad3e12abc2e` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-c49341ad40213cce52dcede5c7d1989c917ff12072e69011f8fdad007940683c` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 9 / 3 |
+| Relations / fields / type uses / frontiers | 20 / 2 / 13 / 3 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -150,19 +150,23 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O16 (cfg_lifetime_history_join / V7)` | data pointer | 64 bits | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
-| `O11 (cfg_lifetime_history_join / V2)` | data pointer | 64 bits | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
-| `O23 (cfg_lifetime_history_join / V14)` | data pointer | 64 bits | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
-| `O14 (cfg_lifetime_history_join / V5)` | data pointer | 64 bits | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
-| `O13 (cfg_lifetime_history_join / V4)` | boolean | 8 bits | must | - | `O2 (cfg_lifetime_history_join / op3)` |
-| `O13 (cfg_lifetime_history_join / V4)` | boolean | 8 bits | must | - | `O3 (cfg_lifetime_history_join / op4)` |
-| `O25 (cfg_lifetime_history_join / V16)` | code pointer | unspecified | must | - | `O8 (cfg_lifetime_history_join / op9)` |
-| `O14 (cfg_lifetime_history_join / V5)` | data pointer | 64 bits | must | C6 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O5 (cfg_lifetime_history_join / op6)` |
-| `O23 (cfg_lifetime_history_join / V14)` | data pointer | 64 bits | must | C6 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O5 (cfg_lifetime_history_join / op6)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O16 (cfg_lifetime_history_join / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
+| `O16 (cfg_lifetime_history_join / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
+| `O11 (cfg_lifetime_history_join / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
+| `O11 (cfg_lifetime_history_join / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (cfg_lifetime_history_join / op2)` |
+| `O23 (cfg_lifetime_history_join / V14)` | data pointer | 64 bits | lower alternative | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
+| `O23 (cfg_lifetime_history_join / V14)` | data pointer | 64 bits | upper requirement | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
+| `O14 (cfg_lifetime_history_join / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
+| `O14 (cfg_lifetime_history_join / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O6 (cfg_lifetime_history_join / op7)` |
+| `O13 (cfg_lifetime_history_join / V4)` | boolean | 8 bits | lower alternative | must | - | `O2 (cfg_lifetime_history_join / op3)` |
+| `O13 (cfg_lifetime_history_join / V4)` | boolean | 8 bits | upper requirement | must | - | `O3 (cfg_lifetime_history_join / op4)` |
+| `O25 (cfg_lifetime_history_join / V16)` | code pointer | unspecified | upper requirement | must | - | `O8 (cfg_lifetime_history_join / op9)` |
+| `O14 (cfg_lifetime_history_join / V5)` | data pointer | 64 bits | lower alternative | must | C6 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O5 (cfg_lifetime_history_join / op6)` |
+| `O23 (cfg_lifetime_history_join / V14)` | data pointer | 64 bits | upper requirement | must | C6 / `((true && const:1:1 != const:0:1) &#124;&#124; (true && const:1:1 == const:0:1))` | `O5 (cfg_lifetime_history_join / op6)` |
 
 ## Typed guard atoms
 

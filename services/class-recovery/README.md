@@ -129,8 +129,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v29 while
-retaining read compatibility with schemas v2-v29. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v30 while
+retaining read compatibility with schemas v2-v30. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -148,7 +148,8 @@ Complete Object Locator evidence. Schema v25 adds provider contract IDs to async
 relations and preserves the new relation kinds while older snapshots remain readable without fabricated callback
 facts. Schema v27 adds explicit machine-use observations; schema v28 adds abstract memory regions and PointsTo/Escape
 rows; schema v29 persists signed region-relative byte coordinates while older v28 rows migrate with their offsets
-unknown. The analyzer first obtains the actual table address point from the object-vptr
+unknown. Schema v30 persists directional lower alternatives and upper type requirements; older rows retain their
+historical symmetric interpretation. The analyzer first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain
 unresolved evidence, and an unmapped slot does not prove that RTTI is absent.

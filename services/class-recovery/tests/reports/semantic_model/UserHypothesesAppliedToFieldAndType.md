@@ -7,8 +7,8 @@ A client supplies one tentative SameType relation and one alternate offset for a
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v19-c691f53cb52eb4aeb1dc7f22431fbe3d331d714955586bf3da557bc70605804c` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-1c0676e43743582aa53e07aead34f4959f4331fde78cc1bd6b4069d28a92a82b` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A client supplies one tentative SameType relation and one alternate offset for a
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 19 / 3 / 4 / 0 |
+| Relations / fields / type uses / frontiers | 19 / 3 / 8 / 0 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -165,14 +165,18 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
-| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
-| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O7 (hypothesis_left_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O4 (hypothesis_left_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (hypothesis_left_reader / op2)` |
+| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O18 (hypothesis_right_reader / V4)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
+| `O15 (hypothesis_right_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (hypothesis_right_reader / op2)` |
 
 ## Typed guard atoms
 

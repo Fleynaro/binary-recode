@@ -282,12 +282,13 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     }
 
     std::set<std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
-                        SemanticEvidenceStrength, std::uint32_t>> evidence_identities;
+                        SemanticEvidenceStrength, std::uint32_t, SemanticTypeBoundKind>> evidence_identities;
     std::vector<SemanticTypeEvidence> unique_evidence;
     unique_evidence.reserve(model.type_evidence.size());
     for (const auto& evidence : model.type_evidence) {
         const auto identity = std::tuple{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
-                                         evidence.provenance_occurrence, evidence.strength, evidence.context_id};
+                                         evidence.provenance_occurrence, evidence.strength, evidence.context_id,
+                                         evidence.bound_kind};
         if (evidence_identities.insert(identity).second)
             unique_evidence.push_back(evidence);
     }
@@ -1639,7 +1640,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_type_flow_contract = model.rule_set_version == "program-semantic-model.rules.v19";
+    const bool has_directional_type_contract = model.rule_set_version == "program-semantic-model.rules.v20";
+    const bool has_type_flow_contract = has_directional_type_contract ||
+                                        model.rule_set_version == "program-semantic-model.rules.v19";
     const bool has_region_displacement_contract = has_type_flow_contract ||
         model.rule_set_version == "program-semantic-model.rules.v18";
     const bool has_abstract_memory_contract = has_region_displacement_contract ||
@@ -1653,7 +1656,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
+    identity.component(has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
+                       : has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
                        : has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
                        : has_abstract_memory_contract ? "recode.program_semantic_model.identity.v15"
                        : has_use_observation_contract ? "recode.program_semantic_model.identity.v14"
@@ -2166,6 +2170,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(evidence.provenance_occurrence);
         identity.integer(std::to_underlying(evidence.strength));
         identity.integer(evidence.context_id);
+        if (has_directional_type_contract)
+            identity.integer(std::to_underlying(evidence.bound_kind));
     }
     if (has_use_observation_contract) {
         identity.component("semantic-use-observation-table.v1");
@@ -5171,8 +5177,8 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                    static_cast<std::int64_t>(maximum_transfer_depth));
     const auto initial_type_evidence = model.type_evidence.size();
     const auto initial_object_groups = model.object_groups.size();
-    using PointerState =
-        std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, SemanticEvidenceStrength>;
+    using PointerState = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t,
+                                   SemanticEvidenceStrength, SemanticTypeBoundKind>;
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
@@ -5204,7 +5210,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
         if (evidence.strength == SemanticEvidenceStrength::unknown)
             continue;
         const PointerState state{evidence.subject_occurrence, evidence.bit_width, evidence.context_id,
-                                 evidence.strength};
+                                 evidence.strength, evidence.bound_kind};
         if (known_pointer_states.insert(state).second) {
             propagation_depths.emplace(state, 0U);
             pending.push_back(state);
@@ -5214,7 +5220,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     std::vector<SemanticTypeEvidence> derived_evidence;
     std::set<std::uint32_t> depth_limited_occurrences;
     while (!pending.empty()) {
-        const auto [source, width, source_context, source_strength] = pending.front();
+        const auto [source, width, source_context, source_strength, bound_kind] = pending.front();
         pending.pop_front();
         const auto adjacency = transfer_adjacency.find(source);
         if (adjacency == transfer_adjacency.end())
@@ -5228,16 +5234,22 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                 ? relation.source_bits->end_bit - relation.source_bits->begin_bit : 0U;
             if (!address_transform && range_width != width)
                 continue;
+            // Concrete pointer outputs move forward; dereference/call input requirements move backward. Legacy
+            // snapshots keep the previous symmetric transfer rule because their evidence polarity is unavailable.
+            const bool forward = relation.source_occurrence == source;
+            if ((bound_kind == SemanticTypeBoundKind::lower_alternative && !forward) ||
+                (bound_kind == SemanticTypeBoundKind::upper_requirement && forward))
+                continue;
             const auto destination = relation.source_occurrence == source ? relation.destination_occurrence
                                                                            : relation.source_occurrence;
             const auto context = relation.context_id == no_context ? source_context : relation.context_id;
             const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
                 std::to_underlying(source_strength), std::to_underlying(relation.strength)));
-            const PointerState state{destination, width, context, strength};
+            const PointerState state{destination, width, context, strength, bound_kind};
             if (known_pointer_states.contains(state))
                 continue;
             const auto source_depth = propagation_depths.find(
-                PointerState{source, width, source_context, source_strength});
+                PointerState{source, width, source_context, source_strength, bound_kind});
             const auto next_depth = source_depth == propagation_depths.end() ? 1U : source_depth->second + 1U;
             if (next_depth > maximum_transfer_depth) {
                 if (depth_limited_occurrences.insert(destination).second) {
@@ -5256,7 +5268,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
             const auto provenance = relation.boundary_occurrence.value_or(
                 relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
             derived_evidence.push_back(SemanticTypeEvidence{
-                destination, SemanticTypeKind::data_pointer, width, provenance, strength, context});
+                destination, SemanticTypeKind::data_pointer, width, provenance, strength, context, bound_kind});
         }
     }
     model.type_evidence.insert(model.type_evidence.end(), derived_evidence.begin(), derived_evidence.end());
@@ -7822,9 +7834,17 @@ public:
                     const auto bits = root_value->second->storage
                                           ? root_value->second->storage->size * 8U
                                           : 0U;
+                    // A concrete dereference both supplies a pointer-valued alternative and imposes a pointer-use
+                    // requirement. Keeping both bounds lets the interpretation travel through a returned COPY
+                    // while still propagating consumers backward to the callsite that supplied the pointer.
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         root_occurrence->second, SemanticTypeKind::data_pointer, bits,
-                        operation_occurrence->second, model->fields[field_index].strength, context_id});
+                        operation_occurrence->second, model->fields[field_index].strength, context_id,
+                        SemanticTypeBoundKind::lower_alternative});
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        root_occurrence->second, SemanticTypeKind::data_pointer, bits,
+                        operation_occurrence->second, model->fields[field_index].strength, context_id,
+                        SemanticTypeBoundKind::upper_requirement});
                 }
                 // The address expression itself is also used as a pointer even when normalization rebases it to
                 // an earlier function-entry value. Keeping both roles lets clients distinguish a pointer value
@@ -7841,7 +7861,12 @@ public:
                                                : 0U;
                         model->type_evidence.push_back(SemanticTypeEvidence{
                             occurrence->second, SemanticTypeKind::data_pointer, width,
-                            operation_occurrence->second, model->fields[field_index].strength, context_id});
+                            operation_occurrence->second, model->fields[field_index].strength, context_id,
+                            SemanticTypeBoundKind::lower_alternative});
+                        model->type_evidence.push_back(SemanticTypeEvidence{
+                            occurrence->second, SemanticTypeKind::data_pointer, width,
+                            operation_occurrence->second, model->fields[field_index].strength, context_id,
+                            SemanticTypeBoundKind::upper_requirement});
                     }
                 }
                 static_cast<void>(operation);
@@ -7884,7 +7909,9 @@ public:
                 const auto operation_occurrence = item.operation_occurrences.find(operation.id);
                 if (operation_occurrence == item.operation_occurrences.end())
                     continue;
-                const auto add_type = [&](GlobalDfgId value_id, SemanticTypeKind kind) {
+                // Operation outputs describe produced lower alternatives; consumed operands are upper requirements.
+                const auto add_type = [&](GlobalDfgId value_id, SemanticTypeKind kind,
+                                          SemanticTypeBoundKind bound_kind) {
                     const auto value_occurrence = item.value_occurrences.find(value_id);
                     if (value_occurrence == item.value_occurrences.end())
                         return;
@@ -7901,16 +7928,18 @@ public:
                                            : 0U;
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         value_occurrence->second, kind, width, operation_occurrence->second,
-                        SemanticEvidenceStrength::must});
+                        SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(), bound_kind});
                 };
                 if (operation.output && type_kinds.output_kind)
-                    add_type(*operation.output, *type_kinds.output_kind);
+                    add_type(*operation.output, *type_kinds.output_kind,
+                             SemanticTypeBoundKind::lower_alternative);
                 if (type_kinds.input_kind) {
                     for (std::size_t input_ordinal = 0; input_ordinal < operation.inputs.size(); ++input_ordinal) {
                         if (type_kinds.constrained_input_ordinal &&
                             input_ordinal != *type_kinds.constrained_input_ordinal)
                             continue;
-                        add_type(operation.inputs[input_ordinal], *type_kinds.input_kind);
+                        add_type(operation.inputs[input_ordinal], *type_kinds.input_kind,
+                                 SemanticTypeBoundKind::upper_requirement);
                     }
                 }
             }
@@ -7922,7 +7951,8 @@ public:
                 if (target != item.value_occurrences.end() && operation != item.operation_occurrences.end())
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         target->second, SemanticTypeKind::code_pointer, 0U, operation->second,
-                        SemanticEvidenceStrength::must});
+                        SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(),
+                        SemanticTypeBoundKind::upper_requirement});
             }
         }
 
@@ -9378,11 +9408,11 @@ public:
                                 model->type_evidence.push_back(SemanticTypeEvidence{
                                     source_occurrence->second, SemanticTypeKind::vector_value,
                                     static_cast<std::uint32_t>(source_bits->end_bit), call_operation->second,
-                                    strength, context});
+                                    strength, context, SemanticTypeBoundKind::lower_alternative});
                                 model->type_evidence.push_back(SemanticTypeEvidence{
                                     formal_occurrence->second, SemanticTypeKind::vector_value,
                                     static_cast<std::uint32_t>(destination_bits->end_bit), call_operation->second,
-                                    strength, context});
+                                    strength, context, SemanticTypeBoundKind::upper_requirement});
                                 ++vector_argument_binding_count;
                             }
                             if (source_work == &caller) {
@@ -9487,11 +9517,11 @@ public:
                             model->type_evidence.push_back(SemanticTypeEvidence{
                                 source_occurrence->second, SemanticTypeKind::vector_value,
                                 static_cast<std::uint32_t>(source_bits->end_bit), call_operation->second,
-                                strength, context});
+                                strength, context, SemanticTypeBoundKind::lower_alternative});
                             model->type_evidence.push_back(SemanticTypeEvidence{
                                 effect_occurrence->second, SemanticTypeKind::vector_value,
                                 static_cast<std::uint32_t>(destination_bits->end_bit), call_operation->second,
-                                strength, context});
+                                strength, context, SemanticTypeBoundKind::upper_requirement});
                             ++vector_return_binding_count;
                         }
                         model->relations.push_back(SemanticRelationFact{
@@ -9646,11 +9676,11 @@ public:
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         source_occurrence, SemanticTypeKind::data_pointer, pointer_width_bits,
                         registration_occurrence, SemanticEvidenceStrength::hypothesis,
-                        std::numeric_limits<std::uint32_t>::max()});
+                        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         *formal_occurrence, SemanticTypeKind::data_pointer, pointer_width_bits,
                         boundary_occurrence, SemanticEvidenceStrength::hypothesis,
-                        std::numeric_limits<std::uint32_t>::max()});
+                        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
                     ++binding_count;
                 } else {
                     ++binding_count;
@@ -9862,7 +9892,10 @@ public:
         }
         std::map<std::pair<std::size_t, GlobalDfgId>, std::uint32_t> local_adjustment_contexts;
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> combined_adjustment_contexts;
+        std::set<std::tuple<std::size_t, std::uint32_t, std::uint32_t, SemanticEvidenceStrength>>
+            reverse_seeded_adjustment_states;
         std::uint64_t pointer_adjustment_work_items{};
+        std::uint64_t pointer_adjustment_reverse_requirement_count{};
         bool pointer_adjustment_budget_exhausted{};
         // Guard strings are explanatory renderings; exact textual repetition is redundant while structured edge
         // identities remain in the context table and preserve distinct branch provenance.
@@ -9997,14 +10030,29 @@ public:
                     continue;
                 auto& owner = work[function_index];
                 const auto source_states = pointer_states_by_occurrence.find(source_occurrence);
-                if (source_states == pointer_states_by_occurrence.end())
+                const auto destination_states = pointer_states_by_occurrence.find(destination_occurrence);
+                if (source_states == pointer_states_by_occurrence.end() &&
+                    destination_states == pointer_states_by_occurrence.end())
                     continue;
                 const auto local_context = local_adjustment_context(owner, adjustment.operation);
                 const auto local_guard = model->contexts[local_context].predicate;
                 const auto& guard_context = model->contexts[local_context];
                 const bool guard_is_complete = guard_context.strength != SemanticEvidenceStrength::unknown;
-                const auto state_snapshot = source_states->second;
-                for (const auto& [source_context, source_strength] : state_snapshot) {
+                // A pointer-valued adjustment result can be identified by a later consumer before the base value
+                // receives any independent pointer use. Retain both directions: source evidence flows forward,
+                // while a destination requirement seeds a conservative source requirement through the arithmetic.
+                std::vector<std::pair<PointerContextState, bool>> state_snapshot;
+                const bool infer_source_from_result = source_states == pointer_states_by_occurrence.end();
+                if (!infer_source_from_result)
+                    for (const auto& state : source_states->second)
+                        if (!reverse_seeded_adjustment_states.contains(
+                                {function_index, source_occurrence, state.first, state.second}))
+                            state_snapshot.emplace_back(state, false);
+                if (infer_source_from_result && destination_states != pointer_states_by_occurrence.end())
+                    for (const auto& state : destination_states->second)
+                        state_snapshot.emplace_back(state, true);
+                for (const auto& [pointer_state, requirement_flows_backward] : state_snapshot) {
+                    const auto [source_context, source_strength] = pointer_state;
                     if (++pointer_adjustment_work_items > policy.maximum_work_items) {
                         pointer_adjustment_budget_exhausted = true;
                         model->complete = false;
@@ -10040,6 +10088,23 @@ public:
                     }
                     if (strength == SemanticEvidenceStrength::unknown)
                         continue;
+                    if (requirement_flows_backward) {
+                        auto& source_contexts = pointer_states_by_occurrence[source_occurrence];
+                        if (source_contexts.emplace(context, strength).second) {
+                            reverse_seeded_adjustment_states.emplace(
+                                function_index, source_occurrence, context, strength);
+                            const auto width = source_occurrence < type_value_widths.size()
+                                ? type_value_widths[source_occurrence] : 0U;
+                            if (width != 0U) {
+                                model->type_evidence.push_back(SemanticTypeEvidence{
+                                    source_occurrence, SemanticTypeKind::data_pointer, width,
+                                    boundary_occurrence, strength, context,
+                                    SemanticTypeBoundKind::upper_requirement});
+                                ++pointer_adjustment_reverse_requirement_count;
+                            }
+                            pointer_adjustments_changed = true;
+                        }
+                    }
                     const PointerContextState destination_state{context, strength};
                     if (pointer_states_by_occurrence[destination_occurrence].insert(destination_state).second)
                         pointer_adjustments_changed = true;
@@ -10243,7 +10308,13 @@ public:
                     model->type_evidence.push_back(SemanticTypeEvidence{
                         *content, SemanticTypeKind::data_pointer, 0U,
                         model->fields[field_index].operation_occurrence,
-                        model->fields[field_index].strength, model->fields[field_index].context_id});
+                        model->fields[field_index].strength, model->fields[field_index].context_id,
+                        SemanticTypeBoundKind::lower_alternative});
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        *content, SemanticTypeKind::data_pointer, 0U,
+                        model->fields[field_index].operation_occurrence,
+                        model->fields[field_index].strength, model->fields[field_index].context_id,
+                        SemanticTypeBoundKind::upper_requirement});
                 }
             }
         }
@@ -10668,6 +10739,8 @@ public:
                        static_cast<std::int64_t>(masked_guard_operand_mapping_count));
         span.attribute("class_recovery.address_adjustment_relation_count",
                        static_cast<std::int64_t>(address_adjustment_relation_count));
+        span.attribute("class_recovery.pointer_adjustment_reverse_requirement_count",
+                       static_cast<std::int64_t>(pointer_adjustment_reverse_requirement_count));
         span.attribute("class_recovery.duplicate_relation_fact_count",
                        static_cast<std::int64_t>(removed_relation_facts));
         span.attribute("class_recovery.duplicate_type_evidence_count",
@@ -10696,7 +10769,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 47>{
+            std::array<telemetry::Field, 48>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -10750,6 +10823,8 @@ public:
                                  static_cast<std::int64_t>(masked_guard_operand_mapping_count)},
                 telemetry::Field{"address_adjustment_relation_count",
                                  static_cast<std::int64_t>(address_adjustment_relation_count)},
+                telemetry::Field{"pointer_adjustment_reverse_requirement_count",
+                                 static_cast<std::int64_t>(pointer_adjustment_reverse_requirement_count)},
                 telemetry::Field{"pointer_call_input_query_count",
                                  static_cast<std::int64_t>(pointer_call_input_query_count)},
                 telemetry::Field{"pointer_call_address_root_count",

@@ -1,22 +1,22 @@
 # ContextualScalarTypeAlternativesAcrossSharedHelper
 
-Two callers transfer integer and floating-point bit patterns through the same type-neutral callee. The semantic model must carry each machine-use interpretation along its own matched call context.
+Two callers transfer integer and floating-point bit patterns through one helper whose body also requires integer arithmetic. Lower alternatives flow into the formal; the upper use requirement flows back to each actual with its own invocation context.
 
 ## Analysis manifest
 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-scalar-type-alternatives-v1` |
-| Model identity | `psm-model-sha256-v19-ffad6423682dcbd367aa1dbe0da437c5bd47922348c90fbfcf65784c1e230955` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-0cd292ef03384fe65452a1326df4cc64abab947a20d45eeca7eb1a0146138bb7` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
-| Functions / operations / values | 3 / 7 / 11 |
+| Functions / operations / values | 3 / 8 / 13 |
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 12 / 0 / 16 / 0 |
+| Relations / fields / type uses / frontiers | 15 / 0 / 18 / 0 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -27,7 +27,7 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 | Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
 |---|---:|---:|---|---|---:|
 | `integer_type_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
-| `type_neutral_relay` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `typed_requirement_relay` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `floating_type_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
@@ -37,19 +37,20 @@ These are the exact ABI, call-effect, and byte-order facts retained from each so
 | Function | Memory byte order | ABI calling convention | Machine call effects |
 |---|---|---|---|
 | `integer_type_caller` at `ram:0x842000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
-| `type_neutral_relay` at `ram:0x842100` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `typed_requirement_relay` at `ram:0x842100` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `floating_type_caller` at `ram:0x842200` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 
-## Function type_neutral_relay
+## Function typed_requirement_relay
 
-Entry: `ram:0x842100`; graph revision: 1; operations: 1; values: 2.
+Entry: `ram:0x842100`; graph revision: 1; operations: 2; values: 4.
 
 ### Independent source-model oracle
 
 ```c
-uint64_t type_neutral_relay(uint64_t bits) {
+uint64_t typed_requirement_relay(uint64_t bits) {
+    uint64_t ignored = bits + 1;
     return bits;
 }
 ```
@@ -59,6 +60,7 @@ uint64_t type_neutral_relay(uint64_t bits) {
 | Address | P-code ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
 | ram:0x842100 | 0 | COPY | register:0x0:8 | register:0x8:8 |
+| ram:0x842100 | 1 | INT_ADD | unique:0x842200:8 | register:0x8:8, const:0x1:8 |
 
 ### Local CFG
 
@@ -87,7 +89,7 @@ Entry: `ram:0x842000`; graph revision: 2; operations: 3; values: 5.
 ```c
 uint64_t integer_type_caller(uint64_t x) {
     uint64_t bits = x + 1;
-    return type_neutral_relay(bits);
+    return typed_requirement_relay(bits);
 }
 ```
 
@@ -126,7 +128,7 @@ Entry: `ram:0x842200`; graph revision: 3; operations: 3; values: 4.
 ```c
 uint64_t floating_type_caller(double x) {
     double bits = x + x;
-    return type_neutral_relay(bits);
+    return typed_requirement_relay(bits);
 }
 ```
 
@@ -163,16 +165,16 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 | Group | Members |
 |---:|---|
 | 0 | O3 (F0/V1), O4 (F0/V2) |
-| 1 | O9 (F1/V1), O10 (F1/V2) |
-| 2 | O14 (F2/V1), O15 (F2/V2) |
+| 1 | O10 (F1/V1), O12 (F1/V3) |
+| 2 | O17 (F2/V1), O18 (F2/V2) |
 
 ## Semantic quantity domains
 
 | Domain | Members | Rules |
 |---:|---|---|
 | 0 | O3, O4, O5 | `copy.same-width.bits.v1`, `integer.constant.quantity_update.v1` |
-| 1 | O9, O10 | `copy.same-width.bits.v1` |
-| 2 | O14, O15 | `copy.same-width.bits.v1` |
+| 1 | O10, O11, O12 | `copy.same-width.bits.v1`, `integer.constant.quantity_update.v1` |
+| 2 | O17, O18 | `copy.same-width.bits.v1` |
 
 ## Recovered field observations
 
@@ -207,26 +209,28 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O3 (integer_type_caller / V1)` | integer | 64 bits | must | - | `O0 (integer_type_caller / op1)` |
-| `O5 (integer_type_caller / V3)` | integer | 64 bits | must | - | `O0 (integer_type_caller / op1)` |
-| `O7 (integer_type_caller / V5)` | code pointer | unspecified | must | - | `O2 (integer_type_caller / op3)` |
-| `O14 (floating_type_caller / V1)` | floating point | 64 bits | must | - | `O11 (floating_type_caller / op1)` |
-| `O16 (floating_type_caller / V3)` | floating point | 64 bits | must | - | `O11 (floating_type_caller / op1)` |
-| `O17 (floating_type_caller / V4)` | code pointer | unspecified | must | - | `O13 (floating_type_caller / op3)` |
-| `O4 (integer_type_caller / V2)` | integer | 64 bits | must | - | `O1 (integer_type_caller / op2)` |
-| `O15 (floating_type_caller / V2)` | floating point | 64 bits | must | - | `O12 (floating_type_caller / op2)` |
-| `O10 (type_neutral_relay / V2)` | integer | 64 bits | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
-| `O10 (type_neutral_relay / V2)` | floating point | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O13 (floating_type_caller / op3)` |
-| `O9 (type_neutral_relay / V1)` | integer | 64 bits | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O8 (type_neutral_relay / op1)` |
-| `O4 (integer_type_caller / V2)` | integer | 64 bits | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
-| `O9 (type_neutral_relay / V1)` | floating point | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O8 (type_neutral_relay / op1)` |
-| `O15 (floating_type_caller / V2)` | floating point | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O13 (floating_type_caller / op3)` |
-| `O3 (integer_type_caller / V1)` | integer | 64 bits | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O1 (integer_type_caller / op2)` |
-| `O14 (floating_type_caller / V1)` | floating point | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O12 (floating_type_caller / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O3 (integer_type_caller / V1)` | integer | 64 bits | lower alternative | must | - | `O0 (integer_type_caller / op1)` |
+| `O5 (integer_type_caller / V3)` | integer | 64 bits | upper requirement | must | - | `O0 (integer_type_caller / op1)` |
+| `O7 (integer_type_caller / V5)` | code pointer | unspecified | upper requirement | must | - | `O2 (integer_type_caller / op3)` |
+| `O11 (typed_requirement_relay / V2)` | integer | 64 bits | lower alternative | must | - | `O9 (typed_requirement_relay / op2)` |
+| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | upper requirement | must | - | `O9 (typed_requirement_relay / op2)` |
+| `O17 (floating_type_caller / V1)` | floating point | 64 bits | lower alternative | must | - | `O14 (floating_type_caller / op1)` |
+| `O19 (floating_type_caller / V3)` | floating point | 64 bits | upper requirement | must | - | `O14 (floating_type_caller / op1)` |
+| `O20 (floating_type_caller / V4)` | code pointer | unspecified | upper requirement | must | - | `O16 (floating_type_caller / op3)` |
+| `O4 (integer_type_caller / V2)` | integer | 64 bits | lower alternative | must | - | `O1 (integer_type_caller / op2)` |
+| `O4 (integer_type_caller / V2)` | integer | 64 bits | upper requirement | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
+| `O18 (floating_type_caller / V2)` | integer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
+| `O18 (floating_type_caller / V2)` | floating point | 64 bits | lower alternative | must | - | `O15 (floating_type_caller / op2)` |
+| `O12 (typed_requirement_relay / V3)` | integer | 64 bits | lower alternative | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |
+| `O3 (integer_type_caller / V1)` | integer | 64 bits | upper requirement | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O1 (integer_type_caller / op2)` |
+| `O17 (floating_type_caller / V1)` | integer | 64 bits | upper requirement | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O15 (floating_type_caller / op2)` |
+| `O12 (typed_requirement_relay / V3)` | floating point | 64 bits | lower alternative | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O16 (floating_type_caller / op3)` |
+| `O10 (typed_requirement_relay / V1)` | integer | 64 bits | lower alternative | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
+| `O10 (typed_requirement_relay / V1)` | floating point | 64 bits | lower alternative | may | C1 / `callsite(psm-function-sha256-v1-8b3c4b2ab1a53fa3d53231550167d7379c0c30a633da28483641e41ccf4b7522,op=3) && (true)` | `O8 (typed_requirement_relay / op1)` |
 
 ## Typed guard atoms
 
@@ -234,8 +238,8 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| C0 | 0 | yes | F0 | O10 | - | - | No typed atoms | - | - | - | - |
-| C1 | 0 | yes | F2 | O10 | - | - | No typed atoms | - | - | - | - |
+| C0 | 0 | yes | F0 | O12 | - | - | No typed atoms | - | - | - | - |
+| C1 | 0 | yes | F2 | O12 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
@@ -247,23 +251,28 @@ flowchart LR
   O4["F0 / V2"]
   O5["F0 / V3"]
   O6["F0 / V4"]
-  O9["F1 / V1"]
-  O10["F1 / V2"]
-  O14["F2 / V1"]
-  O15["F2 / V2"]
-  O16["F2 / V3"]
+  O10["F1 / V1"]
+  O11["F1 / V2"]
+  O12["F1 / V3"]
+  O13["F1 / V4"]
+  O17["F2 / V1"]
+  O18["F2 / V2"]
+  O19["F2 / V3"]
   O5 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O0| O3
   O5 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O0| O3
   O6 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O0| O3
   O3 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O1| O4
-  O10 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O8| O9
-  O16 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O11| O14
-  O14 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O12| O15
-  O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c0 / boundary O2| O10
-  O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c0 / boundary O2| O10
+  O12 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O8| O10
+  O12 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O9| O11
+  O12 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O9| O11
+  O13 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O9| O11
+  O19 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O14| O17
+  O17 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O15| O18
+  O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c0 / boundary O2| O12
+  O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c0 / boundary O2| O12
   O5 -.->|address expression / delta +1 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O3
-  O15 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1 / boundary O13| O10
-  O15 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1 / boundary O13| O10
+  O18 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1 / boundary O16| O12
+  O18 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1 / boundary O16| O12
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -272,14 +281,17 @@ flowchart LR
 | semantic quantity | computed | O5 | unspecified | O3 | unspecified | - | `true` | hypothesis | 0 |
 | computed dependency | computed | O6 | unspecified | O3 | unspecified | - | `true` | may | 0 |
 | exact bits | exact identity | O3 | [0,64) | O4 | [0,64) | - | `true` | must | 1 |
-| exact bits | exact identity | O10 | [0,64) | O9 | [0,64) | - | `true` | must | 8 |
-| computed dependency | computed | O16 | unspecified | O14 | unspecified | - | `true` | may | 11 |
-| exact bits | exact identity | O14 | [0,64) | O15 | [0,64) | - | `true` | must | 12 |
-| call argument | call argument transfer | O4 | [0,64) | O10 | [0,64) | 0 | `true` | may | 2 |
-| exact bits | call argument transfer | O4 | [0,64) | O10 | [0,64) | 0 | `true` | may | 2 |
+| exact bits | exact identity | O12 | [0,64) | O10 | [0,64) | - | `true` | must | 8 |
+| computed dependency | computed | O12 | unspecified | O11 | unspecified | - | `true` | may | 9 |
+| semantic quantity | computed | O12 | unspecified | O11 | unspecified | - | `true` | hypothesis | 9 |
+| computed dependency | computed | O13 | unspecified | O11 | unspecified | - | `true` | may | 9 |
+| computed dependency | computed | O19 | unspecified | O17 | unspecified | - | `true` | may | 14 |
+| exact bits | exact identity | O17 | [0,64) | O18 | [0,64) | - | `true` | must | 15 |
+| call argument | call argument transfer | O4 | [0,64) | O12 | [0,64) | 0 | `true` | may | 2 |
+| exact bits | call argument transfer | O4 | [0,64) | O12 | [0,64) | 0 | `true` | may | 2 |
 | address expression / delta +1 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | may | 2 |
-| call argument | call argument transfer | O15 | [0,64) | O10 | [0,64) | 1 | `true` | may | 13 |
-| exact bits | call argument transfer | O15 | [0,64) | O10 | [0,64) | 1 | `true` | may | 13 |
+| call argument | call argument transfer | O18 | [0,64) | O12 | [0,64) | 1 | `true` | may | 16 |
+| exact bits | call argument transfer | O18 | [0,64) | O12 | [0,64) | 1 | `true` | may | 16 |
 
 ## Independent machine oracle
 
@@ -290,11 +302,11 @@ flowchart LR
 
 ### MAY
 
-- Exact COPY, call-argument, and call-return relations provide the transfer route.
+- The report distinguishes lower alternatives from upper requirements on the shared formal and its callers.
 
 ### MUST NOT
 
-- A type observed on one caller route is not propagated into the sibling invocation context.
+- A type bound observed on one caller route is not propagated into the sibling invocation context.
 
 ## Unresolved frontiers
 

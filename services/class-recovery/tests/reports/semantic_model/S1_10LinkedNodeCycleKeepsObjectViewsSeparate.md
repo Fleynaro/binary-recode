@@ -7,8 +7,8 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Item | Value |
 |---|---|
 | Program identity | `s1-10-nullable-recursive-links-v1` |
-| Model identity | `psm-model-sha256-v19-a03b08733e4fcdd14ccfd97ef5d5f31cd1e98d8acbf9ba44b4c2aa6597b30a38` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-d485ccdf31262c71f32214839fca159b5c1ab396ed1e18639d2fb80d30a4659b` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Memory accesses / transparent queries | 8 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 94 / 8 / 47 / 7 |
+| Relations / fields / type uses / frontiers | 91 / 8 / 58 / 7 |
 | Source instructions / exact encodings / observed bytes | 19 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -267,8 +267,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C0: true)<br/>data pointer (64 bits, may, C19: callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true))<br/>data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
-| G1 | 8 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C0: true)<br/>data pointer (64 bits, may, C19: callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true))<br/>data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
+| G0 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
+| G1 | 8 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, unknown, C3: unknown(cfg_path))<br/>data pointer (unspecified width, unknown, C2: unknown(cfg_path)) | `unknown(cfg_path)` | unknown | machine observation |
@@ -319,57 +319,68 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (s1_10_link_splice / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
-| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
-| `O10 (s1_10_link_splice / V6)` | data pointer | 64 bits | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
-| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
-| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
-| `O52 (s1_10_link_world_walk / V1)` | data pointer | 64 bits | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
-| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
-| `O54 (s1_10_link_world_walk / V3)` | data pointer | 64 bits | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
-| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
-| `O60 (s1_10_link_world_walk / V9)` | data pointer | 64 bits | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
-| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
-| `O62 (s1_10_link_world_walk / V11)` | data pointer | 64 bits | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
-| `O63 (s1_10_link_world_walk / V12)` | data pointer | 64 bits | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
-| `O65 (s1_10_link_world_walk / V14)` | data pointer | 64 bits | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
-| `O87 (s1_10_link_world_walk / V36)` | data pointer | 64 bits | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
-| `O70 (s1_10_link_world_walk / V19)` | data pointer | 64 bits | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
-| `O21 (s1_10_link_self_splice / V5)` | code pointer | unspecified | must | - | `O15 (s1_10_link_self_splice / op4)` |
-| `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | must | - | `O30 (s1_10_link_world_walk / op8)` |
-| `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | must | - | `O31 (s1_10_link_world_walk / op9)` |
-| `O59 (s1_10_link_world_walk / V8)` | boolean | 8 bits | must | - | `O32 (s1_10_link_world_walk / op10)` |
-| `O80 (s1_10_link_world_walk / V29)` | integer | 32 bits | must | - | `O32 (s1_10_link_world_walk / op10)` |
-| `O59 (s1_10_link_world_walk / V8)` | boolean | 8 bits | must | - | `O33 (s1_10_link_world_walk / op11)` |
-| `O64 (s1_10_link_world_walk / V13)` | boolean | 8 bits | must | - | `O38 (s1_10_link_world_walk / op16)` |
-| `O64 (s1_10_link_world_walk / V13)` | boolean | 8 bits | must | - | `O39 (s1_10_link_world_walk / op17)` |
-| `O68 (s1_10_link_world_walk / V17)` | integer | 32 bits | must | - | `O44 (s1_10_link_world_walk / op22)` |
-| `O85 (s1_10_link_world_walk / V34)` | integer | 32 bits | must | - | `O44 (s1_10_link_world_walk / op22)` |
-| `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | must | - | `O46 (s1_10_link_world_walk / op24)` |
-| `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | must | - | `O47 (s1_10_link_world_walk / op25)` |
-| `O18 (s1_10_link_self_splice / V2)` | data pointer | 64 bits | may | C0 / `true` | `O18 (s1_10_link_self_splice / V2)` |
-| `O18 (s1_10_link_self_splice / V2)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
-| `O19 (s1_10_link_self_splice / V3)` | data pointer | 64 bits | may | C0 / `true` | `O19 (s1_10_link_self_splice / V3)` |
-| `O19 (s1_10_link_self_splice / V3)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
-| `O17 (s1_10_link_self_splice / V1)` | data pointer | 64 bits | may | C0 / `true` | `O13 (s1_10_link_self_splice / op2)` |
-| `O7 (s1_10_link_splice / V3)` | data pointer | 64 bits | may | C0 / `true` | `O7 (s1_10_link_splice / V3)` |
-| `O7 (s1_10_link_splice / V3)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
-| `O17 (s1_10_link_self_splice / V1)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O13 (s1_10_link_self_splice / op2)` |
-| `O10 (s1_10_link_splice / V6)` | data pointer | 64 bits | may | C0 / `true` | `O10 (s1_10_link_splice / V6)` |
-| `O10 (s1_10_link_splice / V6)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
-| `O20 (s1_10_link_self_splice / V4)` | data pointer | 64 bits | may | C0 / `true` | `O12 (s1_10_link_self_splice / op1)` |
-| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
-| `O20 (s1_10_link_self_splice / V4)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O12 (s1_10_link_self_splice / op1)` |
-| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | may | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
-| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O0 (s1_10_link_splice / op1)` |
-| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O2 (s1_10_link_splice / op3)` |
-| `O10 (s1_10_link_splice / V6)` | data pointer | unspecified | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
-| `O7 (s1_10_link_splice / V3)` | data pointer | unspecified | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
-| `O63 (s1_10_link_world_walk / V12)` | data pointer | unspecified | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (s1_10_link_splice / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O7 (s1_10_link_splice / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O10 (s1_10_link_splice / V6)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O10 (s1_10_link_splice / V6)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
+| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
+| `O52 (s1_10_link_world_walk / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
+| `O52 (s1_10_link_world_walk / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
+| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
+| `O72 (s1_10_link_world_walk / V21)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
+| `O54 (s1_10_link_world_walk / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
+| `O54 (s1_10_link_world_walk / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
+| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | lower alternative | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
+| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | upper requirement | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
+| `O60 (s1_10_link_world_walk / V9)` | data pointer | 64 bits | lower alternative | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
+| `O60 (s1_10_link_world_walk / V9)` | data pointer | 64 bits | upper requirement | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |
+| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | lower alternative | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| `O78 (s1_10_link_world_walk / V27)` | data pointer | 64 bits | upper requirement | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| `O62 (s1_10_link_world_walk / V11)` | data pointer | 64 bits | lower alternative | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| `O62 (s1_10_link_world_walk / V11)` | data pointer | 64 bits | upper requirement | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| `O63 (s1_10_link_world_walk / V12)` | data pointer | 64 bits | lower alternative | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
+| `O63 (s1_10_link_world_walk / V12)` | data pointer | 64 bits | upper requirement | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
+| `O65 (s1_10_link_world_walk / V14)` | data pointer | 64 bits | lower alternative | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
+| `O65 (s1_10_link_world_walk / V14)` | data pointer | 64 bits | upper requirement | unknown | C3 / `unknown(cfg_path)` | `O41 (s1_10_link_world_walk / op19)` |
+| `O87 (s1_10_link_world_walk / V36)` | data pointer | 64 bits | lower alternative | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
+| `O87 (s1_10_link_world_walk / V36)` | data pointer | 64 bits | upper requirement | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
+| `O70 (s1_10_link_world_walk / V19)` | data pointer | 64 bits | lower alternative | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
+| `O70 (s1_10_link_world_walk / V19)` | data pointer | 64 bits | upper requirement | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
+| `O21 (s1_10_link_self_splice / V5)` | code pointer | unspecified | upper requirement | must | - | `O15 (s1_10_link_self_splice / op4)` |
+| `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | lower alternative | must | - | `O30 (s1_10_link_world_walk / op8)` |
+| `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | upper requirement | must | - | `O31 (s1_10_link_world_walk / op9)` |
+| `O59 (s1_10_link_world_walk / V8)` | boolean | 8 bits | lower alternative | must | - | `O32 (s1_10_link_world_walk / op10)` |
+| `O80 (s1_10_link_world_walk / V29)` | integer | 32 bits | upper requirement | must | - | `O32 (s1_10_link_world_walk / op10)` |
+| `O59 (s1_10_link_world_walk / V8)` | boolean | 8 bits | upper requirement | must | - | `O33 (s1_10_link_world_walk / op11)` |
+| `O64 (s1_10_link_world_walk / V13)` | boolean | 8 bits | lower alternative | must | - | `O38 (s1_10_link_world_walk / op16)` |
+| `O64 (s1_10_link_world_walk / V13)` | boolean | 8 bits | upper requirement | must | - | `O39 (s1_10_link_world_walk / op17)` |
+| `O68 (s1_10_link_world_walk / V17)` | integer | 32 bits | lower alternative | must | - | `O44 (s1_10_link_world_walk / op22)` |
+| `O85 (s1_10_link_world_walk / V34)` | integer | 32 bits | upper requirement | must | - | `O44 (s1_10_link_world_walk / op22)` |
+| `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | lower alternative | must | - | `O46 (s1_10_link_world_walk / op24)` |
+| `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | upper requirement | must | - | `O47 (s1_10_link_world_walk / op25)` |
+| `O18 (s1_10_link_self_splice / V2)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O18 (s1_10_link_self_splice / V2)` |
+| `O18 (s1_10_link_self_splice / V2)` | data pointer | 64 bits | upper requirement | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
+| `O19 (s1_10_link_self_splice / V3)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O19 (s1_10_link_self_splice / V3)` |
+| `O19 (s1_10_link_self_splice / V3)` | data pointer | 64 bits | upper requirement | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O15 (s1_10_link_self_splice / op4)` |
+| `O17 (s1_10_link_self_splice / V1)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O13 (s1_10_link_self_splice / op2)` |
+| `O17 (s1_10_link_self_splice / V1)` | data pointer | 64 bits | upper requirement | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O13 (s1_10_link_self_splice / op2)` |
+| `O20 (s1_10_link_self_splice / V4)` | data pointer | 64 bits | upper requirement | may | C0 / `true` | `O12 (s1_10_link_self_splice / op1)` |
+| `O20 (s1_10_link_self_splice / V4)` | data pointer | 64 bits | upper requirement | may | C19 / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | `O12 (s1_10_link_self_splice / op1)` |
+| `O10 (s1_10_link_splice / V6)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O10 (s1_10_link_splice / V6)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O7 (s1_10_link_splice / V3)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O7 (s1_10_link_splice / V3)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O63 (s1_10_link_world_walk / V12)` | data pointer | unspecified | lower alternative | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
+| `O63 (s1_10_link_world_walk / V12)` | data pointer | unspecified | upper requirement | unknown | C2 / `unknown(cfg_path)` | `O37 (s1_10_link_world_walk / op15)` |
 
 ## Invocation-context field views
 
@@ -549,13 +560,10 @@ flowchart LR
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O6
   O72 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O26| O54
   O7 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O5
-  O7 -.->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c19 / boundary O0| O5
   O10 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O6
-  O10 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O2| O6
   O72 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O52
   O72 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O25| O54
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O6
-  O10 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O2| O6
   O72 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O25| O54
 ```
 
@@ -647,13 +655,10 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O6 | unspecified | 0 | `true` | must | 3 |
 | subobject / delta +8 bytes | address calculation | O72 | unspecified | O54 | unspecified | 1 | `true` | must | 26 |
 | address expression / delta +0 bytes | address calculation | O7 | unspecified | O5 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +0 bytes | address calculation | O7 | unspecified | O5 | unspecified | 19 | `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | may | 0 |
 | address expression / delta +8 bytes | address calculation | O10 | unspecified | O6 | unspecified | 0 | `true` | must | 2 |
-| address expression / delta +8 bytes | address calculation | O10 | unspecified | O6 | unspecified | 19 | `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | may | 2 |
 | address expression / delta +0 bytes | address calculation | O72 | unspecified | O52 | unspecified | 1 | `true` | must | 23 |
 | address expression / delta +8 bytes | address calculation | O72 | unspecified | O54 | unspecified | 1 | `true` | must | 25 |
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O6 | unspecified | 0 | `true` | must | 2 |
-| subobject / delta +8 bytes | address calculation | O10 | unspecified | O6 | unspecified | 19 | `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` | may | 2 |
 | subobject / delta +8 bytes | address calculation | O72 | unspecified | O54 | unspecified | 1 | `true` | must | 25 |
 
 ## Independent machine oracle

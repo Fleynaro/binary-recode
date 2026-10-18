@@ -7,8 +7,8 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v19-5a6c8525ce26c9a2dceea013ad21c6a4c599c707770036c2192d6ade69a2d22f` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-45f91da93951acf9639d21d127297e3ce61d127c4c4be167c7cad1834e9d22d1` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 10 / 1 / 3 / 1 |
+| Relations / fields / type uses / frontiers | 10 / 1 / 5 / 1 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -191,13 +191,15 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O13 (late_body_field_target / V4)` | data pointer | 64 bits | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
-| `O10 (late_body_field_target / V1)` | data pointer | 64 bits | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
-| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O13 (late_body_field_target / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O13 (late_body_field_target / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O10 (late_body_field_target / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O10 (late_body_field_target / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | must | - | `O1 (late_body_dispatch_caller / op2)` |
 
 ## Typed guard atoms
 

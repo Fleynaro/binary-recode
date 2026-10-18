@@ -1507,15 +1507,16 @@ opaque-call clobber coverage, and broader P4 fixture coverage remain open.
 
 **Gate:** scalar/float/code/data pointer, same-shape decoy and nested closure tests pass; no false equality through PHI or generic functions.
 
-2026-10-18 continuation: Added a bounded machine-use propagation pass across complete exact-bit transfers, PHI
-alternatives, matched call arguments/returns, and explicit callback bindings. Type facts keep the transfer's
-invocation context and weakest certainty; conflicting callsite contexts cannot cross into each other, computed
-dependencies and partial lanes do not act as identity, and unqualified PHI alternatives are downgraded to may.
-`KeepsScalarAlternativesContextualAcrossSharedHelper` sends integer and floating-point values through the same
-type-neutral callee and verifies both contextual interpretations without a `SameType` claim. The implementation is
-in a separate module to keep the already large discovery service within MSVC's object-section limit. This is a P5
-increment only: read/write capability solving, regular recursive types, polymorphic field-slot projection, and the
-remaining P5 gate are still open.
+2026-10-18 continuation: The bounded type-flow pass now distinguishes lower alternatives from upper use
+requirements. Lower facts follow directed complete-range transfers, while upper requirements move backward to their
+producers; context, certainty, PHI weakening, and the exclusions for computed dependencies and partial lanes remain
+intact. Schema v30 persists this polarity, and schemas v2-v29 reload with the prior symmetric interpretation rather
+than fabricated direction. `KeepsScalarAlternativesContextualAcrossSharedHelper` sends integer and floating-point
+alternatives into one helper that also has an integer-use requirement. It checks forward lower-bound propagation,
+backward upper-bound propagation to both actuals, retention of the conflicting floating alternative, separation of
+caller contexts, absence of `SameType`, and schema-v29 compatibility. The service module reports direction-specific
+propagation counts. This remains a P5 increment only: read/write capability variance, regular recursive types,
+polymorphic field-slot projection, and the remaining P5 gate are still open.
 
 ### P6 — Packed/SIMD logical fields
 

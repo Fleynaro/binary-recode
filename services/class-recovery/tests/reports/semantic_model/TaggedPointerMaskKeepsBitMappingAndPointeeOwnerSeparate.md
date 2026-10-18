@@ -7,8 +7,8 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_tagged_pointer_mask` |
-| Model identity | `psm-model-sha256-v19-fdffcc0d3082856f8faf83128d274eb4f8fd095d0a3ac0b58eab1ed7517e36a8` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-49b7c86b8aa9504447733338c7d99ee187f8078ea286394d03efb912132bf367` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 19 / 3 / 5 / 1 |
+| Relations / fields / type uses / frontiers | 19 / 3 / 10 / 1 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -139,15 +139,20 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
-| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O13 (tagged_pointer_reader / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O7 (tagged_pointer_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O10 (tagged_pointer_reader / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O4 (tagged_pointer_reader / op5)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
+| `O9 (tagged_pointer_reader / V3)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O1 (tagged_pointer_reader / op2)` |
 
 ## Typed guard atoms
 

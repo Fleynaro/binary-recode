@@ -7,8 +7,8 @@ Two independent reader bodies are replaced in opposite orders. One replacement r
 | Item | Value |
 |---|---|
 | Program identity | `independent-mutation-order-v1` |
-| Model identity | `psm-model-sha256-v19-4f80a6063e65e237fbcea629d852895961ac0c9442cf0d18571544921e77bbb8` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-26962205a637423f199335551c3b19ae9a721c942b5d5d7df5ada1f43cfb67b8` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Two independent reader bodies are replaced in opposite orders. One replacement r
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 24 / 3 / 6 / 0 |
+| Relations / fields / type uses / frontiers | 24 / 3 / 12 / 0 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -172,16 +172,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O5 (unique_reader / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O3 (unique_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (unique_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O14 (support_reader / V1)` | data pointer | 64 bits | must | C1 / `true` | `O10 (support_reader / op2)` |
-| `O18 (support_reader / V5)` | data pointer | 64 bits | must | C1 / `true` | `O12 (support_reader / op4)` |
-| `O16 (support_reader / V3)` | data pointer | 64 bits | must | C1 / `true` | `O12 (support_reader / op4)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O5 (unique_reader / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O5 (unique_reader / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O3 (unique_reader / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O3 (unique_reader / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (unique_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O14 (support_reader / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O14 (support_reader / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O10 (support_reader / op2)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O18 (support_reader / V5)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O16 (support_reader / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (support_reader / op4)` |
+| `O16 (support_reader / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (support_reader / op4)` |
 
 ## Typed guard atoms
 

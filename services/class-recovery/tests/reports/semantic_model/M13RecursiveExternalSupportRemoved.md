@@ -7,8 +7,8 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v19-0a37cb0fe24da7a21ca6a04dbf476e3d5a5201ce9ad81f34cc59bf718ce18337` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-905bd1455b7a746b835c9009d4efdba4a145111056aafb0d45961c788082924c` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The only external entry was removed. The new generation retracts its value and c
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 45 / 3 / 27 / 0 |
+| Relations / fields / type uses / frontiers | 45 / 3 / 33 / 0 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -211,37 +211,43 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
-| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
-| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
-| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
-| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
-| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
-| `O9 (recursive_member_A / V6)` | code pointer | unspecified | must | - | `O2 (recursive_member_A / op3)` |
-| `O20 (recursive_member_B / V6)` | code pointer | unspecified | must | - | `O13 (recursive_member_B / op3)` |
-| `O31 (recursive_member_C / V6)` | code pointer | unspecified | must | - | `O24 (recursive_member_C / op3)` |
-| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O2 (recursive_member_A / op3)` |
-| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O24 (recursive_member_C / op3)` |
-| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O2 (recursive_member_A / op3)` |
-| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O13 (recursive_member_B / op3)` |
-| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O13 (recursive_member_B / op3)` |
-| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O24 (recursive_member_C / op3)` |
-| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | may | C1 / `true` | `O12 (recursive_member_B / op2)` |
-| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | may | C2 / `true` | `O23 (recursive_member_C / op2)` |
-| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (recursive_member_A / op2)` |
-| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | may | C1 / `true` | `O12 (recursive_member_B / op2)` |
-| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | may | C2 / `true` | `O23 (recursive_member_C / op2)` |
-| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | may | C0 / `true` | `O1 (recursive_member_A / op2)` |
-| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O0 (recursive_member_A / op1)` |
-| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O0 (recursive_member_A / op1)` |
-| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O11 (recursive_member_B / op1)` |
-| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O11 (recursive_member_B / op1)` |
-| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O22 (recursive_member_C / op1)` |
-| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O22 (recursive_member_C / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
+| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
+| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
+| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (recursive_member_A / op2)` |
+| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
+| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
+| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
+| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O12 (recursive_member_B / op2)` |
+| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
+| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
+| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
+| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O23 (recursive_member_C / op2)` |
+| `O9 (recursive_member_A / V6)` | code pointer | unspecified | upper requirement | must | - | `O2 (recursive_member_A / op3)` |
+| `O20 (recursive_member_B / V6)` | code pointer | unspecified | upper requirement | must | - | `O13 (recursive_member_B / op3)` |
+| `O31 (recursive_member_C / V6)` | code pointer | unspecified | upper requirement | must | - | `O24 (recursive_member_C / op3)` |
+| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O2 (recursive_member_A / op3)` |
+| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O24 (recursive_member_C / op3)` |
+| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O13 (recursive_member_B / op3)` |
+| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O2 (recursive_member_A / op3)` |
+| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | lower alternative | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O24 (recursive_member_C / op3)` |
+| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O13 (recursive_member_B / op3)` |
+| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | lower alternative | may | C1 / `true` | `O12 (recursive_member_B / op2)` |
+| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | lower alternative | may | C2 / `true` | `O23 (recursive_member_C / op2)` |
+| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | lower alternative | may | C0 / `true` | `O1 (recursive_member_A / op2)` |
+| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O0 (recursive_member_A / op1)` |
+| `O4 (recursive_member_A / V1)` | data pointer | 64 bits | lower alternative | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O0 (recursive_member_A / op1)` |
+| `O6 (recursive_member_A / V3)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O0 (recursive_member_A / op1)` |
+| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | lower alternative | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O11 (recursive_member_B / op1)` |
+| `O15 (recursive_member_B / V1)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O11 (recursive_member_B / op1)` |
+| `O17 (recursive_member_B / V3)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` | `O11 (recursive_member_B / op1)` |
+| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | lower alternative | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O22 (recursive_member_C / op1)` |
+| `O26 (recursive_member_C / V1)` | data pointer | 64 bits | lower alternative | may | C5 / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` | `O22 (recursive_member_C / op1)` |
+| `O28 (recursive_member_C / V3)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` | `O22 (recursive_member_C / op1)` |
 
 ## Invocation-context field views
 

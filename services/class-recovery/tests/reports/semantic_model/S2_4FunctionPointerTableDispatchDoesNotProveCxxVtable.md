@@ -7,8 +7,8 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v19-79ba7b3291206f8c1737d98add9b4ce4bed6bdf1a09182be26457631f4203ec9` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-17534f34caf74133009349e1121c7ff29a3b78d352afc5c25342638915b8d547` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 35 / 4 / 14 / 1 |
+| Relations / fields / type uses / frontiers | 33 / 4 / 17 / 1 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -311,24 +311,27 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O7 (callback_handler_one / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
-| `O4 (callback_handler_one / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
-| `O17 (callback_registry_consumer / V1)` | data pointer | 64 bits | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
-| `O18 (callback_registry_consumer / V2)` | data pointer | 64 bits | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
-| `O32 (callback_handler_zero / V4)` | data pointer | 64 bits | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
-| `O29 (callback_handler_zero / V1)` | data pointer | 64 bits | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
-| `O19 (callback_registry_consumer / V3)` | code pointer | unspecified | must | - | `O15 (callback_registry_consumer / op5)` |
-| `O20 (callback_registry_consumer / V4)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O15 (callback_registry_consumer / op5)` |
-| `O22 (callback_registry_consumer / V6)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O14 (callback_registry_consumer / op4)` |
-| `O7 (callback_handler_one / V4)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O15 (callback_registry_consumer / op5)` |
-| `O4 (callback_handler_one / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (callback_handler_one / op2)` |
-| `O7 (callback_handler_one / V4)` | data pointer | 64 bits | may | C0 / `true` | `O1 (callback_handler_one / op2)` |
-| `O4 (callback_handler_one / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O0 (callback_handler_one / op1)` |
-| `O17 (callback_registry_consumer / V1)` | data pointer | unspecified | must | C1 / `true` | `O11 (callback_registry_consumer / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O7 (callback_handler_one / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
+| `O7 (callback_handler_one / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
+| `O4 (callback_handler_one / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
+| `O4 (callback_handler_one / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (callback_handler_one / op2)` |
+| `O17 (callback_registry_consumer / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
+| `O17 (callback_registry_consumer / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
+| `O18 (callback_registry_consumer / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
+| `O18 (callback_registry_consumer / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O13 (callback_registry_consumer / op3)` |
+| `O32 (callback_handler_zero / V4)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
+| `O32 (callback_handler_zero / V4)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
+| `O29 (callback_handler_zero / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
+| `O29 (callback_handler_zero / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O26 (callback_handler_zero / op2)` |
+| `O19 (callback_registry_consumer / V3)` | code pointer | unspecified | upper requirement | must | - | `O15 (callback_registry_consumer / op5)` |
+| `O20 (callback_registry_consumer / V4)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O15 (callback_registry_consumer / op5)` |
+| `O22 (callback_registry_consumer / V6)` | data pointer | 64 bits | upper requirement | may | C3 / `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | `O14 (callback_registry_consumer / op4)` |
+| `O17 (callback_registry_consumer / V1)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O11 (callback_registry_consumer / op1)` |
+| `O17 (callback_registry_consumer / V1)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O11 (callback_registry_consumer / op1)` |
 
 ## Invocation-context field views
 
@@ -399,11 +402,9 @@ flowchart LR
   O17 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O13| O18
   O32 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O26| O29
   O7 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O0| O4
   O17 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O12| O18
   O32 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O25| O29
   O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O0| O4
   O17 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O12| O18
   O32 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O25| O29
 ```
@@ -438,11 +439,9 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O17 | unspecified | O18 | unspecified | 1 | `true` | must | 13 |
 | subobject / delta +8 bytes | address calculation | O32 | unspecified | O29 | unspecified | 2 | `true` | must | 26 |
 | address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 3 | `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | may | 0 |
 | address expression / delta +8 bytes | address calculation | O17 | unspecified | O18 | unspecified | 1 | `true` | must | 12 |
 | address expression / delta +8 bytes | address calculation | O32 | unspecified | O29 | unspecified | 2 | `true` | must | 25 |
 | subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 3 | `callsite(psm-function-sha256-v1-860475e5762562e05cfaa296e198a9e329c5d7f1cc8ef3d436a24953256ca90b,op=5) && (true)` | may | 0 |
 | subobject / delta +8 bytes | address calculation | O17 | unspecified | O18 | unspecified | 1 | `true` | must | 12 |
 | subobject / delta +8 bytes | address calculation | O32 | unspecified | O29 | unspecified | 2 | `true` | must | 25 |
 

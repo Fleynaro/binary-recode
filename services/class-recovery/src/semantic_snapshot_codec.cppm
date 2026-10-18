@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 29U},
+    Json root{{"schema", 30U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -781,7 +781,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                              {"width", evidence.bit_width},
                              {"provenance", evidence.provenance_occurrence},
                              {"strength", std::to_underlying(evidence.strength)},
-                             {"context", evidence.context_id}});
+                             {"context", evidence.context_id},
+                             {"bound", std::to_underlying(evidence.bound_kind)}});
 
     auto& uses = root["use_observations"] = Json::array();
     for (const auto& use : model.use_observations)
@@ -1794,10 +1795,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     for (const auto& evidence : model.type_evidence) {
         if (evidence.subject_occurrence >= model.occurrences.size() ||
             evidence.provenance_occurrence >= model.occurrences.size() ||
+            std::to_underlying(evidence.bound_kind) >
+                std::to_underlying(SemanticTypeBoundKind::upper_requirement) ||
             (evidence.context_id != std::numeric_limits<std::uint32_t>::max() &&
              evidence.context_id >= model.contexts.size()))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic type evidence contains an invalid handle"));
+                                               "Semantic type evidence contains an invalid handle or bound kind"));
     }
     for (const auto& use : model.use_observations) {
         const auto valid_context = use.context_id == std::numeric_limits<std::uint32_t>::max() ||
@@ -1936,7 +1939,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
                                   root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
                                   root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
-                                  root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U))
+                                  root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
+                                  root.value("schema", 0U) != 30U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2693,14 +2697,19 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         for (const auto& row : root.at("type_evidence")) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             const auto strength = row.at("strength").get<std::uint8_t>();
+            const auto bound = schema >= 30U
+                                   ? row.at("bound").get<std::uint8_t>()
+                                   : std::to_underlying(SemanticTypeBoundKind::legacy_symmetric);
             if (kind > std::to_underlying(SemanticTypeKind::boolean_value) ||
-                strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+                bound > std::to_underlying(SemanticTypeBoundKind::upper_requirement))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic type evidence contains an unknown enum value"));
             model.type_evidence.push_back(SemanticTypeEvidence{
                 row.at("subject").get<std::uint32_t>(), static_cast<SemanticTypeKind>(kind),
                 row.at("width").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
-                static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>()});
+                static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
+                static_cast<SemanticTypeBoundKind>(bound)});
         }
         if (schema >= 27U) {
             for (const auto& row : root.at("use_observations")) {

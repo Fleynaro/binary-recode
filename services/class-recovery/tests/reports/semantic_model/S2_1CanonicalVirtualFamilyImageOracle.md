@@ -7,8 +7,8 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v19-dc0149e96346bdf8839b94220a05748d49d3e237f84d867183a59a45c08e86dd` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-2006adf7b072330e03561df1a1ad2e69f99876db51dde115437efcd6c03234e5` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 53 / 6 / 27 / 2 |
+| Relations / fields / type uses / frontiers | 49 / 6 / 29 / 2 |
 | Source instructions / exact encodings / observed bytes | 21 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -487,37 +487,39 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
-| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | must | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | must | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O8 (image_callsite_A / V3)` | code pointer | unspecified | must | - | `O4 (image_callsite_A / op5)` |
-| `O22 (image_callsite_B / V3)` | code pointer | unspecified | must | - | `O18 (image_callsite_B / op5)` |
-| `O35 (image_method_B / V3)` | integer | 64 bits | must | - | `O30 (image_method_B / op3)` |
-| `O34 (image_method_B / V2)` | integer | 32 bits | must | - | `O30 (image_method_B / op3)` |
-| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
-| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
-| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
-| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | may | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | may | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O37 (image_method_B / V5)` | data pointer | 64 bits | may | C2 / `true` | `O29 (image_method_B / op2)` |
-| `O48 (image_method_A / V4)` | data pointer | 64 bits | may | C3 / `true` | `O42 (image_method_A / op2)` |
-| `O36 (image_method_B / V4)` | integer | 64 bits | must | - | `O31 (image_method_B / op4)` |
-| `O33 (image_method_B / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O28 (image_method_B / op1)` |
-| `O45 (image_method_A / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O41 (image_method_A / op1)` |
-| `O6 (image_callsite_A / V1)` | data pointer | unspecified | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
-| `O20 (image_callsite_B / V1)` | data pointer | unspecified | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O6 (image_callsite_A / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O7 (image_callsite_A / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
+| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O20 (image_callsite_B / V1)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | lower alternative | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O21 (image_callsite_B / V2)` | data pointer | 64 bits | upper requirement | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
+| `O37 (image_method_B / V5)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O37 (image_method_B / V5)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O33 (image_method_B / V1)` | data pointer | 64 bits | lower alternative | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O33 (image_method_B / V1)` | data pointer | 64 bits | upper requirement | must | C2 / `true` | `O29 (image_method_B / op2)` |
+| `O48 (image_method_A / V4)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O48 (image_method_A / V4)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O45 (image_method_A / V1)` | data pointer | 64 bits | lower alternative | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O45 (image_method_A / V1)` | data pointer | 64 bits | upper requirement | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O8 (image_callsite_A / V3)` | code pointer | unspecified | upper requirement | must | - | `O4 (image_callsite_A / op5)` |
+| `O22 (image_callsite_B / V3)` | code pointer | unspecified | upper requirement | must | - | `O18 (image_callsite_B / op5)` |
+| `O35 (image_method_B / V3)` | integer | 64 bits | lower alternative | must | - | `O30 (image_method_B / op3)` |
+| `O34 (image_method_B / V2)` | integer | 32 bits | upper requirement | must | - | `O30 (image_method_B / op3)` |
+| `O23 (image_callsite_B / V4)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |
+| `O9 (image_callsite_A / V4)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O4 (image_callsite_A / op5)` |
+| `O25 (image_callsite_B / V6)` | data pointer | 64 bits | upper requirement | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O17 (image_callsite_B / op4)` |
+| `O11 (image_callsite_A / V6)` | data pointer | 64 bits | upper requirement | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O3 (image_callsite_A / op4)` |
+| `O36 (image_method_B / V4)` | integer | 64 bits | lower alternative | must | - | `O31 (image_method_B / op4)` |
+| `O6 (image_callsite_A / V1)` | data pointer | unspecified | lower alternative | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
+| `O6 (image_callsite_A / V1)` | data pointer | unspecified | upper requirement | must | C0 / `true` | `O0 (image_callsite_A / op1)` |
+| `O20 (image_callsite_B / V1)` | data pointer | unspecified | lower alternative | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
+| `O20 (image_callsite_B / V1)` | data pointer | unspecified | upper requirement | must | C1 / `true` | `O14 (image_callsite_B / op1)` |
 
 ## Invocation-context field views
 
@@ -614,15 +616,11 @@ flowchart LR
   O6 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O7
   O20 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O15| O21
   O37 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O33
-  O37 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O28| O33
   O48 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O41| O45
-  O48 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O41| O45
   O6 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O7
   O20 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O15| O21
   O37 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O33
-  O37 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O28| O33
   O48 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O41| O45
-  O48 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O41| O45
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -671,15 +669,11 @@ flowchart LR
 | address expression / delta +8 bytes | address calculation | O6 | unspecified | O7 | unspecified | 0 | `true` | must | 1 |
 | address expression / delta +8 bytes | address calculation | O20 | unspecified | O21 | unspecified | 1 | `true` | must | 15 |
 | address expression / delta +32 bytes | address calculation | O37 | unspecified | O33 | unspecified | 2 | `true` | must | 28 |
-| address expression / delta +32 bytes | address calculation | O37 | unspecified | O33 | unspecified | 5 | `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | may | 28 |
 | address expression / delta +32 bytes | address calculation | O48 | unspecified | O45 | unspecified | 3 | `true` | must | 41 |
-| address expression / delta +32 bytes | address calculation | O48 | unspecified | O45 | unspecified | 4 | `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | may | 41 |
 | subobject / delta +8 bytes | address calculation | O6 | unspecified | O7 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +8 bytes | address calculation | O20 | unspecified | O21 | unspecified | 1 | `true` | must | 15 |
 | subobject / delta +32 bytes | address calculation | O37 | unspecified | O33 | unspecified | 2 | `true` | must | 28 |
-| subobject / delta +32 bytes | address calculation | O37 | unspecified | O33 | unspecified | 5 | `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | may | 28 |
 | subobject / delta +32 bytes | address calculation | O48 | unspecified | O45 | unspecified | 3 | `true` | must | 41 |
-| subobject / delta +32 bytes | address calculation | O48 | unspecified | O45 | unspecified | 4 | `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | may | 41 |
 
 ## Independent machine oracle
 

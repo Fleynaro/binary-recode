@@ -1,6 +1,6 @@
 # Global DFG Integration Report: ContextualScalarTypeAlternativesAcrossSharedHelper
 
-Two callers transfer integer and floating-point bit patterns through the same type-neutral callee. The semantic model must carry each machine-use interpretation along its own matched call context.
+Two callers transfer integer and floating-point bit patterns through one helper whose body also requires integer arithmetic. Lower alternatives flow into the formal; the upper use requirement flows back to each actual with its own invocation context.
 
 ## Call graph
 
@@ -8,7 +8,7 @@ Each function appears once. Solid edges identify direct targets; dotted edges ma
 
 ```mermaid
 flowchart TD
-CALL_F0(["type_neutral_relay<br/>ram:0x842100"])
+CALL_F0(["typed_requirement_relay<br/>ram:0x842100"])
 CALL_F1(["integer_type_caller<br/>ram:0x842000"])
 CALL_F2(["floating_type_caller<br/>ram:0x842200"])
 CALL_F1 -->|O3 at ram:0x842000 / direct| CALL_F0
@@ -23,7 +23,7 @@ class CALL_F2 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v19-ffad6423682dcbd367aa1dbe0da437c5bd47922348c90fbfcf65784c1e230955` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v19-0cd292ef03384fe65452a1326df4cc64abab947a20d45eeca7eb1a0146138bb7` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -35,7 +35,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|
-| type_neutral_relay | none | no | none |
+| typed_requirement_relay | none | no | none |
 | integer_type_caller | none | no | none |
 | floating_type_caller | none | no | none |
 
@@ -45,7 +45,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Profile source | Profile | Argument register alternatives | Return registers | Shadow space | First stack argument | Preserved registers |
 |---|---|---|---|---|---:|---|---|
-| type_neutral_relay | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
+| typed_requirement_relay | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | integer_type_caller | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | floating_type_caller | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 
@@ -53,7 +53,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| type_neutral_relay | ram:0x842100 | 1 | 1 | 2 | 0 | 0 | yes |
+| typed_requirement_relay | ram:0x842100 | 1 | 2 | 4 | 0 | 0 | yes |
 | integer_type_caller | ram:0x842000 | 1 | 3 | 5 | 1 | 0 | yes |
 | floating_type_caller | ram:0x842200 | 1 | 3 | 4 | 1 | 0 | yes |
 
@@ -66,10 +66,10 @@ These rows show demand-driven `resolve_call_input` results for ABI-selected regi
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
-| integer_type_caller@ram:8658944/g:2/call:8658944:2 | type_neutral_relay | `RCX` | No direct callee LOAD supplied | integer_type_caller SSA output V2 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
-| floating_type_caller@ram:8659456/g:3/call:8659456:2 | type_neutral_relay | `RCX` | No direct callee LOAD supplied | floating_type_caller SSA output V2 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| integer_type_caller@ram:8658944/g:2/call:8658944:2 | typed_requirement_relay | `RCX` | No direct callee LOAD supplied | integer_type_caller SSA output V2 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| floating_type_caller@ram:8659456/g:3/call:8659456:2 | typed_requirement_relay | `RCX` | No direct callee LOAD supplied | floating_type_caller SSA output V2 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
 
-## Function type_neutral_relay
+## Function typed_requirement_relay
 
 Entry: ram:0x842100; local graph revision: 1; incomplete CFG: no.
 
@@ -78,7 +78,8 @@ Entry: ram:0x842100; local graph revision: 1; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t type_neutral_relay(uint64_t bits) {
+uint64_t typed_requirement_relay(uint64_t bits) {
+    uint64_t ignored = bits + 1;
     return bits;
 }
 ```
@@ -88,13 +89,14 @@ uint64_t type_neutral_relay(uint64_t bits) {
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
 | ram:0x842100 | 0 | COPY | RAX | RCX |
+| ram:0x842100 | 1 | INT_ADD | u_842200:8 | RCX, 0x1:8 |
 
 ### CFG and exact incoming-edge slots
 
 ```mermaid
 flowchart TD
 F0_ENTRY([function entry])
-F0_B1["B1\nram:0x842100 … ram:0x842100\nops=1"]
+F0_B1["B1\nram:0x842100 … ram:0x842100\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
 class F0_ENTRY entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -113,11 +115,19 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```mermaid
 flowchart LR
 F0_V1["V1 SSA output\nRAX"]
-F0_V2["V2 local entry\nRCX"]
-class F0_V2 entryPoint;
+F0_V2["V2 SSA output\nu_842200:8"]
+F0_V3["V3 local entry\nRCX"]
+class F0_V3 entryPoint;
+F0_V4["V4 constant\n0x1:8\n0x1"]
+class F0_V4 constantValue;
 F0_O1["O1 COPY\nB1"]
-F0_V2 -->|input 0| F0_O1
+F0_O2["O2 INT_ADD\nB1"]
+F0_V3 -->|input 0| F0_O1
 F0_O1 -->|writes RAX| F0_V1
+F0_V3 -->|input 0| F0_O2
+F0_V4 -->|input 1| F0_O2
+F0_O2 -->|writes u_842200:8| F0_V2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
@@ -126,7 +136,8 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x842100 + 0 | COPY | V2 | V1 | true | exact under CFG |
+| O1 | B1 | ram:0x842100 + 0 | COPY | V3 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x842100 + 1 | INT_ADD | V3, V4 | V2 | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -137,7 +148,9 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | RAX | O1 | — |  | yes |
-| V2 | local entry | RCX | — | — |  | yes |
+| V2 | SSA output | u_842200:8 | O2 | — |  | yes |
+| V3 | local entry | RCX | — | — |  | yes |
+| V4 | constant | 0x1:8 | — | 0x1 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -148,7 +161,8 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RCX (register offset 0x8, 8 bytes) | O1 COPY input[0] | V2 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O1 COPY input[0] | V3 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O2 INT_ADD input[0] | V3 | RCX (register offset 0x8, 8 bytes) |
 
 Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
 
@@ -180,7 +194,7 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 ```c
 uint64_t integer_type_caller(uint64_t x) {
     uint64_t bits = x + 1;
-    return type_neutral_relay(bits);
+    return typed_requirement_relay(bits);
 }
 ```
 
@@ -300,7 +314,7 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 ```c
 uint64_t floating_type_caller(double x) {
     double bits = x + x;
-    return type_neutral_relay(bits);
+    return typed_requirement_relay(bits);
 }
 ```
 
@@ -414,7 +428,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
 
-### Traversal 1: type_neutral_relay / V2 local entry / RCX
+### Traversal 1: typed_requirement_relay / V3 local entry / RCX
 
 #### Backward traversal
 
@@ -436,15 +450,15 @@ F1_V4(["integer_type_caller / V4 constant<br/>0x1:8<br/>0x1"])
 class F1_V4 constantValue;
 F1_O1["integer_type_caller / O1 INT_ADD<br/>ram:0x842000<br/>writes u_842100:8<br/>inputs RDX, 0x1:8"]
 F1_O2["integer_type_caller / O2 COPY<br/>ram:0x842000<br/>writes RCX<br/>inputs u_842100:8"]
-F0_V2(("type_neutral_relay / V2 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
-class F0_V2 entryPointOrigin;
+F0_V3(("typed_requirement_relay / V3 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 entryPointOrigin;
 F2_O2 -->|value / def-use / must| F2_V1
-F0_V2 -.->|call input / may| F2_V2
+F0_V3 -.->|call input / may| F2_V2
 F2_O1 -->|value / def-use / must| F2_V3
 F2_V1 -->|value / def-use / must| F2_O1
 F2_V2 -->|value / def-use / must| F2_O2
 F1_O2 -->|value / def-use / must| F1_V1
-F0_V2 -.->|call input / may| F1_V2
+F0_V3 -.->|call input / may| F1_V2
 F1_O1 -->|value / def-use / must| F1_V3
 F1_O1 -->|value / def-use / must| F1_V4
 F1_V1 -->|value / def-use / must| F1_O1
@@ -452,23 +466,27 @@ F1_V2 -->|value / def-use / must| F1_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **11**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **13**; nodes: **5**; edges: **4**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
-F0_V1(["type_neutral_relay / V1 SSA output<br/>RAX<br/>def O1"])
-F0_V2(("type_neutral_relay / V2 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
-class F0_V2 entryPointOrigin;
-F0_O1["type_neutral_relay / O1 COPY<br/>ram:0x842100<br/>writes RAX<br/>inputs RCX"]
-F0_V2 -->|value / def-use / must| F0_O1
+F0_V1(["typed_requirement_relay / V1 SSA output<br/>RAX<br/>def O1"])
+F0_V2(["typed_requirement_relay / V2 SSA output<br/>u_842200:8<br/>def O2"])
+F0_V3(("typed_requirement_relay / V3 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 entryPointOrigin;
+F0_O1["typed_requirement_relay / O1 COPY<br/>ram:0x842100<br/>writes RAX<br/>inputs RCX"]
+F0_O2["typed_requirement_relay / O2 INT_ADD<br/>ram:0x842100<br/>writes u_842200:8<br/>inputs RCX, 0x1:8"]
+F0_V3 -->|value / def-use / must| F0_O1
+F0_V3 -->|value / def-use / must| F0_O2
 F0_O1 -->|value / def-use / must| F0_V1
+F0_O2 -->|value / def-use / must| F0_V2
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

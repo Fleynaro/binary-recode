@@ -920,6 +920,14 @@ TEST(ClassRecoveryDispatchIntegration, PreservesNullOnCovariantSecondaryBaseRetu
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "class_recovery.build";
     }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const recode::runtime::telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.pointer_adjustment_reverse_requirement_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    })) << "A returned pointer's later consumer use must explain its reverse constraint over the +0x10 adjustment.";
 }
 
 /// Verifies two vbptr/vbtable routes resolve to one shared virtual-base address without equating the intermediate
@@ -4147,7 +4155,7 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
 
     const auto encoded = service->encode_snapshot(**may_end_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":29"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":30"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->external_lifetime_effect_contracts.size(), 1U);

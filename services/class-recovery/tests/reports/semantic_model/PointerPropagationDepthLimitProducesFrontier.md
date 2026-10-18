@@ -7,8 +7,8 @@ A configured pointer-transfer cap preserves local field evidence while explicitl
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-depth-limit-v1` |
-| Model identity | `psm-model-sha256-v19-5953220b05707719717081d5c73794d8ba19f69f1efa4ccda932459c6e51b2c6` |
-| Rule set | `program-semantic-model.rules.v19` |
+| Model identity | `psm-model-sha256-v19-df654fed7c5f77f70829cccf72f0eafc27046b1603a327c47a61d2e4893c84c5` |
+| Rule set | `program-semantic-model.rules.v20` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A configured pointer-transfer cap preserves local field evidence while explicitl
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 16 / 1 / 6 / 2 |
+| Relations / fields / type uses / frontiers | 16 / 1 / 12 / 6 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -133,16 +133,22 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Type-use evidence
 
-Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value and do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
 
-| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
-|---|---|---:|---|---|---|
-| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
-| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
-| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
-| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| Subject occurrence | Use | Width | Bound | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|
+| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O13 (bounded_pointer_transfer / V7)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O11 (bounded_pointer_transfer / V5)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O0 (bounded_pointer_transfer / op1)` |
+| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O5 (bounded_pointer_transfer / op6)` |
+| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
+| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| `O9 (bounded_pointer_transfer / V3)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
+| `O8 (bounded_pointer_transfer / V2)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O2 (bounded_pointer_transfer / op3)` |
+| `O10 (bounded_pointer_transfer / V4)` | data pointer | 64 bits | lower alternative | must | C0 / `true` | `O3 (bounded_pointer_transfer / op4)` |
+| `O7 (bounded_pointer_transfer / V1)` | data pointer | 64 bits | upper requirement | must | C0 / `true` | `O1 (bounded_pointer_transfer / op2)` |
 
 ## Typed guard atoms
 
@@ -222,3 +228,7 @@ flowchart LR
 
 - **pointer_transfer_depth** at `bounded_pointer_transfer/V2` / context C0 / bits [0,64): Pointer interpretation propagation reached the configured transfer-depth limit.
 - **pointer_transfer_depth** at `bounded_pointer_transfer/V3` / context C0 / bits [0,64): Pointer interpretation propagation reached the configured transfer-depth limit.
+- **type_transfer_depth** at `bounded_pointer_transfer/V3` / context C0 / bits [0,64): Type-use propagation reached the configured exact-transfer depth limit.
+- **type_transfer_depth** at `bounded_pointer_transfer/V2` / context C0 / bits [0,64): Type-use propagation reached the configured exact-transfer depth limit.
+- **pointer_transfer_depth** at `bounded_pointer_transfer/V4` / context C0 / bits [0,64): Pointer interpretation propagation reached the configured transfer-depth limit.
+- **pointer_transfer_depth** at `bounded_pointer_transfer/V1` / context C0 / bits [0,64): Pointer interpretation propagation reached the configured transfer-depth limit.

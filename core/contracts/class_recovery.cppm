@@ -824,6 +824,16 @@ enum class SemanticTypeKind : std::uint8_t {
     boolean_value,
 };
 
+/// States whether one type fact describes a produced alternative or a consumer requirement.
+enum class SemanticTypeBoundKind : std::uint8_t {
+    /// Historical observation whose direction was not persisted; retain symmetric propagation when loading it.
+    legacy_symmetric,
+    /// A lower alternative is assignable to downstream values along the directed machine transfer.
+    lower_alternative,
+    /// An upper requirement flows backward from the constrained value to its producers.
+    upper_requirement,
+};
+
 /// Preserves one machine-use constraint and the provenance needed to explain it.
 struct SemanticTypeEvidence final {
     /// Occurrence whose interpretation is constrained.
@@ -838,6 +848,8 @@ struct SemanticTypeEvidence final {
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
     /// Context ID qualifying conditional uses, or UINT32_MAX when no context was recovered.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Directional constraint polarity; legacy rows preserve the pre-v30 symmetric interpretation.
+    SemanticTypeBoundKind bound_kind{SemanticTypeBoundKind::legacy_symmetric};
 };
 
 /// Classifies how one source value participates at a machine operation or resolved interprocedural boundary.
@@ -1716,7 +1728,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v19"};
+    std::string rule_set_version{"program-semantic-model.rules.v20"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
