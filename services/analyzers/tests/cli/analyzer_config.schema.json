@@ -273,6 +273,12 @@
                                                                                                           "type":  "boolean",
                                                                                                           "description":  "Program Disassembler option. When true, decoded instruction flow is limited to executable regions; Ghidra defaults this to false."
                                                                                                       },
+                                                          "retain_decoded_pcode":  {
+                                                                                         "title":  "Retain Decoded P-code",
+                                                                                         "default":  true,
+                                                                                         "type":  "boolean",
+                                                                                         "description":  "Keep each instruction's full p-code in the listing. Set false only for memory-bounded CLI profiles whose selected analyzers support on-demand decoding; Reference and thunk checks do."
+                                                                                     },
                                                           "disassemble_entry_points":  {
                                                                                            "title":  "Disassemble Entry Points",
                                                                                            "default":  true,

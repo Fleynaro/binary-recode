@@ -189,6 +189,58 @@ Only after the fixture comparison is exact should the same profile be applied to
 native summary, progress record, and differential report in a separate directory so the incremental function changes
 remain attributable to the newly enabled analyzer.
 
+### Stage 3: Reference
+
+[`differential_reference.json`](differential_reference.json) adds only **Reference** to the exact stage-2 set. The
+profile keeps the shared and Create Address Tables options explicit. Ghidra's nested `Reference` options are left at
+their Java defaults: ASCII and Unicode string references, pointer references, relocation guidance, subroutine checks,
+and address-table creation enabled; string-end alignment and switch-table references disabled; minimum string length
+5; address-table alignment 1; program-derived minimum table size; and execute-flag checks enabled. These defaults come
+from `OperandReferenceAnalyzer.java` and are unchanged by the root-analyzer selector in `run_ghidra.py`.
+
+The native [Reference port notes](../../reference/GHIDRA_PORT.md) document the implemented subset and current gaps. Run
+the existing 3 KB fixture first; its Ghidra helper captures actual reference rows, the main runner below captures the
+function inventory, and the native tests exercise bounded pointer-to-code validation. Then generate the same
+five-analyzer inventory and compare functions:
+
+This GTA5 profile sets `options.retain_decoded_pcode` to `false` to bound the benchmark context's memory use. The
+listing keeps compact LOAD/STORE and indirect-flow flags; `Reference` and thunk validation re-decode full p-code only
+for the current candidate. Normal backend contexts retain p-code by default. The CLI rejects this mode when Constant
+Propagation, Variadic Function Signature Override, or X86 Constant Reference is selected because those analyzers still
+read p-code directly from retained listing records.
+
+~~~powershell
+$stage = 'build\analyzer_cli_results\reference_fixture'
+$exe = 'services\analyzers\reference\tests\data\test_reference.exe'
+New-Item -ItemType Directory -Force "$stage\ghidra" | Out-Null
+$effectiveConfig = Get-Content services\analyzers\tests\cli\differential_reference.json -Raw | ConvertFrom-Json
+$effectiveConfig.options.pattern_root = Join-Path $env:GHIDRA_INSTALL_DIR 'Ghidra\Processors\x86\data\patterns'
+$runConfig = Join-Path $stage 'differential_reference.json'
+$ghidraArguments = Join-Path $stage 'ghidra-arguments.txt'
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($runConfig, ($effectiveConfig | ConvertTo-Json -Depth 30), $utf8NoBom)
+[System.IO.File]::WriteAllLines($ghidraArguments, [string[]]@(
+  '--input', $exe,
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Create Address Tables,Reference',
+  '--no-create-thunks-early',
+  '--output-dir', "$stage\ghidra",
+  '--max-functions', '0',
+  '--functions-json',
+  '--skip-function-reports'
+), $utf8NoBom)
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$ghidraArguments"
+.\build.bat analyzer_cli --start --exe $exe `
+  --config $runConfig `
+  --oracle "$stage\ghidra\functions.json" `
+  --differential-report "$stage\differential" `
+  --progress-json "$stage\native-progress.json" `
+  --summary-json "$stage\native-summary.json" --no-dashboard
+~~~
+
+After the fixture reaches zero function differences, repeat the same matched selection on GTA5 with a separate output
+directory and a freshly generated Ghidra oracle. The Ghidra run intentionally keeps the analyzer's nested defaults;
+the differential is not a claim that the partial native port already reproduces every string or pointer reference.
+
 The `--no-create-thunks-early` override is part of the matched comparison contract: the native Subroutine References
 pass has no separate early-thunk companion pass, so leaving Ghidra's default `Create Thunks Early=true` enabled would
 compare different analyzer schedules.
@@ -206,6 +258,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
 | differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
 | differential_create_address_tables | Incremental baseline that adds only Create Address Tables to the exact three-analyzer differential set. |
+| differential_reference | Incremental baseline that adds only Reference to the exact four-analyzer stage-2 set; records its Java nested option defaults in the profile description. |
 
 ### Bounded GTA5 smoke pass
 

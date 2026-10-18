@@ -345,6 +345,7 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
 #define RECODE_BOOLEAN_OPTION_FIELDS(X) \
     X(respect_execute_flag) \
     X(restrict_disassembly_to_execute_memory) \
+    X(retain_decoded_pcode) \
     X(disassemble_entry_points) \
     X(function_start_search) \
     X(function_start_after_code) \
@@ -465,6 +466,7 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "known_non_returning_functions", "discovered_non_returning_functions", "create_analysis_bookmarks",
         "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_stack_parameters",
         "non_return_threshold", "non_returning_evidence_workers", "maximum_disassembly_instructions",
+        "retain_decoded_pcode",
         "maximum_events", "pattern_root",
         "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
         "call_convention_id", "call_fixup_installer", "condense_filler_bytes", "create_address_tables",
@@ -490,6 +492,21 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         if (!known.contains(name)) {
             throw std::runtime_error("Unknown analyzer option 'options." + name + "'.");
         }
+    }
+}
+
+/// Rejects compact p-code listing mode when a selected analyzer still reads retained instruction p-code directly.
+/// @param options Effective analyzer selection and storage policy after profile overrides have been applied.
+/// @throws std::runtime_error When a p-code-dependent analyzer cannot honor on-demand reconstruction yet.
+void validate_pcode_retention_options(const AnalysisOptions& options) {
+    if (options.retain_decoded_pcode) {
+        return;
+    }
+    if (options.constant_propagation || options.variadic_function_signature_override ||
+        options.x86_constant_reference) {
+        throw std::runtime_error(
+            "options.retain_decoded_pcode=false is incompatible with Constant Propagation, "
+            "Variadic Function Signature Override, and X86 Constant Reference; disable those analyzers or retain p-code.");
     }
 }
 
@@ -894,6 +911,7 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
     if (const auto options = document.find("options"); options != document.end()) {
         apply_analysis_options(*options, configuration.analysis_options);
     }
+    validate_pcode_retention_options(configuration.analysis_options);
 
     if (configuration.oracle_override) {
         if (configuration.oracle_disabled_override) {

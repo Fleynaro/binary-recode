@@ -177,6 +177,10 @@ struct InstructionRecord {
     sleigh_runtime::Instruction instruction;
     /// Indices into the context reference vector for relations emitted by this instruction.
     std::vector<std::size_t> reference_indices;
+    /// Preserves candidate eligibility when benchmark mode discards the much larger ordered p-code vector.
+    bool has_load_store_pcode{};
+    /// Distinguishes unresolved indirect control-transfer p-code from a concrete flow target after compaction.
+    bool has_indirect_control_transfer_pcode{};
     /// Protects completed flow expansion from being repeated for every overlapping seed address.
     bool flow_expanded{};
     /// Avoids allocating a per-address tree node every time a flow traversal visits this instruction.
@@ -490,7 +494,7 @@ struct ConstantFact {
 
 /// Controls optional analyzers and their Ghidra-compatible thresholds.
 struct AnalysisOptions {
-    /// Controls EntryPointAnalyzer's executable-memory check for suspect and delayed entry seeds.
+    /// Controls executable-memory checks for EntryPointAnalyzer seeds and Reference pointer-to-code candidates.
     bool respect_execute_flag{true};
     /// Controls the program-level Disassembler restriction; Ghidra defaults this to false for initialized memory.
     bool restrict_disassembly_to_execute_memory{};
@@ -521,6 +525,9 @@ struct AnalysisOptions {
     std::size_t non_returning_evidence_workers{1};
     std::size_t maximum_disassembly_instructions{100000};
     std::size_t maximum_events{1000000};
+    /// Keeps per-instruction p-code for analyzers that consume the decoded listing directly; CLI benchmarks may turn
+    /// this off only when selected analyzers re-decode p-code on demand or do not use it.
+    bool retain_decoded_pcode{true};
     std::filesystem::path pattern_root;
     /// Optional Ghidra no-return name file; an empty path uses repository defaults.
     std::filesystem::path no_return_names_file;

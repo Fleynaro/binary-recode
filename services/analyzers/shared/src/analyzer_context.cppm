@@ -622,17 +622,14 @@ private:
         return std::nullopt;
     }
 
-    /// Distinguishes decoded direct destinations from indirect operands that merely identify a register or pointer slot.
-    /// @param instruction Decoded instruction whose p-code control-transfer operation supplies the flow metadata.
+    /// Distinguishes concrete direct destinations from indirect operands while honoring compact benchmark records.
+    /// @param record Instruction listing entry with stable flow metadata and the precomputed indirect-p-code marker.
     /// @return True when a target can be followed as a concrete instruction address without emulating indirect state.
     /// @remarks The Sleigh adapter preserves `BRANCHIND` and `CALLIND` operands as varnodes; those are not resolved
-    /// Ghidra Listing flows unless a separate analysis materializes a reference.
-    [[nodiscard]] static bool has_concrete_decoded_flow_target(const sleigh_runtime::Instruction& instruction) {
-        return instruction.flow.target.has_value() &&
-               std::ranges::none_of(instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
-                   return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
-                          operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
-               });
+    /// Ghidra Listing flows unless a separate analysis materializes a reference. The marker is computed before p-code
+    /// can be released, so both retained and compact records follow the same flow rule.
+    [[nodiscard]] static bool has_concrete_decoded_flow_target(const InstructionRecord& record) {
+        return record.instruction.flow.target.has_value() && !record.has_indirect_control_transfer_pcode;
     }
 
     /// Follows flow and fall-through references to construct a function body, reporting costly Shared Return scans.
@@ -1923,7 +1920,19 @@ private:
             if (instruction == instructions_.end()) {
                 return std::nullopt;
             }
-            if (has_thunk_side_effects(instruction->second.instruction, register_state)) {
+            const sleigh_runtime::Instruction* thunk_instruction = &instruction->second.instruction;
+            std::optional<sleigh_runtime::Instruction> decoded_thunk_instruction;
+            if (!options_.retain_decoded_pcode) {
+                // Thunk acceptance depends on ordered register p-code, so reconstruct it only for the bounded candidate
+                // walk instead of retaining that graph for every instruction in a benchmark context.
+                auto decoded = decode(cursor);
+                if (!decoded) {
+                    return std::nullopt;
+                }
+                decoded_thunk_instruction.emplace(std::move(*decoded));
+                thunk_instruction = &*decoded_thunk_instruction;
+            }
+            if (has_thunk_side_effects(*thunk_instruction, register_state)) {
                 return std::nullopt;
             }
             const auto& flow = instruction->second.instruction.flow;
@@ -2650,7 +2659,7 @@ public:
                 expanded_addresses.push_back(address);
                 instruction->second.flow_expanded = true;
                 const auto& flow = instruction->second.instruction.flow;
-                if (has_concrete_decoded_flow_target(instruction->second.instruction)) {
+                if (has_concrete_decoded_flow_target(instruction->second)) {
                     const auto target = concrete_target(*this, flow.target);
                     if (target && !is_external_iat_address(*target)) {
                         const auto outgoing_kind = reference_kind(flow.kind);
@@ -2700,20 +2709,14 @@ public:
         return decoded_count;
     }
 
-    /// Adds a decoded instruction supplied by flow disassembly, a unit test, or an adapter.
-    /// @param instruction Decoded code unit with a nonzero, non-overflowing length and no collision with stored data.
-    /// @return True when the instruction and any direct flow relations are retained; false for invalid or duplicate
-    /// starts and code/data overlap.
-    /// @sideeffects May add outgoing references, increments retained instruction-byte accounting, and emits
-    /// `code_added` plus direct-flow events after the instruction becomes visible.
-    /// @remarks Normal flow disassembly rejects instruction offcuts. Direct insertion remains permissive for
-    /// overlapping code units, which disables the fast data-overlap path to preserve exact legacy checks.
     /// Commits one decoded instruction when its bytes are free of data and duplicate code starts.
     /// @param instruction Decoded instruction facts whose inclusive address range must fit the address space.
     /// @return True when the instruction is inserted; false when it is invalid, overlaps data, or duplicates a start.
     /// @sideeffects Updates instruction and reference indexes and emits a `code_added` event on insertion.
     /// @remarks The data map is non-overlapping, so ordered neighbors preserve exact overlap rejection without a full
-    /// map scan for every instruction decoded from address-table targets.
+    /// map scan for every instruction decoded from address-table targets. Normal flow disassembly rejects instruction
+    /// offcuts, while direct insertion remains permissive for overlapping code units. Compact benchmark mode records
+    /// the p-code predicates required by flow and Reference before releasing p-code storage.
     [[nodiscard]] bool define_instruction(sleigh_runtime::Instruction instruction) {
         MutationScope mutation{*this, "instruction"};
         if (instruction.length == 0 || !instruction_end(instruction.address, instruction.length)) {
@@ -2742,6 +2745,21 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        // Keep the two listing predicates required by downstream flow and Reference logic before optionally dropping
+        // the expensive p-code vector. This is benchmark-only compaction; production defaults retain full p-code.
+        const bool has_load_store_pcode = std::ranges::any_of(
+            instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                return operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                       operation.opcode == sleigh_runtime::PcodeOpcode::store;
+            });
+        const bool has_indirect_control_transfer_pcode = std::ranges::any_of(
+            instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                       operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+            });
+        if (!options_.retain_decoded_pcode) {
+            std::vector<sleigh_runtime::PcodeOp>{}.swap(instruction.pcode);
+        }
         const Address address = instruction.address;
         const auto kind = reference_kind(instruction.flow.kind);
         auto [inserted_instruction, inserted] =
@@ -2750,6 +2768,8 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        inserted_instruction->second.has_load_store_pcode = has_load_store_pcode;
+        inserted_instruction->second.has_indirect_control_transfer_pcode = has_indirect_control_transfer_pcode;
         queue_function_body_repairs(address);
         if (instruction_code_units_non_overlapping_) {
             // The insertion iterator exposes both neighbors without another tree search. Direct insertion remains
@@ -2779,7 +2799,7 @@ public:
         }
         emit(EventKind::code_added, address);
         if (kind) {
-            const auto target = has_concrete_decoded_flow_target(inserted_instruction->second.instruction)
+            const auto target = has_concrete_decoded_flow_target(inserted_instruction->second)
                                     ? concrete_target(*this, inserted_instruction->second.instruction.flow.target)
                                     : std::nullopt;
             if (target && is_external_iat_address(*target)) {

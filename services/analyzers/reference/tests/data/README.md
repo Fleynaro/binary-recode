@@ -58,6 +58,8 @@ positive `ANALYSIS` reference until a compiler variant produces an unresolved op
 - [`build.bat`](build.bat) builds a deterministic CRT-free MSVC x64 executable.
 - [`run_ghidra.py`](run_ghidra.py) reopens the executable with `project.openProgram(...)`, snapshots the deliberate disassembly prerequisite, configures `Reference`, and extracts before/after reference rows with provenance labels.
 - [`test_reference.exe`](test_reference.exe) and [`test_reference.md`](test_reference.md) are generated artifacts when the local toolchain and Ghidra environment are available.
+- [`reference_discovered_calls.cpp`](reference_discovered_calls.cpp), [`reference_discovered_calls.asm`](reference_discovered_calls.asm), and [`build_discovered_calls.bat`](build_discovered_calls.bat) build an anchored PE for a Ghidra-specific discovery boundary. Its entry function contains an LEA to a hidden prologue-free CALL sequence but has no control-flow edge to it. Ghidra leaves the LEA without a Listing reference and reports only the entry and its ordinary call anchor; the native Reference analyzer must not synthesize a pointer relation that makes the hidden sequence reachable.
+- [`test_reference_discovered_calls.exe`](test_reference_discovered_calls.exe) is the checked-in deterministic output of that builder. Its checked-in Ghidra 12.1.3 oracle is [`reference_discovered_calls_functions.json`](reference_discovered_calls_functions.json), which contains exactly `0x140001000` and `0x14000101C`.
 - [`../../README.md`](../../README.md) describes the fixture collection boundary.
 
 ## Java contract

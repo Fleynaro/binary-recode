@@ -73,20 +73,28 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     return text.find('[') != std::string::npos || text.find(" ptr") != std::string::npos;
 }
 
+/// Recognizes either printed operand of an x86 LEA that computes an address without creating a Listing reference.
+/// @param instruction Decoded instruction whose address-generation semantics determine Listing reference presence.
+/// @param operand Operand candidate whose value might otherwise be promoted to a data reference.
+/// @return True for LEA's destination or effective-address operand; Ghidra's Reference analyzer has no reference row.
+[[nodiscard]] bool is_reference_free_lea_operand(const sleigh_runtime::Instruction& instruction,
+                                                 const sleigh_runtime::Operand& operand) {
+    return instruction.mnemonic == "LEA" &&
+           (operand.kind == sleigh_runtime::OperandKind::address || is_memory_operand(operand));
+}
+
 /// Reports whether an instruction can produce a reference handled by this analyzer.
-/// @param record Decoded instruction whose operands and p-code determine reference eligibility.
+/// @param record Decoded instruction whose operands and compact p-code eligibility flag determine reference eligibility.
 /// @return True when an explicit memory operand or p-code LOAD/STORE can create a reference.
 [[nodiscard]] bool has_reference_candidate(const InstructionRecord& record) {
-    if (std::any_of(record.instruction.operands.begin(), record.instruction.operands.end(), [](const auto& operand) {
-            return is_memory_operand(operand) || operand.kind == sleigh_runtime::OperandKind::address;
-        })) {
+    if (std::any_of(record.instruction.operands.begin(), record.instruction.operands.end(),
+                    [&record](const auto& operand) {
+                        return !is_reference_free_lea_operand(record.instruction, operand) &&
+                               (is_memory_operand(operand) || operand.kind == sleigh_runtime::OperandKind::address);
+                    })) {
         return true;
     }
-    return std::any_of(record.instruction.pcode.begin(), record.instruction.pcode.end(),
-                       [](const sleigh_runtime::PcodeOp& operation) {
-                           return operation.opcode == sleigh_runtime::PcodeOpcode::load ||
-                                  operation.opcode == sleigh_runtime::PcodeOpcode::store;
-                       });
+    return record.has_load_store_pcode;
 }
 
 /// Resolves a p-code address operand into a mapped preferred virtual address.
@@ -220,14 +228,15 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
 }
 
 /// Derives a read/write classification from p-code memory operations and memory-space varnodes.
-/// @param instruction Decoded instruction whose p-code references the operand.
+/// @param instruction Fully decoded instruction whose p-code references the operand.
 /// @param operand_index Operand number used by the listing reference.
 /// @param target Absolute mapped address resolved from that operand.
 /// @return Read, write, or both when p-code exposes direction; otherwise unspecified.
-[[nodiscard]] ReferenceAccess access_for_operand(const InstructionRecord& instruction, std::size_t operand_index,
+[[nodiscard]] ReferenceAccess access_for_operand(const sleigh_runtime::Instruction& instruction,
+                                                 std::size_t operand_index,
                                                  Address target) {
     ReferenceAccess access = ReferenceAccess::unspecified;
-    for (const auto& operation : instruction.instruction.pcode) {
+    for (const auto& operation : instruction.pcode) {
         ReferenceAccess current = ReferenceAccess::unspecified;
         if (operation.opcode == sleigh_runtime::PcodeOpcode::load ||
             operation.opcode == sleigh_runtime::PcodeOpcode::store) {
@@ -352,6 +361,25 @@ struct ReferenceCodeProof final {
     return false;
 }
 
+/// Applies OperandReferenceAnalyzer's execute-memory gate before pointer targets enter pseudo-disassembly.
+/// @param context Analysis listing and loaded PE image whose global and execute-specific disassembly rules apply.
+/// @param address Candidate instruction start considered for Reference-driven code discovery.
+/// @return True when ordinary disassembly permits the address and Ghidra's execute-set policy also permits it.
+[[nodiscard]] bool reference_target_is_disassemblable(const AnalysisContext& context, Address address) {
+    if (!context.can_disassemble(address)) {
+        return false;
+    }
+    if (!context.options().respect_execute_flag) {
+        return true;
+    }
+
+    const auto& regions = context.image().memory_regions();
+    const bool has_executable_region =
+        std::any_of(regions.begin(), regions.end(), [](const pe::MemoryRegion& region) { return region.executable; });
+    // Ghidra represents an empty execute set as null, which means there is no memory-range restriction to apply.
+    return !has_executable_region || context.image().is_executable(address);
+}
+
 /// Adds a sequential successor after checking address arithmetic for overflow.
 /// @param instruction_address Address of the current pseudo-decoded instruction.
 /// @param instruction_length Number of bytes occupied by that instruction.
@@ -394,7 +422,7 @@ struct ReferenceCodeProof final {
         if (!visited.insert(address).second) {
             continue;
         }
-        if (!context.can_disassemble(address)) {
+        if (!reference_target_is_disassemblable(context, address)) {
             proof.valid = false;
             return proof;
         }
@@ -583,10 +611,12 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t instructions_skipped_by_scope{};
     std::size_t memory_operands_inspected{};
     std::size_t address_operands_inspected{};
+    std::size_t reference_free_lea_operands_skipped{};
     std::size_t concrete_memory_operands{};
     std::size_t printed_operand_fallbacks{};
     std::size_t operand_resolution_failures{};
     std::size_t pcode_load_store_inspected{};
+    std::size_t pcode_instructions_redecoded{};
     std::size_t pcode_resolution_failures{};
     std::size_t external_call_references{};
     std::size_t references_attempted{};
@@ -701,8 +731,28 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             break;
         }
         ++scoped_instructions;
+        const sleigh_runtime::Instruction* reference_instruction = &record.instruction;
+        std::optional<sleigh_runtime::Instruction> decoded_reference_instruction;
+        if (!context.options().retain_decoded_pcode) {
+            // Compact listing records keep operands and flow facts but intentionally release p-code; recreate the full
+            // instruction only for a Reference candidate so uncommon analyzers do not inflate every listing node.
+            auto decoded = context.decode(address);
+            if (!decoded) {
+                throw std::runtime_error("Reference could not re-decode compact instruction at " +
+                                         std::format("0x{:X}", address) + ": " + decoded.error().message);
+            }
+            decoded_reference_instruction.emplace(std::move(*decoded));
+            reference_instruction = &*decoded_reference_instruction;
+            ++pcode_instructions_redecoded;
+        }
         for (std::size_t operand_index = 0; operand_index < record.instruction.operands.size(); ++operand_index) {
             const auto& operand = record.instruction.operands[operand_index];
+            if (is_reference_free_lea_operand(record.instruction, operand)) {
+                // Ghidra's x86 Listing leaves LEA address expressions without a ReferenceManager row; synthesizing one
+                // here incorrectly turns an address calculation into a pointer-to-code discovery chain.
+                ++reference_free_lea_operands_skipped;
+                continue;
+            }
             const bool memory_operand = is_memory_operand(operand);
             const bool address_operand = operand.kind == sleigh_runtime::OperandKind::address;
             if (memory_operand || address_operand) {
@@ -723,8 +773,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     const bool jump_flow = flow_kind == sleigh_runtime::FlowKind::branch ||
                                            flow_kind == sleigh_runtime::FlowKind::conditional_branch ||
                                            flow_kind == sleigh_runtime::FlowKind::indirect_branch;
-                    // Ghidra consumes address references already attached to an instruction but skips flow references;
-                    // this native boundary materializes the absent LEA-style reference only for non-flow instructions.
+                    // Ghidra consumes address references already attached to an instruction but skips flow references.
                     if (address_operand && (call_flow || jump_flow)) {
                         continue;
                     }
@@ -732,7 +781,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     if (external && call_flow) {
                         fallthrough = address + record.instruction.length;
                     }
-                    const ReferenceAccess access = access_for_operand(record, operand_index, *target);
+                    const ReferenceAccess access = access_for_operand(*reference_instruction, operand_index, *target);
                     Reference reference{address,
                                         *target,
                                         external && call_flow ? ReferenceKind::external : ReferenceKind::data,
@@ -746,10 +795,11 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     external_call_references += external && call_flow ? 1U : 0U;
 
                     if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
-                        context.can_disassemble(*target) && !is_used_for_calculation(record.instruction, *target)) {
+                        reference_target_is_disassemblable(context, *target) &&
+                        !is_used_for_calculation(*reference_instruction, *target)) {
                         subroutine_targets.insert(*target);
                     } else if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
-                               is_used_for_calculation(record.instruction, *target)) {
+                               is_used_for_calculation(*reference_instruction, *target)) {
                         ++subroutine_calculation_rejections;
                     }
                 } else {
@@ -757,7 +807,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 }
             }
         }
-        for (const auto& operation : record.instruction.pcode) {
+        for (const auto& operation : reference_instruction->pcode) {
             if (operation.opcode != sleigh_runtime::PcodeOpcode::load &&
                 operation.opcode != sleigh_runtime::PcodeOpcode::store) {
                 continue;
@@ -873,10 +923,14 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                    static_cast<std::int64_t>(instructions_skipped_by_scope));
     span.attribute("recode.analyzer.memory_operands_inspected", static_cast<std::int64_t>(memory_operands_inspected));
     span.attribute("recode.analyzer.address_operands_inspected", static_cast<std::int64_t>(address_operands_inspected));
+    span.attribute("recode.analyzer.reference_free_lea_operands_skipped",
+                   static_cast<std::int64_t>(reference_free_lea_operands_skipped));
     span.attribute("recode.analyzer.concrete_memory_operands", static_cast<std::int64_t>(concrete_memory_operands));
     span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));
     span.attribute("recode.analyzer.operand_resolution_failures", static_cast<std::int64_t>(operand_resolution_failures));
     span.attribute("recode.analyzer.pcode_load_store_inspected", static_cast<std::int64_t>(pcode_load_store_inspected));
+    span.attribute("recode.analyzer.pcode_instructions_redecoded",
+                   static_cast<std::int64_t>(pcode_instructions_redecoded));
     span.attribute("recode.analyzer.pcode_resolution_failures", static_cast<std::int64_t>(pcode_resolution_failures));
     span.attribute("recode.analyzer.external_call_references", static_cast<std::int64_t>(external_call_references));
     span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
@@ -910,6 +964,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(references_attempted)},
                               telemetry::Field{"recode.analyzer.references_added",
                                                static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.reference_free_lea_operands_skipped",
+                                               static_cast<std::int64_t>(reference_free_lea_operands_skipped)},
                               telemetry::Field{"recode.analyzer.subroutine_candidates",
                                                static_cast<std::int64_t>(subroutine_candidates)},
                               telemetry::Field{"recode.analyzer.subroutine_proofs_attempted",

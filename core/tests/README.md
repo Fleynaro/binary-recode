@@ -4,8 +4,8 @@
 [`../../build.bat`](../../build.bat) wrapper provides the full C++ build and test workflow.
 
 - [`domain_tests.cppm`](domain_tests.cppm), [`abi_calling_convention_tests.cppm`](abi_calling_convention_tests.cppm), and
-  [`contract_value_tests.cppm`](contract_value_tests.cppm) cover portable addresses, functions, ABI values, and
-  contracts.
+  [`contract_value_tests.cppm`](contract_value_tests.cppm) cover portable addresses, compact interned address-space
+  identity semantics, functions, ABI values, and contracts.
 - [`event_codec_tests.cppm`](event_codec_tests.cppm) checks typed event construction, canonical event payloads, and
   durable record ownership.
 - [`call_target_tests.cppm`](call_target_tests.cppm) protects the retained call-target codec and required-owner

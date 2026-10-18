@@ -36,6 +36,10 @@ Addresses, functions, instructions, storage locations, and type descriptors are 
 `*.cppm` modules. [`domain.cppm`](domain.cppm) exports the public aggregate module, and
 [`../CMakeLists.txt`](../CMakeLists.txt) registers the sources and dependencies.
 
+[`address_space.cppm`](address_space.cppm) interns address-space names and stores only a canonical name pointer in each
+`AddressSpaceId`. This keeps the millions of addresses and p-code varnodes in large native analyses compact while
+preserving lexical ordering, equality, hashing, and the public `name()` value.
+
 Codec and validation coverage lives in [`../tests/README.md`](../tests/README.md). The tests use
 [`../tests/CMakeLists.txt`](../tests/CMakeLists.txt) and are built with the root [`../../build.bat`](../../build.bat)
 wrapper.
