@@ -21,10 +21,6 @@ struct SourceResolutionContext final {
     std::shared_ptr<const core::contracts::IProjectQuery> query;
     /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
-    /// Instruction positions indexed by their program addresses.
-    const std::map<core::Address, std::size_t>& instruction_index_by_address;
-    /// Mapping from function identities to their listing instruction positions.
-    const std::vector<std::vector<std::size_t>>& function_instruction_indices;
     /// Root directory that contains the project files and generated sources.
     std::string project_root;
     /// Callback that parses a client address spelling into the core address type.
@@ -52,20 +48,17 @@ public:
 
     /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return Generated document and source range, or JSON null when no exact mapping exists.
+    /// @throws RpcError when no project is open or a generated artifact cannot be loaded.
     [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
         if (!context_.query)
             throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
         const auto address = context_.parse_address(required_string(params, "address"));
-        const auto instruction = context_.instruction_index_by_address.find(address);
-        if (instruction == context_.instruction_index_by_address.end())
-            return JsonValue{};
         const auto serialized_address = context_.address_string(address);
-        for (std::size_t function_index = 0; function_index < context_.function_instruction_indices.size();
-             ++function_index) {
-            const auto& instruction_indices = context_.function_instruction_indices[function_index];
-            if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
+        for (const auto& function : context_.functions) {
+            // Function ranges remain in the pinned model after instruction rows move to lazy chunk objects.
+            if (!function.body.contains(address))
                 continue;
-            const auto& function = context_.functions[function_index];
             const auto artifact = context_.generated_function_artifact(function);
             if (!artifact)
                 throw RpcError{-32001, "Generated function artifact could not be pinned for address resolution"};
@@ -93,7 +86,7 @@ public:
                 }
             }
             if (best_range == nullptr)
-                return JsonValue{};
+                continue;
             const auto path = (std::filesystem::path(context_.project_root) / "recode" /
                                GeneratedSourceRepository::function_source_relative_path(function, ".cpp"))
                                   .lexically_normal()

@@ -361,7 +361,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     EXPECT_EQ(signed_array_type.at("entityId").string(), local_id);
     const auto signed_array_source =
         service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
-    EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos) << signed_array_source;
+    EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos)
+        << "localId=" << local_id << "\nrenameResponse=" << renamed.stringify()
+        << "\ntypeResponse=" << signed_array_type.stringify() << "\n" << signed_array_source;
     EXPECT_NE(signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;"), std::string::npos)
         << "Changing only the declaration while retaining the old unsigned STORE cast is a regression:\n"
         << signed_array_source;
@@ -565,20 +567,30 @@ TEST_F(BackendServiceIntegrationTest, FunctionPrototypeSearchIsBackendFilteredAn
         -32602, "positive integer");
 }
 
-/// Verifies that a direct CALL instruction maps to its rendered call expression, not the caller declaration.
+/// Verifies that a direct CALL maps to its rendered call expression and its local callee header is included.
+/// The shared fixture keeps the call target inside the project so this protects agreement between lazy listing rows,
+/// generated C dependencies, and the source map without treating the caller's own declaration as the call range.
 TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpression) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto target_entry = fixture_function_entry("mutual_alpha");
     const auto function_id = function_id_for_pdb_name("mutual_beta");
     const auto source_tree = wait_for_generated_source_tree();
+    const auto target_function_id = function_id_for_pdb_name("mutual_alpha");
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end());
+    const auto target_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == target_function_id;
+    });
+    ASSERT_NE(target_header, source_tree.at("files").array().end());
 
     std::ifstream generated_file(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_file) << "Unable to read generated caller source";
     const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(source.find("#include \"" + target_header->at("relativePath").string() + "\""), std::string::npos)
+        << source;
     const auto source_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto& functions = snapshot.at("functions").array();

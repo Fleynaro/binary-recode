@@ -457,8 +457,11 @@ TEST(RuntimeInfrastructureTest, EventLogStreamsBoundedBatchesAndResumesChunkedCo
         drafts.reserve(draft_count);
         for (std::size_t index{}; index < draft_count; ++index) {
             const auto key = "bounded-event-" + std::to_string(index);
-            drafts.emplace_back(project, "test", key, "TestStateChanged", 1U, correlation, std::nullopt,
-                                "runtime-test", key, "bounded-payload");
+            // The active event registry rejects synthetic test-only event names before chunking begins.
+            auto draft = core::events::project_created(project, correlation);
+            draft.idempotency_key = key;
+            draft.source_service = "runtime-test";
+            drafts.push_back(std::move(draft));
         }
 
         // Fail only the second chunk before its flush; the first visible frame must remain a safe retry prefix.
@@ -502,12 +505,16 @@ TEST(RuntimeInfrastructureTest, EventLogStreamsBoundedBatchesAndResumesChunkedCo
         // Retained bodies exercise the independent byte budget even when the requested event-count limit is high.
         const core::ProjectId large_payload_project{"large-payload-project"};
         std::string large_payload(5U * 1024U * 1024U, 'x');
-        const std::array large_drafts{
-            core::events::EventDraft{large_payload_project, "test", "large-first", "TestStateChanged", 1U,
-                                     correlation, std::nullopt, "runtime-test", "large-first-key", large_payload},
-            core::events::EventDraft{large_payload_project, "test", "large-second", "TestStateChanged", 1U,
-                                     correlation, std::nullopt, "runtime-test", "large-second-key", large_payload},
+        std::array large_drafts{
+            core::events::EventDraft{core::events::project_created(large_payload_project, correlation)},
+            core::events::EventDraft{core::events::project_created(large_payload_project, correlation)},
         };
+        for (std::size_t index{}; index < large_drafts.size(); ++index) {
+            large_drafts[index].idempotency_key = "large-event-key-" + std::to_string(index);
+            large_drafts[index].source_service = "runtime-test";
+            // Raw event-log payload streaming measures byte budgets; semantic payload decoding belongs to projection.
+            large_drafts[index].payload = large_payload;
+        }
         ASSERT_TRUE((*opened)->append(large_payload_project, large_drafts));
         std::size_t large_payload_batch_count{};
         std::size_t largest_payload_batch{};

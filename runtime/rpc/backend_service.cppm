@@ -1956,6 +1956,7 @@ private:
             .image_id = query_state_.image_id,
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
+            .project_query = query_state_.project_query,
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
             .function_metadata = [this](const core::FunctionSnapshot& function) { return function_metadata(function); },

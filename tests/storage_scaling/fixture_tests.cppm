@@ -50,4 +50,5 @@ TEST(StorageScaleFixtureTest, ReportsReproducibleScaleAndReferenceCounters) {
     EXPECT_EQ(function.aggregate_id, "scale-function-17");
 }
 
+} // namespace
 } // namespace recode::tests::storage_scaling

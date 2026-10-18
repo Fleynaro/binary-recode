@@ -113,17 +113,70 @@ private:
     BackendSourceRpcContext context_;
 
 private:
-    /// Finds directly called project functions in deterministic generated-source order.
-    /// @param function Caller snapshot whose flow targets are resolved against the borrowed canonical index.
+    /// Finds directly called project functions from the same pinned listing pages used by function reports.
+    /// @param function Caller snapshot whose body bounds the listing reads and whose flow targets are resolved locally.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
+    /// @throws std::runtime_error when a pinned listing page fails or violates its pagination contract.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*>
     called_functions(const core::FunctionSnapshot& function) const {
         const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
         if (function_index == context_.query_state.function_index_by_entry.end())
             return {};
+
+        std::map<core::Address, core::Instruction> instructions_by_address;
+        bool use_snapshot_fallback = !context_.query_state.project_query;
+        if (context_.query_state.project_query) {
+            const auto& query = context_.query_state.project_query;
+            for (const auto& body_range : function.body.ranges()) {
+                std::size_t offset{};
+                std::optional<std::size_t> expected_total;
+                for (;;) {
+                    const core::contracts::ListingQueryRange range{
+                        .address_space = body_range.start.space,
+                        .start_offset = body_range.start.offset,
+                        .end_offset_inclusive = body_range.end.offset,
+                        .offset = offset,
+                        .limit = core::contracts::maximum_listing_query_page_size,
+                        .direction = core::contracts::ListingQueryDirection::forward,
+                    };
+                    const auto page = query->listing_range_page(
+                        range, {}, core::contracts::QueryAccessPattern::sequential_scan);
+                    if (!page && page.error().code == core::DiagnosticCode::unsupported) {
+                        // Older focused providers may expose direct snapshots without the lazy listing contract.
+                        use_snapshot_fallback = true;
+                        break;
+                    }
+                    if (!page)
+                        throw std::runtime_error("Unable to read generated-source call targets for " +
+                                                 function.key.entity.value() + ": " + page.error().message);
+                    const auto valid_page = core::contracts::validate_listing_query_page(
+                        *page, offset, range.limit, expected_total);
+                    if (!valid_page)
+                        throw std::runtime_error("Invalid generated-source listing page for " +
+                                                 function.key.entity.value() + ": " + valid_page.error().message);
+                    expected_total = page->total_count;
+                    // Use the same first-candidate rule as function reports so generated includes agree with links.
+                    for (const auto& candidate : page->records)
+                        instructions_by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
+                    if (!page->has_more || page->records.empty())
+                        break;
+                    offset += page->records.size();
+                }
+                if (use_snapshot_fallback)
+                    break;
+            }
+        }
+        if (use_snapshot_fallback) {
+            instructions_by_address.clear();
+            for (const auto& instruction : context_.query_state.instructions)
+                if (instruction.key.address.space == function.key.entry.space &&
+                    function.body.contains(instruction.key.address))
+                    instructions_by_address.try_emplace(instruction.key.address, instruction);
+        }
+
         std::set<std::size_t> callee_indices;
-        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
-            const auto& instruction = context_.query_state.instructions[instruction_index];
+        for (const auto& [address, instruction] : instructions_by_address) {
+            static_cast<void>(address);
             const bool is_call = instruction.flow.kind == core::FlowKind::call ||
                                  instruction.flow.kind == core::FlowKind::conditional_call ||
                                  instruction.flow.kind == core::FlowKind::indirect_call ||
@@ -1196,12 +1249,11 @@ public:
             path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
     }
     /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
+    /// @return Resolver using the same pinned function and listing revision as the surrounding RPC request.
     [[nodiscard]] SourceResolutionService source_resolution_service() {
         return SourceResolutionService{SourceResolutionContext{
-            .query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr,
+            .query = context_.query_state.project_query,
             .functions = context_.query_state.functions,
-            .instruction_index_by_address = context_.query_state.instruction_index_by_address,
-            .function_instruction_indices = context_.query_state.function_instruction_indices,
             .project_root = context_.project_state.descriptor.rootPath,
             .parse_address = [this](std::string_view address) { return context_.parse_address(address); },
             .address_string = [this](const core::Address& address) { return context_.address_string(address); },

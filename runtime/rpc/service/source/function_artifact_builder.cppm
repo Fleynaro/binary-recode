@@ -155,6 +155,57 @@ public:
             }
             return storage_match;
         };
+        // Declaration-only arrays may have no source varnode, so reconnect them through the exact recovered storage
+        // object and its first-use scope before assigning a new generated-local identity.
+        const auto committed_local_for_recovered = [&](std::string_view native_symbol_id,
+                                                       const core::VariableDescription& recovered)
+            -> const core::VariableDescription* {
+            const auto exact = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                return candidate.committed && candidate.id.value() == native_symbol_id;
+            });
+            if (exact != function.variables.end())
+                return &*exact;
+            if (const auto binding = context.local_variable_type_bindings.find(std::string{native_symbol_id});
+                binding != context.local_variable_type_bindings.end())
+                return &binding->second;
+
+            const core::VariableDescription* storage_match = nullptr;
+            std::string storage_match_id;
+            bool ambiguous_storage_match{};
+            const auto consider_storage = [&](std::string_view candidate_id,
+                                              const core::VariableDescription& candidate) {
+                if (candidate.storage_state != core::FactState::present || candidate.storage.pieces.empty() ||
+                    (candidate.first_use_address && candidate.first_use_address != recovered.first_use_address))
+                    return;
+                const bool contains_recovered_storage = std::ranges::any_of(
+                    candidate.storage.pieces, [&](const auto& selected_piece) {
+                        return selected_piece.size != 0U && std::ranges::any_of(
+                            recovered.storage.pieces, [&](const auto& recovered_piece) {
+                                return recovered_piece.size != 0U &&
+                                       selected_piece.space == recovered_piece.space &&
+                                       recovered_piece.offset >= selected_piece.offset &&
+                                       recovered_piece.offset - selected_piece.offset < selected_piece.size &&
+                                       (candidate.first_use_address.has_value() ||
+                                        recovered_piece.offset == selected_piece.offset);
+                            });
+                    });
+                if (!contains_recovered_storage)
+                    return;
+                if (!storage_match_id.empty() && storage_match_id != candidate_id) {
+                    ambiguous_storage_match = true;
+                    return;
+                }
+                storage_match_id = candidate_id;
+                storage_match = &candidate;
+            };
+            for (const auto& candidate : function.variables)
+                if (candidate.committed)
+                    consider_storage(candidate.id.value(), candidate);
+            for (const auto& [candidate_id, candidate] : context.local_variable_type_bindings)
+                if (candidate_id.starts_with(local_scope_prefix))
+                    consider_storage(candidate_id, candidate);
+            return ambiguous_storage_match ? nullptr : storage_match;
+        };
         const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
@@ -358,12 +409,42 @@ public:
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
                 continue;
-            const auto symbol_id = local_symbol_id(function, variable.id.value());
+            auto symbol_id = local_symbol_id(function, variable.id.value());
+            const auto* committed_variable = committed_local_for_recovered(symbol_id, variable);
+            if (committed_variable != nullptr)
+                symbol_id = committed_variable->id.value();
             const auto rename = context.variable_renames.find(symbol_id);
-            const auto& symbol_name = rename == context.variable_renames.end() ? variable.name : rename->second.second;
+            const auto stored_name = context.local_symbol_names.find(symbol_id);
+            const std::string symbol_name = rename != context.variable_renames.end()
+                                                ? rename->second.second
+                                            : committed_variable != nullptr &&
+                                                      committed_variable->name_state == core::FactState::present
+                                                ? committed_variable->name
+                                            : stored_name != context.local_symbol_names.end()
+                                                ? stored_name->second
+                                                : variable.name;
+            remember_committed_name(variable.name, symbol_name);
             current_local_names.insert_or_assign(symbol_id, symbol_name);
             context.local_symbol_names.insert_or_assign(symbol_id, symbol_name);
-            artifact.local_symbol_bindings.insert_or_assign(symbol_id, variable);
+            auto local_binding = variable;
+            local_binding.id = core::EntityId{symbol_id};
+            local_binding.name = symbol_name;
+            local_binding.name_state = core::FactState::present;
+            if (committed_variable != nullptr) {
+                if (committed_variable->type_state == core::FactState::present) {
+                    local_binding.type = committed_variable->type;
+                    local_binding.type_state = committed_variable->type_state;
+                }
+                if (committed_variable->storage_state == core::FactState::present &&
+                    !committed_variable->storage.pieces.empty()) {
+                    local_binding.storage = committed_variable->storage;
+                    local_binding.storage_state = committed_variable->storage_state;
+                }
+                if (committed_variable->first_use_address)
+                    local_binding.first_use_address = committed_variable->first_use_address;
+                local_binding.committed = true;
+            }
+            artifact.local_symbol_bindings.insert_or_assign(symbol_id, std::move(local_binding));
             JsonValue::Array storage_pieces;
             for (const auto& location : variable.storage.pieces) {
                 const auto space = std::string(location.space.name());
@@ -379,6 +460,8 @@ public:
                 storage_pieces.push_back(std::move(storage));
             }
             auto type_id = variable.type.value();
+            if (committed_variable != nullptr && committed_variable->type_state == core::FactState::present)
+                type_id = committed_variable->type.value();
             if (const auto selected_type = effective_local_type_overrides.find(symbol_id);
                 selected_type != effective_local_type_overrides.end())
                 type_id = selected_type->second;
@@ -393,9 +476,12 @@ public:
             if (variable.first_use_address)
                 local.object().emplace("firstUseAddress", address_string(*variable.first_use_address));
             artifact.high_pcode_local_variables.push_back(std::move(local));
-            // Exact recovered identities let declaration-only arrays keep their chosen type across another decompile.
-            if (const auto selected_type = context.local_type_overrides.find(symbol_id);
-                selected_type != context.local_type_overrides.end())
+            // Declaration-only arrays retain committed source types even when native storage resizing changes IDs.
+            if (!type_id.empty() && committed_variable != nullptr &&
+                committed_variable->type_state == core::FactState::present)
+                effective_local_type_overrides.insert_or_assign(symbol_id, type_id);
+            else if (const auto selected_type = context.local_type_overrides.find(symbol_id);
+                     selected_type != context.local_type_overrides.end())
                 effective_local_type_overrides.insert_or_assign(symbol_id, selected_type->second);
         }
         // The block IDs are local to this exact decompilation and are shared by operation ownership,

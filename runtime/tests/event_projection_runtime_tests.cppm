@@ -178,9 +178,9 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
     EXPECT_EQ(captured_span_count, 3U);
 
     const auto statistics = projection_store.statement_statistics();
-    // Versioned listing manifest initialization adds one cached schema statement before the measured event batch.
-    EXPECT_EQ(statistics.execution_calls, 34U);
-    EXPECT_EQ(statistics.preparations, 6U);
+    // The project-created batch reuses five prepared statements instead of preparing SQL once per event.
+    EXPECT_EQ(statistics.execution_calls, 33U);
+    EXPECT_EQ(statistics.preparations, 5U);
     EXPECT_EQ(statistics.cache_hits, 28U);
     EXPECT_EQ(statistics.failure_count, 0U);
 
@@ -238,7 +238,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorW
         captured_span_count = captured_spans.spans().size();
         EXPECT_NE(persisted.error().message.find("injected failure"), std::string::npos);
     }
-    EXPECT_EQ(captured_span_count, 3U);
+    EXPECT_EQ(captured_span_count, 4U);
 
     const auto reader = storage::SqliteConnection::open_readonly(database_path);
     ASSERT_TRUE(reader);
@@ -1324,7 +1324,7 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     auto legacy_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
     const auto unsupported = legacy_projection->apply(legacy_event);
     ASSERT_FALSE(unsupported);
-    EXPECT_EQ(unsupported.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_EQ(unsupported.error().code, core::DiagnosticCode::unsupported);
     EXPECT_TRUE(legacy_projection->symbols().empty());
 
     auto unknown_symbol_draft = draft;
@@ -1356,7 +1356,7 @@ TEST(RuntimeInfrastructureTest, EntityEventSchemasRejectUnsupportedVersionsAndFi
     const auto old_function_result = old_function_projection->apply(
         make_projection_test_envelope(old_function_draft, 1U, "strict-function-old-version"));
     ASSERT_FALSE(old_function_result);
-    EXPECT_EQ(old_function_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_EQ(old_function_result.error().code, core::DiagnosticCode::unsupported);
     EXPECT_TRUE(old_function_projection->functions().empty());
 
     auto function_fields = core::events::decode_fields(function_draft.payload);
@@ -1380,7 +1380,7 @@ TEST(RuntimeInfrastructureTest, EntityEventSchemasRejectUnsupportedVersionsAndFi
     const auto old_type_result = old_type_projection->apply(
         make_projection_test_envelope(old_type_draft, 1U, "strict-type-old-version"));
     ASSERT_FALSE(old_type_result);
-    EXPECT_EQ(old_type_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_EQ(old_type_result.error().code, core::DiagnosticCode::unsupported);
     EXPECT_TRUE(old_type_projection->data_types().empty());
 
     auto type_fields = core::events::decode_fields(type_draft.payload);
@@ -1439,9 +1439,8 @@ TEST(RuntimeInfrastructureTest, InMemoryProjectionPreservesOverlappingFunctionCa
     }));
 }
 
-/// Confirms a malformed priority throws after an earlier row replacement, while the batch journal restores its row,
-/// event identity, and revision so the same valid event can be retried.
-TEST(RuntimeInfrastructureTest, ProjectionBatchReducerExceptionRollsBackPriorRows) {
+/// Confirms schema validation failure after earlier writes restores every row and event identity for a valid retry.
+TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRows) {
     const core::ProjectId project{"projection-exception-rollback-project"};
     const core::CorrelationId correlation{"projection-exception-rollback-correlation"};
     auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
@@ -1486,7 +1485,7 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchReducerExceptionRollsBackPriorRow
 
     const auto applied = projection->apply_batch(batch);
     ASSERT_FALSE(applied);
-    EXPECT_EQ(applied.error().code, core::DiagnosticCode::projection_failure);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::event_corrupt);
     EXPECT_EQ(projection->checkpoint().value, 3U);
     const auto restored_symbols = projection->symbols();
     const auto restored = std::ranges::find_if(restored_symbols, [&](const core::Symbol& symbol) {

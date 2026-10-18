@@ -40,6 +40,8 @@ struct FunctionRpcContext final {
     const std::uint64_t& listing_version;
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Revision-pinned query used for lazy listing reads that must match the copied function snapshots.
+    std::shared_ptr<const core::contracts::IProjectQuery> project_query;
     /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Callback that builds the summary JSON value for a function.
@@ -397,13 +399,17 @@ public:
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Returns a bounded instruction address range.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Returns one bounded instruction address range from the revision-pinned lazy listing query.
+    /// @param params JSON-RPC parameter object containing image ID, inclusive address bounds, and an optional cap.
+    /// @return First active candidate per instruction boundary, with an accurate continuation flag.
+    /// @throws RpcError when the image, address range, cap, or pinned project listing is invalid.
     [[nodiscard]] JsonValue instructions_get(const JsonValue& params) const {
         if (required_string(params, "imageId") != context_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
         const auto start = context_.parse_address(required_string(params, "startAddress"));
         const auto end = context_.parse_address(required_string(params, "endAddress"));
+        if (start.space != end.space)
+            throw RpcError{-32602, "startAddress and endAddress must use the same address space"};
         if (start.offset > end.offset)
             throw RpcError{-32602, "startAddress must not exceed endAddress"};
         std::size_t limit = 512U;
@@ -412,14 +418,58 @@ public:
                 throw RpcError{-32602, "maxInstructions must be positive"};
             limit = std::min<std::size_t>(static_cast<std::size_t>(max->integer()), 512U);
         }
+        std::map<core::Address, core::Instruction> instructions_by_address;
+        bool has_more_after{};
+        bool lazy_listing_available = static_cast<bool>(context_.project_query);
+        if (context_.project_query) {
+            const auto& query = context_.project_query;
+            std::size_t offset{};
+            for (;;) {
+                const core::contracts::ListingQueryRange range{
+                    .address_space = start.space,
+                    .start_offset = start.offset,
+                    .end_offset_inclusive = end.offset,
+                    .offset = offset,
+                    .limit = core::contracts::maximum_listing_query_page_size,
+                    .direction = core::contracts::ListingQueryDirection::forward,
+                };
+                const auto page = query->listing_range_page(
+                    range, {}, core::contracts::QueryAccessPattern::interactive);
+                if (!page && page.error().code == core::DiagnosticCode::unsupported) {
+                    // Older focused providers can still answer through their direct instruction snapshot.
+                    lazy_listing_available = false;
+                    break;
+                }
+                if (!page)
+                    throw RpcError{-32001, "Unable to read the active instruction range: " + page.error().message};
+                // Candidate pages retain alternatives; this compatibility endpoint presents one deterministic row per
+                // instruction boundary and keeps the first active candidate returned by the ordered query.
+                for (const auto& candidate : page->records)
+                    instructions_by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
+                if (instructions_by_address.size() > limit) {
+                    has_more_after = true;
+                    break;
+                }
+                if (!page->has_more || page->records.empty())
+                    break;
+                offset += page->records.size();
+            }
+        }
+        // Direct snapshots remain a fallback for project query providers that only implement the earlier row contract.
+        if (!lazy_listing_available || !context_.project_query)
+            for (const auto& instruction : context_.instructions)
+                if (instruction.key.address.space == start.space && instruction.key.address.offset >= start.offset &&
+                    instruction.key.address.offset <= end.offset)
+                    instructions_by_address.try_emplace(instruction.key.address, instruction);
+        has_more_after = has_more_after || instructions_by_address.size() > limit;
+
         JsonValue::Array values;
-        for (const auto& instruction : context_.instructions) {
-            if (instruction.key.address.space != start.space || instruction.key.address.offset < start.offset ||
-                instruction.key.address.offset > end.offset)
-                continue;
-            values.push_back(context_.instruction_dto(instruction));
-            if (values.size() >= limit)
+        values.reserve(std::min(limit, instructions_by_address.size()));
+        for (const auto& [address, instruction] : instructions_by_address) {
+            static_cast<void>(address);
+            if (values.size() == limit)
                 break;
+            values.push_back(context_.instruction_dto(instruction));
         }
         return object(
             {{"imageId", context_.image_id},
@@ -427,7 +477,7 @@ public:
              {"endAddress", values.empty() ? context_.address_string(end) : values.back().at("address").string()},
              {"instructions", std::move(values)},
              {"hasMoreBefore", false},
-             {"hasMoreAfter", false},
+             {"hasMoreAfter", has_more_after},
              {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
@@ -1039,11 +1089,68 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
+    /// Loads only the chunk-backed instruction ranges owned by one function and merges direct snapshot fallbacks.
+    /// Sequential-scan access keeps bulk report generation from promoting every visited listing chunk into cache.
+    /// @param function Function whose exact body ranges bound the listing reads.
+    /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
+    /// @throws RpcError when a pinned listing range cannot be read or validated.
+    [[nodiscard]] std::vector<core::Instruction>
+    function_listing_instructions(const core::FunctionSnapshot& function) const {
+        std::map<core::Address, core::Instruction> by_address;
+        if (context_.project_query) {
+            const auto& query = context_.project_query;
+            bool lazy_listing_available = true;
+            for (const auto& body_range : function.body.ranges()) {
+                std::size_t offset{};
+                for (;;) {
+                    const core::contracts::ListingQueryRange range{
+                        .address_space = body_range.start.space,
+                        .start_offset = body_range.start.offset,
+                        .end_offset_inclusive = body_range.end.offset,
+                        .offset = offset,
+                        .limit = core::contracts::maximum_listing_query_page_size,
+                        .direction = core::contracts::ListingQueryDirection::forward,
+                    };
+                    const auto page = query->listing_range_page(
+                        range, {}, core::contracts::QueryAccessPattern::sequential_scan);
+                    if (!page && page.error().code == core::DiagnosticCode::unsupported) {
+                        // Fall back to direct projected rows when a focused provider omits the lazy listing contract.
+                        lazy_listing_available = false;
+                        break;
+                    }
+                    if (!page)
+                        throw RpcError{-32001, "Unable to read function listing " + function.key.entity.value() +
+                                                   ": " + page.error().message};
+                    for (const auto& candidate : page->records)
+                        by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
+                    if (!page->has_more || page->records.empty())
+                        break;
+                    offset += page->records.size();
+                }
+                if (!lazy_listing_available)
+                    break;
+            }
+            if (!lazy_listing_available)
+                by_address.clear();
+        }
+        // Some focused query providers expose direct rows without implementing chunk-backed range reads.
+        for (const auto& instruction : context_.instructions)
+            if (instruction.key.address.space == function.key.entry.space && function.body.contains(instruction.key.address))
+                by_address.try_emplace(instruction.key.address, instruction);
+
+        std::vector<core::Instruction> result;
+        result.reserve(by_address.size());
+        for (auto& [address, instruction] : by_address) {
+            static_cast<void>(address);
+            result.push_back(std::move(instruction));
+        }
+        return result;
+    }
+
     /// Builds deterministic local call relationships from decoded calls and cross-function tail branches.
     /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
     [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
         std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_entry;
-        std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_instruction;
         std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
         std::map<std::string, std::set<std::string>> callees_by_function;
         std::map<std::string, std::set<std::string>> callers_by_function;
@@ -1058,41 +1165,28 @@ private:
             functions_by_id.emplace(function_id, function_pointer);
             callees_by_function.try_emplace(function_id);
             callers_by_function.try_emplace(function_id);
-            // Build a request-local lookup from the shared listing; persisted function snapshots keep only ranges.
-            for (const auto& range : function.body.ranges()) {
-                const auto first = std::ranges::lower_bound(
-                    context_.instructions, range.start, {},
-                    [](const core::Instruction& instruction) { return instruction.key.address; });
-                for (auto current = first;
-                     current != context_.instructions.end() && current->key.address <= range.end; ++current)
-                    functions_by_instruction[current->key.address].push_back(function_pointer);
-            }
         }
 
-        for (const auto& instruction : context_.instructions) {
-            const auto kind = instruction.flow.kind;
-            const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
-            const bool direct_branch_candidate = kind == core::FlowKind::branch;
-            if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
+        for (const auto& caller : context_.functions) {
+            if (caller.external)
                 continue;
-
-            const auto owners = functions_by_instruction.find(instruction.key.address);
-            if (owners == functions_by_instruction.end())
-                continue;
-
-            const auto callees = functions_by_entry.find(*instruction.flow.target);
-            // Imported or unresolved targets have no local address-named function report to link from this export.
-            if (callees == functions_by_entry.end())
-                continue;
-
-            for (const auto* caller : owners->second) {
-                const auto& caller_id = caller->key.entity.value();
+            const auto caller_id = caller.key.entity.value();
+            for (const auto& instruction : function_listing_instructions(caller)) {
+                const auto kind = instruction.flow.kind;
+                const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
+                const bool direct_branch_candidate = kind == core::FlowKind::branch;
+                if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
+                    continue;
+                const auto callees = functions_by_entry.find(*instruction.flow.target);
+                // Imported or unresolved targets have no local address-named function report to link from this export.
+                if (callees == functions_by_entry.end())
+                    continue;
                 bool is_tail_call_site{};
                 for (const auto* callee : callees->second) {
                     const auto& callee_id = callee->key.entity.value();
                     if (direct_branch_candidate) {
                         // A branch outside the caller's body transfers its continuation to each target candidate.
-                        if (caller_id == callee_id || caller->body.contains(*instruction.flow.target))
+                        if (caller_id == callee_id || caller.body.contains(*instruction.flow.target))
                             continue;
                         is_tail_call_site = true;
                     }
@@ -1362,22 +1456,12 @@ private:
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
 
-        std::vector<const core::Instruction*> owned_instructions;
-        for (const auto& instruction : context_.instructions) {
-            if (instruction.key.address.space != function.key.entry.space || !function.body.contains(instruction.key.address))
-                continue;
-            owned_instructions.push_back(std::addressof(instruction));
-        }
-        std::ranges::sort(owned_instructions, {}, [](const auto* instruction) { return instruction->key.address; });
-        owned_instructions.erase(
-            std::unique(owned_instructions.begin(), owned_instructions.end(), [](const auto* left, const auto* right) {
-                return left->key.address == right->key.address;
-            }),
-            owned_instructions.end());
+        const auto owned_instructions = function_listing_instructions(function);
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());
-        for (const auto* instruction : owned_instructions) {
+        for (const auto& instruction_value : owned_instructions) {
+            const auto* instruction = std::addressof(instruction_value);
             std::vector<std::string> operations_text;
             try {
                 const auto operations = context_.low_pcode_operations

@@ -170,10 +170,12 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
     const auto connection = storage::SqliteConnection::open(database_path);
     ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
     const auto rows = (*connection)->query_text_rows(
-        "SELECT producer_id,resource_scope,producer_version,read_set_fingerprint,source_space,source_address,"
-        "target_space,target_address,operand_index,kind,access,provenance,origin,location_kind,reference_offset,"
-        "reference_shift,location_name FROM references_projection "
-        "ORDER BY resource_scope;");
+        "SELECT r.producer_id,r.resource_scope,r.producer_version,r.read_set_fingerprint,source_space.name,"
+        "r.source_address,target_space.name,r.target_address,r.operand_index,r.kind,r.access,r.provenance,r.origin,"
+        "r.location_kind,r.reference_offset,r.reference_shift,r.location_name FROM references_projection AS r "
+        "JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+        "JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+        "ORDER BY r.resource_scope;");
     ASSERT_TRUE(rows) << (rows ? "" : rows.error().message);
     ASSERT_EQ(rows->size(), 2U);
     ASSERT_EQ(rows->front().size(), 17U);

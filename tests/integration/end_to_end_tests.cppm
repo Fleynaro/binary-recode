@@ -184,9 +184,13 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     // The PE seed must expose its branch graph before the optional legacy analysis pass runs.
     ASSERT_EQ(initial_conditional_function->blocks.size(), 3U);
     const auto entry = initial_conditional_function->key.entry.offset;
-    EXPECT_EQ(initial_conditional_function->blocks[0].instruction_starts.front(), entry);
-    EXPECT_GT(initial_conditional_function->blocks[1].instruction_starts.front(), entry);
-    EXPECT_GT(initial_conditional_function->blocks[2].instruction_starts.front(), entry);
+    // CFG ownership is durable through each block range; instruction_starts is intentionally a transient cache.
+    const auto block_start = [](const auto& block) { return block.ranges.ranges().front().start.offset; };
+    for (const auto& block : initial_conditional_function->blocks)
+        ASSERT_FALSE(block.ranges.ranges().empty()) << "A persisted CFG block must own at least one address range";
+    EXPECT_EQ(block_start(initial_conditional_function->blocks[0]), entry);
+    EXPECT_GT(block_start(initial_conditional_function->blocks[1]), entry);
+    EXPECT_GT(block_start(initial_conditional_function->blocks[2]), entry);
     ASSERT_EQ(initial_conditional_function->blocks[0].successors.size(), 2U);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);

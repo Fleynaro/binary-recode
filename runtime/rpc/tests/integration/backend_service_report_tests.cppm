@@ -84,13 +84,15 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     EXPECT_NE(wrapper_pcode.front().at("text").string().find("BRANCHIND ram[0x14000c0d8]"), std::string::npos)
         << wrapper_instruction.stringify();
 
-    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> expectations{{
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 5> expectations{{
         {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint4 param_1)"},
         {"0x140003CA0", "FlsSetValue(param_1,param_2)",
          "int4 __cdecl __acrt_FlsSetValue(uint4 param_1, void_t* param_2)"},
         {"0x140003CA8", "InitializeCriticalSectionEx(param_1,param_2,param_3)",
          "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint4 param_2, "
          "uint4 param_3)"},
+        {"0x140009884", "EnterCriticalSection(param_1 + 6)", "void_t __cdecl _lock_file(_iobuf* param_1)"},
+        {"0x140009890", "LeaveCriticalSection(param_1 + 6)", "void_t __cdecl _unlock_file(_iobuf* param_1)"},
     }};
     JsonValue::Array function_ids;
     for (const auto& expectation : expectations)
@@ -100,7 +102,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     // much larger whole-corpus report-generation batch.
     const auto generated =
         service().handle("function/reports/generate", object({{"functionIds", JsonValue{std::move(function_ids)}}}));
-    ASSERT_EQ(generated.at("generatedFunctionCount").integer(), 3) << generated.stringify();
+    ASSERT_EQ(generated.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(expectations.size()))
+        << generated.stringify();
     for (const auto& [address, expected_call, expected_signature] : expectations) {
         const auto report = std::ranges::find_if(generated.at("reports").array(), [&](const JsonValue& candidate) {
             return candidate.at("entryAddress").string() == address;

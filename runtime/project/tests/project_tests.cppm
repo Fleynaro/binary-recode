@@ -363,16 +363,16 @@ TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupSta
         if (!history)
             return std::unexpected(history.error());
         const core::events::EventEnvelope* latest{};
-        // Later complete profile batches supersede earlier ones, so retain the last matching history row.
+        // A complete publication activates staged parts through its manifest, so retain the latest manifest row.
         for (const auto& event : *history)
-            if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type)
+            if (event.event_type == core::events::analyzer_reference_set_manifest_event_type)
                 latest = &event;
         if (!latest)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "The completed legacy profile did not persist an analyzer-reference output set"));
         // Decode before the local history vector leaves scope; only stable token/correlation values escape the helper.
-        const auto decoded = core::events::decode_analyzer_reference_set(
+        const auto decoded = core::events::decode_analyzer_reference_set_manifest(
             latest->event_type, latest->schema_version, latest->payload);
         if (!decoded)
             return std::unexpected(decoded.error());
