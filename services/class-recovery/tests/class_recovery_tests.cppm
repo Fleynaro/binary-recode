@@ -1929,6 +1929,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
 /// @param semantic_report_row_limit Maximum detail rows per semantic section; oversized sections are sampled.
 /// @param value_flow_policy Optional dependency switches for the paired transparent traversal diagrams.
 /// @param trim_global_report_terminal_blank_line Removes one renderer-added final blank line from the raw DFG report.
+/// @param additional_semantic_markdown Optional reviewed semantic-model section appended after the standard report.
 /// @return No value; records report I/O or complete-text snapshot differences in the active GoogleTest case.
 export void verify_semantic_reports(
     const recode::core::contracts::IGlobalDataFlowService& global_dfg, std::string report_name,
@@ -1939,7 +1940,8 @@ export void verify_semantic_reports(
     std::vector<GlobalDfgSliceOrigin> traversal_origins = {},
     std::vector<std::string> dfg_observations = {},
     std::size_t semantic_report_row_limit = std::numeric_limits<std::size_t>::max(),
-    GlobalDfgValueFlowPolicy value_flow_policy = {}, bool trim_global_report_terminal_blank_line = false) {
+    GlobalDfgValueFlowPolicy value_flow_policy = {}, bool trim_global_report_terminal_blank_line = false,
+    std::string additional_semantic_markdown = {}) {
     std::vector<recode::services::global_dfg::report::GlobalDfgReportFunction> dfg_functions;
     std::vector<recode::services::global_dfg::report::GlobalDfgCallInputReportObservation> call_input_observations;
     dfg_functions.reserve(functions.size());
@@ -2090,9 +2092,13 @@ export void verify_semantic_reports(
         std::move(call_input_observations), std::move(traversal_origins), trim_global_report_terminal_blank_line,
         std::move(value_flow_origins), dfg_roots, semantic_query_policy, value_flow_policy);
 
-    const auto semantic_report = render_semantic_model_report(report_name, description, functions, model,
-                                                               must, may, must_not,
-                                                               semantic_report_row_limit);
+    auto semantic_report = render_semantic_model_report(report_name, description, functions, model,
+                                                        must, may, must_not,
+                                                        semantic_report_row_limit);
+    if (!additional_semantic_markdown.empty()) {
+        semantic_report += "\n";
+        semantic_report += additional_semantic_markdown;
+    }
     const auto generated_path = std::filesystem::path{RECODE_CLASS_RECOVERY_REPORT_PATH} /
                                 "semantic_model" / (report_name + ".md");
     const auto golden_path = std::filesystem::path{RECODE_CLASS_RECOVERY_GOLDEN_REPORT_PATH} /

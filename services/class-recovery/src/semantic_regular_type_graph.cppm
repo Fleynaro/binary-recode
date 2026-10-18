@@ -1,0 +1,366 @@
+// Module purpose: This module projects existing object-view, field-slot, and points-to facts into a bounded finite
+// graph suitable for recursive type reasoning. It preserves contextual alternatives and explicit reference edges
+// without asserting nominal type or runtime-object equality from shape similarity.
+export module recode.service.class_recovery.regular_type_graph;
+
+import std;
+import recode.core.contracts.class_recovery;
+import recode.core.diagnostics;
+import recode.runtime.telemetry;
+
+namespace recode::services::class_recovery::detail {
+
+using namespace recode::core::contracts;
+using recode::core::DiagnosticCode;
+using recode::core::Error;
+using recode::core::Result;
+namespace telemetry = recode::runtime::telemetry;
+
+namespace {
+
+/// Combines two path contexts when either side is unconstrained and rejects sibling alternatives.
+/// @param left Context already carried by the current graph path.
+/// @param right Context attached to the fact being followed.
+/// @return The more specific compatible context, or no value when both facts belong to different alternatives.
+[[nodiscard]] std::optional<std::uint32_t> compatible_type_graph_context(std::uint32_t left,
+                                                                        std::uint32_t right) {
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    if (left != no_context && right != no_context && left != right)
+        return std::nullopt;
+    return left == no_context ? right : left;
+}
+
+/// Combines evidence strengths along one type-shape route, retaining the least certain component.
+/// @param left Strength of the prefix route.
+/// @param right Strength of the newly followed field or points-to fact.
+/// @return The weaker strength according to the contract's stable enum ordering.
+[[nodiscard]] SemanticEvidenceStrength weaker_type_graph_strength(SemanticEvidenceStrength left,
+                                                                  SemanticEvidenceStrength right) {
+    return static_cast<SemanticEvidenceStrength>(
+        std::max(std::to_underlying(left), std::to_underlying(right)));
+}
+
+/// Marks recursive strongly connected components without recursively expanding their member views.
+/// @param graph Mutable query result whose edges already refer to query-local node indexes.
+/// @return No value; assigns component IDs only to nodes in actual directed cycles.
+/// @pre Every edge target_node_index is either absent or a valid node index.
+void identify_recursive_type_graph_components(SemanticRegularTypeGraph& graph) {
+    const auto node_count = graph.nodes.size();
+    std::vector<std::vector<std::uint32_t>> outgoing(node_count);
+    std::vector<std::vector<std::uint32_t>> incoming(node_count);
+    for (const auto& edge : graph.edges) {
+        if (!edge.target_node_index || edge.source_node_index >= node_count ||
+            *edge.target_node_index >= node_count)
+            continue;
+        outgoing[edge.source_node_index].push_back(*edge.target_node_index);
+        incoming[*edge.target_node_index].push_back(edge.source_node_index);
+    }
+
+    // Iterative Kosaraju passes keep graph depth independent of the native call stack.
+    std::vector<bool> visited(node_count, false);
+    std::vector<std::uint32_t> finish_order;
+    finish_order.reserve(node_count);
+    for (std::uint32_t start = 0U; start < node_count; ++start) {
+        if (visited[start])
+            continue;
+        std::vector<std::pair<std::uint32_t, std::size_t>> stack{{start, 0U}};
+        visited[start] = true;
+        while (!stack.empty()) {
+            auto& [current, next_index] = stack.back();
+            if (next_index < outgoing[current].size()) {
+                const auto next = outgoing[current][next_index++];
+                if (!visited[next]) {
+                    visited[next] = true;
+                    stack.emplace_back(next, 0U);
+                }
+                continue;
+            }
+            finish_order.push_back(current);
+            stack.pop_back();
+        }
+    }
+
+    std::ranges::fill(visited, false);
+    std::uint32_t next_component{};
+    for (auto order = finish_order.rbegin(); order != finish_order.rend(); ++order) {
+        if (visited[*order])
+            continue;
+        std::vector<std::uint32_t> members;
+        std::vector<std::uint32_t> stack{*order};
+        visited[*order] = true;
+        while (!stack.empty()) {
+            const auto current = stack.back();
+            stack.pop_back();
+            members.push_back(current);
+            for (const auto predecessor : incoming[current]) {
+                if (visited[predecessor])
+                    continue;
+                visited[predecessor] = true;
+                stack.push_back(predecessor);
+            }
+        }
+
+        const bool has_self_edge = members.size() == 1U &&
+            std::ranges::find(outgoing[members.front()], members.front()) != outgoing[members.front()].end();
+        if (members.size() < 2U && !has_self_edge)
+            continue;
+        for (const auto member : members)
+            graph.nodes[member].recursive_component = next_component;
+        ++next_component;
+    }
+    graph.recursive_component_count = next_component;
+}
+
+} // namespace
+
+/// Builds a bounded regular graph from candidate object views and their field-backed points-to facts.
+/// @param model Immutable semantic generation containing the authoritative view, field, and inclusion tables.
+/// @param query Root group, optional route context, and strict graph expansion budgets.
+/// @return A finite graph with explicit recursive references and local provenance handles.
+/// @errors Returns invalid_argument when the root, context, or configured hard bounds are invalid.
+/// @sideeffects None; the graph and its SCC labels are query-local values and do not alter the model.
+export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
+    const ProgramSemanticModel& model, const SemanticRegularTypeGraphQuery& query) {
+    telemetry::Span span{"class_recovery.query_regular_type_graph", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    span.attribute("class_recovery.regular_type_graph_node_budget",
+                   static_cast<std::int64_t>(query.maximum_nodes));
+    span.attribute("class_recovery.regular_type_graph_edge_budget",
+                   static_cast<std::int64_t>(query.maximum_edges));
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    if (model.model_id.empty() || model.query_index.model_id != model.model_id ||
+        query.root_group >= model.object_groups.size() ||
+        (query.context_id != no_context && query.context_id >= model.contexts.size()) ||
+        query.maximum_nodes == 0U ||
+        query.maximum_nodes > semantic_regular_type_graph_maximum_node_budget ||
+        query.maximum_edges == 0U ||
+        query.maximum_edges > semantic_regular_type_graph_maximum_edge_budget)
+    {
+        const auto error = Error::make(
+            DiagnosticCode::invalid_argument,
+            "Regular type graph query has a stale model index, invalid root/context, or an out-of-range budget");
+        span.fail(error, "validate_regular_type_graph_query");
+        return std::unexpected(error);
+    }
+
+    struct PendingView final {
+        /// Query-local node index awaiting its owned field rows.
+        std::uint32_t node_index{};
+    };
+    SemanticRegularTypeGraph graph;
+    graph.model_id = model.model_id;
+    graph.complete = model.complete;
+    if (!model.complete)
+        graph.truncation_reason = "source_model_partial";
+
+    using ViewKey = std::pair<std::uint32_t, std::uint32_t>;
+    std::map<ViewKey, std::uint32_t> node_by_view;
+    std::deque<PendingView> pending;
+    bool node_budget_reached{};
+    bool edge_budget_reached{};
+
+    /// Interns one group/context view while preserving the strongest route seen for that exact state.
+    /// @param group Candidate object-view identity from the immutable model.
+    /// @param context Context selected by the compatible source route.
+    /// @param strength Certainty accumulated along this route.
+    /// @return Query-local node index, or no value after the graph node budget is exhausted.
+    const auto intern_view = [&](std::uint32_t group, std::uint32_t context,
+                                 SemanticEvidenceStrength strength) -> std::optional<std::uint32_t> {
+        if (group >= model.object_groups.size())
+            return std::nullopt;
+        const ViewKey key{group, context};
+        if (const auto found = node_by_view.find(key); found != node_by_view.end()) {
+            auto& prior = graph.nodes[found->second].path_strength;
+            if (std::to_underlying(strength) < std::to_underlying(prior))
+                prior = strength;
+            return found->second;
+        }
+        if (graph.nodes.size() >= query.maximum_nodes) {
+            node_budget_reached = true;
+            return std::nullopt;
+        }
+        const auto index = static_cast<std::uint32_t>(graph.nodes.size());
+        graph.nodes.push_back(SemanticRegularTypeGraphNode{group, context, strength, std::nullopt});
+        node_by_view.emplace(key, index);
+        pending.push_back(PendingView{index});
+        return index;
+    };
+
+    const auto root = intern_view(query.root_group, query.context_id, SemanticEvidenceStrength::must);
+    if (!root) {
+        const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                       "Regular type graph root could not be represented");
+        span.fail(error, "intern_regular_type_graph_root");
+        return std::unexpected(error);
+    }
+    graph.root_node_index = *root;
+
+    while (!pending.empty() && !edge_budget_reached) {
+        const auto pending_view = pending.front();
+        pending.pop_front();
+        ++graph.traversed_group_states;
+        const auto source = graph.nodes[pending_view.node_index];
+        const auto posting_begin = std::lower_bound(
+            model.query_index.fields_by_owner_group.begin(), model.query_index.fields_by_owner_group.end(),
+            SemanticGroupPosting{source.object_group_id, 0U},
+            [](const SemanticGroupPosting& left, const SemanticGroupPosting& right) {
+                return std::tie(left.group_id, left.row_index) < std::tie(right.group_id, right.row_index);
+            });
+        const auto posting_end = std::upper_bound(
+            posting_begin, model.query_index.fields_by_owner_group.end(),
+            SemanticGroupPosting{source.object_group_id, std::numeric_limits<std::uint32_t>::max()},
+            [](const SemanticGroupPosting& left, const SemanticGroupPosting& right) {
+                return std::tie(left.group_id, left.row_index) < std::tie(right.group_id, right.row_index);
+            });
+        for (auto posting = posting_begin; posting != posting_end; ++posting) {
+            if (graph.edges.size() >= query.maximum_edges) {
+                edge_budget_reached = true;
+                break;
+            }
+            if (posting->row_index >= model.fields.size())
+                continue;
+            const auto& field = model.fields[posting->row_index];
+            if (field.owner_group != source.object_group_id)
+                continue;
+            const auto field_context = compatible_type_graph_context(source.context_id, field.context_id);
+            if (!field_context)
+                continue;
+
+            std::vector<std::uint32_t> compatible_targets;
+            if (field.content_occurrence && *field.content_occurrence < model.occurrences.size()) {
+                const auto occurrence = *field.content_occurrence;
+                const auto& point_postings = model.query_index.points_to_facts_by_occurrence;
+                auto point = std::lower_bound(
+                    point_postings.begin(), point_postings.end(),
+                    SemanticOccurrencePosting{occurrence, 0U},
+                    [](const SemanticOccurrencePosting& left, const SemanticOccurrencePosting& right) {
+                        return std::tie(left.occurrence, left.row_index) <
+                               std::tie(right.occurrence, right.row_index);
+                    });
+                for (; point != point_postings.end() && point->occurrence == occurrence; ++point) {
+                    if (point->row_index >= model.points_to_facts.size())
+                        continue;
+                    const auto& fact = model.points_to_facts[point->row_index];
+                    if (fact.pointer_occurrence != occurrence ||
+                        !compatible_type_graph_context(*field_context, fact.context_id))
+                        continue;
+                    compatible_targets.push_back(point->row_index);
+                }
+            }
+
+            /// Appends one field route with stable source-model handles and the path certainty accumulated so far.
+            /// @param points_to_index Optional inclusion row for one alternative target.
+            /// @param target_node Optional graph node for a represented target group.
+            /// @param target_group Optional model group even when the node budget blocks expansion.
+            /// @param context Route context after combining field and target facts.
+            /// @param strength Accumulated route strength.
+            /// @param region Optional points-to region preserving unresolved target identity.
+            /// @param open Whether unrepresented targets may remain.
+            /// @param kind Distinguishes field-only, points-to, and exact owner-root value evidence.
+            /// @return True when appended; false after the explicit edge budget is reached.
+            const auto append_edge = [&](std::optional<std::uint32_t> points_to_index,
+                                         std::optional<std::uint32_t> target_node,
+                                         std::optional<std::uint32_t> target_group,
+                                         std::uint32_t context, SemanticEvidenceStrength strength,
+                                         std::optional<std::uint32_t> region, bool open,
+                                         SemanticRegularTypeGraphEdgeKind kind) {
+                if (graph.edges.size() >= query.maximum_edges) {
+                    edge_budget_reached = true;
+                    return false;
+                }
+                SemanticRegularTypeGraphEdge edge;
+                edge.source_node_index = pending_view.node_index;
+                edge.kind = kind;
+                edge.target_node_index = target_node;
+                edge.target_object_group = target_group;
+                edge.field_index = posting->row_index;
+                edge.content_occurrence = field.content_occurrence;
+                edge.points_to_fact_index = points_to_index;
+                edge.target_region_id = region;
+                edge.context_id = context;
+                edge.strength = strength;
+                edge.target_set_open = open;
+                graph.edges.push_back(std::move(edge));
+                return true;
+            };
+
+            // A field can store the exact pointer value that roots its containing view. This supports a regular
+            // self-reference even when the pointer's abstract region is otherwise open and has no concrete target
+            // group; the separate points-to row below still preserves that unresolved region alternative.
+            const auto& source_roots = model.object_groups[source.object_group_id].root_occurrences;
+            const bool content_is_source_root = field.content_occurrence &&
+                std::ranges::find(source_roots, *field.content_occurrence) != source_roots.end();
+            if (content_is_source_root) {
+                const auto self_target = intern_view(source.object_group_id, *field_context,
+                    weaker_type_graph_strength(source.path_strength, field.strength));
+                if (!append_edge(std::nullopt, self_target, source.object_group_id, *field_context,
+                                 weaker_type_graph_strength(source.path_strength, field.strength),
+                                 std::nullopt, false, SemanticRegularTypeGraphEdgeKind::same_root_value))
+                    break;
+            }
+
+            if (compatible_targets.empty()) {
+                if (!content_is_source_root &&
+                    !append_edge(std::nullopt, std::nullopt, std::nullopt, *field_context,
+                                 weaker_type_graph_strength(source.path_strength, field.strength),
+                                 std::nullopt, field.content_occurrence.has_value(),
+                                 SemanticRegularTypeGraphEdgeKind::field_contents))
+                    break;
+                continue;
+            }
+            for (const auto point_index : compatible_targets) {
+                // Do not intern a target that cannot be connected because the edge budget is already exhausted;
+                // otherwise the bounded result would contain an unreachable node with no provenance route.
+                if (graph.edges.size() >= query.maximum_edges) {
+                    edge_budget_reached = true;
+                    break;
+                }
+                const auto& fact = model.points_to_facts[point_index];
+                const auto context = compatible_type_graph_context(*field_context, fact.context_id);
+                if (!context)
+                    continue;
+                const auto strength = weaker_type_graph_strength(
+                    weaker_type_graph_strength(source.path_strength, field.strength), fact.strength);
+                std::optional<std::uint32_t> target_node;
+                if (fact.target_object_group && *fact.target_object_group < model.object_groups.size())
+                    target_node = intern_view(*fact.target_object_group, *context, strength);
+                if (!append_edge(point_index, target_node, fact.target_object_group, *context, strength,
+                                 fact.region_id, fact.target_set_open,
+                                 SemanticRegularTypeGraphEdgeKind::points_to_target))
+                    break;
+            }
+            if (edge_budget_reached)
+                break;
+        }
+    }
+
+    if (node_budget_reached && graph.truncation_reason.empty())
+        graph.truncation_reason = "node_budget";
+    if (edge_budget_reached && graph.truncation_reason.empty())
+        graph.truncation_reason = "edge_budget";
+    graph.complete = graph.truncation_reason.empty();
+    identify_recursive_type_graph_components(graph);
+    span.attribute("class_recovery.regular_type_graph_node_count",
+                   static_cast<std::int64_t>(graph.nodes.size()));
+    span.attribute("class_recovery.regular_type_graph_edge_count",
+                   static_cast<std::int64_t>(graph.edges.size()));
+    span.attribute("class_recovery.regular_type_graph_recursive_component_count",
+                   static_cast<std::int64_t>(graph.recursive_component_count));
+    span.attribute("class_recovery.regular_type_graph_traversed_state_count",
+                   static_cast<std::int64_t>(graph.traversed_group_states));
+    span.attribute("class_recovery.regular_type_graph_complete", graph.complete);
+    if (graph.recursive_component_count != 0U || !graph.complete) {
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Built a finite contextual type-shape graph",
+            std::array{telemetry::Field{"node_count", static_cast<std::int64_t>(graph.nodes.size())},
+                       telemetry::Field{"edge_count", static_cast<std::int64_t>(graph.edges.size())},
+                       telemetry::Field{"recursive_component_count",
+                                        static_cast<std::int64_t>(graph.recursive_component_count)},
+                       telemetry::Field{"complete", graph.complete}});
+    }
+    span.result(graph.complete ? "ok" : "partial");
+    return graph;
+}
+
+} // namespace recode::services::class_recovery::detail

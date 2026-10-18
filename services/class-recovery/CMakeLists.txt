@@ -9,9 +9,15 @@ target_sources(recode_class_recovery
         FILES
             src/class_recovery_service.cppm
             src/semantic_type_constraints.cppm
+            src/semantic_regular_type_graph.cppm
             src/semantic_snapshot_codec.cppm
 )
 target_compile_features(recode_class_recovery PUBLIC cxx_std_23)
+if(MSVC)
+    # The analyzer's contract implementation combines many independently instrumented query and solver stages.
+    # Large-object COFF support keeps incremental service growth below the default section-count ceiling.
+    target_compile_options(recode_class_recovery PRIVATE /bigobj)
+endif()
 target_link_libraries(recode_class_recovery PUBLIC
     ReCode::Core
     ReCode::GlobalDfg

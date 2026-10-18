@@ -52,6 +52,13 @@ semantic model.
   certainty; computed dependencies and partial bit lanes never establish identity. Legacy snapshots retain their
   pre-directional symmetric behavior, while new snapshots serialize the bound polarity explicitly. The bounded walk
   reports direction-specific counts, context mismatches, and depth frontiers through aggregate OpenTelemetry telemetry.
+- [semantic_regular_type_graph.cppm](semantic_regular_type_graph.cppm) projects the model's candidate object views,
+  field observations, and points-to inclusion facts into a finite contextual graph. It uses rebuildable owner-group
+  field postings to expand only relevant rows, interns repeated object-view/context states, marks recursive strongly
+  connected components iteratively, and reports explicit node/edge budget frontiers. Graph edges retain field and
+  points-to row indexes; a recursive edge is a shape/inclusion reference and does not assert SameType or SameObject.
+  The public query contract is declared in [class_recovery.cppm](../../../core/contracts/class_recovery.cppm) and
+  implemented by [class_recovery_service.cppm](class_recovery_service.cppm).
 - Pointer evidence also records read-pointee and write-pointee requirements at each dereference. These upper
   requirements travel backward through full-width address expressions and matched call/return bindings while
   retaining call context and field-operation provenance. They describe observed capabilities, not a proof that an

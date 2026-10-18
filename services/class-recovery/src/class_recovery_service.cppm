@@ -14,6 +14,7 @@ import recode.core.hypothesis;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.regular_type_graph;
 import recode.service.class_recovery.type_constraints;
 import recode.service.class_recovery.snapshot_codec;
 
@@ -12001,6 +12002,16 @@ public:
         span.attribute("class_recovery.points_to_page_count", static_cast<std::int64_t>(result.rows.size()));
         span.result("ok");
         return result;
+    }
+
+    /// Builds a bounded contextual graph of observed object views, their field contents, and possible pointees.
+    /// @param model Immutable semantic generation whose fields and points-to rows define every graph edge.
+    /// @param query Root view, optional context, and strict node/edge expansion limits.
+    /// @return Finite regular graph with explicit SCC references and source-model provenance indexes.
+    /// @errors Returns invalid_argument for a stale model index, invalid root/context, or an out-of-range budget.
+    [[nodiscard]] Result<SemanticRegularTypeGraph> query_regular_type_graph(
+        const ProgramSemanticModel& model, SemanticRegularTypeGraphQuery query) const override {
+        return build_regular_type_graph(model, query);
     }
 
     /// Returns region lifetime escapes filtered by an optional region and/or provenance occurrence.

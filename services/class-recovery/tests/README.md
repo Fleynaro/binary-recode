@@ -147,6 +147,12 @@ documentation-only oracles and are never passed to the analyzer.
   capability persistence and schema-v30 migration without losing directional type bounds, captures aggregate
   propagation spans/logs, and writes a paired semantic-model/Global DFG report under
   [reports/semantic_model/](reports/semantic_model/) and [reports/global_dfg/](reports/global_dfg/).
+- [class_recovery_regular_type_graph_tests.cppm](class_recovery_regular_type_graph_tests.cppm) verifies the public
+  bounded regular type-shape query over machine-built fields and points-to facts. Its self-linked stack-local Node
+  fixture requires a finite self-reference backed by a real pointer-field STORE and points-to membership, and checks
+  recursive SCC telemetry and the paired diagram in
+  [RegularRecursiveTypeGraphSelfPointer](reports/semantic_model/RegularRecursiveTypeGraphSelfPointer.md). A
+  synthetic query checks edge-budget truncation and zero-budget rejection.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

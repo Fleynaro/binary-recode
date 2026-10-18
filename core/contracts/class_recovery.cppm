@@ -844,6 +844,11 @@ enum class SemanticPointerAccessCapability : std::uint8_t {
     write_pointee,
 };
 
+/// Maximum node budget accepted for one query-built regular type graph.
+inline constexpr std::uint32_t semantic_regular_type_graph_maximum_node_budget{4096U};
+/// Maximum edge budget accepted for one query-built regular type graph.
+inline constexpr std::uint32_t semantic_regular_type_graph_maximum_edge_budget{16384U};
+
 /// Preserves one machine-use constraint and the provenance needed to explain it.
 struct SemanticTypeEvidence final {
     /// Occurrence whose interpretation is constrained.
@@ -1517,6 +1522,14 @@ struct SemanticOccurrencePosting final {
     std::uint32_t row_index{};
 };
 
+/// Compact posting from a candidate object group to one row in an owned-field fact table.
+struct SemanticGroupPosting final {
+    /// Candidate owner group whose field rows are selected by this posting.
+    std::uint32_t group_id{};
+    /// Row index in the fact table selected by the posting vector.
+    std::uint32_t row_index{};
+};
+
 /// Derived sorted postings used to answer client queries without rescanning every semantic fact.
 struct SemanticModelQueryIndex final {
     /// Model generation whose authoritative fact tables produced these transient postings.
@@ -1525,6 +1538,8 @@ struct SemanticModelQueryIndex final {
     std::vector<SemanticOccurrencePosting> relations_by_occurrence;
     /// Field rows grouped by access operation or data-content occurrence.
     std::vector<SemanticOccurrencePosting> fields_by_occurrence;
+    /// Field rows grouped by candidate owner view for bounded recursive-type graph expansion.
+    std::vector<SemanticGroupPosting> fields_by_owner_group;
     /// Memory-state rows grouped by access point, reaching STORE, or stored-value occurrence.
     std::vector<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
     /// Points-to memberships grouped by their pointer value and retained transfer support.
@@ -1799,6 +1814,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     }
     for (std::uint32_t field_index = 0; field_index < model.fields.size(); ++field_index) {
         const auto& field = model.fields[field_index];
+        index.fields_by_owner_group.push_back(SemanticGroupPosting{field.owner_group, field_index});
         std::array<std::uint32_t, 2U> occurrences{
             field.operation_occurrence,
             field.content_occurrence.value_or(std::numeric_limits<std::uint32_t>::max())};
@@ -1883,6 +1899,10 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     order_postings(index.machine_data_reads_by_occurrence);
     order_postings(index.indirect_call_targets_by_occurrence);
     order_postings(index.virtual_table_metadata_by_occurrence);
+    std::ranges::sort(index.fields_by_owner_group, [](const SemanticGroupPosting& left,
+                                                      const SemanticGroupPosting& right) {
+        return std::tie(left.group_id, left.row_index) < std::tie(right.group_id, right.row_index);
+    });
     model.query_index = std::move(index);
 }
 
@@ -2173,6 +2193,86 @@ struct SemanticObjectGroupView final {
     SemanticFactPage<SemanticFrontier> frontiers;
 };
 
+/// Selects the root and hard work bounds for a finite recursive type-shape graph query.
+struct SemanticRegularTypeGraphQuery final {
+    /// Candidate object view whose field slots start the graph expansion.
+    std::uint32_t root_group{};
+    /// Optional caller or guard context; UINT32_MAX means include every compatible alternative.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Maximum contextual object-view states returned by this query.
+    std::uint32_t maximum_nodes{256U};
+    /// Maximum field-to-content/pointee transitions returned by this query.
+    std::uint32_t maximum_edges{1024U};
+};
+
+/// Identifies one contextual object-view state in a finite regular type-shape graph.
+struct SemanticRegularTypeGraphNode final {
+    /// Candidate object group represented by this graph node; this is not a nominal type identity.
+    std::uint32_t object_group_id{};
+    /// Contextual route represented by this state, or UINT32_MAX when alternatives are unconstrained.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Strength of the route used to reach this node from the selected root.
+    SemanticEvidenceStrength path_strength{SemanticEvidenceStrength::must};
+    /// Strongly connected component ID when this candidate shape participates in a recursive cycle.
+    std::optional<std::uint32_t> recursive_component;
+};
+
+/// States which evidence justifies one field-content route in a regular type-shape graph.
+enum class SemanticRegularTypeGraphEdgeKind : std::uint8_t {
+    /// A field observation exposes a contents value, but no candidate pointee view was recovered.
+    field_contents,
+    /// A points-to inclusion fact connects field contents to one possible target view or region.
+    points_to_target,
+    /// The exact field contents occurrence is also the root value of the containing object view.
+    same_root_value,
+};
+
+/// Describes one field-content and optional points-to transition without equating the source and target views.
+struct SemanticRegularTypeGraphEdge final {
+    /// Index of the containing object-view state in the query-local node vector.
+    std::uint32_t source_node_index{};
+    /// Evidence class that justifies the contents, points-to, or exact root-value reference.
+    SemanticRegularTypeGraphEdgeKind kind{SemanticRegularTypeGraphEdgeKind::field_contents};
+    /// Index of the target object-view state, absent when no target group was recovered or the node cap was reached.
+    std::optional<std::uint32_t> target_node_index;
+    /// Target candidate group retained even when its contextual node could not be added within the node budget.
+    std::optional<std::uint32_t> target_object_group;
+    /// Source-model field observation that establishes this offset and access width.
+    std::uint32_t field_index{};
+    /// Value occurrence supplying the field contents, absent for address-only observations.
+    std::optional<std::uint32_t> content_occurrence;
+    /// Points-to row supporting the target, absent when the field has no known pointer target.
+    std::optional<std::uint32_t> points_to_fact_index;
+    /// Abstract target region when points-to analysis found one, even if it has no object-view node.
+    std::optional<std::uint32_t> target_region_id;
+    /// Context qualifying this field/target route, or UINT32_MAX when no context was recovered.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Conservative route certainty after combining field and points-to evidence.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// True when the points-to target set can include unrepresented regions.
+    bool target_set_open{true};
+};
+
+/// Returns a bounded finite graph of candidate object layouts and pointer-field targets.
+struct SemanticRegularTypeGraph final {
+    /// Semantic-model generation that owns every group, field, occurrence, and points-to handle below.
+    std::string model_id;
+    /// Query-local node index for the requested root object group.
+    std::uint32_t root_node_index{};
+    /// Contextual object-view states; recursive references point to existing indexes instead of expanding trees.
+    std::vector<SemanticRegularTypeGraphNode> nodes;
+    /// Field-to-content and field-to-pointee transitions with exact source fact indexes.
+    std::vector<SemanticRegularTypeGraphEdge> edges;
+    /// Number of recursive strongly connected components in the returned graph.
+    std::uint32_t recursive_component_count{};
+    /// Number of contextual group states dequeued during expansion.
+    std::uint64_t traversed_group_states{};
+    /// False when the model or query work bounds leave part of the graph unresolved.
+    bool complete{};
+    /// Stable reason such as node_budget, edge_budget, or source_model_partial; empty when complete.
+    std::string truncation_reason;
+};
+
 /// Returns the bounded descriptor and provenance pages for one structural layout candidate.
 struct SemanticObservedLayoutShapeView final {
     /// Dense candidate identity in the owning ProgramSemanticModel generation.
@@ -2263,6 +2363,15 @@ public:
     [[nodiscard]] virtual Result<SemanticObjectGroupView> get_group(
         const ProgramSemanticModel& model, std::uint32_t group_id,
         SemanticQueryPage page = {}) const = 0;
+
+    /// Expands candidate object views into a bounded finite graph of field contents and possible pointee views.
+    /// @param model Immutable semantic generation owning all referenced facts.
+    /// @param query Root group, optional context, and strict graph node/edge budgets.
+    /// @return Context-qualified graph whose recursive references point to existing nodes; its edges retain field
+    /// and points-to provenance and never imply SameType or SameObject.
+    /// @errors Returns invalid_argument for a stale model index, invalid root/context, or a zero/oversized budget.
+    [[nodiscard]] virtual Result<SemanticRegularTypeGraph> query_regular_type_graph(
+        const ProgramSemanticModel& model, SemanticRegularTypeGraphQuery query) const = 0;
 
     /// Resolves an observed-layout shape into bounded descriptors, members, and supporting machine field rows.
     /// @param model Immutable semantic generation owning the selected shape and all returned handles.
