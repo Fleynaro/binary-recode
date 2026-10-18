@@ -7355,6 +7355,46 @@ TEST(ClassRecoveryStress, CompressedHandleRemainsAnIndexedScalarBeforePoolDerefe
     })) << "The low 32 bits survive zero extension with an exact range map.";
     const auto* expanded_handle = value_at(storage("unique", entry + 0x110U, 8U));
     ASSERT_NE(expanded_handle, nullptr);
+    const auto* scaled_index = value_at(storage("unique", entry + 0x118U, 8U));
+    const auto* pool_slot_address = value_at(storage("unique", entry + 0x120U, 8U));
+    const auto* payload_address = value_at(storage("unique", entry + 0x128U, 8U));
+    ASSERT_NE(scaled_index, nullptr);
+    ASSERT_NE(pool_slot_address, nullptr);
+    ASSERT_NE(payload_address, nullptr);
+    /// Resolves one source graph value to its occurrence in the current immutable semantic model.
+    /// @param value Graph value whose durable model identity is required by the role assertions below.
+    /// @return The matching occurrence, or no value if the model omitted this graph value.
+    /// @pre value belongs to the graph used to build `model`.
+    const auto occurrence_for_value = [&](const GlobalDfgValue& value) {
+        return fixture_occurrence(
+            model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, value.id});
+    };
+    const auto expanded_handle_occurrence = occurrence_for_value(*expanded_handle);
+    const auto scaled_index_occurrence = occurrence_for_value(*scaled_index);
+    const auto pool_slot_occurrence = occurrence_for_value(*pool_slot_address);
+    const auto payload_address_occurrence = occurrence_for_value(*payload_address);
+    ASSERT_TRUE(expanded_handle_occurrence);
+    ASSERT_TRUE(scaled_index_occurrence);
+    ASSERT_TRUE(pool_slot_occurrence);
+    ASSERT_TRUE(payload_address_occurrence);
+    /// Checks only address-use evidence; encoded integer and scaled-offset values must not acquire pointer roles.
+    /// @param occurrence Durable model occurrence whose role is being checked.
+    /// @return True when the model records a data-pointer interpretation for this exact value occurrence.
+    /// @pre occurrence belongs to this immutable semantic model generation.
+    const auto has_data_pointer_role = [&](std::uint32_t occurrence) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence &&
+                   evidence.kind == SemanticTypeKind::data_pointer;
+        });
+    };
+    EXPECT_FALSE(has_data_pointer_role(*expanded_handle_occurrence))
+        << "Zero extension changes the handle width but does not turn its integer index into an address.";
+    EXPECT_FALSE(has_data_pointer_role(*scaled_index_occurrence))
+        << "Multiplying an integer handle by the pool stride still yields an offset, not a pointer.";
+    EXPECT_TRUE(has_data_pointer_role(*pool_slot_occurrence))
+        << "Combining the scaled index with the pool base creates the actual pool-slot address role.";
+    EXPECT_TRUE(has_data_pointer_role(*payload_address_occurrence))
+        << "Adding the payload's in-entry displacement preserves the address role for the LOAD.";
     const auto zero_fill_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
         input.function.key, expanded_handle->id, graph->graph_version, {{32U, 64U}}});
     EXPECT_TRUE(std::ranges::any_of(zero_fill_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {

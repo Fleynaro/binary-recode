@@ -300,8 +300,10 @@ documentation-only oracles and are never passed to the analyzer.
   and its owner. Both report views include the forward route through the mask, address calculation, and child `LOAD`; the
   raw graph view is under [reports/global_dfg/memory/](reports/global_dfg/memory/). The relative-pointer and compressed-
   handle S3.5 variants keep their four-byte encoded fields as scalars, report sign/zero-extension routes, and preserve
-  either the opaque relative target or the pool's sixteen-byte affine index stride. Their raw reports are categorized
-  with the memory cases. The S3.10 non-first-argument fixture places a scalar in RCX and the observed object pointer in
+  either the opaque relative target or the pool's sixteen-byte affine index stride. The compressed-handle assertions
+  also distinguish the zero-extended handle and scaled offset from the pool-slot and payload addresses, so pointer
+  role appears only after the pool base is combined with the index. Their raw reports are categorized with the memory
+  cases. The S3.10 non-first-argument fixture places a scalar in RCX and the observed object pointer in
   RDX; its typed manifest verifies ABI argument ordinal 1 and requires the `+0x20/4` field owner to retain the RDX
   entry value. The hidden-sret variant passes a caller stack buffer in RCX and the independent receiver in RDX,
   checks both access ordinals, requires separate field-owner groups, forbids swapped call bindings, and records the
