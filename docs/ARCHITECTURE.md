@@ -1000,7 +1000,7 @@ The initial envelope should contain:
 | `aggregate_kind`/`aggregate_id` | Yes | Identifies function, instruction batch, artifact, or project entity affected. |
 | `aggregate_revision` | Optional in MVP; entity revision later | MVP uses the project `global_sequence`/`base_revision` as the single conflict token. Per-entity revisions are retained as payload metadata when available but are not required for commit. |
 | `event_type` | Yes | Stable codec lookup key, not a C++ RTTI name. |
-| `schema_version` | Yes | Payload migrations. |
+| `schema_version` | Yes | Exact active event schema checked before append and projection; superseded versions are rejected without upcasting. |
 | `created_at` | Yes | Audit/history; replay does not use wall-clock time for behavior. |
 | `correlation_id` | Yes | Groups one command/analysis run and its events. |
 | `causation_id` | Optional | Points to the triggering event or command. Useful for analyzer provenance. |

@@ -1,4 +1,5 @@
-// Module purpose: Covers SQLite statement behavior, append-only event-log framing, recovery, idempotent retry, process-crash recovery, and legacy frames.
+// Module purpose: Covers SQLite statement behavior, active append-only event-log framing, recovery, idempotent retry,
+// process-crash recovery, and rejection of superseded physical frame versions.
 module;
 
 #include <gtest/gtest.h>
@@ -1305,8 +1306,8 @@ TEST(RuntimeInfrastructureTest, EventLogConcurrentSameKeyCommitsShareOneEvent) {
     EXPECT_FALSE(cleanup_error);
 }
 
-/// Verifies the version-two batch reader remains compatible with the original version-one single-event frame format.
-TEST(RuntimeInfrastructureTest, EventLogReadsLegacySingleEventFrames) {
+/// Verifies a version-one single-event frame is rejected because the runtime reads only the active batch format.
+TEST(RuntimeInfrastructureTest, EventLogRejectsSupersededSingleEventFrameVersion) {
     const auto directory = temporary_project_path("legacy-event-frame");
     const auto path = directory / "events.log";
     const core::ProjectId project{"legacy-frame-project"};
@@ -1325,37 +1326,32 @@ TEST(RuntimeInfrastructureTest, EventLogReadsLegacySingleEventFrames) {
     event.payload = "value=preserved;";
     event.payload_length = event.payload.size();
     const auto encoded = event_store::EventCodec::encode(event);
-    const auto checksum = core::events::checksum(encoded);
 
     std::ofstream output(path, std::ios::binary);
     ASSERT_TRUE(output);
-    // Version one stored each encoded envelope directly inside the standard framed header.
+    // Preserve a superseded physical frame so recovery must reject it instead of translating it.
     output.write("NGHEVT01", 8);
-    // Encode frame scalar fields in the legacy little-endian representation expected by the recovery reader.
+    // Encode fixed-width frame fields using the event log's little-endian wire representation.
     const auto write_u32 = [&](std::uint32_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
     };
-    // Keep the 64-bit payload length byte order identical to the original append-only writer.
     const auto write_u64 = [&](std::uint64_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
     };
     write_u32(1U);
     write_u64(encoded.size());
-    write_u32(checksum);
+    write_u32(core::events::checksum(encoded));
     output.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
     output.close();
     ASSERT_TRUE(output);
 
-    auto recovered = event_store::AppendOnlyLog::open(path);
-    ASSERT_TRUE(recovered);
-    const auto stream = (*recovered)->read(project, core::Revision{1});
-    ASSERT_TRUE(stream);
-    ASSERT_EQ(stream->events.size(), 1U);
-    EXPECT_EQ(stream->events.front().event_id, event.event_id);
-    EXPECT_EQ(stream->events.front().payload, event.payload);
-    EXPECT_EQ(stream->events.front().global_sequence, event.global_sequence);
+    const auto rejected = event_store::AppendOnlyLog::open(path);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_NE(rejected.error().message.find("unsupported frame version"), std::string::npos);
+    EXPECT_NE(rejected.error().remediation.find("primary inputs"), std::string::npos);
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
 }
@@ -1412,11 +1408,19 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsDiscontinuousSequenceNearOverflow
     last_event.payload = "value=maximum;";
     last_event.payload_length = last_event.payload.size();
     const auto encoded = event_store::EventCodec::encode(last_event);
+    std::string batch_payload;
+    const auto append_batch_u64 = [&](std::uint64_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            batch_payload.push_back(static_cast<char>((value >> (index * 8U)) & 0xffU));
+    };
+    append_batch_u64(1U);
+    append_batch_u64(encoded.size());
+    batch_payload.append(encoded);
 
     std::ofstream output(path, std::ios::binary);
     ASSERT_TRUE(output);
     output.write("NGHEVT01", 8);
-    // The hand-authored frame isolates the near-overflow gap without billions of preceding records.
+    // The active batch frame isolates the near-overflow gap without billions of preceding records.
     // Keep these local writers aligned with the on-disk little-endian integer encoding.
     const auto write_u32 = [&](std::uint32_t value) {
         for (std::size_t index{}; index < sizeof(value); ++index)
@@ -1426,10 +1430,10 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsDiscontinuousSequenceNearOverflow
         for (std::size_t index{}; index < sizeof(value); ++index)
             output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
     };
-    write_u32(1U);
-    write_u64(encoded.size());
-    write_u32(core::events::checksum(encoded));
-    output.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+    write_u32(2U);
+    write_u64(batch_payload.size());
+    write_u32(core::events::checksum(batch_payload));
+    output.write(batch_payload.data(), static_cast<std::streamsize>(batch_payload.size()));
     output.close();
     ASSERT_TRUE(output);
 

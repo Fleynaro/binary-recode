@@ -15,11 +15,12 @@ how bounded plaintext segments are represented on disk.
   recomputes SHA-256 across the streamed canonical bytes. The format serializes explicit little-endian fields rather
   than C++ object layouts.
 - [`../README.md`](../README.md) documents the parent storage modules and the boundary between these packs and the
-  legacy event-payload store. [`../../event_store/event_codec.cppm`](../../event_store/event_codec.cppm) continues to
-  decode the existing event reference envelope unchanged.
+  retained event-payload store. [`../../event_store/event_codec.cppm`](../../event_store/event_codec.cppm) uses the
+  active `EVT2` descriptor for event payloads kept outside their frame.
 
-The current on-disk format is `REOBJPK1`, format version 1.0. A pack carries a validated namespace, positive payload
-schema version, codec ID/version, bounded segment size, uncompressed length, segment index, canonical SHA-256, header
+The current on-disk format is `REOBJPK1`, format version 1.0, with codec revision 1. Current project namespaces use
+`instruction-chunk` payload schema 1 and `binary-input` payload schema 1. Unsupported pack versions fail; they are not
+decoded or converted. A pack carries a validated namespace, positive payload schema version, codec ID/version, bounded segment size, uncompressed length, segment index, canonical SHA-256, header
 CRC-32, index CRC-32, and per-segment plaintext CRC-32. Object paths are namespace/version scoped and digest-sharded.
 Raw storage is the default; LZ4 and Zstandard are optional benchmarked codecs. `read_range` decodes only intersecting
 segments and validates their CRCs; `verify` scans every segment and checks the whole-object digest. Both object length
@@ -27,16 +28,16 @@ and range allocations have explicit limits. Atomic rename publishes only a compl
 Stream flush and rename are not a device power-loss guarantee.
 
 The store does not garbage-collect objects. A published object whose referencing event or manifest did not commit is
-an unreferenced immutable orphan; cleanup waits for the T25 reachability and branch-retention design. The existing
-`event-blobs/` directory retains its old filenames and raw payload bytes; event replay still uses
-[`../retained_blob_store.cppm`](../retained_blob_store.cppm) and does not reinterpret old objects using this format.
+an unreferenced immutable orphan; cleanup waits for the T25 reachability and branch-retention design. The
+`event-blobs/` directory stores raw retained event payload bytes; event replay still uses
+[`../retained_blob_store.cppm`](../retained_blob_store.cppm) and keeps that payload role separate from domain packs.
 
 The opt-in benchmark in [`../../../tests/storage_scaling/README.md`](../../../tests/storage_scaling/README.md) compares
 SQLite BLOB table pages with the filesystem-allocated bytes of equivalent raw object packs. A 64-sample sweep through
 64 KiB and a 4-sample sweep at 1 MiB and 4 MiB recommended keeping domain payloads through 1 MiB inline when both
 layouts are available; at 4 MiB the raw packs used fewer allocated bytes. This measured crossover depends on filesystem
 allocation units and SQLite page size. It is guidance for a caller's layout choice, not an enforcement inside
-`ObjectStore`; the old event-blob behavior remains unchanged.
+`ObjectStore`; event payloads continue to use their active retained-byte references.
 
 ## Build, dependencies, and tests
 
@@ -45,7 +46,7 @@ dependencies for [`lz4`](../../../vcpkg.json), `zstd`, zlib, and OpenSSL Crypto;
 shared core dependency set. The project uses [`../../../build.bat`](../../../build.bat) with CMake, Ninja, and MSVC.
 The adjacent runtime tests in [`../../tests/object_store_runtime_tests.cppm`](../../tests/object_store_runtime_tests.cppm)
 cover deduplication, codecs, missing/corrupt/schema-mismatched objects, bounded decompression, partial writes,
-cross-segment reads, concurrent publication, and legacy event-blob readability. Their target is declared in
+cross-segment reads, concurrent publication, and retained event-payload readability. Their target is declared in
 [`../../tests/CMakeLists.txt`](../../tests/CMakeLists.txt) and runs with `build.bat runtime --test`.
 
 The separate benchmark is documented in

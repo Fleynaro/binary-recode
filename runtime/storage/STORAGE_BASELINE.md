@@ -43,7 +43,7 @@ performance based on the 10K default.
 
 ## Durable Event Registry and Ownership
 
-The source defines 14 named durable project event types. The detailed producer/reducer account remains in
+The source defines 17 named durable project event types. The detailed producer/reducer account remains in
 [`EVENTS_AND_SQLITE_PROJECTION.md`](EVENTS_AND_SQLITE_PROJECTION.md); the source cross-check is:
 
 | Event kind | Current schema | Payload builder | Current materialization |
@@ -54,16 +54,19 @@ The source defines 14 named durable project event types. The detailed producer/r
 | `ListingStateChanged` | 2 | [`code_events.cppm`](../../core/events/code_events.cppm) | Compact `instructions` row, RAM instruction map, and direct-flow reference rows; typed operands and full flow remain in the event/chunk snapshot. |
 | `DataObjectStateChanged` | 1 | [`data_object_events.cppm`](../../core/events/data_object_events.cppm) | Typed candidate row and entity-keyed query reference; overlaps remain independent. |
 | `DataObjectRemoved` | 1 | [`data_object_events.cppm`](../../core/events/data_object_events.cppm) | Deletes only one candidate's current rows while retaining the event-history tombstone. |
+| `InstructionOverrideChanged` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Sparse current instruction edit overlay and derived direct-flow reference. |
+| `ListingChunkPublished` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Publishes one immutable listing-scope object and its active candidate identity. |
+| `ListingChunkUnpublished` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Removes one active listing-scope publication and its derived flow rows. |
 | `FunctionStateChanged` | 3 | [`function_events.cppm`](../../core/events/function_events.cppm) | Compact function row, exact body-range index, prototype identity, committed variables, and RAM function map; instruction membership vectors are derived. |
 | `SymbolStateChanged` | 3 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Compact `symbols` row with full address space and RAM symbol map; only the active schema is accepted. |
-| `AnalyzerReferenceSetStateChanged` | 2 (schema 1 readable) | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Producer/scope replacement in `references_projection`; reference queries read SQLite. |
+| `AnalyzerReferenceSetStateChanged` | 2 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Producer/scope replacement in `references_projection`; reference queries read SQLite. |
 | `TypeStateChanged` | 2 | [`type_events.cppm`](../../core/events/type_events.cppm) | Authoritative event payload plus compact indexed columns in `data_types`; SQLite does not retain a second payload copy. |
 | `TypeFileStateChanged` | 1 | [`type_events.cppm`](../../core/events/type_events.cppm) | Authoritative event payload, normalized current membership, and path/revision columns in `data_type_files`. |
 | `TypeRemoved` | 1 | [`type_events.cppm`](../../core/events/type_events.cppm) | Deletes current `data_types` and RAM type state; history remains. |
 | `TypeFileRemoved` | 1 | [`type_events.cppm`](../../core/events/type_events.cppm) | Deletes current `data_type_files` and RAM file state; history remains. |
 | `AnalysisRunStateChanged` | 1 | [`analysis_events.cppm`](../../core/events/analysis_events.cppm) | Latest status in `analysis_runs` and event history. |
 
-The current SQLite projection and reducer versions are 7. Schema and resolver changes rebuild disposable SQLite rows from the active event log; no historical storage-format translation is provided.
+The active versions are event-log frame 2, retained-payload descriptor `EVT2`, object pack `REOBJPK1` major 1/minor 0 with codec revision 1, primary-input manifest 1, SQLite projection schema 8, and SQLite resolver 8. Event payload schemas are enumerated in [`schema_registry.cppm`](../../core/events/schema_registry.cppm). Unsupported event or object formats fail with a recreate-from-primary-inputs diagnostic. An unversioned, unsupported, corrupt, or incomplete SQLite cache is discarded and rebuilt from the active event log; old SQL layouts are not migrated.
 
 `EventCodec` encodes the common envelope and payload bytes; it does not semantically encode domain structures. Event
 schema versions are recorded per event. The active projection checkpoint records the projection schema and reducer
@@ -81,8 +84,8 @@ performed. See
 
 “Event payload” below means the typed event builder's domain payload, not the common envelope. The log codec preserves
 that serialized payload exactly, but fields absent from the payload cannot be recovered by any later layer. SQLite's
-`projection_events` stores a duplicate payload copy for history inspection; subject tables contain only the listed
-current-state columns. `IProjectQuery` is the semantic read contract: SQLite-backed instances use revision-pinned
+`event_history` stores searchable summaries without payload bytes; subject tables contain only the listed current-state
+columns. `IProjectQuery` is the semantic read contract: SQLite-backed instances use revision-pinned
 current-entity providers for supported lookups and pages, while in-memory providers remain available for fallback
 scenarios. Reference and event-history queries also use SQLite-backed readers. RPC serializers consume those query
 results and do not provide an alternate durable source.
@@ -93,7 +96,7 @@ results and do not provide an alternate durable source.
 | Function | Active schema 3 preserves identity, entry space/offset, name/namespace, exact body ranges, CFG ranges/topology, no-return/status, signature and parameter storage, external/thunk/stack-frame facts, explicit fact states, committed variables and a deterministic prototype ID. Instruction starts and block membership are derived from listing/ranges and omitted from the event. | `functions` stores identity, entry/end, name, status, and producer. `function_current_by_range` stores each exact range; `function_current_prototypes` stores signature identity. The complete snapshot is hydrated by current event ID instead of another SQL payload copy. | Reducer restores committed locals and signature/parameter metadata, while transient inferred HighVariable state remains derived. Function and source-artifact queries derive instruction membership from shared listing rows and ranges. |
 | Memory region | Schema 2 preserves identity, space/range, name, read/write/execute flags, initialization, header classification, file-backed state, artifact-range state/value, and provenance. | `memory_regions` stores the same range/name/permission/classification/mapping/provenance fields. | Reducer and entity paging restore the complete mapped-region snapshot. |
 | Symbol | Active schema 3 preserves identity, optional address and address space, external identity, name/namespace, kind, primary flag, source classification, priority, optional data type, and supersedes identity. | `symbols` stores identity/address-space/address/name/namespace/priority, with composite namespace/address indexing; other durable facts stay in the authoritative event payload. | Symbol reducer restores the complete active-schema model; symbol SQL rows preserve non-RAM address spaces. |
-| Analyzer references | Schema 2 records producer/scope/version/read-set fingerprint and complete typed rows with addresses/spaces, access/kind, locations, offsets/shifts, flow overrides, flags, and provenance. Decoder accepts schema 1. | `references_projection` stores typed rows and B-tree indices in both address directions; replacement is limited to one producer/resource-scope pair. | Query model delegates reference reads to SQLite. Full-set publication is already batched; do not regress its scoped replacement semantics. |
+| Analyzer references | Active schema 2 records producer/scope/version/read-set fingerprint and complete typed rows with addresses/spaces, access/kind, locations, offsets/shifts, flow overrides, flags, and provenance. Superseded schemas are rejected. | `references_projection` stores typed rows and B-tree indices in both address directions; replacement is limited to one producer/resource-scope pair. | Query model delegates reference reads to SQLite. Full-set publication is already batched; do not regress its scoped replacement semantics. |
 | Typed data object | Schema 1 records stable candidate ID, inclusive address range, type/value fact states, rendering/value text, display flags, candidate/selected state, and provenance; schema 1 tombstone records removal by ID. | `data_objects` stores range keys and every current candidate field; `current_entity_events` references the authoritative snapshot used by `IProjectQuery` pages. | Replay preserves overlapping candidates and explicit selection; tombstones delete only the selected ID while history retains the deletion. |
 | Data type and generated type file | Active type schema 2 serializes descriptor fields and indexed child fields/enums/signature parameters; file schema 1 serializes relative path, read-only flag, revision, and ordered type IDs. | `data_types` and `data_type_files` keep compact columns and normalized membership; their payload placeholders remain empty because `current_entity_events` points to authoritative history. | Immutable current descriptors are shared across detached projection snapshots; RPC pages hydrate typed values by selected event ID. Type deletion leaves event history. |
 | High-Pcode/DFG/High CFG | No authoritative project event currently publishes these graphs. | No current subject-state table. | Generated function artifacts are process-local derived state; restart loses the cached High-Pcode/DFG graph. |
@@ -134,11 +137,10 @@ RSS guarantees for other workloads.
 
 ## Existing Semantic Oracles
 
-- Old frame compatibility is exercised by
-  [`EventLogReadsLegacySingleEventFrames`](../tests/event_store_runtime_tests.cppm). T00 adds
-  [`LegacyProjectFrameRebuildsCanonicalListingState`](../../tests/storage_scaling/fixture_tests.cppm), which feeds an
-  old single-event frame through the current event reader, RAM reducer, and fresh SQLite projection and checks stable
-  listing semantics plus the checkpoint.
+- Superseded single-event frame rejection is exercised by
+  [`EventLogRejectsSupersededSingleEventFrameVersion`](../tests/event_store_runtime_tests.cppm); the active reader
+  accepts only logical-commit batch frames and directs developers to recreate incompatible projects from primary
+  inputs.
 - The current PE end-to-end oracle is
   [`FullPeRuntimePipelineProducesProjectionAndReport`](../../tests/integration/end_to_end_tests.cppm), with its
   reviewed complete Markdown baseline at

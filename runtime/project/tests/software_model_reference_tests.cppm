@@ -239,68 +239,14 @@ TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProj
     EXPECT_EQ(second_page->references.front().kind, core::ReferenceKind::unconditional_call);
 }
 
-/// Verifies schema-1 reference sets remain decodable with their original row identities and inferred metadata defaults.
-TEST(SoftwareModelReferenceEvents, SchemaOneRowsRetainLegacyIdentityAndDefaultLocationMetadata) {
-    constexpr std::string_view scope{"legacy-resource"};
-    constexpr std::string_view producer{"legacy-reference-producer"};
-    core::Reference reference;
-    reference.source = core::Address{core::AddressSpaceId{"ram"}, 0x5000U};
-    reference.target = core::Address{core::AddressSpaceId{"ram"}, 0x6000U};
-    reference.kind = core::ReferenceKind::read;
-    reference.access = core::ReferenceAccess::read;
-    reference.provenance = core::events::analyzer_reference_provenance(scope, producer);
-    reference.id = core::events::analyzer_reference_row_id_v1(scope, producer, reference);
-
-    std::map<std::string, std::string> fields{
-        {"payload_schema", "analyzer-reference-set.v1"},
-        {"scope", std::string{scope}},
-        {"producer_id", std::string{producer}},
-        {"producer_version", "profile.v1"},
-        {"read_set_fingerprint", "readset.v1"},
-        {"reference_count", "1"},
-    };
-    // Prefix every row fact with its stable event index so the schema-1 decoder sees the original wire layout.
-    const auto put = [&](std::string_view name, std::string value) {
-        fields.emplace("reference.0." + std::string{name}, std::move(value));
-    };
-    put("id", reference.id.value());
-    put("source_space", "ram");
-    put("source_address", "20480");
-    put("target_present", "1");
-    put("target_space", "ram");
-    put("target_address", "24576");
-    put("target_entity", "");
-    put("operand_index_present", "0");
-    put("operand_index", "");
-    put("kind", "read");
-    put("primary", "0");
-    put("source_reference", "0");
-    put("flow_override_present", "0");
-    put("flow_override_space", "");
-    put("flow_override_address", "");
-    put("flow_override_kind", "");
-    put("flow_override_target_present", "0");
-    put("flow_override_target_space", "");
-    put("flow_override_target_address", "");
-    put("stack_offset_present", "0");
-    put("stack_offset", "");
-    put("external", "0");
-    put("entry_point", "0");
-    put("access", "read");
-    put("provenance", reference.provenance);
-
+/// Verifies schema-one analyzer reference history is rejected instead of being upcast into the active typed model.
+TEST(SoftwareModelReferenceEvents, RejectsSupersededSchemaOneRows) {
     const auto decoded = core::events::decode_analyzer_reference_set(
-        core::events::analyzer_reference_set_state_changed_event_type, 1U, core::events::encode_fields(fields));
-    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
-    ASSERT_EQ(decoded->references.size(), 1U);
-    EXPECT_EQ(decoded->references.front().id, reference.id);
-    EXPECT_EQ(decoded->references.front().kind, core::ReferenceKind::read);
-    EXPECT_EQ(decoded->references.front().origin, core::ReferenceOrigin::analysis);
-    EXPECT_EQ(decoded->references.front().location_kind, core::ReferenceLocationKind::memory);
-    EXPECT_FALSE(decoded->references.front().offset.has_value());
-    EXPECT_FALSE(decoded->references.front().shift.has_value());
+        core::events::analyzer_reference_set_state_changed_event_type, 1U, "");
+    ASSERT_FALSE(decoded);
+    EXPECT_EQ(decoded.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_NE(decoded.error().remediation.find("primary inputs"), std::string::npos);
 }
-
 /// Verifies a function's durable identity remains queryable while its hot/cold ranges survive projection replay.
 TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcrossReplay) {
     const auto project = core::ProjectId{"discontiguous-function-project"};
@@ -344,33 +290,31 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     EXPECT_FALSE(replayed->body.contains(core::Address{ram, 0x244cU}));
 }
 
-/// Verifies older function snapshots without indexed regions retain their historical contiguous-end fallback.
-TEST(SoftwareModelFunctionProjection, ReadsLegacyFunctionBodyEndOnlyEvents) {
-    const auto project = core::ProjectId{"legacy-function-end-only-project"};
+/// Verifies a superseded function schema is rejected before the reducer can infer a body from an old end-only shape.
+TEST(SoftwareModelFunctionProjection, RejectsSupersededFunctionSchemaOne) {
+    const auto project = core::ProjectId{"superseded-function-schema-project"};
     core::events::EventDraft draft{project,
                                    "function",
-                                   "legacy-end-only-function",
+                                   "superseded-function",
                                    "FunctionStateChanged",
                                    1U,
-                                   core::CorrelationId{"legacy-function-end-only"},
+                                   core::CorrelationId{"superseded-function-correlation"},
                                    std::nullopt,
-                                   "legacy-test",
-                                   "legacy-function-end-only-key",
-                                   core::events::encode_fields({{"id", "legacy-end-only-function"},
+                                   "runtime-test",
+                                   "superseded-function-key",
+                                   core::events::encode_fields({{"id", "superseded-function"},
                                                                 {"space", "ram"},
                                                                 {"entry", "4096"},
                                                                 {"end", "4111"},
-                                                                {"name", "legacy_function"}})};
+                                                                {"name", "old_function"}})};
     const auto event = commit_envelope(std::move(draft), 1U);
     recode::runtime::projections::SoftwareModelProjection projection{project};
-    ASSERT_TRUE(projection.apply(event));
-    const auto function = projection.function_at(core::Address{core::AddressSpaceId{"ram"}, 0x1000U});
-    ASSERT_TRUE(function.has_value());
-    ASSERT_EQ(function->body.ranges().size(), 1U);
-    EXPECT_EQ(function->body.ranges().front().start.offset, 0x1000U);
-    EXPECT_EQ(function->body.ranges().front().end.offset, 0x100fU);
+    const auto applied = projection.apply(event);
+    ASSERT_FALSE(applied);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_NE(applied.error().remediation.find("primary inputs"), std::string::npos);
+    EXPECT_EQ(projection.checkpoint().value, 0U);
 }
-
 /// Verifies complete analyzer reference replacements preserve independent listing and resource-scoped reference facts.
 TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFingerprintExactRows) {
     constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};

@@ -4,6 +4,7 @@ export module recode.core.events.memory;
 
 import std;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.fact_state;
 import recode.core.identifiers;
 import recode.core.memory_region;
@@ -11,7 +12,7 @@ import recode.core.memory_region;
 export namespace recode::core::events {
 
 /// Active payload schema for complete mapped-memory region snapshots.
-inline constexpr std::uint32_t memory_event_schema_version{2U};
+inline constexpr std::uint32_t memory_event_schema_version{event_schema_versions::memory_state_changed};
 
 /// Validates the exact mapped-memory event schema and explicit optional artifact-range state.
 /// @param fields Decoded key-value payload from one MemoryStateChanged event.

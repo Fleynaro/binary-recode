@@ -6,11 +6,13 @@ import std;
 import recode.core;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.objects.store;
+import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::storage::listing {
 
 namespace core = recode::core;
 namespace objects = recode::runtime::storage::objects;
+namespace format_versions = recode::runtime::storage::format_versions;
 
 /// Names one instruction-scope object using its fixed 256 KiB logical address scope.
 struct InstructionChunkScopeReference final {
@@ -66,7 +68,8 @@ public:
             if (scope.scope_start % instruction_chunk_scope_size != 0U ||
                 scope.scope_start > std::numeric_limits<std::uint64_t>::max() -
                                         (instruction_chunk_scope_size - 1U) ||
-                scope.object.object_namespace != "instruction-chunk" || scope.object.schema_version != 1U ||
+                scope.object.object_namespace != "instruction-chunk" ||
+                scope.object.schema_version != format_versions::instruction_chunk_object_schema ||
                 scope.object.byte_length > instruction_chunk_maximum_serialized_bytes ||
                 !valid_sha256(scope.object.object_id.value()))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,

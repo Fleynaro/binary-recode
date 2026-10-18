@@ -9,6 +9,7 @@ import recode.core;
 import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.events.function;
 import recode.core.events.symbol;
 import recode.core.events.type;
@@ -1997,6 +1998,10 @@ private:
         if (event.project != project_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Projection received an event for another project"));
+        // Validate before sequence shortcuts so a stale checkpoint cannot silently hide an unsupported event family.
+        if (const auto active_schema = core::events::validate_active_event_schema(event.event_type, event.schema_version);
+            !active_schema)
+            return std::unexpected(active_schema.error());
         if (event.global_sequence < revision_.value)
             return {};
         if (event.global_sequence == revision_.value) {

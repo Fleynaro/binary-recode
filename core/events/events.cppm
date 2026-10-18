@@ -2,6 +2,7 @@
 // and projection code one consistent event vocabulary.
 export module recode.core.events;
 
+export import recode.core.events.schema_registry;
 export import recode.core.events.event;
 export import recode.core.events.project;
 export import recode.core.events.memory;

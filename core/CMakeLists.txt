@@ -70,6 +70,7 @@ set(RECODE_CORE_MODULES
     contracts/trace_analysis.cppm
     contracts/test_snapshot_recorder.cppm
     events/events.cppm
+    events/schema_registry.cppm
     events/event.cppm
     events/project_events.cppm
     events/memory_events.cppm

@@ -8,6 +8,7 @@ import recode.core;
 import recode.core.contracts.event_bus;
 import recode.core.contracts.event_store;
 import recode.core.contracts.projection;
+import recode.core.events.schema_registry;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
@@ -160,6 +161,10 @@ public:
                              telemetry::SpanKind::internal, "projections"};
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.projection.commit.input_event_count", static_cast<std::int64_t>(drafts.size()));
+        if (const auto valid = validate_active_event_drafts(drafts); !valid) {
+            span.fail(valid.error(), "validate_active_event_schema");
+            return std::unexpected(valid.error());
+        }
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
         const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -235,6 +240,21 @@ public:
     }
 
 private:
+    /// Rejects draft families or payload schemas the active project runtime cannot reduce.
+    /// @param drafts Candidate events that would otherwise become durable in the project log.
+    /// @return Success when every draft uses its event family's single active schema.
+    [[nodiscard]] static core::Result<void>
+    validate_active_event_drafts(std::span<const core::events::EventDraft> drafts) {
+        for (const auto& draft : drafts) {
+            // Chunked operations validate the full input before writing any prefix, avoiding a partial commit whose
+            // later event schema would be rejected by the current projection.
+            if (const auto valid = core::events::validate_active_event_schema(draft.event_type, draft.schema_version);
+                !valid)
+                return std::unexpected(valid.error());
+        }
+        return {};
+    }
+
     /// Performs one frame's projection lifecycle while the caller owns the coordinator's writer lock.
     /// @param project Project identity that scopes this operation.
     /// @param drafts Event drafts to append and apply in one atomic frame.
@@ -249,6 +269,8 @@ private:
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.projection.commit.event_count", static_cast<std::int64_t>(drafts.size()));
         span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
+        if (const auto valid = validate_active_event_drafts(drafts); !valid)
+            return std::unexpected(record_commit_failure(valid.error(), "validate_active_event_schema", false, span));
         telemetry::Span head_span{"projection.commit.read_head", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "projections"};
         auto current = store_->last_revision(project);

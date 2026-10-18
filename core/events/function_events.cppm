@@ -6,6 +6,7 @@ export module recode.core.events.function;
 import std;
 import recode.core.address_range;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.function;
 import recode.core.fact_state;
 import recode.core.variable;
@@ -15,7 +16,7 @@ import recode.core.identifiers;
 export namespace recode::core::events {
 
 /// Current durable schema for compact FunctionStateChanged snapshots.
-inline constexpr std::uint32_t function_event_schema_version{3U};
+inline constexpr std::uint32_t function_event_schema_version{event_schema_versions::function_state_changed};
 
 /// Validates the exact field set emitted by the active function snapshot format, including committed variables.
 /// @param fields Decoded key-value payload from one FunctionStateChanged event.

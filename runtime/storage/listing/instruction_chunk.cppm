@@ -6,11 +6,13 @@ export module recode.runtime.storage.listing.instruction_chunk;
 import std;
 import recode.core;
 import recode.observability.telemetry;
+import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::storage::listing {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
+namespace format_versions = recode::runtime::storage::format_versions;
 
 /// Fixes independently replaceable logical listing scopes to 256 KiB address-aligned ranges.
 inline constexpr std::uint32_t instruction_chunk_scope_size{256U * 1024U};
@@ -630,11 +632,10 @@ public:
             std::vector<std::byte> output;
             output.reserve(std::min<std::size_t>(static_cast<std::size_t>(instruction_chunk_maximum_serialized_bytes),
                                                  128U + records_.size() * 24U));
-            constexpr std::string_view magic{"RELIST01"};
-            for (const char value : magic)
+            for (const char value : format_versions::instruction_chunk_magic)
                 output.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
-            detail::append_integer(output, static_cast<std::uint16_t>(1U));
-            detail::append_integer(output, static_cast<std::uint16_t>(0U));
+            detail::append_integer(output, format_versions::instruction_chunk_binary_major);
+            detail::append_integer(output, format_versions::instruction_chunk_binary_minor);
             detail::append_integer(output, static_cast<std::uint8_t>(1U));
             detail::append_integer(output, static_cast<std::uint8_t>(1U));
             detail::append_integer(output, static_cast<std::uint16_t>(0U));
@@ -776,10 +777,9 @@ public:
             std::span<const std::byte> magic;
             if (!reader.view(8U, magic))
                 return fail("Instruction chunk magic is invalid");
-            constexpr std::string_view expected_magic{"RELIST01"};
-            for (std::size_t index{}; index < expected_magic.size(); ++index)
+            for (std::size_t index{}; index < format_versions::instruction_chunk_magic.size(); ++index)
                 if (std::to_integer<unsigned char>(magic[index]) !=
-                    static_cast<unsigned char>(expected_magic[index]))
+                    static_cast<unsigned char>(format_versions::instruction_chunk_magic[index]))
                     return fail("Instruction chunk magic is invalid");
             std::uint16_t major{};
             std::uint16_t minor{};
@@ -797,9 +797,16 @@ public:
                 !reader.integer(header.scope_end_inclusive) || !reader.integer(record_count) ||
                 !reader.integer(context_count) || !reader.integer(dictionary_count) || !reader.integer(body_size))
                 return fail("Instruction chunk fixed header is truncated");
-            if (major != 1U || minor != 0U || endian != 1U || layout != 1U || reserved != 0U)
-                return fail("Instruction chunk version, byte order, or record layout is unsupported",
-                            core::DiagnosticCode::unsupported);
+            if (major != format_versions::instruction_chunk_binary_major ||
+                minor != format_versions::instruction_chunk_binary_minor || endian != 1U || layout != 1U ||
+                reserved != 0U) {
+                auto error = core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "Instruction chunk version, byte order, or record layout is unsupported",
+                    "Recreate the project from its primary inputs with the current runtime.");
+                span.fail(error, "validate_wire_format");
+                return std::unexpected(std::move(error));
+            }
             if (scope_size != instruction_chunk_scope_size || record_count > instruction_chunk_maximum_record_count ||
                 context_count > instruction_chunk_scope_size || dictionary_count > 1'000'000U ||
                 body_size > instruction_chunk_maximum_serialized_bytes)

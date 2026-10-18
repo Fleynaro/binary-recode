@@ -4,7 +4,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 ## 1. The model in brief
 
-The core event modules define 13 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+The core event modules define 17 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
 The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
 
@@ -100,18 +100,31 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | MemoryStateChanged (2) | PrimaryBinaryLoader, once per loaded MemoryRegion | Address space/range, name, permissions, initialization, header/file mapping facts, artifact range state, and provenance | Upsert memory_regions |
 | ListingStateChanged (2) | Initial Sleigh decode; also LegacyAnalysisAdapter promotion of instructions | Complete typed operand and flow snapshot plus decoder metadata | Upsert compact instructions and direct-flow rows |
 | DataObjectStateChanged (1) | ProjectSession `DefineData` | One typed-data interpretation with explicit fact and candidate-selection states | Upsert data_objects and current-entity event reference |
-| DataObjectRemoved (1) | ProjectSession `RemoveDataObject` | Tombstone for one typed-data candidate | Delete only that candidate's current row and current-entity event reference |
-| InstructionOverrideChanged (1) | ProjectSession typed instruction-edit command from `instruction/override` or legacy `instruction/delete` | Address-scoped replacement, undefinition, mask/context, alternative, or revert/restore action with stable candidate and optional base-publication precondition | Insert or toggle one row in `listing_instruction_overlays`; update only that address's derived direct-flow reference |
+| InstructionOverrideChanged (1) | ProjectSession typed instruction-edit command from `instruction/override` or `instruction/delete` | Address-scoped replacement, undefinition, mask/context, alternative, or revert/restore action with stable candidate and optional base-publication precondition | Insert or toggle one row in `listing_instruction_overlays`; update only that address's derived direct-flow reference |
+| ListingChunkPublished (1) | Listing chunk publisher after the immutable object is staged | Publish one producer/candidate scope and its object identity | Replace the active scope publication and derive direct-flow rows |
+| ListingChunkUnpublished (1) | Listing chunk publisher when a scope is invalidated | Remove the active publication for a producer/candidate scope | Clear the active scope publication and its derived direct-flow rows |
 | FunctionStateChanged (3) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature/committed-variable commands | Compact function snapshot with exact body ranges, CFG topology, optional signature, thunk/external/stack-frame facts, and committed variables | Upsert compact functions row, exact body-range candidates, and prototype identity |
 | SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
-| AnalyzerReferenceSetStateChanged (2; schema 1 remains readable) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
+| AnalyzerReferenceSetStateChanged (2) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
 | TypeStateChanged (2) | ProjectSession type upsert; PDB type/signature import in legacy adapter | Complete type snapshot and child descriptions | Upsert data_types |
 | TypeFileStateChanged (1) | ProjectSession type-file commands; PDB header bindings in legacy adapter | Generated type-file binding snapshot | Upsert data_type_files |
 | TypeRemoved (1) | ProjectSession::remove_data_type | Remove the current type while retaining the history fact | Delete data_types row; event history remains |
 | TypeFileRemoved (1) | ProjectSession::remove_data_type_file | Remove the current generated-file binding | Delete data_type_files row; event history remains |
 | AnalysisRunStateChanged (1) | AnalysisCoordinator and AnalysisRunTerminalGuard | Analysis-run lifecycle state | Upsert analysis_runs |
 
-All named events also pass through the shared event identity, payload, history, and checkpoint tables. Unknown or new event types can pass through this common path too; without a reducer they do not change a subject-state table.
+### Active persisted format versions
+
+The active versions are centralized in [`format_versions.cppm`](format_versions.cppm) and
+[`schema_registry.cppm`](../../core/events/schema_registry.cppm). `events.log` accepts physical frame version 2 only;
+retained payload references use the `EVT2` descriptor. Immutable object packs use `REOBJPK1`, major version 1, minor
+version 0, and codec revision 1. The recognized namespace payload schemas are `instruction-chunk` version 1 and
+`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=8` for
+the active table/index layout and checkpoint resolver version 8. An unversioned, unsupported, corrupt, or incomplete
+SQLite projection is disposable and rebuilt from the active event log. Unsupported event, object, or manifest formats
+fail clearly and require recreating the project from its primary inputs; no old storage-format decoder, upcaster, or SQL
+row migration is provided.
+
+The active event registry requires every draft, replayed envelope, and SQLite write to use one registered event type and its exact active schema version. Unknown event types and superseded versions fail with a recreate-from-primary-inputs diagnostic; they cannot be silently recorded as a completed projection. Accepted events pass through the shared identity, payload, history, and checkpoint tables.
 
 ### 5.1. ProjectCreated
 
@@ -165,11 +178,11 @@ SQLite materializes entity_id, the actual address space, address, name, namespac
 
 ### 5.9. AnalyzerReferenceSetStateChanged
 
-This is the complete-reference-set contract. The builder requires nonempty scope, producer, producer version, and input fingerprint; validates stable row IDs and provenance; sorts rows; rejects duplicate IDs; and limits one event to 100,000 references and 32 MiB. Schema 2 stores scope, producer_id, producer_version, read_set_fingerprint, and indexed reference rows with kind, origin, location subtype, offset, shift, and location name. The decoder continues to accept schema-1 rows and their original stable IDs.
+This is the complete-reference-set contract. The builder requires nonempty scope, producer, producer version, and input fingerprint; validates stable row IDs and provenance; sorts rows; rejects duplicate IDs; and limits one event to 100,000 references and 32 MiB. Schema 2 stores scope, producer_id, producer_version, read_set_fingerprint, and indexed reference rows with kind, origin, location subtype, offset, shift, and location name. Only schema-2 rows are accepted; there is no schema-1 decoder or identity upcast.
 
 LegacyAnalysisAdapter emits it only when the output covers the complete declared profile (complete_profile). An incomplete run does not publish an empty set, so it cannot erase a prior valid result. The reducer deletes only rows owned by the exact pair (producer_id, resource_scope), then inserts the new complete set. A valid empty set intentionally clears that owner/scope; other producers and scopes remain.
 
-Each SQL row records stable entity_id, owner, scope, producer version/input fingerprint, source/target addresses and spaces, kind/access, optional target entity/operand, primary/source flags, flow override, stack/location offsets, shift, origin, location subtype/name, external/entry-point flags, and provenance. The schema is created and additively migrated on open; owner, source-address, and target-address indexes support scoped replacement and both address lookup directions. The reducer validates event type/version and requires source_service=legacy_analysis and aggregate_kind=analyzer_reference_set.
+Each SQL row records stable entity_id, owner, scope, producer version/input fingerprint, source/target addresses and spaces, kind/access, optional target entity/operand, primary/source flags, flow override, stack/location offsets, shift, origin, location subtype/name, external/entry-point flags, and provenance. The active schema is created on open; an unversioned, superseded, or incomplete SQLite database is discarded and rebuilt from the event log. Owner, source-address, and target-address indexes support scoped replacement and both address lookup directions. The reducer validates event type/version and requires source_service=legacy_analysis and aggregate_kind=analyzer_reference_set.
 
 ### 5.10. TypeStateChanged, TypeFileStateChanged, and removals
 
@@ -220,12 +233,11 @@ applied_events records application, not payload. event_history stores searchable
 | instruction_current_by_address | project, space, exact address, entity identity, event ID and sequence | Direct `ListingStateChanged` lookup and range pages; chunk-backed listing rows remain owned by the object manifest |
 | current_type_file_members | project, file identity, ordinal, member type identity | Indexed current type-file membership, including type/file removal effects |
 | references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
-| listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; schema version recorded in listing_schema_versions |
+| listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; object references and scope versions are validated by the active listing format |
 | listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
 | listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
 | listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
 | listing_chunk_scopes | Producer/candidate scope-to-object ownership and publication identity | Publication reducers replace the indexed object reference with the active scope contents |
-| listing_schema_versions | Project-local listing manifest schema version | Guards additive schema evolution and refuses unsupported future versions |
 | data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
 
 Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
@@ -251,9 +263,9 @@ The event_history_recent, event_history_kind_recent, event_history_source_recent
 
 event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
 
-List pages do not load payload. event_history_detail reads the selected card from event_history, resolves its event ID through the authoritative event store, verifies the recovered frame and checks its envelope metadata against the card, then returns the complete payload on demand. For known field schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. Unknown types retain their complete raw payload and are marked opaque/unsupported. The SQLite projection does not keep another payload copy.
+List pages do not load payload. event_history_detail reads the selected card from event_history, resolves its event ID through the authoritative event store, verifies the recovered frame and checks its envelope metadata against the card, then returns the complete payload on demand. For registered active schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. Unknown event types and superseded versions fail projection replay, so they cannot appear as completed opaque history cards. The SQLite projection does not keep another payload copy.
 
-Human-readable title/summary/description values are derived presentation fields, not new authoritative facts. For known events, the presenter uses facts established by the payload; unknown kinds receive cautious generic wording. Type descriptions may compare a prior event for the same aggregate at a lower sequence. Replay can refresh these descriptions without changing event payloads.
+Human-readable title/summary/description values are derived presentation fields, not new authoritative facts. The presenter uses facts established by the active payload schema. Type descriptions may compare a prior event for the same aggregate at a lower sequence. Replay can refresh these descriptions without changing event payloads.
 
 ~~~mermaid
 flowchart TD

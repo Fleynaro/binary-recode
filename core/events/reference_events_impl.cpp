@@ -129,10 +129,10 @@ static void append_address(std::string& output, const core::Address& address) {
     append_component(output, std::to_string(address.offset));
 }
 
-/// Appends all query-visible reference facts except its already-derived row ID.
+/// Appends stable address, relation, and ownership facts before the richer current location fields.
 /// @param output Canonical identity material being assembled.
-/// @param reference Reference row whose complete typed meaning is hashed.
-static void append_legacy_reference_identity(std::string& output, const core::Reference& reference) {
+/// @param reference Reference row whose core query meaning contributes to its current identity.
+static void append_reference_base_identity(std::string& output, const core::Reference& reference) {
     append_address(output, reference.source);
     append_component(output, reference.target ? "1" : "0");
     if (reference.target)
@@ -157,11 +157,11 @@ static void append_legacy_reference_identity(std::string& output, const core::Re
     append_component(output, reference.provenance);
 }
 
-/// Appends version-2 location and source metadata after the compatibility-stable schema-1 identity prefix.
+/// Appends current location and source metadata after the core query facts.
 /// @param output Canonical identity material being assembled.
 /// @param reference Reference row whose richer source and target facts contribute to identity.
 static void append_reference_identity(std::string& output, const core::Reference& reference) {
-    append_legacy_reference_identity(output, reference);
+    append_reference_base_identity(output, reference);
     append_component(output, core::reference_origin_name(reference.origin));
     append_component(output, core::reference_location_kind_name(reference.location_kind));
     append_component(output, reference.offset ? std::to_string(*reference.offset) : std::string_view{});
@@ -245,21 +245,6 @@ namespace recode::core::events {
     analyzer_reference_event_detail::append_component(identity, producer_id);
     analyzer_reference_event_detail::append_reference_identity(identity, reference);
     return EntityId{"analyzer-reference.v2:" + core::sha256_digest_hex(identity)};
-}
-
-/// Reproduces the original analyzer-reference identity for schema-1 event replay only.
-/// @param scope Stable resource identity that owns the complete producer set.
-/// @param producer_id Stable analyzer namespace that owns the row.
-/// @param reference Schema-1 reference facts decoded from the historical event payload.
-/// @return The legacy version-1 digest required to validate existing durable event rows.
-[[nodiscard]] EntityId analyzer_reference_row_id_v1(std::string_view scope, std::string_view producer_id,
-                                                    const core::Reference& reference) {
-    using namespace analyzer_reference_event_detail;
-    std::string identity{"analyzer-reference-row.v1"};
-    append_component(identity, scope);
-    append_component(identity, producer_id);
-    append_legacy_reference_identity(identity, reference);
-    return EntityId{"analyzer-reference.v1:" + core::sha256_digest_hex(identity)};
 }
 
 /// Returns the stable projection provenance owned by one analyzer reference producer and resource.
@@ -380,11 +365,11 @@ namespace recode::core::events {
                       "analyzer_reference_set",
                       "analyzer-reference-set.v1:" + core::sha256_digest_hex(aggregate_material),
                       std::string{analyzer_reference_set_state_changed_event_type},
-                      2U,
+                      analyzer_reference_event_schema_version,
                       correlation,
                       std::nullopt,
                       "legacy_analysis",
-                      "analyzer-reference-set-sha256-v1:" + core::sha256_digest_hex(payload),
+                      "analyzer-reference-set-sha256-v2:" + core::sha256_digest_hex(payload),
                       std::move(payload)};
 }
 
@@ -398,10 +383,10 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                               std::string_view payload) {
     using namespace analyzer_reference_event_detail;
     if (event_type != analyzer_reference_set_state_changed_event_type ||
-        (schema_version != 1U && schema_version != 2U))
+        schema_version != analyzer_reference_event_schema_version)
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "Analyzer reference-set event schema is not supported"));
-    const bool has_typed_location_metadata = schema_version == 2U;
+                                                 "Analyzer reference-set event schema is not supported",
+                                                 "Recreate the project from its primary inputs with the current runtime."));
     if (payload.size() > maximum_analyzer_reference_set_payload_bytes)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set payload exceeds its durable byte budget"));
@@ -412,12 +397,11 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
     auto version = required_text(fields, "producer_version");
     auto read_set = required_text(fields, "read_set_fingerprint");
     auto count = required_unsigned(fields, "reference_count");
-    const auto expected_schema = has_typed_location_metadata ? "analyzer-reference-set.v2" : "analyzer-reference-set.v1";
-    if (!schema || !scope || !producer || !version || !read_set || !count || *schema != expected_schema ||
+    if (!schema || !scope || !producer || !version || !read_set || !count || *schema != "analyzer-reference-set.v2" ||
         *count > maximum_analyzer_reference_set_rows)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set header is invalid or over budget"));
-    const std::size_t fields_per_reference = has_typed_location_metadata ? 32U : 25U;
+    constexpr std::size_t fields_per_reference{32U};
     if (fields.size() != 6U + static_cast<std::size_t>(*count) * fields_per_reference)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set event has incomplete or unknown row fields"));
@@ -447,15 +431,14 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
         auto offset_value = fields.end();
         auto shift_value = fields.end();
         auto location_name = fields.end();
-        if (has_typed_location_metadata) {
-            origin_text = text("origin");
-            location_kind_text = text("location_kind");
-            offset_present = boolean("offset_present");
-            shift_present = boolean("shift_present");
-            offset_value = fields.find(key("reference_offset"));
-            shift_value = fields.find(key("reference_shift"));
-            location_name = fields.find(key("location_name"));
-        }
+        // The active event schema requires typed location metadata, so decoding has no legacy fallback.
+        origin_text = text("origin");
+        location_kind_text = text("location_kind");
+        offset_present = boolean("offset_present");
+        shift_present = boolean("shift_present");
+        offset_value = fields.find(key("reference_offset"));
+        shift_value = fields.find(key("reference_shift"));
+        location_name = fields.find(key("location_name"));
         auto primary = boolean("primary");
         auto source_reference = boolean("source_reference");
         auto flow_present = boolean("flow_override_present");
@@ -517,32 +500,30 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
         reference.kind = *kind;
         reference.origin = *origin;
         reference.location_kind = *location;
-        if (has_typed_location_metadata) {
-            if (!offset_present || !shift_present || offset_value == fields.end() || shift_value == fields.end() ||
-                location_name == fields.end() || location_name->second.size() > 256U)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Analyzer reference location metadata is incomplete"));
-            if (*offset_present) {
-                auto parsed_offset = required_signed(fields, key("reference_offset"));
-                if (!parsed_offset)
-                    return std::unexpected(parsed_offset.error());
-                reference.offset = *parsed_offset;
-            } else if (!offset_value->second.empty()) {
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Absent reference offset carries a value"));
-            }
-            if (*shift_present) {
-                auto parsed_shift = required_unsigned(fields, key("reference_shift"));
-                if (!parsed_shift || *parsed_shift > std::numeric_limits<std::uint32_t>::max())
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "Analyzer reference shift is invalid"));
-                reference.shift = static_cast<std::uint32_t>(*parsed_shift);
-            } else if (!shift_value->second.empty()) {
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Absent reference shift carries a value"));
-            }
-            reference.location_name = std::move(location_name->second);
+        if (!offset_present || !shift_present || offset_value == fields.end() || shift_value == fields.end() ||
+            location_name == fields.end() || location_name->second.size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Analyzer reference location metadata is incomplete"));
+        if (*offset_present) {
+            auto parsed_offset = required_signed(fields, key("reference_offset"));
+            if (!parsed_offset)
+                return std::unexpected(parsed_offset.error());
+            reference.offset = *parsed_offset;
+        } else if (!offset_value->second.empty()) {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Absent reference offset carries a value"));
         }
+        if (*shift_present) {
+            auto parsed_shift = required_unsigned(fields, key("reference_shift"));
+            if (!parsed_shift || *parsed_shift > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Analyzer reference shift is invalid"));
+            reference.shift = static_cast<std::uint32_t>(*parsed_shift);
+        } else if (!shift_value->second.empty()) {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Absent reference shift carries a value"));
+        }
+        reference.location_name = std::move(location_name->second);
         reference.primary = *primary;
         reference.source_reference = *source_reference;
         if (*flow_present) {
@@ -585,18 +566,10 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                                                      "Absent stack offset carries a value"));
         }
         reference.external = *external;
-        if (!has_typed_location_metadata) {
-            if (reference.stack_offset)
-                reference.location_kind = core::ReferenceLocationKind::stack;
-            else if (reference.external)
-                reference.location_kind = core::ReferenceLocationKind::external;
-        }
         reference.entry_point = *entry_point;
         reference.access = *access;
         reference.provenance = std::move(*provenance);
-        const auto expected_id = has_typed_location_metadata
-                                     ? analyzer_reference_row_id(result.scope, result.producer_id, reference)
-                                     : analyzer_reference_row_id_v1(result.scope, result.producer_id, reference);
+        const auto expected_id = analyzer_reference_row_id(result.scope, result.producer_id, reference);
         if (reference.id != expected_id ||
             reference.provenance != analyzer_reference_provenance(result.scope, result.producer_id) ||
             (!result.references.empty() && result.references.back().id.value() >= reference.id.value()))

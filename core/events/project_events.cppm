@@ -6,16 +6,22 @@ export module recode.core.events.project;
 import std;
 import recode.core.binary;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
+
+/// Active event schema for ProjectCreated payloads.
+inline constexpr std::uint32_t project_created_event_schema_version{event_schema_versions::project_created};
+/// Active event schema for ProjectInputsChanged payloads.
+inline constexpr std::uint32_t project_inputs_event_schema_version{event_schema_versions::project_inputs_changed};
 
 /// Creates the immutable project creation event.
 /// @param project Project identity that scopes this operation.
 /// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft project_created(const ProjectId& project, const CorrelationId& correlation) {
     return EventDraft{
-        project,     "project",    project.value(), "ProjectCreated",  1,
+        project,     "project",    project.value(), "ProjectCreated",  project_created_event_schema_version,
         correlation, std::nullopt, "runtime",       "project-created", encode_fields({{"project", project.value()}})};
 }
 
@@ -29,7 +35,7 @@ export namespace recode::core::events {
                       "project",
                       project.value(),
                       "ProjectInputsChanged",
-                      1,
+                      project_inputs_event_schema_version,
                       correlation,
                       std::nullopt,
                       "pe_loader",

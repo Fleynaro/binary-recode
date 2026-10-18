@@ -5,6 +5,7 @@ export module recode.core.events.data_object;
 import std;
 import recode.core.digest;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.data_object;
 import recode.core.fact_state;
 import recode.core.identifiers;
@@ -12,7 +13,9 @@ import recode.core.identifiers;
 export namespace recode::core::events {
 
 /// Active wire schema for typed data-object snapshots and tombstones.
-inline constexpr std::uint32_t data_object_event_schema_version{1U};
+inline constexpr std::uint32_t data_object_event_schema_version{event_schema_versions::data_object_state_changed};
+/// Active event schema for typed data candidate removal tombstones.
+inline constexpr std::uint32_t data_object_removed_event_schema_version{event_schema_versions::data_object_removed};
 
 /// Validates the exact typed-data snapshot field set and its explicit state values.
 /// @param fields Decoded key-value payload from a DataObjectStateChanged event.
@@ -103,7 +106,7 @@ inline constexpr std::uint32_t data_object_event_schema_version{1U};
 [[nodiscard]] inline EventDraft data_object_removed(const ProjectId& project, const EntityId& id,
                                                     const CorrelationId& correlation,
                                                     std::string idempotency_key) {
-    return EventDraft{project, "data_object", id.value(), "DataObjectRemoved", data_object_event_schema_version,
+    return EventDraft{project, "data_object", id.value(), "DataObjectRemoved", data_object_removed_event_schema_version,
                       correlation, std::nullopt, "user", std::move(idempotency_key), encode_fields({{"id", id.value()}})};
 }
 

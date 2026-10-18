@@ -1,6 +1,6 @@
 // Module purpose: This module streams large domain objects into immutable, checksummed, content-addressed packs.
 // It owns format validation, bounded independent segment compression, atomic publication, range reads, and full
-// integrity verification while leaving legacy event payload files under RetainedBlobStore unchanged.
+// integrity verification while leaving retained event payload objects under RetainedBlobStore unchanged.
 module;
 
 #include <lz4.h>
@@ -14,11 +14,13 @@ import std;
 import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.storage.objects.identity;
+import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::storage::objects {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
+namespace format_versions = recode::runtime::storage::format_versions;
 
 /// Selects the independently decodable codec recorded in each immutable object pack.
 enum class ObjectCodec : std::uint8_t {
@@ -427,7 +429,7 @@ create_sha256_context() {
 class ObjectStore final {
 public:
     /// Opens or creates the versioned namespace root used by object packs.
-    /// @param root Project-local directory for immutable domain objects, separate from legacy `event-blobs/`.
+    /// @param root Project-local directory for immutable domain objects, separate from retained `event-blobs/`.
     /// @param options Writer codec and bounded segment/object/range limits.
     /// @param fault_injector Optional deterministic failure hook used by storage tests.
     /// @return Shared store owner, or a diagnostic if limits or the storage root are invalid.
@@ -853,20 +855,17 @@ private:
                                                               std::uint32_t segment_size_bytes,
                                                               std::uint64_t segment_count,
                                                               std::uint64_t index_offset) {
-        constexpr std::array<char, 8U> magic{'R', 'E', 'O', 'B', 'J', 'P', 'K', '1'};
-        constexpr std::uint16_t format_major{1U};
-        constexpr std::uint16_t format_minor{0U};
         const auto header_size = static_cast<std::uint32_t>(88U + reference.object_namespace.size());
         std::vector<std::byte> header;
         header.reserve(header_size);
-        for (const auto character : magic)
+        for (const auto character : format_versions::object_pack_magic)
             header.push_back(static_cast<std::byte>(character));
-        detail::append_little_endian(header, format_major);
-        detail::append_little_endian(header, format_minor);
+        detail::append_little_endian(header, format_versions::object_pack_major);
+        detail::append_little_endian(header, format_versions::object_pack_minor);
         detail::append_little_endian(header, header_size);
         detail::append_little_endian(header, static_cast<std::uint16_t>(reference.object_namespace.size()));
         header.push_back(static_cast<std::byte>(codec));
-        header.push_back(static_cast<std::byte>(1U));
+        header.push_back(static_cast<std::byte>(format_versions::object_codec_revision));
         detail::append_little_endian(header, reference.schema_version);
         detail::append_little_endian(header, segment_size_bytes);
         detail::append_little_endian(header, reference.byte_length);
@@ -901,9 +900,8 @@ private:
         std::vector<std::byte> prefix(18U);
         if (const auto read = detail::read_exact(input, prefix); !read)
             return std::unexpected(read.error());
-        constexpr std::array<char, 8U> magic{'R', 'E', 'O', 'B', 'J', 'P', 'K', '1'};
-        for (std::size_t index = 0U; index < magic.size(); ++index) {
-            if (std::to_integer<char>(prefix[index]) != magic[index])
+        for (std::size_t index = 0U; index < format_versions::object_pack_magic.size(); ++index) {
+            if (std::to_integer<char>(prefix[index]) != format_versions::object_pack_magic[index])
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "The file is not a supported immutable object pack"));
         }
@@ -918,9 +916,11 @@ private:
             !detail::read_little_endian(prefix, offset, namespace_size))
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "The immutable object header is truncated"));
-        if (format_major != 1U || format_minor > 0U)
+        if (format_major != format_versions::object_pack_major ||
+            format_minor != format_versions::object_pack_minor)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "The immutable object pack version is not supported"));
+                                                     "The immutable object pack version is not supported",
+                                                     "Recreate the project from its primary inputs with the current runtime."));
         if (namespace_size == 0U || namespace_size > maximum_object_namespace_bytes ||
             header_size != 88U + namespace_size || header_size > 88U + maximum_object_namespace_bytes ||
             header_size > file_size)
@@ -969,9 +969,10 @@ private:
         const auto codec = detail::parse_codec(codec_value);
         if (!codec)
             return std::unexpected(codec.error());
-        if (codec_version != 1U)
+        if (codec_version != format_versions::object_codec_revision)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "The immutable object codec version is not supported"));
+                                                     "The immutable object codec version is not supported",
+                                                     "Recreate the project from its primary inputs with the current runtime."));
         if (!detail::valid_namespace(object_namespace) || schema_version == 0U ||
             segment_size < minimum_object_segment_bytes || segment_size > maximum_object_segment_bytes ||
             plain_length > options_.maximum_object_bytes || segment_count > maximum_object_segment_count)

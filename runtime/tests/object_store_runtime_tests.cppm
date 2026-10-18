@@ -100,6 +100,38 @@ TEST(RuntimeInfrastructureTest, ImmutableObjectStoreRoundTripsEveryCodecAndDedup
     }
 }
 
+/// Verifies the pack reader rejects a superseded major format immediately with primary-input recreation guidance.
+TEST(RuntimeInfrastructureTest, ImmutableObjectStoreRejectsUnsupportedPackVersion) {
+    const auto root = temporary_project_path("object-unsupported-pack-version");
+    auto opened = objects::ObjectStore::open(root);
+    ASSERT_TRUE(opened);
+    const std::string payload{"active object payload"};
+    std::istringstream source{payload, std::ios::binary};
+    const auto written = (*opened)->write_stream("test", 1U, source);
+    ASSERT_TRUE(written);
+    const auto digest = written->reference.object_id.value();
+    const auto pack_path = root / "test" / "v1" / digest.substr(0U, 2U) / digest.substr(2U, 2U) /
+                           (digest + ".objpack");
+    {
+        std::fstream pack{pack_path, std::ios::binary | std::ios::in | std::ios::out};
+        ASSERT_TRUE(pack);
+        // The major version begins immediately after the eight-byte REOBJPK1 magic and uses little-endian encoding.
+        pack.seekp(8, std::ios::beg);
+        pack.put(static_cast<char>(2U));
+        pack.put(static_cast<char>(0U));
+        pack.close();
+        ASSERT_TRUE(pack);
+    }
+
+    const auto rejected = (*opened)->verify(written->reference);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_NE(rejected.error().remediation.find("primary inputs"), std::string::npos);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error);
+}
+
 /// Confirms missing references are reported distinctly from present objects and that a valid empty object is supported.
 TEST(RuntimeInfrastructureTest, ImmutableObjectStoreDistinguishesMissingAndEmptyObjects) {
     const auto root = temporary_project_path("object-missing-empty");

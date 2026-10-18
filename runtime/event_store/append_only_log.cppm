@@ -9,6 +9,7 @@ import recode.core.events.event;
 import recode.core.diagnostics;
 import recode.runtime.event_store.codec;
 import recode.runtime.storage.retained_blob_store;
+import recode.runtime.storage.format_versions;
 import recode.observability.telemetry;
 
 export namespace recode::runtime::event_store {
@@ -58,7 +59,7 @@ public:
         return open(std::move(path), AppendOnlyLogOptions{});
     }
 
-    /// Opens a log with only the legacy append-frame fault observer configured.
+    /// Opens a log with a deterministic append-frame fault observer configured.
     /// @param path Filesystem path of the selected artifact or resource.
     /// @param fault_injector Optional deterministic test hook; an empty hook preserves ordinary frame behavior.
     /// @return Recovered append-only log or a storage diagnostic.
@@ -1017,7 +1018,7 @@ private:
         std::uint64_t payload_offset{};
         /// Number of payload bytes protected by the frame checksum.
         std::uint64_t payload_size{};
-        /// Physical frame schema retained for version-one and version-two readers.
+        /// Physical frame schema recorded in the active event-log header.
         std::uint32_t version{};
         /// Checksum stored in the fixed frame header and verified before decoding any member.
         std::uint32_t checksum{};
@@ -1349,7 +1350,7 @@ private:
 
     /// Reads one length-checked event payload without allocating beyond the per-event decoding limit.
     /// @param input Stream positioned at the event's first encoded byte.
-    /// @param encoded_size Length declared by the enclosing v1 frame or v2 batch member.
+    /// @param encoded_size Length declared by the enclosing active batch member.
     /// @return Exact encoded bytes, or an I/O/corruption diagnostic before oversized allocation.
     [[nodiscard]] static core::Result<std::string> read_encoded_event(std::istream& input,
                                                                       std::uint64_t encoded_size) {
@@ -1367,7 +1368,7 @@ private:
         return encoded;
     }
 
-    /// Decodes one complete legacy event or streams members from a version-two batch frame.
+    /// Streams members from the active logical-commit frame format.
     /// @tparam Consumer Callback that validates or consumes one decoded envelope and its local encoded-byte location.
     /// @param input Open event-log stream used to read this physical frame.
     /// @param frame Frame metadata already verified against its fixed header and outer checksum.
@@ -1385,19 +1386,6 @@ private:
         if (!input)
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to seek to an event-log frame for decoding"));
-        if (frame.version == legacy_event_format_version_) {
-            auto encoded = read_encoded_event(input, frame.payload_size);
-            if (!encoded)
-                return std::unexpected(encoded.error());
-            auto event = EventCodec::decode(*encoded);
-            if (!event)
-                return std::unexpected(event.error());
-            event->checksum = core::events::checksum(*encoded);
-            const EventLocation location{frame.frame_offset, frame.payload_offset, frame.payload_size};
-            if (const auto consumed = consumer(std::move(*event), location); !consumed)
-                return std::unexpected(consumed.error());
-            return 1U;
-        }
         if (frame.version != format_version_ || frame.payload_size < sizeof(std::uint64_t))
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "events.log contains an unsupported or empty batch frame"));
@@ -1445,7 +1433,6 @@ private:
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.event_store.file_name", "events.log");
         std::size_t frame_count{};
-        std::size_t legacy_frame_count{};
         std::size_t batch_frame_count{};
         std::size_t retained_payload_count{};
         std::uint64_t retained_payload_bytes{};
@@ -1557,11 +1544,17 @@ private:
             const auto version = read_u32(input);
             const auto size = read_u64(input);
             const auto expected_checksum = read_u32(input);
-            if (!version || !size || !expected_checksum ||
-                (*version != legacy_event_format_version_ && *version != format_version_))
+            if (!version || !size || !expected_checksum)
                 return fail_recovery("frame_header", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                       "events.log has an unsupported or truncated frame header"));
+                                                       "events.log has a truncated frame header"));
+            if (*version != format_version_)
+                return fail_recovery(
+                    "unsupported_frame_version", frame_start,
+                    core::Error::make(
+                        core::DiagnosticCode::unsupported,
+                        "events.log uses unsupported frame version " + std::to_string(*version),
+                        "Recreate the project from its primary inputs with the current runtime."));
             const auto payload_offset = frame_start + frame_header_size_;
             if (*size > maximum_event_frame_payload_bytes_)
                 return fail_recovery("frame_size_limit", frame_start,
@@ -1609,8 +1602,7 @@ private:
             };
             const auto decoded = decode_frame_events(input, frame, consume);
             if (!decoded)
-                return fail_recovery(*version == legacy_event_format_version_ ? "legacy_event_decode" : "batch_decode",
-                                     frame_start, decoded.error());
+                return fail_recovery("batch_decode", frame_start, decoded.error());
             if (frame.event_count == 0U)
                 return fail_recovery("empty_frame", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -1618,15 +1610,10 @@ private:
             frames_.push_back(frame);
             offset = payload_offset + *size;
             ++frame_count;
-            if (*version == legacy_event_format_version_)
-                ++legacy_frame_count;
-            else
-                ++batch_frame_count;
+            ++batch_frame_count;
         }
         const auto last_sequence = last_global_sequence_;
         span.attribute("recode.event_store.recovery.frame_count", static_cast<std::int64_t>(frame_count));
-        span.attribute("recode.event_store.recovery.legacy_frame_count",
-                       static_cast<std::int64_t>(legacy_frame_count));
         span.attribute("recode.event_store.recovery.batch_frame_count",
                        static_cast<std::int64_t>(batch_frame_count));
         span.attribute("recode.event_store.recovery.event_count", static_cast<std::int64_t>(event_count_));
@@ -1645,8 +1632,6 @@ private:
         telemetry::log(telemetry::Severity::info, "event_store", "Project event history recovered",
                        std::array{telemetry::Field{"recode.event_store.recovery.frame_count",
                                                    static_cast<std::int64_t>(frame_count)},
-                                  telemetry::Field{"recode.event_store.recovery.legacy_frame_count",
-                                                   static_cast<std::int64_t>(legacy_frame_count)},
                                   telemetry::Field{"recode.event_store.recovery.batch_frame_count",
                                                    static_cast<std::int64_t>(batch_frame_count)},
                                   telemetry::Field{"recode.event_store.recovery.event_count",
@@ -1846,10 +1831,8 @@ private:
     /// Format signature used to identify the resource contents.
     static constexpr std::string_view magic_ = "NGHEVT01";
     /// Version of the serialized event or resource format.
-    /// Legacy frame version that stored one event per physical record.
-    static constexpr std::uint32_t legacy_event_format_version_ = 1;
     /// Current frame version that stores an entire logical commit as one physical record.
-    static constexpr std::uint32_t format_version_ = 2;
+    static constexpr std::uint32_t format_version_{storage::format_versions::event_log_frame};
     /// Caps total v2 payload bytes so malformed headers cannot trigger unbounded decoding or checksum work.
     static constexpr std::uint64_t maximum_event_frame_payload_bytes_{1ULL << 40U};
     /// Caps one decoded event while retaining room for metadata beside the supported 64 MiB event body.

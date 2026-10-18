@@ -7,10 +7,12 @@ import recode.core;
 import recode.core.contracts.event_store;
 import recode.core.contracts.projection;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.events.function;
 import recode.core.events.symbol;
 import recode.core.events.type;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.format_versions;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.sqlite_listing_query;
@@ -26,11 +28,6 @@ namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
-/// Version of the complete disposable SQLite table layout accepted by this runtime.
-inline constexpr std::uint32_t sqlite_projection_schema_version{7U};
-/// Version of the event reducers whose outcomes are represented by the current SQLite rows.
-inline constexpr std::uint32_t sqlite_projection_resolver_version{7U};
-
 /// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
     /// Current entity index reader that hydrates selected events from authoritative history.
@@ -39,7 +36,7 @@ struct SqliteProjectQuerySnapshot final {
     std::shared_ptr<SqliteReferenceQuery> references;
     /// Chunk manifest reader sharing the snapshot's read-only connection when the project owns an object store.
     std::shared_ptr<SqliteListingQuery> listing;
-    /// Optional listing-reader limitation for legacy projects without chunk-object storage.
+    /// Optional listing-reader limitation while no immutable object store is available for chunk-backed queries.
     std::optional<core::Error> listing_error;
 };
 
@@ -81,6 +78,59 @@ public:
         project_ = project;
         checkpoint_revision_ = core::Revision{0U};
         object_manifest_identity_ = empty_object_manifest_identity();
+        const auto stored_schema_version = connection_->scalar_u64("PRAGMA user_version;");
+        if (!stored_schema_version) {
+            span.attribute("recode.storage.sqlite.failure_stage", "read_active_schema_version");
+            span.fail(stored_schema_version.error(), "read_active_schema_version");
+            return std::unexpected(stored_schema_version.error());
+        }
+        const auto existing_tables = connection_->query_text_rows(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';", {});
+        if (!existing_tables) {
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_active_schema");
+            span.fail(existing_tables.error(), "inspect_active_schema");
+            return std::unexpected(existing_tables.error());
+        }
+        static constexpr std::array active_tables{
+            std::string_view{"projection_checkpoint"}, std::string_view{"applied_events"},
+            std::string_view{"event_history"}, std::string_view{"event_history_fts_v2"},
+            std::string_view{"event_history_fts_v2_keys"}, std::string_view{"project_metadata"},
+            std::string_view{"instructions"}, std::string_view{"listing_chunk_scopes"},
+            std::string_view{"listing_scopes"}, std::string_view{"listing_chunks"},
+            std::string_view{"listing_active_publications"}, std::string_view{"listing_instruction_overlays"},
+            std::string_view{"functions"}, std::string_view{"memory_regions"}, std::string_view{"symbols"},
+            std::string_view{"analysis_runs"}, std::string_view{"data_objects"},
+            std::string_view{"data_types"}, std::string_view{"data_type_files"},
+            std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
+            std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
+            std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
+            std::string_view{"instruction_current_by_address"}, std::string_view{"references_projection"}};
+        const bool has_existing_tables = !existing_tables->empty();
+        const bool missing_active_table = std::ranges::any_of(active_tables, [&](std::string_view expected) {
+            return !std::ranges::any_of(*existing_tables, [&](const auto& row) {
+                return !row.empty() && row.front() == expected;
+            });
+        });
+        const bool active_version = *stored_schema_version == format_versions::sqlite_projection_schema;
+        const bool unsupported_existing_database =
+            (*stored_schema_version != 0U || has_existing_tables) && !active_version;
+        if (unsupported_existing_database || (active_version && missing_active_table)) {
+            // SQLite is a disposable projection. An unversioned, superseded, or incomplete layout is recreated from
+            // events.log so no previous schema, column, or row representation is translated into the active model.
+            if (const auto removed = remove_projection_database_files(); !removed) {
+                span.attribute("recode.storage.sqlite.failure_stage", "reset_unsupported_projection_schema");
+                span.fail(removed.error(), "reset_unsupported_projection_schema");
+                return removed;
+            }
+            telemetry::log(telemetry::Severity::info, "storage",
+                           "Discarded an unsupported disposable SQLite projection schema",
+                           std::array{telemetry::Field{"recode.storage.sqlite.schema_version",
+                                                       static_cast<std::int64_t>(*stored_schema_version)},
+                                      telemetry::Field{"recode.storage.sqlite.reset_reason",
+                                                       std::string{active_version ? "missing_active_table"
+                                                                                  : "unsupported_schema_version"}}});
+            return open(project);
+        }
         const auto prior_checkpoint_columns = connection_->query_text_rows("PRAGMA table_info(projection_checkpoint);");
         if (!prior_checkpoint_columns) {
             if (is_rebuildable_sqlite_corruption(prior_checkpoint_columns.error())) {
@@ -155,7 +205,6 @@ public:
             "publication_id TEXT NOT NULL,PRIMARY KEY(project_id,space,module_id,producer_id,candidate_id,scope_start));"
             "CREATE INDEX IF NOT EXISTS listing_chunk_scopes_owner ON listing_chunk_scopes(project_id,space,module_id,"
             "producer_id,scope_start);"
-            "CREATE TABLE IF NOT EXISTS listing_schema_versions(project_id TEXT PRIMARY KEY,schema_version INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS listing_scopes(project_id TEXT NOT NULL,space TEXT NOT NULL,module_id TEXT NOT NULL,"
             "producer_id TEXT NOT NULL,scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL,scope_end TEXT NOT NULL,"
             "scope_version TEXT NOT NULL,visible INTEGER NOT NULL,provenance TEXT NOT NULL,"
@@ -255,90 +304,13 @@ public:
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
         }
-        // Event payloads remain authoritative in events.log and retained objects; the old SQLite payload copy is
-        // disposable projection data, so remove it and compact reclaimed pages instead of retaining a second store.
-        const auto payload_copy = connection_->query_text_rows(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='projection_events';", {});
-        if (!payload_copy) {
-            span.attribute("recode.storage.sqlite.failure_stage", "inspect_redundant_payload_table");
-            span.fail(payload_copy.error(), "inspect_redundant_payload_table");
-            return std::unexpected(payload_copy.error());
-        }
-        if (!payload_copy->empty()) {
-            if (const auto removed = connection_->execute("DROP TABLE projection_events;"); !removed) {
-                span.attribute("recode.storage.sqlite.failure_stage", "drop_redundant_payload_table");
-                span.fail(removed.error(), "drop_redundant_payload_table");
-                return std::unexpected(removed.error());
-            }
-            if (const auto compacted = connection_->execute("VACUUM;"); !compacted) {
-                span.attribute("recode.storage.sqlite.failure_stage", "reclaim_redundant_payload_pages");
-                span.fail(compacted.error(), "reclaim_redundant_payload_pages");
-                return std::unexpected(compacted.error());
-            }
-        }
-        constexpr std::int64_t listing_schema_version{1};
-        const std::vector<SqliteParameter> listing_version_values{project.value(), listing_schema_version};
-        if (const auto versioned = connection_->execute_cached(
-                "INSERT INTO listing_schema_versions(project_id,schema_version) VALUES(?,?) "
-                "ON CONFLICT(project_id) DO NOTHING;",
-                listing_version_values);
-            !versioned) {
-            span.attribute("recode.storage.sqlite.failure_stage", "initialize_listing_schema_version");
-            span.fail(versioned.error(), "initialize_listing_schema_version");
-            return std::unexpected(versioned.error());
-        }
-        const std::vector<std::string> listing_version_key{project.value()};
-        const auto stored_listing_version = connection_->scalar_u64(
-            "SELECT schema_version FROM listing_schema_versions WHERE project_id=?;", listing_version_key);
-        if (!stored_listing_version || *stored_listing_version > listing_schema_version) {
-            const auto error = stored_listing_version
-                                   ? core::Error::make(core::DiagnosticCode::unsupported,
-                                                       "SQLite listing manifest schema is newer than this backend")
-                                   : stored_listing_version.error();
-            span.attribute("recode.storage.sqlite.failure_stage", "validate_listing_schema_version");
-            span.fail(error, "validate_listing_schema_version");
-            return std::unexpected(error);
-        }
-        if (*stored_listing_version < listing_schema_version) {
-            const std::vector<SqliteParameter> migrate_listing_version{listing_schema_version, project.value()};
-            if (const auto migrated = connection_->execute_cached(
-                    "UPDATE listing_schema_versions SET schema_version=? WHERE project_id=?;",
-                    migrate_listing_version);
-                !migrated) {
-                span.attribute("recode.storage.sqlite.failure_stage", "migrate_listing_schema_version");
-                span.fail(migrated.error(), "migrate_listing_schema_version");
-                return std::unexpected(migrated.error());
-            }
-        }
-        // Older databases may still have only the original placeholder columns, so migrate this replaceable view
-        // before event replay attempts to insert complete producer-owned rows.
-        if (const auto reference_schema = ensure_analyzer_reference_projection_schema(*connection_); !reference_schema) {
-            span.attribute("recode.storage.sqlite.failure_stage", "migrate_reference_schema");
-            span.fail(reference_schema.error(), "migrate_reference_schema");
+        if (const auto reference_schema = create_analyzer_reference_projection_schema(*connection_); !reference_schema) {
+            span.attribute("recode.storage.sqlite.failure_stage", "create_reference_schema");
+            span.fail(reference_schema.error(), "create_reference_schema");
             return std::unexpected(reference_schema.error());
         }
-        // Existing projections add this replaceable presentation column in place; startup replay repopulates it from
-        // the authoritative event log without changing durable event payloads or their compatibility contract.
-        const auto history_columns = connection_->query_text_rows("PRAGMA table_info(event_history);", {});
-        if (!history_columns) {
-            span.attribute("recode.storage.sqlite.failure_stage", "inspect_history_schema");
-            span.fail(history_columns.error(), "inspect_history_schema");
-            return std::unexpected(history_columns.error());
-        }
-        const bool has_description_column = std::ranges::any_of(*history_columns, [](const auto& column) {
-            return column.size() > 1U && column[1] == "description";
-        });
-        if (!has_description_column) {
-            if (const auto migrated = connection_->execute(
-                    "ALTER TABLE event_history ADD COLUMN description TEXT NOT NULL DEFAULT '';");
-                !migrated) {
-                span.attribute("recode.storage.sqlite.failure_stage", "migrate_history_description");
-                span.fail(migrated.error(), "migrate_history_description");
-                return std::unexpected(migrated.error());
-            }
-        }
-        // The prior unicode-word index cannot match substrings inside identifiers such as GetTickCount. Rebuild the
-        // replacement trigram index atomically from the persisted search projection before retiring that old table.
+        // An empty active trigram index with existing history indicates interrupted cache population; rebuild only
+        // this disposable search accelerator from the current event-history projection.
         const auto indexed_rows = connection_->query_text_rows("SELECT 1 FROM event_history_fts_v2 LIMIT 1;", {});
         if (!indexed_rows) {
             span.attribute("recode.storage.sqlite.failure_stage", "inspect_search_index");
@@ -375,11 +347,12 @@ public:
             span.fail(indexed_keys.error(), "backfill_search_index_keys");
             return std::unexpected(indexed_keys.error());
         }
-        const auto retired_index = connection_->execute("DROP TABLE IF EXISTS event_history_fts;");
-        if (!retired_index) {
-            span.attribute("recode.storage.sqlite.failure_stage", "retire_legacy_search_index");
-            span.fail(retired_index.error(), "retire_legacy_search_index");
-            return std::unexpected(retired_index.error());
+        if (const auto versioned = connection_->execute(
+                "PRAGMA user_version=" + std::to_string(format_versions::sqlite_projection_schema) + ";");
+            !versioned) {
+            span.attribute("recode.storage.sqlite.failure_stage", "write_active_schema_version");
+            span.fail(versioned.error(), "write_active_schema_version");
+            return std::unexpected(versioned.error());
         }
         const std::vector<std::string> project_value{project.value()};
         const auto metadata = connection_->execute(
@@ -390,7 +363,7 @@ public:
             return std::unexpected(metadata.error());
         }
         span.attribute("recode.storage.sqlite.search_index_rebuilt", search_index_rebuilt);
-        span.result("opened_and_migrated");
+        span.result("opened");
         return {};
     }
 
@@ -439,6 +412,16 @@ public:
                                            "SQLite projection store is not open");
             span.fail(error, "validate_store");
             return std::unexpected(std::move(error));
+        }
+        for (const auto& event : events) {
+            if (const auto active_schema = core::events::validate_active_event_schema(event.event_type,
+                                                                                      event.schema_version);
+                !active_schema) {
+                span.attribute("recode.event.type", event.event_type);
+                span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
+                span.fail(active_schema.error(), "validate_active_event_schema");
+                return std::unexpected(active_schema.error());
+            }
         }
         const auto statistics_before = connection_->statement_statistics();
         // Export one counter delta on the batch span instead of attaching a child span to every cached SQL write.
@@ -645,8 +628,8 @@ public:
         }
         const std::vector<SqliteParameter> checkpoint_values{
             project_->value(), sqlite_integer_or_text(std::to_string(maximum_sequence)), last_event_id,
-            branch_identity, prefix_identity, static_cast<std::int64_t>(sqlite_projection_schema_version),
-            static_cast<std::int64_t>(sqlite_projection_resolver_version), object_manifest_identity};
+            branch_identity, prefix_identity, static_cast<std::int64_t>(format_versions::sqlite_projection_schema),
+            static_cast<std::int64_t>(format_versions::sqlite_projection_resolver), object_manifest_identity};
         if (const auto checkpoint = connection_->execute_cached(
                 "INSERT INTO projection_checkpoint(project_id,sequence,last_event_id,branch_identity,log_prefix_identity,"
                 "schema_version,resolver_version,object_manifest_identity) VALUES(?,?,?,?,?,?,?,?) "
@@ -854,7 +837,7 @@ public:
             snapshot.entities = std::make_shared<SqliteEntityQuery>(*connection, event_store_, *project_, revision);
         snapshot.references = std::make_shared<SqliteReferenceQuery>(*connection);
         if (!object_store_) {
-            // Old projects have no chunk manifests; their legacy instruction snapshot remains the compatible view.
+            // Direct instruction snapshots remain queryable when this session has not opened an object store.
             snapshot.listing_error = core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "A chunk-backed listing snapshot requires an open immutable object store");
@@ -950,9 +933,9 @@ private:
         return {};
     }
 
-    /// Upserts one compatibility listing row and its derived direct-flow reference in the active event transaction.
+    /// Upserts one direct listing row and its derived direct-flow reference in the active event transaction.
     /// @param event Owning committed event whose source and sequence define deterministic projection ordering.
-    /// @param fields Escaped instruction snapshot fields from either legacy or chunk-backed storage.
+    /// @param fields Escaped instruction snapshot fields from the active ListingStateChanged payload.
     /// @return Success after both row families change, or a checked payload/SQLite diagnostic.
     [[nodiscard]] core::Result<void> persist_listing_snapshot(
         const core::events::EventEnvelope& event, const std::map<std::string, std::string>& fields) {
@@ -1298,11 +1281,10 @@ private:
     /// @return Success after the indexed overlay row and dependent direct-flow fact are updated atomically.
     /// @pre The caller owns the event batch's SQLite write transaction.
     [[nodiscard]] core::Result<void> persist_instruction_override(const core::events::EventEnvelope& event) {
-        if (event.source_service != "user" || event.aggregate_kind != "instruction_overlay" ||
-            event.schema_version != 1U)
+        if (event.source_service != "user" || event.aggregate_kind != "instruction_overlay")
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt,
-                "Instruction override event has an unexpected producer, aggregate, or schema"));
+                "Instruction override event has an unexpected producer or aggregate"));
         const auto fields = core::events::decode_fields(event.payload);
         const auto field = [&](std::string_view name) -> std::string {
             const auto found = fields.find(std::string{name});
@@ -2393,8 +2375,8 @@ public:
         if (!connection_ || !project_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
-        if (checkpoint.project != *project_ || checkpoint.schema_version != sqlite_projection_schema_version ||
-            checkpoint.resolver_version != sqlite_projection_resolver_version)
+        if (checkpoint.project != *project_ || checkpoint.schema_version != format_versions::sqlite_projection_schema ||
+            checkpoint.resolver_version != format_versions::sqlite_projection_resolver)
             return false;
         const auto manifest_identity = current_object_manifest_identity(true);
         if (!manifest_identity)
@@ -2700,16 +2682,12 @@ private:
                                prefix + "target_address");
                         append("reference " + std::to_string(index + 1U) + " kind", prefix + "kind");
                         append("reference " + std::to_string(index + 1U) + " access", prefix + "access");
-                        // Schema 1 did not persist these typed fields, so the inspector only exposes them for v2 rows.
-                        if (schema_version >= 2U) {
-                            append("reference " + std::to_string(index + 1U) + " origin", prefix + "origin");
-                            append("reference " + std::to_string(index + 1U) + " location kind",
-                                   prefix + "location_kind");
-                            append("reference " + std::to_string(index + 1U) + " offset", prefix + "reference_offset");
-                            append("reference " + std::to_string(index + 1U) + " shift", prefix + "reference_shift");
-                            append("reference " + std::to_string(index + 1U) + " location name",
-                                   prefix + "location_name");
-                        }
+                        // The event-schema registry rejects superseded reference layouts before history presentation.
+                        append("reference " + std::to_string(index + 1U) + " origin", prefix + "origin");
+                        append("reference " + std::to_string(index + 1U) + " location kind", prefix + "location_kind");
+                        append("reference " + std::to_string(index + 1U) + " offset", prefix + "reference_offset");
+                        append("reference " + std::to_string(index + 1U) + " shift", prefix + "reference_shift");
+                        append("reference " + std::to_string(index + 1U) + " location name", prefix + "location_name");
                     }
                 }
             }
@@ -3336,7 +3314,7 @@ private:
             else
             description += ". The recorded replacement semantics are unsupported by this presenter.";
             description += " Chunk records stay in the immutable object store instead of being duplicated as individual "
-                           "legacy instruction rows; direct call and jump facts remain in the reference projection.";
+                           "instruction rows; direct call and jump facts remain in the reference projection.";
         } else if (event.event_type == "ListingChunkUnpublished") {
             const auto space = readable_field("space");
             const auto start = readable_field("scope_start");

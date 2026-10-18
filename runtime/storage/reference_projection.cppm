@@ -1,4 +1,4 @@
-// Module purpose: This module owns SQLite schema migration and atomic replacement for every reference producer.
+// Module purpose: This module creates the active disposable SQLite schema and atomically replaces materialized rows.
 // Analyzer reference-set events and instruction-derived direct flow rows share one rebuildable materialized table;
 // the append-only event stream remains authoritative for both.
 export module recode.runtime.storage.reference_projection;
@@ -12,10 +12,10 @@ export namespace recode::runtime::storage {
 
 namespace core = recode::core;
 
-/// Creates the richer reference projection schema and upgrades the original placeholder table in place.
+/// Creates the active reference projection tables and indexes in a newly initialized disposable database.
 /// @param connection Open SQLite connection for the project's replaceable projection database.
-/// @return Success after all columns and the scoped-owner index exist, or the first SQLite diagnostic.
-[[nodiscard]] core::Result<void> ensure_analyzer_reference_projection_schema(SqliteConnection& connection) {
+/// @return Success after every active table and index exists, or the first SQLite diagnostic.
+[[nodiscard]] core::Result<void> create_analyzer_reference_projection_schema(SqliteConnection& connection) {
     const auto created = connection.execute(
         "CREATE TABLE IF NOT EXISTS references_projection(entity_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL "
         "DEFAULT '', resource_scope TEXT NOT NULL DEFAULT '', producer_version TEXT NOT NULL DEFAULT '', "
@@ -36,71 +36,9 @@ namespace core = recode::core;
     if (!created)
         return std::unexpected(created.error());
 
-    const auto columns = connection.query_text_rows("PRAGMA table_info(references_projection);");
-    if (!columns)
-        return std::unexpected(columns.error());
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 33> migrations{{
-        {"producer_id", "TEXT NOT NULL DEFAULT ''"},
-        {"resource_scope", "TEXT NOT NULL DEFAULT ''"},
-        {"producer_version", "TEXT NOT NULL DEFAULT ''"},
-        {"read_set_fingerprint", "TEXT NOT NULL DEFAULT ''"},
-        {"source_space", "TEXT NOT NULL DEFAULT 'ram'"},
-        {"source_address_key", "TEXT NOT NULL DEFAULT ''"},
-        {"target_space", "TEXT NOT NULL DEFAULT ''"},
-        {"target_address_key", "TEXT NOT NULL DEFAULT ''"},
-        {"target_entity", "TEXT NOT NULL DEFAULT ''"},
-        {"operand_index", "TEXT NOT NULL DEFAULT ''"},
-        {"primary_reference", "INTEGER NOT NULL DEFAULT 0"},
-        {"source_reference", "INTEGER NOT NULL DEFAULT 0"},
-        {"flow_override_present", "INTEGER NOT NULL DEFAULT 0"},
-        {"flow_override_space", "TEXT NOT NULL DEFAULT ''"},
-        {"flow_override_address", "TEXT NOT NULL DEFAULT ''"},
-        {"flow_override_kind", "TEXT NOT NULL DEFAULT ''"},
-        {"flow_override_target_present", "INTEGER NOT NULL DEFAULT 0"},
-        {"flow_override_target_space", "TEXT NOT NULL DEFAULT ''"},
-        {"flow_override_target_address", "TEXT NOT NULL DEFAULT ''"},
-        {"stack_offset", "TEXT NOT NULL DEFAULT ''"},
-        {"external", "INTEGER NOT NULL DEFAULT 0"},
-        {"entry_point", "INTEGER NOT NULL DEFAULT 0"},
-        {"access", "TEXT NOT NULL DEFAULT 'unspecified'"},
-        {"provenance", "TEXT NOT NULL DEFAULT ''"},
-        {"origin", "TEXT NOT NULL DEFAULT 'analysis'"},
-        {"location_kind", "TEXT NOT NULL DEFAULT 'memory'"},
-        {"offset_present", "INTEGER NOT NULL DEFAULT 0"},
-        {"reference_offset", "TEXT NOT NULL DEFAULT ''"},
-        {"shift_present", "INTEGER NOT NULL DEFAULT 0"},
-        {"reference_shift", "TEXT NOT NULL DEFAULT ''"},
-        {"location_name", "TEXT NOT NULL DEFAULT ''"},
-        {"order_sequence", "INTEGER NOT NULL DEFAULT 0"},
-        {"order_index", "INTEGER NOT NULL DEFAULT 0"},
-    }};
-    for (const auto& [name, definition] : migrations) {
-        const bool exists = std::ranges::any_of(*columns, [&](const auto& row) {
-            return row.size() > 1U && row[1] == name;
-        });
-        if (exists)
-            continue;
-        const auto migrated = connection.execute("ALTER TABLE references_projection ADD COLUMN " + std::string{name} +
-                                                 " " + std::string{definition} + ";");
-        if (!migrated)
-            return std::unexpected(migrated.error());
-    }
-    if (const auto address_keys = connection.execute(
-            "UPDATE references_projection SET source_address_key=CAST(source_address AS TEXT) "
-            "WHERE source_address_key='';"
-            "UPDATE references_projection SET target_address_key=CAST(target_address AS TEXT) "
-            "WHERE target_space<>'' AND target_address_key='';");
-        !address_keys)
-        return std::unexpected(address_keys.error());
-    // Older materializations could contain inferred fallthrough rows. They are redundant with adjacent listing order;
-    // retain only explicit user-authored overrides when upgrading an existing project database.
-    if (const auto removed_fallthrough = connection.execute(
-            "DELETE FROM references_projection WHERE kind IN ('0','fallthrough') AND origin<>'user_defined';");
-        !removed_fallthrough)
-        return std::unexpected(removed_fallthrough.error());
+    // SQLite is only a cache of the active event history, so this schema is created after any unsupported database
+    // version has been discarded instead of translating columns or rows from an earlier project format.
     return connection.execute(
-        "DROP INDEX IF EXISTS references_projection_source;"
-        "DROP INDEX IF EXISTS references_projection_target;"
         "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope);"
         "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
         "references_projection(source_space,source_address_key,order_sequence,order_index,entity_id);"

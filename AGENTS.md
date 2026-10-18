@@ -50,6 +50,8 @@ The project uses environment variables. Keep this table up to date.
 
 | Variable | Purpose |
 |---|---|
+| `CMAKE_BUILD_PARALLEL_LEVEL` | Optional limit on concurrent build jobs passed to `cmake --build` by `build.bat`; when unset, the native build tool chooses its default. |
+| `CTEST_PARALLEL_LEVEL` | Optional limit on how many registered test executables CTest runs at once through `build.bat`; when unset, CTest chooses its default. |
 | `GHIDRA_INSTALL_DIR` | Path to the installed Ghidra software. |
 | `GHIDRA_SOURCE_DIR` | Root directory of the original Ghidra source tree used for porting, behavior comparison, and source-level reference. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector base endpoint; local default is `http://127.0.0.1:4318`. |

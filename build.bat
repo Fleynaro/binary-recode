@@ -35,6 +35,9 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+rem Bare --parallel uses the native default; pass the requested level explicitly for bounded builds.
+set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
+if defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
 set "CTEST_PARALLEL_ARGUMENT=--parallel"
 if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
 set "FULL_BUILD=0"
@@ -541,15 +544,15 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
 )
 
 if "%FULL_BUILD%"=="1" (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" %CMAKE_BUILD_PARALLEL_ARGUMENT%
 ) else (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% %CMAKE_BUILD_PARALLEL_ARGUMENT%
 )
 if errorlevel 1 exit /b 1
 
 if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     rem Test executables are intentionally opt-in feature targets and must be built before full CTest discovery.
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables %CMAKE_BUILD_PARALLEL_ARGUMENT%
     if errorlevel 1 exit /b 1
 )
 
@@ -783,6 +786,7 @@ echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
+echo Set CMAKE_BUILD_PARALLEL_LEVEL to bound concurrent build jobs.
 echo Set CTEST_PARALLEL_LEVEL to bound the number of test executables CTest runs at once.
 endlocal
 exit /b 0

@@ -18,6 +18,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.format_versions;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
@@ -31,6 +32,33 @@ namespace recode::runtime::tests {
 namespace {
 
 namespace telemetry = recode::observability::telemetry;
+namespace format_versions = recode::runtime::storage::format_versions;
+
+/// Verifies projection replay rejects unregistered event families and superseded payload versions before changing
+/// the visible revision, so unsupported history cannot be mistaken for a complete but empty rebuild.
+TEST(RuntimeInfrastructureTest, SoftwareProjectionRejectsUnsupportedActiveEventSchemas) {
+    const core::ProjectId project{"unsupported-event-schema-project"};
+    const core::CorrelationId correlation{"unsupported-event-schema-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const std::array unsupported_events{
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "future_family", "future-aggregate", "FutureEventChanged", 1U,
+                                     correlation, std::nullopt, "runtime-test", "future-event-key", "value=1;"},
+            1U, "future-event-schema"),
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "project", project.value(), "ProjectCreated", 0U, correlation,
+                                     std::nullopt, "runtime-test", "old-project-event-key", ""},
+            2U, "old-project-event-schema"),
+    };
+
+    for (const auto& event : unsupported_events) {
+        const auto applied = projection->apply(event);
+        ASSERT_FALSE(applied);
+        EXPECT_EQ(applied.error().code, core::DiagnosticCode::unsupported);
+        EXPECT_NE(applied.error().remediation.find("primary inputs"), std::string::npos);
+        EXPECT_EQ(projection->checkpoint().value, 0U);
+    }
+}
 
 /// Confirms a self-unsubscribe during one envelope stops delivery before the next envelope in the same batch.
 TEST(RuntimeInfrastructureTest, EventBusUnsubscribeTakesEffectWithinPublishedBatch) {
@@ -2161,6 +2189,62 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlit
         EXPECT_EQ(recovered_projection->symbols()[index].name, expected_symbols[index].name);
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies an unversioned non-empty projection is discarded and rebuilt from current event history without row
+/// conversion, then stamps the rebuilt cache with the one active SQLite schema version.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsUnsupportedSqliteSchemaVersion) {
+    const auto directory = temporary_project_path("projection-active-schema");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-active-schema-project"};
+    const core::CorrelationId correlation{"projection-active-schema-correlation"};
+    core::Symbol expected_symbol;
+    expected_symbol.id = core::EntityId{"active-schema-symbol"};
+    expected_symbol.name = "Rebuilt active-schema symbol";
+    expected_symbol.namespace_name = "recovery";
+    expected_symbol.source = core::SymbolSource::analysis;
+    {
+        // Close every event-log and SQLite handle before deleting its temporary project files on Windows.
+        auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+        ASSERT_TRUE(log);
+        {
+            auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+                database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+            ASSERT_TRUE(projection_store->open(project));
+            auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+            auto bus = std::make_shared<event_bus::EventBus>();
+            auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+            const auto draft = core::events::symbol_state_changed(project, expected_symbol, correlation);
+            ASSERT_TRUE(coordinator.commit(project, std::span{&draft, 1U}));
+        }
+        {
+            auto old_projection = storage::SqliteConnection::open(database_path);
+            ASSERT_TRUE(old_projection);
+            ASSERT_TRUE((*old_projection)->execute("PRAGMA user_version=0;"));
+        }
+
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        const auto recovery = coordinator.recover(project);
+        ASSERT_TRUE(recovery);
+        EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+        EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
+        ASSERT_EQ(projection->symbols().size(), 1U);
+        EXPECT_EQ(projection->symbols().front().name, expected_symbol.name);
+        auto version_reader = storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(version_reader);
+        const auto stored_version = (*version_reader)->scalar_u64("PRAGMA user_version;");
+        ASSERT_TRUE(stored_version);
+        EXPECT_EQ(*stored_version, format_versions::sqlite_projection_schema);
+    }
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    EXPECT_FALSE(error);
 }
 
 /// Verifies each completed SQLite batch remains resumable when cancellation interrupts a bounded history scan.

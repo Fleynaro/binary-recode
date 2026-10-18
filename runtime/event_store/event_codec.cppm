@@ -6,10 +6,12 @@ import std;
 import recode.core;
 import recode.core.events.event;
 import recode.core.diagnostics;
+import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::event_store {
 
 namespace core = recode::core;
+namespace format_versions = recode::runtime::storage::format_versions;
 
 /// Encodes and decodes deterministic length-delimited event envelopes.
 class EventCodec final {
@@ -234,8 +236,8 @@ private:
         std::size_t offset_{};
     };
 
-    /// Prefix reserved for the external-payload envelope; legacy envelope length fields cannot validly equal it.
-    static constexpr std::string_view payload_reference_magic_{"EVT2"};
+    /// Prefix reserved for the active external-payload envelope; inline length fields cannot equal this tag.
+    static constexpr std::string_view payload_reference_magic_{format_versions::retained_payload_reference_magic};
     /// Bounds a decoded external length before the runtime attempts retained-file allocation.
     static constexpr std::uint64_t maximum_referenced_payload_bytes_{64U * 1024U * 1024U};
 };

@@ -9,11 +9,15 @@ import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.reference;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 
 export namespace recode::core::events {
 
 /// Stable event spelling for a complete producer-owned reference replacement.
 inline constexpr std::string_view analyzer_reference_set_state_changed_event_type{"AnalyzerReferenceSetStateChanged"};
+/// Active schema for complete analyzer-owned reference set snapshots.
+inline constexpr std::uint32_t analyzer_reference_event_schema_version{
+    event_schema_versions::analyzer_reference_set_changed};
 
 /// Maximum references accepted in one atomic analyzer output replacement.
 inline constexpr std::size_t maximum_analyzer_reference_set_rows{100'000U};
@@ -42,14 +46,6 @@ struct AnalyzerReferenceSet final {
 /// @return A versioned SHA-256 entity ID stable across reruns and replay.
 [[nodiscard]] EntityId analyzer_reference_row_id(std::string_view scope, std::string_view producer_id,
                                                  const core::Reference& reference);
-
-/// Reproduces the original analyzer-reference identity for schema-1 event replay only.
-/// @param scope Stable resource identity that owns the complete producer set.
-/// @param producer_id Stable analyzer namespace that owns the row.
-/// @param reference Schema-1 reference facts decoded from the historical event payload.
-/// @return The legacy version-1 digest required to validate existing durable event rows.
-[[nodiscard]] EntityId analyzer_reference_row_id_v1(std::string_view scope, std::string_view producer_id,
-                                                    const core::Reference& reference);
 
 /// Returns the stable projection provenance owned by one analyzer reference producer and resource.
 /// @param scope Stable resource identity to which the complete producer set belongs.

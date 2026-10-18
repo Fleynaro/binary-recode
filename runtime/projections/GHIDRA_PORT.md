@@ -42,9 +42,9 @@ projection instead of adding a mutable manager beside that projection.
 - [`software_model/query.cppm`](software_model/query.cppm) owns non-reference copies, while
   [`../../core/contracts/project_query.cppm`](../../core/contracts/project_query.cppm) exposes checked source/target
   reads, counts, bounded pages, and one-query target batches.
-- [`../../core/events/reference_events_impl.cpp`](../../core/events/reference_events_impl.cpp) writes analyzer reference
-  set schema 2 with typed origin/location/offset/shift metadata and reads schema 1 with its original row IDs for replay
-  compatibility.
+- [`../../core/events/reference_events_impl.cpp`](../../core/events/reference_events_impl.cpp) writes and reads only
+  the active analyzer reference-set schema 2 with typed origin/location/offset/shift metadata. Superseded schema 1
+  histories are rejected; this project is in initial development and does not upcast old storage formats.
 - [`../storage/reference_projection.cppm`](../storage/reference_projection.cppm) materializes analyzer-owned and
   listing-derived call/jump rows in one SQLite table. The append-only event stream remains authoritative, and indexed
   address keys support both directions without a parallel RAM index.
@@ -71,8 +71,8 @@ projection instead of adding a mutable manager beside that projection.
   their own IDs when listing rows are replaced. Listing arrows filter stored transfer rows by semantic kind.
 - **Complete:** incoming address references are returned as XREF data for instruction and data rows with source
   navigation identity, kind, origin, access, operand, location subtype, and optional location details.
-- **Complete:** schema-1 analyzer reference events remain readable with their legacy stable IDs; schema-2 events retain
-  the new typed metadata in the SQLite materialization and bounded event-history detail.
+- **Complete:** active schema-2 analyzer reference events retain typed metadata in the SQLite materialization and
+  bounded event-history detail. Superseded schema-1 events fail with a recreate-from-primary-inputs diagnostic.
 - **Partial:** `ReferenceKind` includes Ghidra's principal flow, access, indirection, parameter, external, thunk, and
   override categories, including deprecated `DATA_IND` compatibility. Ghidra `FlowType` terminal variants are not
   reference kinds here: terminal and fallthrough behavior remains in ReCode's instruction flow facts because Ghidra also

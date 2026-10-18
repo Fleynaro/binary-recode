@@ -7,12 +7,15 @@ import std;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
 
 /// Current durable schema for complete TypeStateChanged descriptors.
-inline constexpr std::uint32_t type_event_schema_version{2U};
+inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::type_state_changed};
+/// Active event schema for generated type-file snapshots and both type removal tombstones.
+inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versions::type_file_state_changed};
 
 /// Validates the exact key set emitted by the active complete type-descriptor schema.
 /// @param fields Decoded key-value payload fields from one type event.
@@ -234,7 +237,7 @@ inline constexpr std::uint32_t type_event_schema_version{2U};
                       "type_file",
                       file.id,
                       "TypeFileStateChanged",
-                      1,
+                      type_file_event_schema_version,
                       correlation,
                       std::nullopt,
                       "type",
@@ -253,7 +256,7 @@ inline constexpr std::uint32_t type_event_schema_version{2U};
                       "type",
                       type_id,
                       "TypeRemoved",
-                      1,
+                      event_schema_versions::type_removed,
                       correlation,
                       std::nullopt,
                       "type",
@@ -272,7 +275,7 @@ inline constexpr std::uint32_t type_event_schema_version{2U};
                       "type_file",
                       file_id,
                       "TypeFileRemoved",
-                      1,
+                      event_schema_versions::type_file_removed,
                       correlation,
                       std::nullopt,
                       "type",

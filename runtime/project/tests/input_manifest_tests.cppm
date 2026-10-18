@@ -1,5 +1,5 @@
-// Module purpose: This module verifies portable primary-input capture, manifest mapping identity, legacy migration,
-// and corruption handling before projects rely on object-backed event replay.
+// Module purpose: This module verifies active portable primary-input capture, manifest version validation, loader
+// mapping identity, and corruption handling before projects rely on object-backed event replay.
 module;
 
 #include <gtest/gtest.h>
@@ -127,6 +127,41 @@ TEST(ProjectInputManifestTest, CapturedProjectReopensAfterOriginalPathIsRemoved)
     const auto verified_mapping = InputArtifactManifestStore::record_loaded_image(
         *reopened, core::contracts::LoadOptions{}, *reopened_image);
     EXPECT_TRUE(verified_mapping) << (verified_mapping ? "" : verified_mapping.error().message);
+}
+
+/// Verifies an unsupported manifest version is rejected after its checksum is validated, without converting its body.
+TEST(ProjectInputManifestTest, RejectsUnsupportedPrimaryInputManifestVersion) {
+    ScopedInputDirectory directory;
+    const auto source = copy_pe_fixture(directory.path());
+    ASSERT_FALSE(source.empty());
+    const auto runtime_directory = directory.path() / "project" / ".recode" / "runtime";
+    const auto artifact = legacy_artifact(source);
+    const auto [captured, unused_image] = capture_and_record(runtime_directory, artifact);
+    ASSERT_FALSE(captured.manifest.sha256.empty());
+
+    const auto manifest_path = runtime_directory / input_manifest_file_name;
+    std::ifstream input{manifest_path, std::ios::binary};
+    ASSERT_TRUE(input);
+    std::string content{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    input.close();
+    const std::string active_header{"RECODE_INPUT_MANIFEST 1\n"};
+    ASSERT_EQ(content.find(active_header), 0U);
+    content.replace(0U, active_header.size(), "RECODE_INPUT_MANIFEST 2\n");
+    const auto checksum_line = content.rfind("\nchecksum ");
+    ASSERT_NE(checksum_line, std::string::npos);
+    const auto body = std::string_view{content}.substr(0U, checksum_line + 1U);
+    const auto unsupported_manifest = std::string{body} + "checksum " + core::sha256_digest_hex(body) + "\n";
+    {
+        std::ofstream output{manifest_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output);
+        output.write(unsupported_manifest.data(), static_cast<std::streamsize>(unsupported_manifest.size()));
+        ASSERT_TRUE(output);
+    }
+
+    const auto rejected = InputArtifactManifestStore::prepare(runtime_directory, artifact);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_NE(rejected.error().remediation.find("primary inputs"), std::string::npos);
 }
 
 /// Verifies a recovered project session reloads and decodes its captured input after the original binary is deleted.

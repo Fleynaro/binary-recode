@@ -11,12 +11,14 @@ import std;
 import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.storage.objects.store;
+import recode.runtime.storage.format_versions;
 import pe_loader;
 
 export namespace recode::runtime::project {
 
 namespace core = recode::core;
 namespace objects = recode::runtime::storage::objects;
+namespace format_versions = recode::runtime::storage::format_versions;
 namespace telemetry = recode::observability::telemetry;
 
 /// Names the project-local format used to persist one portable primary input manifest.
@@ -24,7 +26,7 @@ inline constexpr std::string_view input_manifest_file_name{"input-manifest.v1"};
 /// Separates captured executable bytes from other immutable project objects.
 inline constexpr std::string_view primary_input_object_namespace{"binary-input"};
 /// Identifies the first canonical primary-input object payload schema.
-inline constexpr std::uint32_t primary_input_object_schema{1U};
+inline constexpr std::uint32_t primary_input_object_schema{format_versions::primary_input_object_schema};
 /// Identifies the PE mapping contract recorded alongside the exact input bytes.
 inline constexpr std::string_view primary_input_loader_version{"recode-pe-loader-mapping.v1"};
 
@@ -171,11 +173,11 @@ void write_quoted(std::ostringstream& output, std::string_view value) {
 }
 
 /// Builds the bounded checksummed manifest body without depending on compiler-specific structure layout.
-/// @param manifest Fully populated version-one primary input record.
+/// @param manifest Fully populated active-version primary input record.
 /// @return Canonical text body; the caller appends its checksum line before publication.
 [[nodiscard]] std::string serialize_manifest_body(const InputArtifactManifest& manifest) {
     std::ostringstream output;
-    output << "RECODE_INPUT_MANIFEST 1\n";
+    output << "RECODE_INPUT_MANIFEST " << format_versions::primary_input_manifest_schema << '\n';
     output << "portable 1\n";
     write_quoted(output, manifest.artifact_id.value());
     write_quoted(output, manifest.display_name);
@@ -248,7 +250,7 @@ void write_quoted(std::ostringstream& output, std::string_view value) {
     return {};
 }
 
-/// Parses and checksum-validates the bounded version-one manifest before trusting any object location.
+/// Parses and checksum-validates the active manifest before trusting any object location.
 /// @param path Existing manifest path beneath the project runtime directory.
 /// @return Validated manifest data or a corruption, unsupported-version, or I/O diagnostic.
 [[nodiscard]] core::Result<InputArtifactManifest> read_manifest(const std::filesystem::path& path) {
@@ -281,8 +283,15 @@ void write_quoted(std::ostringstream& output, std::string_view value) {
     unsigned int portable{};
     std::string artifact_id;
     std::string object_id;
-    if (!(input >> magic >> version) || magic != "RECODE_INPUT_MANIFEST" || version != 1U ||
-        !(input >> magic >> portable) || magic != "portable" || portable != 1U ||
+    if (!(input >> magic >> version) || magic != "RECODE_INPUT_MANIFEST")
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "The primary input manifest header is malformed"));
+    if (version != format_versions::primary_input_manifest_schema)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "The primary input manifest version is unsupported: " + std::to_string(version),
+            "Recreate the project from its primary inputs with the current runtime."));
+    if (!(input >> magic >> portable) || magic != "portable" || portable != 1U ||
         !read_string(input, artifact_id) || !read_string(input, manifest.display_name) ||
         !read_string(input, manifest.original_path) || !read_string(input, manifest.format) ||
         !read_string(input, manifest.sha256) || !(input >> manifest.byte_size) ||
@@ -323,9 +332,12 @@ void write_quoted(std::ostringstream& output, std::string_view value) {
     if (input >> trailing)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "The primary input manifest contains unsupported trailing data"));
+    if (manifest.object.schema_version != primary_input_object_schema)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported, "The primary input object schema is unsupported",
+            "Recreate the project from its primary inputs with the current runtime."));
     if (manifest.sha256.size() != 64U || manifest.object.object_id.value() != manifest.sha256 ||
         manifest.object.object_namespace != primary_input_object_namespace ||
-        manifest.object.schema_version != primary_input_object_schema ||
         manifest.object.byte_length != manifest.byte_size || manifest.loader_version != primary_input_loader_version ||
         manifest.address_space != "ram" || manifest.mapping_sha256.size() != 64U ||
         manifest.applied_patch_count != 0U)
@@ -593,7 +605,7 @@ public:
                 auto diagnostic = core::Error::make(
                     core::DiagnosticCode::conflict,
                     "The current PE loader mapping differs from the project input manifest",
-                    "Use the loader version and options recorded for this project, or explicitly migrate its input manifest.");
+                    "Recreate the project from its primary input using the current loader version and settings.");
                 span.fail(diagnostic, "mapping_identity_changed");
                 return std::unexpected(diagnostic);
             }

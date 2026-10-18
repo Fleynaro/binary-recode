@@ -11,12 +11,14 @@ import recode.observability.telemetry;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.objects.identity;
 import recode.runtime.storage.objects.store;
+import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::storage::listing {
 
 namespace core = recode::core;
 namespace events = recode::core::events;
 namespace objects = recode::runtime::storage::objects;
+namespace format_versions = recode::runtime::storage::format_versions;
 
 /// Stores one bounded record extension containing exact typed listing facts for the current query reader.
 inline constexpr std::uint16_t instruction_chunk_listing_snapshot_extension{
@@ -24,7 +26,7 @@ inline constexpr std::uint16_t instruction_chunk_listing_snapshot_extension{
 /// Versioned object namespace separating canonical listing chunks from other project objects.
 inline constexpr std::string_view instruction_chunk_object_namespace{"instruction-chunk"};
 /// Schema version of the immutable listing chunk object.
-inline constexpr std::uint32_t instruction_chunk_object_schema{1U};
+inline constexpr std::uint32_t instruction_chunk_object_schema{format_versions::instruction_chunk_object_schema};
 
 /// Names the exact scope owner used by producer replacement and missing-scope invalidation.
 struct ListingChunkScopeOwner final {
@@ -191,11 +193,12 @@ publish_instruction_chunk(objects::ObjectStore& store, const core::ProjectId& pr
 
 /// Parses and validates the bounded semantic identity carried by one chunk publication or invalidation event.
 /// @param event Committed or drafted envelope whose type and producer bind the payload fields.
-/// @return Validated version-one scope transition and its object reference when published.
+/// @return Validated active-version scope transition and its object reference when published.
 [[nodiscard]] core::Result<ListingChunkEventMetadata>
 decode_listing_chunk_event(const core::events::EventEnvelope& event) {
     if ((event.event_type != "ListingChunkPublished" && event.event_type != "ListingChunkUnpublished") ||
-        event.schema_version != 1U || event.aggregate_kind != "listing_scope")
+        !events::validate_active_event_schema(event.event_type, event.schema_version) ||
+        event.aggregate_kind != "listing_scope")
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Unsupported listing chunk event envelope"));
     const auto fields = core::events::decode_fields(event.payload);
@@ -219,7 +222,7 @@ decode_listing_chunk_event(const core::events::EventEnvelope& event) {
     const auto decoder = required("decoder_fingerprint");
     const auto publication = required("publication_id");
     if (!version || !start || !end || !semantics || !space || !module || !candidate || !producer || !input ||
-        !decoder || !publication || *version != 1U || space->empty() || module->empty() || candidate->empty() ||
+        !decoder || !publication || *version != event.schema_version || space->empty() || module->empty() || candidate->empty() ||
         producer->empty() || *producer != event.source_service || !publisher_detail::valid_sha256(*input) ||
         !publisher_detail::valid_sha256(decoder->size() >= 64U ? std::string_view{*decoder}.substr(decoder->size() - 64U)
                                                                : std::string_view{}) ||

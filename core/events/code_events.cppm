@@ -4,6 +4,7 @@ export module recode.core.events.code;
 
 import std;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.digest;
 import recode.core.diagnostics;
 import recode.core.identifiers;
@@ -95,7 +96,16 @@ namespace recode::core::events::code_event_detail {
 export namespace recode::core::events {
 
 /// Active schema for complete point-in-time instruction listing snapshots.
-inline constexpr std::uint32_t listing_state_event_schema_version{2U};
+inline constexpr std::uint32_t listing_state_event_schema_version{event_schema_versions::listing_state_changed};
+/// Active schema for user-authored instruction overlay events.
+inline constexpr std::uint32_t instruction_override_event_schema_version{
+    event_schema_versions::instruction_override_changed};
+/// Active schema for listing-scope publication event payloads.
+inline constexpr std::uint32_t listing_chunk_published_event_schema_version{
+    event_schema_versions::listing_chunk_published};
+/// Active schema for listing-scope invalidation event payloads.
+inline constexpr std::uint32_t listing_chunk_unpublished_event_schema_version{
+    event_schema_versions::listing_chunk_unpublished};
 
 /// Encodes binary instruction data into the delimiter-safe hexadecimal event representation.
 /// @param bytes Bytes to render as hexadecimal text.
@@ -564,7 +574,7 @@ struct InstructionOverride final {
                       "instruction_overlay",
                       aggregate_id,
                       "InstructionOverrideChanged",
-                      1U,
+                      instruction_override_event_schema_version,
                       correlation,
                       std::nullopt,
                       "user",
@@ -627,7 +637,8 @@ struct InstructionOverride final {
                                   {"entry_count", std::to_string(entry_count)},
                                   {"replacement_semantics", std::string{semantics_name}},
                                   {"publication_id", publication_identity}});
-    return EventDraft{project, "listing_scope", aggregate_id, "ListingChunkPublished", 1U, correlation, std::nullopt,
+    return EventDraft{project, "listing_scope", aggregate_id, "ListingChunkPublished",
+                      listing_chunk_published_event_schema_version, correlation, std::nullopt,
                       std::string{producer_id}, "listing-chunk-published-v1-" + publication_identity,
                       std::move(payload)};
 }
@@ -668,7 +679,8 @@ struct InstructionOverride final {
                                   {"decoder_fingerprint", std::string{decoder_fingerprint}},
                                   {"replacement_semantics", "replace_producer_scope"},
                                   {"publication_id", invalidation_identity}});
-    return EventDraft{project, "listing_scope", aggregate_id, "ListingChunkUnpublished", 1U, correlation,
+    return EventDraft{project, "listing_scope", aggregate_id, "ListingChunkUnpublished",
+                      listing_chunk_unpublished_event_schema_version, correlation,
                       std::nullopt, std::string{producer_id}, "listing-chunk-unpublished-v1-" + invalidation_identity,
                       std::move(payload)};
 }

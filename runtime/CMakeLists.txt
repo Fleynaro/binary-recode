@@ -7,6 +7,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 add_subdirectory(workers)
 
 set(RECODE_RUNTIME_MODULES
+    storage/format_versions.cppm
     storage/cache_budget.cppm
     storage/retained_blob_store.cppm
     storage/objects/object_identity.cppm

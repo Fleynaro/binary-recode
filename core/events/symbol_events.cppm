@@ -4,13 +4,14 @@ export module recode.core.events.symbol;
 
 import std;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.identifiers;
 import recode.core.symbol;
 
 export namespace recode::core::events {
 
 /// Current durable schema for SymbolStateChanged payloads.
-inline constexpr std::uint32_t symbol_event_schema_version{3};
+inline constexpr std::uint32_t symbol_event_schema_version{event_schema_versions::symbol_state_changed};
 
 /// Validates the exact field set owned by the active SymbolStateChanged format.
 /// @param fields Decoded key-value payload fields from one symbol event.
