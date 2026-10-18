@@ -15,7 +15,11 @@ is bound to its originating service instance and rejects foreign-service use or 
 changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
 entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
-handles at once. Each immutable graph also carries a digest-only source-body manifest captured before the builder
+handles at once. New consumers that can use scoped ownership should prefer `lease_local_graph`: its move-only handle
+enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
+holders only; compatibility `get_local_graph` handles bypass it, and the current repository still retains every
+installed graph body. The default explicit-lease limit is 128 and setting `GlobalDfgServiceOptions::maximum_active_graph_leases`
+to zero disables leases; this is not an eviction or total-memory bound. Each immutable graph also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
@@ -34,7 +38,7 @@ encoding is present, and contiguous exact-byte ranges; raw encodings are not cop
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.
 - [../../core/contracts/global_dfg.cppm](../../core/contracts/global_dfg.cppm) defines portable input, graph,
-  resolver, context, evidence, and service-interface values.
+  resolver, context, evidence, bounded graph-lease, and service-interface values.
 - [../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md](../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md)
   is the design basis and acceptance matrix.
 - The service depends on ReCode::Core, ReCode::RuntimeTelemetry, ReCode::Std, and the existing vcpkg

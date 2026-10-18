@@ -8878,4 +8878,79 @@ TEST(GlobalDfgInventory, RejectsForeignCursorWhenSourceRevisionsMatch) {
     })) << "The rejection records a bounded outcome without exposing the process-local service nonce.";
 }
 
+/// Verifies an explicit graph-body lease consumes one bounded slot until its move-only owner is destroyed.
+/// The two bodies share one service budget so the assertions detect permit duplication, early release, or leakage.
+TEST(GlobalDfgInventory, BoundedGraphLeasesReleaseOnMoveAndDestruction) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDfgServiceOptions options;
+    options.maximum_active_graph_leases = 1U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t first_entry = 0xB40000U;
+    for (std::size_t index = 0U; index < 2U; ++index) {
+        const auto entry = first_entry + static_cast<std::uint64_t>(index) * 0x100U;
+        const auto name = "bounded_graph_lease_" + std::to_string(index);
+        auto input = function_input(name, "ram", entry,
+                                    {one_operation_instruction(
+                                        name, "ram", entry,
+                                        operation(PcodeOpcode::return_op, std::nullopt,
+                                                  {storage("const", 0U)}),
+                                        return_flow())});
+        ASSERT_TRUE(service.build_function(input));
+    }
+
+    GlobalDfgFunctionInventoryPageRequest request;
+    request.limit = 2U;
+    const auto page = service.get_function_inventory_page(request);
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->functions.size(), 2U);
+
+    const auto stale = service.lease_local_graph(page->functions[0].function,
+                                                  page->functions[0].graph_version + 1U);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error().code, DiagnosticCode::invalid_argument);
+
+    {
+        auto first_result = service.lease_local_graph(page->functions[0].function,
+                                                       page->functions[0].graph_version);
+        ASSERT_TRUE(first_result) << first_result.error().message;
+        EXPECT_EQ((**first_result).graph_version, page->functions[0].graph_version);
+
+        // Moving transfers the same permit; it must not make room for another graph while the new owner lives.
+        auto moved_lease = std::move(*first_result);
+        EXPECT_FALSE(static_cast<bool>(*first_result));
+        const auto over_budget = service.lease_local_graph(page->functions[1].function,
+                                                            page->functions[1].graph_version);
+        ASSERT_FALSE(over_budget);
+        EXPECT_EQ(over_budget.error().code, DiagnosticCode::resource_unavailable);
+        EXPECT_EQ(moved_lease->function, page->functions[0].function);
+    }
+
+    // Scope exit returns the permit even though the immutable body remains available in the service repository.
+    const auto after_release = service.lease_local_graph(page->functions[1].function,
+                                                          page->functions[1].graph_version);
+    ASSERT_TRUE(after_release) << after_release.error().message;
+    EXPECT_EQ((**after_release).function, page->functions[1].function);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.lease_local_graph" && span.outcome == "error" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.maximum_graph_lease_count" &&
+                          std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 1;
+               });
+    })) << "Lease-budget exhaustion must remain visible through a bounded result attribute.";
+
+    GlobalDfgServiceOptions disabled_options;
+    disabled_options.maximum_active_graph_leases = 0U;
+    GlobalDataFlowService disabled_service{disabled_options};
+    const auto disabled_input = function_input(
+        "disabled_graph_lease", "ram", first_entry + 0x300U,
+        {one_operation_instruction("disabled_graph_lease", "ram", first_entry + 0x300U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    ASSERT_TRUE(disabled_service.build_function(disabled_input));
+    const auto disabled = disabled_service.lease_local_graph(disabled_input.function.key);
+    ASSERT_FALSE(disabled);
+    EXPECT_EQ(disabled.error().code, DiagnosticCode::resource_unavailable);
+}
+
 } // namespace recode::services::global_dfg::tests

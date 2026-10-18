@@ -518,6 +518,7 @@ transit wrapper never materializes a local RCX entry node.
 | `analyze_discriminator` | Return type-free evidence that candidate object storage is compared against tag constants; it does not name a C++ class or hierarchy. |
 | `save_portable_snapshot` / `load_portable_snapshot` | Encode raw function snapshots plus target overlays and atomically rebuild them in another service instance. |
 | `remove_function` | Remove one graph and update call/reverse-caller indexes. |
+| `lease_local_graph` | Acquire a move-only immutable body handle under the configured concurrent explicit-lease limit; scope exit returns the permit. |
 
 `find_contexts_of_access` understands a bounded subset of same-object equality/inequality tag conditions, reports
 compatible/incompatible/unknown caller contexts, and does not rewrite the callee's local guard. General Boolean
@@ -592,6 +593,7 @@ The authoritative signatures and error behavior are in [`IGlobalDataFlowService`
 | `save_portable_snapshot()` | Return versioned JSON containing source snapshots, defaults, and target overlays. |
 | `load_portable_snapshot(json)` | Validate and rebuild in temporary state, then atomically swap on success. |
 | `get_local_graph(function, expected_version?)` | Return the immutable local graph or a not-found/stale diagnostic. |
+| `lease_local_graph(function, expected_version?)` | Return a move-only graph lease or a not-found, stale-revision, or lease-budget diagnostic. |
 | `update_call_targets(call_site, candidates, residual_unknown, source_change_sequence?)` | Replace candidate FunctionKeys for one known site; an optional producer sequence makes exact replay idempotent and rejects stale or conflicting deltas. |
 | `update_call_targets_at(caller, instruction_address, candidate_entries, residual_unknown, source_change_sequence?)` | Publish one or more externally recovered function entry addresses for an exact transfer instruction, optionally ordered by the producer sequence. |
 | `get_call_targets(call_site)` | Read functions, retained addresses, explicit-overlay status, residual uncertainty, and target-set version. |

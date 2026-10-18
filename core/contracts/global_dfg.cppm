@@ -268,6 +268,9 @@ struct GlobalDfgFunctionInput final {
 struct GlobalDfgServiceOptions final {
     /// Default resolved ABI profile applied only to functions without a per-function profile.
     std::optional<recode::core::AbiCallingConventionProfile> default_calling_convention_profile;
+    /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers are not counted.
+    /// Zero disables explicit graph-body leases without affecting get_local_graph.
+    std::size_t maximum_active_graph_leases{128U};
     /// Maximum resumable value-flow worklists retained for short-lived page cursors; zero disables continuation.
     std::size_t maximum_value_flow_cursor_sessions{16U};
     /// Approximate aggregate bytes retained by value-flow checkpoints and results; zero disables continuation.
@@ -740,6 +743,60 @@ struct GlobalDfgLocalGraph final {
     bool cfg_incomplete{};
     /// True when the input body contained an operation whose control semantics are not modeled.
     bool has_unmodeled_control_flow{};
+};
+
+/// Holds one immutable graph body under the service's bounded explicit-lease budget.
+/// The graph reference is valid only while this move-only lease remains alive. Compatibility queries that return a
+/// shared graph pointer remain available separately and are not counted by the lease budget.
+class GlobalDfgLocalGraphLease final {
+public:
+    /// Creates a lease from a graph body and an opaque service-owned accounting token.
+    /// @param graph Immutable graph body captured at the requested revision.
+    /// @param lease_token Nonempty lifetime token whose destructor returns one slot to the service lease budget.
+    /// @pre The service supplies both values; callers must not construct a lease with an empty graph or token.
+    GlobalDfgLocalGraphLease(std::shared_ptr<const GlobalDfgLocalGraph> graph,
+                             std::shared_ptr<const void> lease_token)
+        : graph_(std::move(graph)), lease_token_(std::move(lease_token)) {}
+
+    /// Transfers graph and accounting ownership without changing the active lease count.
+    /// @param other Lease whose graph and permit are moved into this value.
+    GlobalDfgLocalGraphLease(GlobalDfgLocalGraphLease&& other) noexcept = default;
+
+    /// Transfers lease ownership, releasing any prior permit held by this value.
+    /// @param other Lease whose graph and permit are moved into this value.
+    /// @return This value after ownership transfer.
+    GlobalDfgLocalGraphLease& operator=(GlobalDfgLocalGraphLease&& other) noexcept = default;
+
+    /// Releases the service's active-lease permit when this value is destroyed.
+    ~GlobalDfgLocalGraphLease() = default;
+
+    /// Prevents duplicate values from bypassing the service's active-lease accounting.
+    /// @param other Source value that cannot be copied.
+    GlobalDfgLocalGraphLease(const GlobalDfgLocalGraphLease& other) = delete;
+
+    /// Prevents copy assignment from duplicating the service-owned permit.
+    /// @param other Source value that cannot be copied.
+    /// @return No value; the operation is deleted by contract.
+    GlobalDfgLocalGraphLease& operator=(const GlobalDfgLocalGraphLease& other) = delete;
+
+    /// Provides pointer syntax while retaining the lease that owns the graph body.
+    /// @return Pointer to the immutable graph, valid until this lease is moved from or destroyed.
+    [[nodiscard]] const GlobalDfgLocalGraph* operator->() const noexcept { return graph_.get(); }
+
+    /// Provides reference syntax while retaining the lease that owns the graph body.
+    /// @return Immutable graph reference, valid until this lease is moved from or destroyed.
+    /// @pre This lease is nonempty and has not been moved from.
+    [[nodiscard]] const GlobalDfgLocalGraph& operator*() const noexcept { return *graph_; }
+
+    /// Reports whether this value still owns a graph and its accounting permit.
+    /// @return True while a live graph lease is held; false after moving from the value.
+    [[nodiscard]] explicit operator bool() const noexcept { return graph_ && lease_token_; }
+
+private:
+    /// Immutable graph body whose lifetime is coupled to this lease.
+    std::shared_ptr<const GlobalDfgLocalGraph> graph_;
+    /// Service-owned token that decrements active-lease accounting after the final owner is released.
+    std::shared_ptr<const void> lease_token_;
 };
 
 /// Selects a program point immediately before or after one local operation.
@@ -1758,6 +1815,15 @@ public:
     /// @param function Stable identity of the graph to find.
     /// @return The immutable graph handle, or a typed not-found diagnostic.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> get_local_graph(
+        const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
+
+    /// Acquires one move-only graph-body lease subject to the service's configured active-lease limit.
+    /// @param function Stable function identity of the graph to lease.
+    /// @param expected_graph_version Optional inventory revision that must still be installed.
+    /// @return Immutable graph access whose lifetime returns one slot to the bounded lease budget.
+    /// @errors Returns resource_unavailable for a missing graph or exhausted lease budget and invalid_argument for a
+    ///         stale expected graph revision. Release the lease by moving it out of scope before acquiring more bodies.
+    [[nodiscard]] virtual Result<GlobalDfgLocalGraphLease> lease_local_graph(
         const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
     /// Returns every installed local graph and the exact service revision observed under one read lock.

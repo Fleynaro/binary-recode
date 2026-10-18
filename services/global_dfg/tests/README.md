@@ -59,6 +59,10 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   `GlobalDfgInventory.RejectsForeignCursorWhenSourceRevisionsMatch` proves a continuation from a different service
   is rejected even when both service instances have identical graph and image revision counters; telemetry records a
   bounded foreign-cursor outcome without exposing the process-local nonce.
+- `GlobalDfgInventory.BoundedGraphLeasesReleaseOnMoveAndDestruction` verifies that move-only explicit graph leases
+  consume one configured permit until destruction, that zero disables them, and that exhaustion is visible in
+  bounded telemetry. The permit count limits explicit lease owners only; it does not evict repository-owned graph
+  bodies or constrain the compatibility `get_local_graph` API.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or

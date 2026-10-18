@@ -1775,6 +1775,83 @@ struct LocalQueryPoint final {
     std::size_t call_depth{};
 };
 
+/// Tracks explicit graph-body leases independently from ordinary compatibility shared-pointer queries.
+struct GraphLeaseBudget final {
+    /// Creates one service-local counter with a fixed upper bound on concurrent lease permits.
+    /// @param maximum Maximum permits allowed; zero disables explicit leases.
+    explicit GraphLeaseBudget(std::size_t maximum) : maximum_active_leases(maximum) {}
+
+    /// Reserves one permit unless the configured bound has already been reached.
+    /// @return New active count when reserved; no value when the lease budget is exhausted.
+    [[nodiscard]] std::optional<std::size_t> try_acquire() {
+        std::lock_guard lock{mutex};
+        // Using >= keeps a zero-sized budget disabled and guards against a corrupted counter ever wrapping forward.
+        if (active_leases >= maximum_active_leases)
+            return std::nullopt;
+        return ++active_leases;
+    }
+
+    /// Returns one previously reserved permit to the shared service-local budget.
+    /// @post Active leases never underflow, including teardown after service destruction.
+    void release() noexcept {
+        std::lock_guard lock{mutex};
+        if (active_leases != 0U)
+            --active_leases;
+    }
+
+    /// Reads the current permit count for bounded telemetry without exposing lease identities.
+    /// @return Number of active service-issued graph leases under the counter lock.
+    [[nodiscard]] std::size_t active_count() const {
+        std::lock_guard lock{mutex};
+        return active_leases;
+    }
+
+    /// Serializes reserve/release operations across independent graph readers.
+    mutable std::mutex mutex;
+    /// Maximum simultaneously active explicit graph leases for this service.
+    std::size_t maximum_active_leases{};
+    /// Number of permits currently owned by live lease tokens.
+    std::size_t active_leases{};
+};
+
+/// Releases exactly one graph lease permit when its last move-only wrapper is destroyed.
+class GraphLeasePermit final {
+public:
+    /// Retains the counter state independently so a lease can safely outlive its service object.
+    /// @param budget Shared service-owned lease accounting state.
+    explicit GraphLeasePermit(std::shared_ptr<GraphLeaseBudget> budget) : budget_(std::move(budget)) {}
+
+    /// Attempts to acquire this permit once; failed acquisition leaves destruction inert.
+    /// @return True when the permit is now included in the budget count.
+    [[nodiscard]] bool acquire() {
+        // A permit is single-use: its shared lifetime token, rather than this helper object, represents the one slot.
+        if (acquired_ || !budget_ || !budget_->try_acquire())
+            return false;
+        acquired_ = true;
+        return true;
+    }
+
+    /// Returns an acquired permit while leaving the shared counter valid after service teardown.
+    ~GraphLeasePermit() {
+        if (acquired_)
+            budget_->release();
+    }
+
+    /// Prevents one accounting token from being duplicated outside its owning lease.
+    /// @param other Existing token that must remain the sole owner of its acquired permit.
+    GraphLeasePermit(const GraphLeasePermit& other) = delete;
+    /// Prevents assignment from duplicating one accounting token.
+    /// @param other Existing token whose permit cannot be copied into this token.
+    /// @return No value; copy assignment is deleted by contract.
+    GraphLeasePermit& operator=(const GraphLeasePermit& other) = delete;
+
+private:
+    /// Shared budget state remains alive until the final outstanding lease is released.
+    std::shared_ptr<GraphLeaseBudget> budget_;
+    /// True only after the budget granted one active slot to this token.
+    bool acquired_{};
+};
+
 /// Provides isolated local graphs, versioned call links, and bounded global query operations.
 class GlobalDataFlowService final : public IGlobalDataFlowService {
 public:
@@ -1782,6 +1859,7 @@ public:
     /// @param options Global defaults applied only when an individual function does not provide an override.
     explicit GlobalDataFlowService(GlobalDfgServiceOptions options = {})
         : options_(std::move(options)),
+          graph_lease_budget_(std::make_shared<GraphLeaseBudget>(options_.maximum_active_graph_leases)),
           maximum_value_flow_cursor_sessions_(options_.maximum_value_flow_cursor_sessions),
           maximum_value_flow_cursor_bytes_(options_.maximum_value_flow_cursor_bytes),
           maximum_slice_cursor_sessions_(options_.maximum_slice_cursor_sessions),
@@ -2182,6 +2260,73 @@ public:
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
         span.result("ok");
         return found->second;
+    }
+
+    /// Acquires a move-only graph-body handle under the configured active-lease limit.
+    /// @param function Stable identity of the graph to lease.
+    /// @param expected_graph_version Optional inventory revision that must still be installed.
+    /// @return Immutable graph access whose destruction returns one active slot to the lease budget.
+    /// @errors Returns resource_unavailable for a missing graph or exhausted budget and invalid_argument for a stale
+    ///         graph revision. The compatibility get_local_graph API remains available without this lease limit.
+    [[nodiscard]] Result<GlobalDfgLocalGraphLease>
+    lease_local_graph(const FunctionKey& function,
+                      std::optional<std::uint64_t> expected_graph_version = {}) const override {
+        telemetry::Span span{"global_dfg.service.lease_local_graph", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        annotate_query_identity(span, function);
+
+        // Capture the immutable revision under the graph-state lock, then release that lock before doing resource
+        // accounting so a concurrent lease never lengthens graph publication's critical section.
+        std::shared_ptr<const GlobalDfgLocalGraph> graph;
+        {
+            std::shared_lock lock{mutex_};
+            const auto found = functions_.find(function_key(function));
+            if (found == functions_.end()) {
+                auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                         "Global DFG function graph is not installed",
+                                         "Build the function from its Low P-code snapshot before leasing it.");
+                span.fail(error, "graph_not_installed");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "lease_local_graph", error);
+                return std::unexpected(std::move(error));
+            }
+            if (expected_graph_version && *expected_graph_version != found->second->graph_version) {
+                auto error = stale_revision_error("graph", *expected_graph_version, found->second->graph_version);
+                span.fail(error, "stale_graph_revision");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "lease_local_graph", error);
+                return std::unexpected(std::move(error));
+            }
+            graph = found->second;
+        }
+
+        auto permit = std::make_shared<GraphLeasePermit>(graph_lease_budget_);
+        // User-configurable size_t limits can exceed signed OTEL integer range, so clamp only their telemetry view.
+        const auto bounded_telemetry_count = [](std::size_t count) {
+            const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+            return static_cast<std::int64_t>(std::min(count, maximum));
+        };
+        if (!permit->acquire()) {
+            const auto active_leases = graph_lease_budget_->active_count();
+            span.attribute("recode.global_dfg.active_graph_lease_count",
+                           bounded_telemetry_count(active_leases));
+            span.attribute("recode.global_dfg.maximum_graph_lease_count",
+                           bounded_telemetry_count(graph_lease_budget_->maximum_active_leases));
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Global DFG graph lease limit has been reached",
+                                     "Release an existing graph lease before requesting another graph body.");
+            span.fail(error, "graph_lease_limit");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "lease_local_graph", error);
+            return std::unexpected(std::move(error));
+        }
+
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
+        span.attribute("recode.global_dfg.active_graph_lease_count",
+                       bounded_telemetry_count(graph_lease_budget_->active_count()));
+        span.attribute("recode.global_dfg.maximum_graph_lease_count",
+                       bounded_telemetry_count(graph_lease_budget_->maximum_active_leases));
+        span.result("ok");
+        return GlobalDfgLocalGraphLease{std::move(graph), std::move(permit)};
     }
 
     /// Copies immutable graph handles and their shared mutation revision for automatic semantic scans.
@@ -12762,6 +12907,8 @@ private:
     mutable std::mutex publication_mutex_;
     /// Immutable service defaults except during an atomic portable-snapshot replacement under mutex_.
     GlobalDfgServiceOptions options_;
+    /// Shared permit state allows live graph leases to release safely after service teardown.
+    std::shared_ptr<GraphLeaseBudget> graph_lease_budget_;
     /// Immutable capacity for completed contextual value-flow sessions retained for page continuation.
     std::size_t maximum_value_flow_cursor_sessions_{};
     /// Immutable byte estimate limit for all retained value-flow cursor results.
