@@ -538,12 +538,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #4 / local observation / image_method_B / G4 +0x20 / 4 bytes / operation image_method_B O2 / original guard C2 `true` | field #6 / image_callsite_B / G2 +0x20 / 4 bytes (delta +0x0, may) | image_callsite_B O4 -> image_method_B O5 | C5 / image_callsite_B / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` |
-| field #5 / local observation / image_method_A / G5 +0x20 / 8 bytes / operation image_method_A O2 / original guard C3 `true` | field #7 / image_callsite_A / G0 +0x20 / 8 bytes (delta +0x0, may) | image_callsite_A O4 -> image_method_A O4 | C4 / image_callsite_A / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` |
+| field #4 / local observation / image_method_B / G4 +0x20 / 4 bytes / operation image_method_B O2 / constant address / original guard C2 `true` | field #6 / image_callsite_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | image_callsite_B O4 -> image_method_B O5 | C5 / image_callsite_B / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` |
+| field #5 / local observation / image_method_A / G5 +0x20 / 8 bytes / operation image_method_A O2 / constant address / original guard C3 `true` | field #7 / image_callsite_A / G0 +0x20 / 8 bytes (delta +0x0, may; constant address) | image_callsite_A O4 -> image_method_A O4 | C4 / image_callsite_A / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` |
 
 ## Typed guard atoms
 

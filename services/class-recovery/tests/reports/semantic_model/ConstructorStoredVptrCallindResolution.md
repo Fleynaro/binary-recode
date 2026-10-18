@@ -345,11 +345,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / constructor_dispatch_method / G0 +0x20 / 4 bytes / operation constructor_dispatch_method O2 / original guard C0 `true` | field #5 / constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
+| field #0 / local observation / constructor_dispatch_method / G0 +0x20 / 4 bytes / operation constructor_dispatch_method O2 / constant address / original guard C0 `true` | field #5 / constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
 
 ## Typed guard atoms
 

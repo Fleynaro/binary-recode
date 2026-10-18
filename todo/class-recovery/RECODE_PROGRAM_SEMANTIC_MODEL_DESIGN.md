@@ -1529,15 +1529,20 @@ metrics/logging, schema migration, and paired semantic/raw-DFG reports. This sup
 but full capability-variance compatibility solving, regular recursive types, polymorphic field-slot projection, and
 the P5 gate remain open.
 
-2026-10-18 continuation: Exact constant-address call bindings now project guarded callee field observations into
-caller object views even when the receiver displacement is zero. The projected row retains the caller invocation
-context while its provenance points to the original field and keeps the callee-local guard context separate. Regular
-type-graph queries attach source-value type-use facts only when their complete typed guard route matches that source
-context; sibling CFG edges with identical display text remain excluded. `ProjectsGuardedSharedHelperFieldsWithSeparateContexts`
-checks two independent callers, the local helper guard, distinct invocation routes, read-pointee evidence, telemetry,
-and paired semantic/raw DFG reports. This is a bounded one-call-boundary exact-route capability, not the complete
-polymorphic field-slot solver; transitive multi-hop field re-projection, computed receiver adjustments, general virtual
-dispatch, recursive constraint solving, and the P5 gate remain open.
+2026-10-18 continuation: Exact constant-address projections now compose across bounded call chains, including a
+simple path through recursive call-graph components; every projected row retains an immediate-parent link to its
+source machine field, and snapshot validation checks the complete ancestry chain. Regular type-graph queries attach
+source-value type-use facts only when their complete typed guard route matches that source context; sibling CFG edges
+with identical display text remain excluded. A further bounded extension normalizes exact affine receiver addresses
+such as `base + index * stride` from Low P-code address expressions and carries the index occurrence and byte stride
+into the caller's projected field slot. `ProjectsGuardedSharedHelperFieldsWithSeparateContexts`,
+`ProjectsFieldsTransitivelyAndStopsInsideRecursiveComponents`, the 10,000-function relay, and
+`ProjectsFieldThroughAffineCallReceiverWithIndexProvenance` cover independent callers, guarded context separation,
+transitive provenance, recursive cycle bounds, long relay depth, and affine array-element projection. Computed
+addresses remain coordinate evidence and do not imply ExactBits or SameObject. The implementation is still bounded:
+unknown/opaque receiver expressions are explicit unresolved frontiers, while cross-view polymorphic field-slot
+unification, general virtual-dispatch feedback, full capability-variance/recursive constraint solving, and the P5 gate
+remain open.
 
 ### P6 — Packed/SIMD logical fields
 

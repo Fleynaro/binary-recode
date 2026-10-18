@@ -280,11 +280,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / table_slot_offset_collision_method / G0 +0x20 / 4 bytes / operation table_slot_offset_collision_method O2 / original guard C0 `true` | field #3 / table_slot_offset_collision_dispatcher / G1 +0x20 / 4 bytes (delta +0x0, may) | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
+| field #0 / local observation / table_slot_offset_collision_method / G0 +0x20 / 4 bytes / operation table_slot_offset_collision_method O2 / constant address / original guard C0 `true` | field #3 / table_slot_offset_collision_dispatcher / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | table_slot_offset_collision_dispatcher O4 -> table_slot_offset_collision_method O5 | C2 / table_slot_offset_collision_dispatcher / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` |
 
 ## Typed guard atoms
 

@@ -164,7 +164,12 @@ documentation-only oracles and are never passed to the analyzer.
   provenance link per hop, survives snapshot reload, and stops when a projected row re-enters its recursive call SCC;
   its paired reports are
   [semantic](reports/semantic_model/RegularTypeGraphTransitiveCycleSafeFieldProjection.md) and
-  [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveCycleSafeFieldProjection.md).
+  [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveCycleSafeFieldProjection.md). A
+  computed `base + index * 0x20` receiver then proves a callee's `+0x08` field projects with the caller's exact RDX
+  occurrence and stride, without asserting that the base and selected element are the same value or object. The public
+  regular type-shape graph and snapshot codec retain this affine coordinate; see its paired
+  [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

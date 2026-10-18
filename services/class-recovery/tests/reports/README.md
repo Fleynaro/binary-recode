@@ -49,6 +49,11 @@ Markdown golden snapshot comparison.
   adjustment crossing into a separate callee. The callsite context binds the -0x10/-0x18 thunk delta to the callee's
   +0x20 field observation, yielding caller-relative +0x10/+0x08 routes without claiming pointer equality; paired raw
   graph reports are under `global_dfg/control_flow/`.
+- [Affine call-receiver projection](semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) shows a caller
+  computing `base + index * 0x20`, passing it through RCX, and projecting the helper's +0x08 read back into the caller
+  view. The report preserves the RDX occurrence and stride in both the field formula and recursive type-shape graph,
+  while leaving the computed address distinct from exact-copy and same-object identity; the paired raw Low-P-code/DFG
+  report is [here](global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
 - [Tagged-pointer report](semantic_model/TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate.md) preserves the
   `[3,64)` exact range map from `INT_AND`, rejects full pointer identity, and keeps the pointee view behind an explicit
   opaque-address frontier. [Signed-relative-pointer report](semantic_model/RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate.md)

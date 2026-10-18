@@ -1674,12 +1674,14 @@ export [[nodiscard]] std::string render_semantic_model_report(
         // Keep each invocation boundary visible beside its optional rebased view; a transitive view names both the
         // immediate prior row and the original machine operation instead of implying that each hop is a new access.
         output << "\n## Invocation-context field views\n\n"
-                  "Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative "
+                  "Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative "
                   "view of a callee field. A view may continue through several call boundaries; each row represents "
                   "one callsite, retains its immediate source row, and ultimately points to the same original machine "
                   "operation. Caller invocation context and the original field guard are printed separately because "
                   "their predicates belong to different function scopes. Projected certainty never exceeds either "
-                  "supporting route. Computed or ambiguous receiver routes remain unprojected.\n\n"
+                  "supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe "
+                  "coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes "
+                  "remain unprojected.\n\n"
                   "| Source field row and object view | Caller field row and view | Call binding | Invocation context |\n"
                   "|---|---|---|---|\n";
         const auto function_name = [&](std::uint32_t function_index) {
@@ -1707,6 +1709,42 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 return (offset < 0 ? std::string{"-0x"} : std::string{"+0x"}) +
                        std::format("{:x}", magnitude);
             };
+            const auto affine_terms_text = [&](const SemanticFieldObservation& observation) {
+                if (observation.address_terms.empty())
+                    return std::string{"constant address"};
+                std::string result{"index terms: "};
+                for (std::size_t term_index = 0U; term_index < observation.address_terms.size(); ++term_index) {
+                    if (term_index != 0U)
+                        result += " + ";
+                    const auto& term = observation.address_terms[term_index];
+                    // A semantic occurrence alone is hard to interpret in a report; resolve its local value storage
+                    // through the exact report graph so readers see an ABI name such as RDX beside the model handle.
+                    std::string index_label = semantic_occurrence_label(model, functions, term.index_occurrence);
+                    if (term.index_occurrence < model.occurrences.size()) {
+                        const auto& index_occurrence = model.occurrences[term.index_occurrence];
+                        if (index_occurrence.kind == SemanticNodeKind::value &&
+                            index_occurrence.function_index < model.functions.size()) {
+                            const auto& key = model.functions[index_occurrence.function_index].function;
+                            const auto graph_function = std::ranges::find_if(functions, [&](const auto& candidate) {
+                                return candidate.input.function.key == key;
+                            });
+                            if (graph_function != functions.end() && graph_function->graph) {
+                                const auto index_value = std::ranges::find(
+                                    graph_function->graph->values, index_occurrence.local_id, &GlobalDfgValue::id);
+                                if (index_value != graph_function->graph->values.end() && index_value->storage) {
+                                    static const auto register_names =
+                                        recode::services::global_dfg::tests::microsoft_x64_report_register_names();
+                                    index_label = recode::services::global_dfg::report::read_storage_text(
+                                                      *index_value->storage, register_names) +
+                                                  " (" + index_label + ")";
+                                }
+                            }
+                        }
+                    }
+                    result += index_label + " * " + signed_offset_text(term.stride_bytes) + " bytes";
+                }
+                return result;
+            };
             const auto projected_field = relation.boundary_occurrence
                 ? projected_field_by_parent_call_context.find(
                       {field_index, *relation.boundary_occurrence, relation.context_id})
@@ -1729,7 +1767,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                               signed_offset_text(projected.byte_offset) + " / " +
                               std::to_string(projected.access_width_bytes) + " bytes (delta " +
                               displacement + ", " +
-                              std::string{strength_name(projected.strength)} + ")";
+                              std::string{strength_name(projected.strength)} + "; " +
+                              affine_terms_text(projected) + ")";
             }
             output << "| field #" << field_index << " / ";
             if (field.projection_source_field)
@@ -1739,7 +1778,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
             output << function_name(destination.function_index) << " / G" << field.owner_group << " "
                    << signed_offset_text(field.byte_offset) << " / " << field.access_width_bytes
                    << " bytes / operation " << function_name(operation.function_index) << " O" << operation.local_id
-                   << " / original guard ";
+                   << " / " << affine_terms_text(field) << " / original guard ";
             auto original_source_index = field_index;
             while (original_source_index < model.fields.size() &&
                    model.fields[original_source_index].projection_source_field &&

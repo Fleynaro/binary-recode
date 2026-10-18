@@ -459,11 +459,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #10 / local observation / virtual_base_shared_value / G6 +0x8 / 4 bytes / operation virtual_base_shared_value O2 / original guard C1 `true` | field #11 / vbtable_diamond_shared_virtual_base / G2 +0x8 / 4 bytes (delta +0x0, may) | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
+| field #10 / local observation / virtual_base_shared_value / G6 +0x8 / 4 bytes / operation virtual_base_shared_value O2 / constant address / original guard C1 `true` | field #11 / vbtable_diamond_shared_virtual_base / G2 +0x8 / 4 bytes (delta +0x0, may; constant address) | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
 
 ## Typed guard atoms
 

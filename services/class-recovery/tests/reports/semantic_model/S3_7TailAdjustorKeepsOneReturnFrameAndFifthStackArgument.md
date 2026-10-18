@@ -289,11 +289,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / tail_adjustor_method / G0 +0x20 / 8 bytes / operation tail_adjustor_method O2 / original guard C0 `true` | field #2 / tail_adjustor_thunk / G4 +0x10 / 8 bytes (delta -0x10, may) | tail_adjustor_thunk O2 -> tail_adjustor_method O8 | C1 / tail_adjustor_thunk / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` |
+| field #0 / local observation / tail_adjustor_method / G0 +0x20 / 8 bytes / operation tail_adjustor_method O2 / constant address / original guard C0 `true` | field #2 / tail_adjustor_thunk / G4 +0x10 / 8 bytes (delta -0x10, may; constant address) | tail_adjustor_thunk O2 -> tail_adjustor_method O8 | C1 / tail_adjustor_thunk / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` |
 
 ## Typed guard atoms
 

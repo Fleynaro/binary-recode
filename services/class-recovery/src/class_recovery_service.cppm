@@ -9124,6 +9124,25 @@ public:
         // a per-guard context, so two calls to the same callee never become one unconditional formal-value union.
         std::uint64_t interprocedural_work{};
         bool call_work_exhausted = false;
+        /// Carries an exact affine receiver route only for the matching call-argument row.
+        ///
+        /// This staging record is deliberately not a semantic equality relation: its index terms qualify a derived
+        /// field view, while the call-argument row still describes the actual-to-formal transfer independently.
+        struct ProjectionReceiverAddress final {
+            /// Caller-local value that roots the receiver's object view.
+            std::uint32_t root_occurrence{};
+            /// Signed constant byte displacement from the root before applying index terms.
+            std::int64_t constant_displacement{};
+            /// Caller-local symbolic indexes and their exact byte strides.
+            std::vector<SemanticAddressIndexTerm> address_terms;
+            /// Weakest certainty of the normalized receiver route.
+            SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+            /// False when a root or term could not be mapped without losing address semantics.
+            bool complete{};
+        };
+        std::map<std::uint32_t, ProjectionReceiverAddress> receiver_addresses_by_binding;
+        std::uint64_t affine_receiver_expression_count{};
+        std::uint64_t unresolved_affine_receiver_expression_count{};
         for (auto& caller : work) {
             // One scratch index serves every callsite in this function. Building it once keeps address rebasing
             // linear in the caller body even when many ABI formals refer to adjusted receiver values.
@@ -9422,6 +9441,8 @@ public:
                                                          ? std::nullopt
                                                          : full_bit_range(source_value->storage);
                             const auto destination_bits = full_bit_range(formal_value->storage);
+                            const auto call_binding_relation_index =
+                                static_cast<std::uint32_t>(model->relations.size());
                             model->relations.push_back(SemanticRelationFact{
                                 SemanticRelationKind::call_argument, source_occurrence->second,
                                 formal_occurrence->second, source_bits, destination_bits,
@@ -9463,6 +9484,43 @@ public:
                                 append_address_adjustment_relations(
                                     caller, actual_address, call_operation->second, context, alternative.guard,
                                     strength, std::nullopt, std::nullopt);
+                                if (!actual_address.index_terms.empty()) {
+                                    // Keep a normalized affine formula beside this exact call binding. Its terms are
+                                    // used only to rebase field coordinates; they never imply that the root and the
+                                    // computed receiver are identical values or the same complete object.
+                                    ++affine_receiver_expression_count;
+                                    ProjectionReceiverAddress receiver_address;
+                                    receiver_address.constant_displacement = actual_address.constant_offset;
+                                    receiver_address.strength = actual_address.may_preserved_register_relation
+                                        ? SemanticEvidenceStrength::may : SemanticEvidenceStrength::must;
+                                    receiver_address.complete = actual_address.complete && !actual_address.opaque_root;
+                                    const auto root_occurrence = caller.value_occurrences.find(
+                                        actual_address.root_value);
+                                    if (root_occurrence == caller.value_occurrences.end()) {
+                                        receiver_address.complete = false;
+                                    } else {
+                                        receiver_address.root_occurrence = root_occurrence->second;
+                                    }
+                                    for (const auto& [index_value, stride] : actual_address.index_terms) {
+                                        const auto index_occurrence = caller.value_occurrences.find(index_value);
+                                        if (index_occurrence == caller.value_occurrences.end()) {
+                                            receiver_address.complete = false;
+                                            break;
+                                        }
+                                        receiver_address.address_terms.push_back(
+                                            SemanticAddressIndexTerm{index_occurrence->second, stride});
+                                    }
+                                    if (!receiver_address.complete) {
+                                        ++unresolved_affine_receiver_expression_count;
+                                        model->complete = false;
+                                        model->frontiers.push_back(SemanticFrontier{
+                                            "call_receiver_affine_unresolved", call_operation->second, std::nullopt,
+                                            "An affine call receiver contains an opaque root, incomplete expression, "
+                                            "or unindexed term; its callee fields were not projected."});
+                                    }
+                                    receiver_addresses_by_binding.emplace(
+                                        call_binding_relation_index, std::move(receiver_address));
+                                }
                             }
                         }
                     }
@@ -10388,6 +10446,8 @@ public:
         std::uint64_t projected_guarded_field_count{};
         std::uint64_t projected_zero_adjustor_field_count{};
         std::uint64_t projected_transitive_field_count{};
+        std::uint64_t projected_affine_field_count{};
+        std::uint64_t unresolved_affine_projection_count{};
         std::uint64_t recursive_projection_route_count{};
         std::uint32_t maximum_projection_hops{};
 
@@ -10477,7 +10537,7 @@ public:
 
         for (std::uint32_t field_index = 0U; field_index < local_field_count; ++field_index) {
             const auto& field = model->fields[field_index];
-            if (field.owner_group >= model->object_groups.size() || !field.address_terms.empty())
+            if (field.owner_group >= model->object_groups.size())
                 continue;
             const auto operation_function = model->occurrences[field.operation_occurrence].function_index;
             for (const auto root : model->object_groups[field.owner_group].root_occurrences) {
@@ -10493,6 +10553,8 @@ public:
                                  static_cast<std::int64_t>(eligible_callee_field_count));
         projection_span.attribute("class_recovery.eligible_guarded_callee_field_count",
                                  static_cast<std::int64_t>(eligible_guarded_callee_field_count));
+        projection_span.attribute("class_recovery.affine_receiver_expression_count",
+                                  static_cast<std::int64_t>(affine_receiver_expression_count));
         std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> exact_incoming;
         std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> address_incoming;
         for (const auto& edge : model->relations) {
@@ -10619,8 +10681,8 @@ public:
                 }
             }
 
-            // Walk only exact local copies and the address steps attached to this call alternative. Different roots or
-            // deltas mean the invocation is ambiguous, so no caller-relative field is published for that route.
+            // Walk exact copies and constant address steps for ordinary receivers. A complete affine receiver takes
+            // its root and terms from the call-binding staging record; unsupported formulas remain unprojected.
             struct AddressWalkState final {
                 /// Caller-side SSA value reached while following the actual pointer backward.
                 std::uint32_t occurrence{};
@@ -10633,7 +10695,19 @@ public:
             std::set<std::pair<std::uint32_t, std::int64_t>> visited_states;
             std::set<std::pair<std::uint32_t, std::int64_t>> roots;
             bool route_incomplete{};
-            while (!pending.empty()) {
+            std::vector<SemanticAddressIndexTerm> receiver_address_terms;
+            auto receiver_strength = SemanticEvidenceStrength::must;
+            if (const auto affine = receiver_addresses_by_binding.find(item.binding_relation_index);
+                affine != receiver_addresses_by_binding.end()) {
+                if (!affine->second.complete || affine->second.root_occurrence >= model->occurrences.size() ||
+                    affine->second.address_terms.empty()) {
+                    ++unresolved_affine_projection_count;
+                    continue;
+                }
+                roots.emplace(affine->second.root_occurrence, affine->second.constant_displacement);
+                receiver_address_terms = affine->second.address_terms;
+                receiver_strength = affine->second.strength;
+            } else while (!pending.empty()) {
                 auto state = std::move(pending.back());
                 pending.pop_back();
                 if (state.path.size() > policy.maximum_address_expression_depth) {
@@ -10732,6 +10806,45 @@ public:
             const auto rebased_offset = checked_add(caller_displacement, field.byte_offset);
             if (!rebased_offset)
                 continue;
+            // A projected view combines the caller's receiver indexes with any independent callee-local indexes.
+            // Equal SSA index occurrences are coefficients of one affine coordinate and can be added safely.
+            auto projected_address_terms = std::move(receiver_address_terms);
+            projected_address_terms.insert(projected_address_terms.end(), field.address_terms.begin(),
+                                           field.address_terms.end());
+            std::ranges::sort(projected_address_terms, {}, &SemanticAddressIndexTerm::index_occurrence);
+            std::vector<SemanticAddressIndexTerm> canonical_address_terms;
+            canonical_address_terms.reserve(projected_address_terms.size());
+            bool affine_stride_overflow{};
+            for (const auto& term : projected_address_terms) {
+                if (term.index_occurrence >= model->occurrences.size()) {
+                    affine_stride_overflow = true;
+                    break;
+                }
+                if (!canonical_address_terms.empty() &&
+                    canonical_address_terms.back().index_occurrence == term.index_occurrence) {
+                    const auto combined_stride = checked_add(canonical_address_terms.back().stride_bytes,
+                                                             term.stride_bytes);
+                    if (!combined_stride) {
+                        affine_stride_overflow = true;
+                        break;
+                    }
+                    canonical_address_terms.back().stride_bytes = *combined_stride;
+                } else {
+                    canonical_address_terms.push_back(term);
+                }
+            }
+            if (affine_stride_overflow) {
+                ++unresolved_affine_projection_count;
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "field_projection_affine_stride_overflow", binding.boundary_occurrence, std::nullopt,
+                    "Affine field terms could not be composed without losing an index occurrence or overflowing "
+                    "its signed byte stride."});
+                continue;
+            }
+            std::erase_if(canonical_address_terms, [](const SemanticAddressIndexTerm& term) {
+                return term.stride_bytes == 0;
+            });
             const auto key = std::tuple{field_index, *caller_group_id, *binding.boundary_occurrence,
                                         binding.context_id, binding.source_occurrence, caller_displacement};
             if (!projected_field_keys.insert(key).second)
@@ -10748,16 +10861,22 @@ public:
             auto projected = field;
             projected.owner_group = *caller_group_id;
             projected.byte_offset = *rebased_offset;
+            projected.address_terms = std::move(canonical_address_terms);
+            projected.array_stride_bytes = projected.address_terms.size() == 1U
+                ? std::optional<std::int64_t>{projected.address_terms.front().stride_bytes}
+                : std::nullopt;
             projected.context_id = binding.context_id;
             projected.guard = binding.guard;
             // The strength enum is ordered strongest-to-weakest, so max prevents a projection from exceeding
             // either the source row's certainty or the current callsite's receiver-binding evidence.
             projected.strength = static_cast<SemanticEvidenceStrength>(std::max(
-                std::to_underlying(field.strength), std::to_underlying(binding.strength)));
+                std::max(std::to_underlying(field.strength), std::to_underlying(binding.strength)),
+                std::to_underlying(receiver_strength)));
             projected.projection_source_field = field_index;
             projected.projection_call_occurrence = *binding.boundary_occurrence;
             projected.projection_actual_occurrence = binding.source_occurrence;
             projected.projection_byte_displacement = caller_displacement;
+            const bool projected_has_affine_terms = !projected.address_terms.empty();
             const bool source_field_is_guarded =
                 original_field_by_projection[field_index] < model->fields.size() &&
                 model->fields[original_field_by_projection[field_index]].guard != "true";
@@ -10778,6 +10897,8 @@ public:
                 ++projected_transitive_field_count;
             if (source_field_is_guarded)
                 ++projected_guarded_field_count;
+            if (projected_has_affine_terms)
+                ++projected_affine_field_count;
             if (caller_displacement == 0)
                 ++projected_zero_adjustor_field_count;
 
@@ -10811,11 +10932,21 @@ public:
                                  static_cast<std::int64_t>(projected_zero_adjustor_field_count));
         projection_span.attribute("class_recovery.projected_transitive_field_count",
                                   static_cast<std::int64_t>(projected_transitive_field_count));
+        projection_span.attribute("class_recovery.projected_affine_field_count",
+                                  static_cast<std::int64_t>(projected_affine_field_count));
+        projection_span.attribute("class_recovery.unresolved_affine_receiver_expression_count",
+                                  static_cast<std::int64_t>(unresolved_affine_receiver_expression_count));
+        projection_span.attribute("class_recovery.unresolved_affine_projection_count",
+                                  static_cast<std::int64_t>(unresolved_affine_projection_count));
         projection_span.attribute("class_recovery.maximum_projection_hops",
                                   static_cast<std::int64_t>(maximum_projection_hops));
         projection_span.attribute("class_recovery.recursive_projection_route_count",
                                   static_cast<std::int64_t>(recursive_projection_route_count));
-        projection_span.result(projection_budget_exhausted ? "partial" : "complete");
+        const bool projection_has_unresolved_affine_routes =
+            unresolved_affine_receiver_expression_count != 0U || unresolved_affine_projection_count != 0U;
+        projection_span.result(projection_budget_exhausted || projection_has_unresolved_affine_routes
+                                   ? "partial"
+                                   : "complete");
 
         if (policy.is_cancelled && policy.is_cancelled()) {
             const auto error = Error::make(DiagnosticCode::cancelled,
@@ -11015,6 +11146,14 @@ public:
                        static_cast<std::int64_t>(preserved_call_effect_rebase_count));
         span.attribute("class_recovery.interprocedural_field_projection_count",
                        static_cast<std::int64_t>(interprocedural_field_projection_count));
+        span.attribute("class_recovery.affine_receiver_expression_count",
+                       static_cast<std::int64_t>(affine_receiver_expression_count));
+        span.attribute("class_recovery.unresolved_affine_receiver_expression_count",
+                       static_cast<std::int64_t>(unresolved_affine_receiver_expression_count));
+        span.attribute("class_recovery.projected_affine_field_count",
+                       static_cast<std::int64_t>(projected_affine_field_count));
+        span.attribute("class_recovery.unresolved_affine_projection_count",
+                       static_cast<std::int64_t>(unresolved_affine_projection_count));
         span.attribute("class_recovery.table_backed_subobject_relation_count",
                        static_cast<std::int64_t>(resolved_table_subobject_relation_count));
         span.attribute("class_recovery.possible_lifetime_boundary_count",
@@ -11023,7 +11162,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 48>{
+            std::array<telemetry::Field, 52>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -11089,6 +11228,14 @@ public:
                                  static_cast<std::int64_t>(preserved_call_effect_rebase_count)},
                 telemetry::Field{"interprocedural_field_projection_count",
                                  static_cast<std::int64_t>(interprocedural_field_projection_count)},
+                telemetry::Field{"affine_receiver_expression_count",
+                                 static_cast<std::int64_t>(affine_receiver_expression_count)},
+                telemetry::Field{"unresolved_affine_receiver_expression_count",
+                                 static_cast<std::int64_t>(unresolved_affine_receiver_expression_count)},
+                telemetry::Field{"projected_affine_field_count",
+                                 static_cast<std::int64_t>(projected_affine_field_count)},
+                telemetry::Field{"unresolved_affine_projection_count",
+                                 static_cast<std::int64_t>(unresolved_affine_projection_count)},
                 telemetry::Field{"indirect_call_count",
                                  static_cast<std::int64_t>(model->indirect_call_targets.size())},
                 telemetry::Field{"static_dispatch_candidate_count",

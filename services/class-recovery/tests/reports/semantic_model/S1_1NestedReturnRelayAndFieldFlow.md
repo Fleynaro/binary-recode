@@ -311,12 +311,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / fx_relay_user / G1 +0x8 / 4 bytes / operation fx_relay_user O3 / original guard C1 `true` | — | fx_relay_leaf O3 -> fx_relay_user O1 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` |
-| field #2 / local observation / fx_relay_top / G2 +0x18 / 8 bytes / operation fx_relay_top O3 / original guard C2 `true` | — | fx_relay_leaf O3 -> fx_relay_top O1 | C4 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` |
+| field #1 / local observation / fx_relay_user / G1 +0x8 / 4 bytes / operation fx_relay_user O3 / constant address / original guard C1 `true` | — | fx_relay_leaf O3 -> fx_relay_user O1 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` |
+| field #2 / local observation / fx_relay_top / G2 +0x18 / 8 bytes / operation fx_relay_top O3 / constant address / original guard C2 `true` | — | fx_relay_leaf O3 -> fx_relay_top O1 | C4 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` |
 
 ## Typed guard atoms
 

@@ -1,6 +1,6 @@
 // Module purpose: This suite checks bounded recursive type-shape queries, context-safe caller projections, and
-// source-linked type-use annotations. Machine-backed fixtures verify that recursive references stay finite and that
-// guarded shared helpers remain separate across callsites; paired reports explain each graph beside the raw DFG.
+// source-linked type-use annotations. Machine-backed fixtures verify finite recursion, guarded helper separation,
+// transitive call views, and affine receiver projection; paired reports explain each semantic view beside raw DFG.
 module;
 
 #include <gtest/gtest.h>
@@ -16,6 +16,7 @@ import recode.runtime.telemetry;
 import recode.service.class_recovery;
 import recode.service.class_recovery.tests;
 import recode.service.global_dfg;
+import global_dfg.report_generator;
 import global_dfg.test_support;
 
 namespace recode::services::class_recovery::regular_type_graph_tests {
@@ -164,6 +165,59 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Builds a callee that reads a fixed field through its first Microsoft x64 pointer argument.
+/// @param entry Function entry address used for code and unique-space identities.
+/// @return Low-P-code function whose four-byte payload read is at receiver offset +8.
+/// @invariants The callee's memory access is constant-relative so only the caller receiver contributes affine terms.
+[[nodiscard]] GlobalDfgFunctionInput affine_receiver_callee_fixture(std::uint64_t entry) {
+    const std::string name{"affine_receiver_field_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds a caller whose receiver is selected by a symbolic PTRADD index and passed through RCX.
+/// @param entry Function entry address used for Low P-code and unique-space identities.
+/// @param callee_entry Direct target address of the fixed-offset field reader.
+/// @return Low-P-code caller that also reads a base marker to establish its object view locally.
+/// @invariants The caller index remains a distinct RDX entry value and scales the receiver by exactly 0x20 bytes.
+[[nodiscard]] GlobalDfgFunctionInput affine_receiver_caller_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"affine_receiver_indexed_caller"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto marker_address = storage("unique", entry + 0x100U, 8U);
+    const auto marker_value = storage("unique", entry + 0x108U, 4U);
+    const auto indexed_receiver = storage("unique", entry + 0x110U, 8U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, marker_address,
+                      {receiver, storage("const", 0x04U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, marker_value,
+                      {storage("const", 1U, 8U), marker_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::ptradd, indexed_receiver,
+                      {receiver, index, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, receiver, {indexed_receiver})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Resolves an occurrence handle to its local node kind and ID for visual provenance labels.
 /// @param model Semantic generation owning the occurrence and function manifest.
 /// @param occurrence_index Dense occurrence index, expected to belong to this model generation.
@@ -224,7 +278,8 @@ using recode::services::global_dfg::tests::storage;
 /// @param graph Bounded graph returned by the public service query.
 /// @return Markdown section with a parse-safe Mermaid diagram and an explicit interpretation caveat.
 [[nodiscard]] std::string render_regular_type_graph_section(
-    const ProgramSemanticModel& model, const SemanticRegularTypeGraph& graph) {
+    const ProgramSemanticModel& model, const SemanticRegularTypeGraph& graph,
+    std::span<const SemanticReportFunction> report_functions = {}) {
     std::ostringstream output;
     output << "## Finite recursive type-shape graph\n\n"
               "Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact "
@@ -243,6 +298,30 @@ using recode::services::global_dfg::tests::storage;
         output << "; frontier: " << graph.truncation_reason;
     output << ".\n\n" << std::string(3U, static_cast<char>(96)) << "mermaid\ngraph TD\n";
     std::set<std::uint32_t> rendered_type_evidence_nodes;
+    /// Resolves an affine index to its exact machine-storage spelling when the report owns its source graph.
+    /// @param occurrence_index Semantic occurrence supplying an address index.
+    /// @return ABI-readable storage plus the semantic handle, or the occurrence handle when storage is unavailable.
+    const auto affine_index_label = [&](std::uint32_t occurrence_index) {
+        auto label = graph_occurrence_label(model, occurrence_index);
+        if (occurrence_index >= model.occurrences.size())
+            return label;
+        const auto& occurrence = model.occurrences[occurrence_index];
+        if (occurrence.kind != SemanticNodeKind::value || occurrence.function_index >= model.functions.size())
+            return label;
+        const auto& function_key = model.functions[occurrence.function_index].function;
+        const auto source_function = std::ranges::find_if(report_functions, [&](const auto& candidate) {
+            return candidate.input.function.key == function_key;
+        });
+        if (source_function == report_functions.end() || !source_function->graph)
+            return label;
+        const auto value = std::ranges::find(source_function->graph->values, occurrence.local_id, &GlobalDfgValue::id);
+        if (value == source_function->graph->values.end() || !value->storage)
+            return label;
+        static const auto register_names =
+            recode::services::global_dfg::tests::microsoft_x64_report_register_names();
+        return recode::services::global_dfg::report::read_storage_text(*value->storage, register_names) +
+               " (" + label + ")";
+    };
 
     for (std::uint32_t node_index = 0U; node_index < graph.nodes.size(); ++node_index) {
         const auto& node = graph.nodes[node_index];
@@ -266,6 +345,16 @@ using recode::services::global_dfg::tests::storage;
                    edge.strength == SemanticEvidenceStrength::hypothesis ? "hypothesis" : "unknown");
         if (field.logical_bits)
             output << "<br/>logical bits " << field.logical_bits->begin_bit << ".." << field.logical_bits->end_bit;
+        if (!field.address_terms.empty()) {
+            output << "<br/>affine indexes ";
+            for (std::size_t term_index = 0U; term_index < field.address_terms.size(); ++term_index) {
+                if (term_index != 0U)
+                    output << " + ";
+                const auto& term = field.address_terms[term_index];
+                output << affine_index_label(term.index_occurrence) << " * "
+                       << graph_offset_label(term.stride_bytes) << " B";
+            }
+        }
         if (edge.projection_source_context_id)
             output << "<br/>callee source " << graph_context_label(*edge.projection_source_context_id);
         output << "\"]\n"
@@ -1158,6 +1247,208 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
         {"Projected field rows are contextual views; they do not fabricate additional machine LOAD operations."},
         {"Do not conjoin independent function-local guard predicates or circulate contextual rows around a call SCC."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Projects a callee field through a caller's indexed receiver without converting arithmetic into object equality.
+/// The caller selects `base + index * 0x20`, copies that pointer into RCX, and calls a helper that reads `RCX + 8`.
+/// The semantic field view must retain both the constant field offset and the caller's exact affine index term.
+TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIndexProvenance) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9e0000U;
+    constexpr std::uint64_t callee_entry = 0x9e1000U;
+    auto caller = affine_receiver_caller_fixture(caller_entry, callee_entry);
+    auto callee = affine_receiver_callee_fixture(callee_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "affine-call-receiver-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves a function identity to its deterministic manifest index.
+    /// @param key Stable function key retained by the graph and semantic manifest.
+    /// @return Function index, or UINT32_MAX when the fixture was not indexed.
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+
+    const auto callee_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x08 &&
+               field.access_width_bytes == 4U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(callee_field, model.fields.end()) << "The helper's original machine LOAD must remain the projection source.";
+    const auto callee_field_index = static_cast<std::uint32_t>(callee_field - model.fields.begin());
+    const auto caller_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{callee_field_index} &&
+               field.operation_occurrence == callee_field->operation_occurrence &&
+               field.owner_group < model.object_groups.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index &&
+               field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(caller_field, model.fields.end())
+        << "The helper's +8 field must project into the caller's indexed receiver view.";
+    const auto caller_field_index = static_cast<std::uint32_t>(caller_field - model.fields.begin());
+
+    const auto local_marker = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && field.owner_group < model.object_groups.size() &&
+               field.byte_offset == 0x04 && field.access_width_bytes == 4U &&
+               model.occurrences[field.operation_occurrence].function_index == caller_function_index;
+    });
+    ASSERT_NE(local_marker, model.fields.end())
+        << "The local marker read anchors the caller's complete-object group independently of the call projection.";
+    EXPECT_EQ(caller_field->owner_group, local_marker->owner_group);
+    ASSERT_EQ(caller_field->address_terms.size(), 1U);
+    EXPECT_EQ(caller_field->array_stride_bytes, std::optional<std::int64_t>{0x20});
+    EXPECT_EQ(caller_field->address_terms.front().stride_bytes, 0x20);
+
+    const auto caller_graph_entry = std::ranges::find_if(*graph_result, [&](const auto& graph) {
+        return graph->function == caller.function.key;
+    });
+    ASSERT_NE(caller_graph_entry, graph_result->end());
+    const auto caller_graph_ptr = *caller_graph_entry;
+    const auto& caller_graph = *caller_graph_ptr;
+    const auto index_value = std::ranges::find_if(caller_graph.values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage && *value.storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(index_value, caller_graph.values.end()) << "PTRADD must retain the caller's RDX entry index.";
+    const auto index_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& value) {
+        return value.function_index == caller_function_index && value.kind == SemanticNodeKind::value &&
+               value.local_id == index_value->id;
+    });
+    ASSERT_NE(index_occurrence, model.occurrences.end());
+    EXPECT_EQ(caller_field->address_terms.front().index_occurrence,
+              static_cast<std::uint32_t>(index_occurrence - model.occurrences.begin()));
+
+    const auto receiver_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.boundary_occurrence == caller_field->projection_call_occurrence &&
+               relation.source_occurrence == caller_field->projection_actual_occurrence &&
+               relation.context_id == caller_field->context_id;
+    });
+    ASSERT_NE(receiver_binding, model.relations.end());
+    EXPECT_EQ(caller_field->strength, receiver_binding->strength)
+        << "A projected field inherits the resolver's call certainty instead of strengthening it.";
+    const auto caller_root = std::ranges::find_if(
+        model.object_groups[caller_field->owner_group].root_occurrences, [&](std::uint32_t root) {
+            return root < model.occurrences.size() &&
+                   model.occurrences[root].function_index == caller_function_index &&
+                   model.occurrences[root].local_id != caller_field->projection_actual_occurrence.value_or(0U);
+        });
+    ASSERT_NE(caller_root, model.object_groups[caller_field->owner_group].root_occurrences.end());
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const auto connects_root_and_computed_receiver =
+            (relation.source_occurrence == *caller_root &&
+             relation.destination_occurrence == *caller_field->projection_actual_occurrence) ||
+            (relation.destination_occurrence == *caller_root &&
+             relation.source_occurrence == *caller_field->projection_actual_occurrence);
+        return connects_root_and_computed_receiver &&
+               (relation.kind == SemanticRelationKind::exact_bits ||
+                relation.kind == SemanticRelationKind::same_object);
+    })) << "Index arithmetic creates a derived address view, never an exact-copy or same-object proof.";
+
+    const auto type_graph = semantic_service->query_regular_type_graph(
+        model, SemanticRegularTypeGraphQuery{caller_field->owner_group, caller_field->context_id});
+    ASSERT_TRUE(type_graph) << type_graph.error().message;
+    EXPECT_TRUE(std::ranges::any_of(type_graph->edges, [&](const SemanticRegularTypeGraphEdge& edge) {
+        return edge.field_index == caller_field_index;
+    })) << "The public recursive type-shape graph must expose the affine projected field route.";
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto restored = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(restored) << restored.error().message;
+    const auto restored_field = std::ranges::find_if((**restored).fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{callee_field_index} &&
+               field.operation_occurrence == callee_field->operation_occurrence &&
+               field.owner_group == caller_field->owner_group;
+    });
+    ASSERT_NE(restored_field, (**restored).fields.end());
+    ASSERT_EQ(restored_field->address_terms.size(), 1U);
+    EXPECT_EQ(restored_field->address_terms.front().index_occurrence,
+              caller_field->address_terms.front().index_occurrence);
+    EXPECT_EQ(restored_field->address_terms.front().stride_bytes, 0x20);
+
+    const auto callee_graph_entry = std::ranges::find_if(*graph_result, [&](const auto& graph) {
+        return graph->function == callee.function.key;
+    });
+    ASSERT_NE(callee_graph_entry, graph_result->end());
+    const auto callee_graph_ptr = *callee_graph_entry;
+    const auto& callee_graph = *callee_graph_ptr;
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph_ptr,
+         "struct Record { unsigned int reserved; unsigned int marker; unsigned int payload; "
+         "unsigned char tail[0x14]; };\n"
+         "void affine_receiver_indexed_caller(Record *base, unsigned int index) {\n"
+         "    (void)base->marker;\n"
+         "    affine_receiver_field_reader((Record *)((char *)base + index * 0x20));\n"
+         "}"},
+        {callee, callee_graph_ptr,
+         "unsigned int affine_receiver_field_reader(Record *receiver) {\n"
+         "    return receiver->payload;\n"
+         "}"},
+    };
+    const auto graph_section = render_regular_type_graph_section(model, *type_graph, report_functions);
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphAffineCallReceiverProjection",
+        "The caller selects an element using `base + index * 0x20`, copies that computed pointer into RCX, and invokes "
+        "a helper that reads four bytes at receiver offset +0x08. The semantic index must expose the caller-relative "
+        "field equation while keeping the arithmetic dependency distinct from value identity.",
+        report_functions, model,
+        {"The helper's original +0x08 LOAD remains the provenance source for the caller field view.",
+         "The caller projection preserves its RDX index occurrence and exact 0x20-byte element stride.",
+         "The regular type-shape query and snapshot round-trip retain the affine field coordinates.",
+         "No ExactBits or SameObject relation equates the base pointer with the computed indexed receiver."},
+        {"The projected byte offset is +0x08 and its address equation includes the caller's symbolic index."},
+        {"An affine receiver formula is coordinate evidence only; it is not a nominal type or object-identity proof."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, graph_section);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        if (span.name != "class_recovery.field_projection")
+            return false;
+        const auto routes = std::ranges::find(span.attributes, "class_recovery.affine_receiver_expression_count",
+                                              &telemetry::Field::key);
+        const auto fields = std::ranges::find(span.attributes, "class_recovery.projected_affine_field_count",
+                                              &telemetry::Field::key);
+        return routes != span.attributes.end() && fields != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(routes->value) &&
+               std::get<std::int64_t>(routes->value) == 1 &&
+               std::holds_alternative<std::int64_t>(fields->value) &&
+               std::get<std::int64_t>(fields->value) == 1;
+    })) << "Affine receiver and field projection counts are emitted as bounded stage-level telemetry.";
+    const auto affine_build_log = std::ranges::find_if(logs.logs(), [](const auto& log) {
+        return log.component == "class_recovery" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "projected_affine_field_count";
+               });
+    });
+    ASSERT_NE(affine_build_log, logs.logs().end())
+        << "The build lifecycle log must include the bounded affine projection aggregate.";
+    const auto projected_affine_log_count = std::ranges::find(
+        affine_build_log->fields, "projected_affine_field_count", &telemetry::Field::key);
+    ASSERT_NE(projected_affine_log_count, affine_build_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(projected_affine_log_count->value));
+    EXPECT_GE(std::get<std::int64_t>(projected_affine_log_count->value), 1)
+        << "The build lifecycle log summarizes computed-receiver projections without per-operation details.";
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests
