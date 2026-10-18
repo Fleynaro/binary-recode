@@ -8900,6 +8900,7 @@ TEST(ClassRecoveryInterproceduralIntegration, RelaysOneObjectAcrossThreeNestedCa
 
     FixtureOracleManifest relay_manifest;
     relay_manifest.case_id = "s1-1-nested-pointer-return-relay";
+    relay_manifest.plan_case_id = "S1.1";
     relay_manifest.abi_profile_id = profile.id;
     relay_manifest.pointer_width_bits = 64U;
     relay_manifest.machine_accesses = {

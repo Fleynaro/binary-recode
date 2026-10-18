@@ -13,7 +13,10 @@ documentation-only oracles and are never passed to the analyzer.
   construction, requires at least one independent machine access or call, and can constrain the exact opcode, memory
   address space, call kind, and direct target. The oracle consumes only function keys and immutable graphs, so main
   integration tests can use it without importing report-only source sketches. It never supplies fixture type names as
-  analyzer inputs.
+  analyzer inputs. The same module carries a typed 73-row catalog for all mandatory S1/S2/S3, M0-M21, and L1-L10
+  scenarios. Rows enumerate machine-memory, call, CFG, image, semantic field/relation/frontier, mutation, and scale
+  obligations; plan-bound machine manifests fail early when required typed anchor vectors are empty. The catalog is a
+  traceability contract and does not claim that every scenario's full acceptance gate has already passed.
 - [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 width-overlap and
   volatile/atomic access fixtures from the broad stress module. It emits paired semantic/raw-DFG snapshots for the
   one-, two-, and four-byte unaligned tag writes and for distinct volatile versus atomic state frontiers.

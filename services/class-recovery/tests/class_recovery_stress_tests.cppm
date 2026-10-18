@@ -71,6 +71,63 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     EXPECT_NE(std::string_view{empty_raw_result.message()}.find("raw access or call"), std::string_view::npos);
 }
 
+/// Verifies the complete mandatory matrix is represented with typed machine, semantic, mutation, or scale obligations.
+/// The stable counts prevent a future fixture cleanup from silently dropping whole S1/S2/S3/M/L scenario families.
+TEST(ClassRecoveryFixtureCoverageCatalog, IncludesEveryMandatoryScenarioAndTypedOracleDomain) {
+    const auto catalog = std::span<const FixturePlanCoverageCase>{mandatory_fixture_plan_catalog};
+    ASSERT_TRUE(verify_fixture_plan_catalog());
+    ASSERT_EQ(catalog.size(), 73U);
+    // Validate every numeric ID directly so a replacement row cannot preserve family counts while dropping a case.
+    const auto require_case_range = [&](std::string_view prefix, std::uint32_t first, std::uint32_t last) {
+        for (auto ordinal = first; ordinal <= last; ++ordinal) {
+            const auto expected_id = std::string{prefix} + std::to_string(ordinal);
+            EXPECT_NE(find_fixture_plan_case(expected_id), nullptr) << "Missing mandatory plan case " << expected_id;
+        }
+    };
+    require_case_range("S1.", 1U, 16U);
+    require_case_range("S2.", 1U, 11U);
+    require_case_range("S3.", 1U, 14U);
+    require_case_range("M", 0U, 21U);
+    require_case_range("L", 1U, 10U);
+
+    const auto* phi_case = find_fixture_plan_case("S1.3");
+    ASSERT_NE(phi_case, nullptr);
+    EXPECT_TRUE(phi_case->required_dimensions.contains(FixtureOracleDimension::cfg_edge_occurrence));
+    EXPECT_TRUE(phi_case->required_dimensions.contains(FixtureOracleDimension::negative_relation));
+    EXPECT_TRUE(phi_case->required_dimensions.contains(FixtureOracleDimension::explicit_frontier));
+
+    const auto* vbtable_case = find_fixture_plan_case("S2.8");
+    ASSERT_NE(vbtable_case, nullptr);
+    EXPECT_TRUE(vbtable_case->required_dimensions.contains(FixtureOracleDimension::image_bytes_or_relocations));
+    EXPECT_TRUE(vbtable_case->required_dimensions.contains(FixtureOracleDimension::semantic_field_observation));
+
+    const auto* mutation_case = find_fixture_plan_case("M13");
+    ASSERT_NE(mutation_case, nullptr);
+    EXPECT_TRUE(mutation_case->required_dimensions.contains(FixtureOracleDimension::mutation_result));
+    EXPECT_TRUE(mutation_case->required_dimensions.contains(FixtureOracleDimension::negative_relation));
+
+    const auto* scale_case = find_fixture_plan_case("L1");
+    ASSERT_NE(scale_case, nullptr);
+    EXPECT_TRUE(scale_case->required_dimensions.contains(FixtureOracleDimension::scale_counters));
+}
+
+/// Confirms that binding a test to a plan row makes its declared raw and semantic oracle vectors mandatory.
+/// This catches a catalog link that looks complete in metadata but no longer owns typed expectation anchors.
+TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequiredAnchors) {
+    FixtureOracleManifest manifest;
+    manifest.case_id = "incomplete-s1-1-fixture";
+    manifest.plan_case_id = "S1.1";
+
+    const auto raw = verify_fixture_plan_raw_expectations(manifest);
+    EXPECT_FALSE(raw);
+    EXPECT_NE(std::string_view{raw.message()}.find("raw memory access anchors"), std::string_view::npos);
+
+    manifest.plan_case_id = "S3.14";
+    const auto semantic = verify_fixture_plan_semantic_expectations(manifest);
+    EXPECT_FALSE(semantic);
+    EXPECT_NE(std::string_view{semantic.message()}.find("field observation anchors"), std::string_view::npos);
+}
+
 /// Builds one read or write against an absolute process or TLS storage address without inventing a receiver ABI role.
 /// @param name Fixture function label used only to identify this local machine graph in assertions and reports.
 /// @param entry Unique code entry that scopes the operation and temporary identities.
@@ -3717,6 +3774,7 @@ TEST(ClassRecoveryStress, LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates) 
 
     FixtureOracleManifest loop_oracle_manifest;
     loop_oracle_manifest.case_id = "loop-carried-record-pointer-phi";
+    loop_oracle_manifest.plan_case_id = "S1.3";
     loop_oracle_manifest.abi_profile_id = (**profile_result).id;
     loop_oracle_manifest.pointer_width_bits = 64U;
     loop_oracle_manifest.machine_accesses = {

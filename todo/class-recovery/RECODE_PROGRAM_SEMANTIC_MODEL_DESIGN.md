@@ -1364,13 +1364,15 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 ### P0 — Freeze inputs and build the independent harness
 
 - [x] Preserve current baseline and packed example inputs/goldens; reconcile historical counters explicitly.
-- [ ] Import the mandatory S1/S2/S3/M/L manifest and define typed expected accesses/relations/frontiers.
-- [ ] Author machine-only fixture helpers with actual CFG/profile/image data and no leaked candidate groups.
+- [x] Import the mandatory S1/S2/S3/M/L manifest and define typed expected accesses/relations/frontiers.
+- [x] Author machine-only fixture helpers with actual CFG/profile/image data and no leaked candidate groups.
 - [x] Establish independent prerequisite checks and an initial raw-mode oracle.
 
 **Gate:** existing baseline passes unchanged; harness can prove raw virtual dispatcher, PHI occurrence and signed-vbtable examples independently of recovery.
 
 2026-10-18 progress: both preserved simple-class baseline/golden tests pass unchanged. Independent raw checks now prove the PHI input-to-CFG-edge occurrence mapping, the vtable LOAD-to-CALLIND path from image relocation bytes, and signed vbtable bytes plus `LOAD -> INT_SEXT -> address calculation`. The broader mandatory S1/S2/S3/M/L coverage catalog and typed expectations for every listed case remain open.
+
+2026-10-18 P0 completion: the test oracle now imports all 73 mandatory cases (S1.1-S1.16, S2.1-S2.11, S3.1-S3.14, M0-M21, and L1-L10) into a machine-checked typed coverage catalog. Each row declares required raw-access/call/CFG/image, semantic field/positive/negative relation/frontier, mutation-delta, or scale-counter dimensions. Plan-bound manifests validate that their required typed access, call, field, relation, and frontier anchors are present before the model is checked. The nested-return relay, loop-PHI, canonical virtual-image dispatcher, and signed-vbtable fixtures are bound to S1.1, S1.3, S2.1, and S2.8 respectively; their actual Low P-code graphs, ABI profiles, CFG/image facts, and no-source-oracle leakage assertions remain the source of truth. A catalog test locks the 73-row family counts and representative typed obligations. This closes P0's harness/catalog gate only; subsequent model implementation and scale acceptance gates remain open.
 
 2026-10-18 continuation: S1.3 now also has typed raw and semantic oracles for the loop-carried pointer PHI and duplicate parallel CFG edge occurrences. The loop case pins the +0x08/4 Low P-code LOAD, requires both PHI alternatives and the conservative field/frontier outcome, and rejects a false SameObject relation between the PHI and stride-advanced pointer. The parallel-edge case pins the same raw access, requires its MUST field and MAY PHI-alternative relation, while the existing assertions retain both incoming edge identities and their distinct semantic contexts. The full mandatory matrix is still open.
 

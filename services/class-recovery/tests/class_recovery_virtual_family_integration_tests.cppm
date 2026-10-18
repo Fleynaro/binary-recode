@@ -374,6 +374,7 @@ TEST(ClassRecoveryVirtualFamilyIntegration, CanonicalObjectAndVtableImagesRemain
 
     FixtureOracleManifest machine_manifest;
     machine_manifest.case_id = "S2.1_canonical_virtual_family_image_oracle";
+    machine_manifest.plan_case_id = "S2.1";
     machine_manifest.abi_profile_id = profile.id;
     machine_manifest.pointer_width_bits = 64U;
     machine_manifest.machine_accesses = {
