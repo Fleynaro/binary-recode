@@ -151,8 +151,10 @@ documentation-only oracles and are never passed to the analyzer.
   bounded regular type-shape query over machine-built fields and points-to facts. Its self-linked stack-local Node
   fixture requires a finite self-reference backed by a real pointer-field STORE and points-to membership, and checks
   recursive SCC telemetry and the paired diagram in
-  [RegularRecursiveTypeGraphSelfPointer](reports/semantic_model/RegularRecursiveTypeGraphSelfPointer.md). A
-  synthetic query checks edge-budget truncation and zero-budget rejection.
+  [RegularRecursiveTypeGraphSelfPointer](reports/semantic_model/RegularRecursiveTypeGraphSelfPointer.md). The graph
+  attaches context-compatible scalar and pointee-use facts by model-local provenance handles, and the diagram shows
+  these as machine evidence annotations rather than source declarations. A synthetic query independently checks
+  edge-budget and type-evidence-budget frontiers plus zero-budget rejection.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

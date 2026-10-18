@@ -55,8 +55,11 @@ semantic model.
 - [semantic_regular_type_graph.cppm](semantic_regular_type_graph.cppm) projects the model's candidate object views,
   field observations, and points-to inclusion facts into a finite contextual graph. It uses rebuildable owner-group
   field postings to expand only relevant rows, interns repeated object-view/context states, marks recursive strongly
-  connected components iteratively, and reports explicit node/edge budget frontiers. Graph edges retain field and
-  points-to row indexes; a recursive edge is a shape/inclusion reference and does not assert SameType or SameObject.
+  connected components iteratively, and reports explicit node/edge/type-use budget frontiers. Graph edges retain
+  field, points-to, and context-compatible machine type-evidence row indexes. Type-use annotations refine how a
+  field-content occurrence is consumed, but do not invent a source declaration or assert SameType or SameObject.
+  Recursive edges remain finite shape/inclusion references, and exhausting the annotation budget leaves the structural
+  routes intact while marking the result partial.
   The public query contract is declared in [class_recovery.cppm](../../../core/contracts/class_recovery.cppm) and
   implemented by [class_recovery_service.cppm](class_recovery_service.cppm).
 - Pointer evidence also records read-pointee and write-pointee requirements at each dereference. These upper

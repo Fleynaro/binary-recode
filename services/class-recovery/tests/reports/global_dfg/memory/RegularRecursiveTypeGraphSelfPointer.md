@@ -17,7 +17,7 @@ class CALL_F0 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-c0e2836d81c0d673bffd49c3ee55ec3b1961688f9a1e86643bfc226da3cfc181` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-8f8629ecab90232db79f39f33b4aa9695be819d1a04723bb7dda5877293a5c45` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -43,7 +43,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| self_linked_stack_node | ram:0x9c0000 | 1 | 6 | 9 | 0 | 3 | yes |
+| self_linked_stack_node | ram:0x9c0000 | 1 | 9 | 11 | 0 | 4 | yes |
 
 ## Query observations
 
@@ -59,8 +59,8 @@ Entry: ram:0x9c0000; local graph revision: 1; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-struct Node { Node *next; unsigned long long value; };
-void initialize(Node *p) { p->next = p; observe(p->next->value); }
+struct Node { Node *next; unsigned long long value; unsigned long long adjusted; };
+unsigned long long read_next_value(Node *p) { p->next = p; p->adjusted = p->next->value + 1; return p->adjusted; }
 ```
 
 ### Input Low P-code
@@ -72,14 +72,17 @@ void initialize(Node *p) { p->next = p; observe(p->next->value); }
 | ram:0x9c0002 | 0 | LOAD | u_9c0110:8 | 0x1:8, u_9c0108:8 |
 | ram:0x9c0003 | 0 | INT_ADD | u_9c0118:8 | u_9c0110:8, 0x10:8 |
 | ram:0x9c0004 | 0 | LOAD | u_9c0120:8 | 0x1:8, u_9c0118:8 |
-| ram:0x9c0005 | 0 | RETURN | — | 0x0:8 |
+| ram:0x9c0005 | 0 | INT_ADD | u_9c0128:8 | u_9c0120:8, 0x1:8 |
+| ram:0x9c0006 | 0 | INT_ADD | u_9c0130:8 | RCX, 0x20:8 |
+| ram:0x9c0007 | 0 | STORE | — | 0x1:8, u_9c0130:8, u_9c0128:8 |
+| ram:0x9c0008 | 0 | RETURN | — | u_9c0128:8 |
 
 ### CFG and exact incoming-edge slots
 
 ```mermaid
 flowchart TD
 F0_ENTRY([function entry])
-F0_B1["B1\nram:0x9c0000 … ram:0x9c0005\nops=6"]
+F0_B1["B1\nram:0x9c0000 … ram:0x9c0008\nops=9"]
 F0_ENTRY -->|entry e1| F0_B1
 class F0_ENTRY entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -97,17 +100,16 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 
 ```mermaid
 flowchart LR
-F0_V4["V4 SSA output\nu_9c0120:8"]
-F0_V5["V5 local entry\nRCX"]
-class F0_V5 entryPoint;
-F0_V6["V6 constant\n0x8:8\n0x8"]
-class F0_V6 constantValue;
-F0_V7["V7 constant\n0x1:8\n0x1"]
-class F0_V7 constantValue;
-F0_V8["V8 constant\n0x10:8\n0x10"]
+F0_V7["V7 local entry\nRCX"]
+class F0_V7 entryPoint;
+F0_V8["V8 constant\n0x8:8\n0x8"]
 class F0_V8 constantValue;
-F0_V9["V9 constant\n0x0:8\n0x0"]
+F0_V9["V9 constant\n0x1:8\n0x1"]
 class F0_V9 constantValue;
+F0_V10["V10 constant\n0x10:8\n0x10"]
+class F0_V10 constantValue;
+F0_V11["V11 constant\n0x20:8\n0x20"]
+class F0_V11 constantValue;
 F0_O1["O1 INT_ADD\nB1"]
 F0_O2["O2 STORE\nB1"]
 class F0_O2 loadStoreOperation;
@@ -116,20 +118,30 @@ class F0_O3 loadStoreOperation;
 F0_O4["O4 INT_ADD\nB1"]
 F0_O5["O5 LOAD\nB1"]
 class F0_O5 loadStoreOperation;
-F0_O6["O6 RETURN\nB1"]
-F0_V5 -->|input 0| F0_O1
-F0_V6 -->|input 1| F0_O1
-F0_V7 -->|input 0| F0_O2
+F0_O6["O6 INT_ADD\nB1"]
+F0_O7["O7 INT_ADD\nB1"]
+F0_O8["O8 STORE\nB1"]
+class F0_O8 loadStoreOperation;
+F0_O9["O9 RETURN\nB1"]
+F0_V7 -->|input 0| F0_O1
+F0_V8 -->|input 1| F0_O1
+F0_V9 -->|input 0| F0_O2
 F0_O1 -->|writes u_9c0108:8 / input 1| F0_O2
-F0_V5 -->|input 2| F0_O2
-F0_V7 -->|input 0| F0_O3
+F0_V7 -->|input 2| F0_O2
+F0_V9 -->|input 0| F0_O3
 F0_O1 -->|writes u_9c0108:8 / input 1| F0_O3
 F0_O3 -->|writes u_9c0110:8 / input 0| F0_O4
-F0_V8 -->|input 1| F0_O4
-F0_V7 -->|input 0| F0_O5
+F0_V10 -->|input 1| F0_O4
+F0_V9 -->|input 0| F0_O5
 F0_O4 -->|writes u_9c0118:8 / input 1| F0_O5
-F0_O5 -->|writes u_9c0120:8| F0_V4
-F0_V9 -->|input 0| F0_O6
+F0_O5 -->|writes u_9c0120:8 / input 0| F0_O6
+F0_V9 -->|input 1| F0_O6
+F0_V7 -->|input 0| F0_O7
+F0_V11 -->|input 1| F0_O7
+F0_V9 -->|input 0| F0_O8
+F0_O7 -->|writes u_9c0130:8 / input 1| F0_O8
+F0_O6 -->|writes u_9c0128:8 / input 2| F0_O8
+F0_O6 -->|writes u_9c0128:8 / input 0| F0_O9
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -140,12 +152,15 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x9c0000 + 0 | INT_ADD | V5, V6 | V1 | true | exact under CFG |
-| O2 | B1 | ram:0x9c0001 + 0 | STORE | V7, V1, V5 | — | true | exact under CFG |
-| O3 | B1 | ram:0x9c0002 + 0 | LOAD | V7, V1 | V2 | true | exact under CFG |
-| O4 | B1 | ram:0x9c0003 + 0 | INT_ADD | V2, V8 | V3 | true | exact under CFG |
-| O5 | B1 | ram:0x9c0004 + 0 | LOAD | V7, V3 | V4 | true | exact under CFG |
-| O6 | B1 | ram:0x9c0005 + 0 | RETURN | V9 | — | true | exact under CFG |
+| O1 | B1 | ram:0x9c0000 + 0 | INT_ADD | V7, V8 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x9c0001 + 0 | STORE | V9, V1, V7 | — | true | exact under CFG |
+| O3 | B1 | ram:0x9c0002 + 0 | LOAD | V9, V1 | V2 | true | exact under CFG |
+| O4 | B1 | ram:0x9c0003 + 0 | INT_ADD | V2, V10 | V3 | true | exact under CFG |
+| O5 | B1 | ram:0x9c0004 + 0 | LOAD | V9, V3 | V4 | true | exact under CFG |
+| O6 | B1 | ram:0x9c0005 + 0 | INT_ADD | V4, V9 | V5 | true | exact under CFG |
+| O7 | B1 | ram:0x9c0006 + 0 | INT_ADD | V7, V11 | V6 | true | exact under CFG |
+| O8 | B1 | ram:0x9c0007 + 0 | STORE | V9, V6, V5 | — | true | exact under CFG |
+| O9 | B1 | ram:0x9c0008 + 0 | RETURN | V5 | — | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -159,11 +174,13 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | V2 | SSA output | u_9c0110:8 | O3 | — |  | yes |
 | V3 | SSA output | u_9c0118:8 | O4 | — |  | yes |
 | V4 | SSA output | u_9c0120:8 | O5 | — |  | yes |
-| V5 | local entry | RCX | — | — |  | yes |
-| V6 | constant | 0x8:8 | — | 0x8 |  | yes |
-| V7 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V8 | constant | 0x10:8 | — | 0x10 |  | yes |
-| V9 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V5 | SSA output | u_9c0128:8 | O6 | — |  | yes |
+| V6 | SSA output | u_9c0130:8 | O7 | — |  | yes |
+| V7 | local entry | RCX | — | — |  | yes |
+| V8 | constant | 0x8:8 | — | 0x8 |  | yes |
+| V9 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V10 | constant | 0x10:8 | — | 0x10 |  | yes |
+| V11 | constant | 0x20:8 | — | 0x20 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -174,12 +191,17 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RCX (register offset 0x8, 8 bytes) | O1 INT_ADD input[0] | V5 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O1 INT_ADD input[0] | V7 | RCX (register offset 0x8, 8 bytes) |
 | RCX (register offset 0x8, 8 bytes) | O2 STORE input[1] | V1 | u_9c0108:8 |
-| RCX (register offset 0x8, 8 bytes) | O2 STORE input[2] | V5 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O2 STORE input[2] | V7 | RCX (register offset 0x8, 8 bytes) |
 | RCX (register offset 0x8, 8 bytes) | O3 LOAD input[1] | V1 | u_9c0108:8 |
 | RCX (register offset 0x8, 8 bytes) | O4 INT_ADD input[0] | V2 | u_9c0110:8 |
 | RCX (register offset 0x8, 8 bytes) | O5 LOAD input[1] | V3 | u_9c0118:8 |
+| RCX (register offset 0x8, 8 bytes) | O6 INT_ADD input[0] | V4 | u_9c0120:8 |
+| RCX (register offset 0x8, 8 bytes) | O7 INT_ADD input[0] | V7 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O8 STORE input[1] | V6 | u_9c0130:8 |
+| RCX (register offset 0x8, 8 bytes) | O8 STORE input[2] | V5 | u_9c0128:8 |
+| RCX (register offset 0x8, 8 bytes) | O9 RETURN input[0] | V5 | u_9c0128:8 |
 
 Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
 
@@ -198,9 +220,10 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
-| M1 | O2 | STORE | V1 | V5 | 8 | none observed | no |
+| M1 | O2 | STORE | V1 | V7 | 8 | none observed | no |
 | M2 | O3 | LOAD | V1 | V2 | 8 | M1 | no |
 | M3 | O5 | LOAD | V3 | V4 | 8 | M2 | no |
+| M4 | O8 | STORE | V6 | V5 | 8 | M3 | no |
 
 
 ## DFG traversal
@@ -217,13 +240,13 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 graph LR
 F0_V1(("self_linked_stack_node / V1 SSA output<br/>u_9c0108:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
 class F0_V1 traversalOrigin;
-F0_V5(["self_linked_stack_node / V5 local entry<br/>RCX"])
-class F0_V5 entryPoint;
-F0_V6(["self_linked_stack_node / V6 constant<br/>0x8:8<br/>0x8"])
-class F0_V6 constantValue;
+F0_V7(["self_linked_stack_node / V7 local entry<br/>RCX"])
+class F0_V7 entryPoint;
+F0_V8(["self_linked_stack_node / V8 constant<br/>0x8:8<br/>0x8"])
+class F0_V8 constantValue;
 F0_O1["self_linked_stack_node / O1 INT_ADD<br/>ram:0x9c0000<br/>writes u_9c0108:8<br/>inputs RCX, 0x8:8"]
-F0_O1 -->|value / def-use / must| F0_V5
-F0_O1 -->|value / def-use / must| F0_V6
+F0_O1 -->|value / def-use / must| F0_V7
+F0_O1 -->|value / def-use / must| F0_V8
 F0_V1 -->|value / def-use / must| F0_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -235,7 +258,7 @@ class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **8**; edges: **9**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **12**; nodes: **12**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -244,6 +267,7 @@ class F0_V1 traversalOrigin;
 F0_V2(["self_linked_stack_node / V2 SSA output<br/>u_9c0110:8<br/>def O3"])
 F0_V3(["self_linked_stack_node / V3 SSA output<br/>u_9c0118:8<br/>def O4"])
 F0_V4(["self_linked_stack_node / V4 SSA output<br/>u_9c0120:8<br/>def O5"])
+F0_V5(["self_linked_stack_node / V5 SSA output<br/>u_9c0128:8<br/>def O6"])
 F0_O2["self_linked_stack_node / O2 STORE<br/>ram:0x9c0001<br/>inputs 0x1:8, u_9c0108:8, RCX"]
 class F0_O2 loadStoreOperation;
 F0_O3["self_linked_stack_node / O3 LOAD<br/>ram:0x9c0002<br/>writes u_9c0110:8<br/>inputs 0x1:8, u_9c0108:8"]
@@ -251,16 +275,26 @@ class F0_O3 loadStoreOperation;
 F0_O4["self_linked_stack_node / O4 INT_ADD<br/>ram:0x9c0003<br/>writes u_9c0118:8<br/>inputs u_9c0110:8, 0x10:8"]
 F0_O5["self_linked_stack_node / O5 LOAD<br/>ram:0x9c0004<br/>writes u_9c0120:8<br/>inputs 0x1:8, u_9c0118:8"]
 class F0_O5 loadStoreOperation;
+F0_O6["self_linked_stack_node / O6 INT_ADD<br/>ram:0x9c0005<br/>writes u_9c0128:8<br/>inputs u_9c0120:8, 0x1:8"]
+F0_O8["self_linked_stack_node / O8 STORE<br/>ram:0x9c0007<br/>inputs 0x1:8, u_9c0130:8, u_9c0128:8"]
+class F0_O8 loadStoreOperation;
+F0_O9["self_linked_stack_node / O9 RETURN<br/>ram:0x9c0008<br/>inputs u_9c0128:8"]
 F0_V1 -->|address / must| F0_O2
 F0_V1 -->|address / must| F0_O3
 F0_V2 -->|value / def-use / must| F0_O4
 F0_V3 -->|address / must| F0_O5
+F0_V4 -->|value / def-use / must| F0_O6
+F0_V5 -->|value / def-use / must| F0_O8
+F0_V5 -->|value / def-use / must| F0_O9
 F0_O2 -.->|memory contents / may| F0_O3
 F0_O2 -.->|memory contents / may| F0_O5
 F0_O3 -->|value / def-use / must| F0_V2
 F0_O4 -->|value / def-use / must| F0_V3
 F0_O5 -->|value / def-use / must| F0_V4
+F0_O6 -->|value / def-use / must| F0_V5
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```

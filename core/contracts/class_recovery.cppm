@@ -848,6 +848,8 @@ enum class SemanticPointerAccessCapability : std::uint8_t {
 inline constexpr std::uint32_t semantic_regular_type_graph_maximum_node_budget{4096U};
 /// Maximum edge budget accepted for one query-built regular type graph.
 inline constexpr std::uint32_t semantic_regular_type_graph_maximum_edge_budget{16384U};
+/// Maximum machine type-use facts attached to one query-built regular type graph.
+inline constexpr std::uint32_t semantic_regular_type_graph_maximum_type_evidence_budget{65536U};
 
 /// Preserves one machine-use constraint and the provenance needed to explain it.
 struct SemanticTypeEvidence final {
@@ -2203,6 +2205,8 @@ struct SemanticRegularTypeGraphQuery final {
     std::uint32_t maximum_nodes{256U};
     /// Maximum field-to-content/pointee transitions returned by this query.
     std::uint32_t maximum_edges{1024U};
+    /// Maximum context-compatible machine type-use references attached to returned field routes.
+    std::uint32_t maximum_type_evidence{4096U};
 };
 
 /// Identifies one contextual object-view state in a finite regular type-shape graph.
@@ -2251,6 +2255,8 @@ struct SemanticRegularTypeGraphEdge final {
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
     /// True when the points-to target set can include unrepresented regions.
     bool target_set_open{true};
+    /// Model-local indexes of compatible type-use facts about the field-content value on this route.
+    std::vector<std::uint32_t> type_evidence_indexes;
 };
 
 /// Returns a bounded finite graph of candidate object layouts and pointer-field targets.
@@ -2267,6 +2273,8 @@ struct SemanticRegularTypeGraph final {
     std::uint32_t recursive_component_count{};
     /// Number of contextual group states dequeued during expansion.
     std::uint64_t traversed_group_states{};
+    /// Number of compatible type-use fact references retained on field routes.
+    std::uint32_t attached_type_evidence_count{};
     /// False when the model or query work bounds leave part of the graph unresolved.
     bool complete{};
     /// Stable reason such as node_budget, edge_budget, or source_model_partial; empty when complete.
@@ -2366,9 +2374,10 @@ public:
 
     /// Expands candidate object views into a bounded finite graph of field contents and possible pointee views.
     /// @param model Immutable semantic generation owning all referenced facts.
-    /// @param query Root group, optional context, and strict graph node/edge budgets.
+    /// @param query Root group, optional context, and strict graph node/edge/type-use budgets.
     /// @return Context-qualified graph whose recursive references point to existing nodes; its edges retain field
-    /// and points-to provenance and never imply SameType or SameObject.
+    /// and points-to provenance plus references to compatible field-content type-use facts; no edge implies SameType
+    /// or SameObject.
     /// @errors Returns invalid_argument for a stale model index, invalid root/context, or a zero/oversized budget.
     [[nodiscard]] virtual Result<SemanticRegularTypeGraph> query_regular_type_graph(
         const ProgramSemanticModel& model, SemanticRegularTypeGraphQuery query) const = 0;

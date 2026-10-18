@@ -127,6 +127,8 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                    static_cast<std::int64_t>(query.maximum_nodes));
     span.attribute("class_recovery.regular_type_graph_edge_budget",
                    static_cast<std::int64_t>(query.maximum_edges));
+    span.attribute("class_recovery.regular_type_graph_type_evidence_budget",
+                   static_cast<std::int64_t>(query.maximum_type_evidence));
     constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
     if (model.model_id.empty() || model.query_index.model_id != model.model_id ||
         query.root_group >= model.object_groups.size() ||
@@ -134,7 +136,9 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
         query.maximum_nodes == 0U ||
         query.maximum_nodes > semantic_regular_type_graph_maximum_node_budget ||
         query.maximum_edges == 0U ||
-        query.maximum_edges > semantic_regular_type_graph_maximum_edge_budget)
+        query.maximum_edges > semantic_regular_type_graph_maximum_edge_budget ||
+        query.maximum_type_evidence == 0U ||
+        query.maximum_type_evidence > semantic_regular_type_graph_maximum_type_evidence_budget)
     {
         const auto error = Error::make(
             DiagnosticCode::invalid_argument,
@@ -150,14 +154,21 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
     SemanticRegularTypeGraph graph;
     graph.model_id = model.model_id;
     graph.complete = model.complete;
-    if (!model.complete)
-        graph.truncation_reason = "source_model_partial";
 
     using ViewKey = std::pair<std::uint32_t, std::uint32_t>;
     std::map<ViewKey, std::uint32_t> node_by_view;
     std::deque<PendingView> pending;
     bool node_budget_reached{};
     bool edge_budget_reached{};
+    bool type_evidence_budget_reached{};
+    /// Adds one stable bounded cause while retaining every independent incompleteness source in fixed order.
+    /// @param reason Controlled truncation category, never input text or an unbounded identifier.
+    /// @return No value; appends the reason without duplicates.
+    const auto append_truncation_reason = [&](std::string_view reason) {
+        if (!graph.truncation_reason.empty())
+            graph.truncation_reason += "+";
+        graph.truncation_reason += reason;
+    };
 
     /// Interns one group/context view while preserving the strongest route seen for that exact state.
     /// @param group Candidate object-view identity from the immutable model.
@@ -280,6 +291,34 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                 edge.context_id = context;
                 edge.strength = strength;
                 edge.target_set_open = open;
+                if (!type_evidence_budget_reached && field.content_occurrence &&
+                    *field.content_occurrence < model.occurrences.size()) {
+                    const auto occurrence = *field.content_occurrence;
+                    const auto& evidence_postings = model.query_index.type_evidence_by_occurrence;
+                    auto evidence = std::lower_bound(
+                        evidence_postings.begin(), evidence_postings.end(),
+                        SemanticOccurrencePosting{occurrence, 0U},
+                        [](const SemanticOccurrencePosting& left, const SemanticOccurrencePosting& right) {
+                            return std::tie(left.occurrence, left.row_index) <
+                                   std::tie(right.occurrence, right.row_index);
+                        });
+                    for (; evidence != evidence_postings.end() && evidence->occurrence == occurrence; ++evidence) {
+                        if (evidence->row_index >= model.type_evidence.size())
+                            continue;
+                        const auto& fact = model.type_evidence[evidence->row_index];
+                        if (fact.subject_occurrence != occurrence ||
+                            !compatible_type_graph_context(context, fact.context_id))
+                            continue;
+                        // Type-use facts refine interpretation of the value node but do not invent a declared
+                        // source type. Exhaustion omits only annotations; the structural field route is retained.
+                        if (graph.attached_type_evidence_count >= query.maximum_type_evidence) {
+                            type_evidence_budget_reached = true;
+                            break;
+                        }
+                        edge.type_evidence_indexes.push_back(evidence->row_index);
+                        ++graph.attached_type_evidence_count;
+                    }
+                }
                 graph.edges.push_back(std::move(edge));
                 return true;
             };
@@ -334,20 +373,28 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
         }
     }
 
-    if (node_budget_reached && graph.truncation_reason.empty())
-        graph.truncation_reason = "node_budget";
-    if (edge_budget_reached && graph.truncation_reason.empty())
-        graph.truncation_reason = "edge_budget";
+    if (!model.complete)
+        append_truncation_reason("source_model_partial");
+    if (node_budget_reached)
+        append_truncation_reason("node_budget");
+    if (edge_budget_reached)
+        append_truncation_reason("edge_budget");
+    if (type_evidence_budget_reached)
+        append_truncation_reason("type_evidence_budget");
     graph.complete = graph.truncation_reason.empty();
     identify_recursive_type_graph_components(graph);
     span.attribute("class_recovery.regular_type_graph_node_count",
                    static_cast<std::int64_t>(graph.nodes.size()));
     span.attribute("class_recovery.regular_type_graph_edge_count",
                    static_cast<std::int64_t>(graph.edges.size()));
+    span.attribute("class_recovery.regular_type_graph_attached_type_evidence_count",
+                   static_cast<std::int64_t>(graph.attached_type_evidence_count));
     span.attribute("class_recovery.regular_type_graph_recursive_component_count",
                    static_cast<std::int64_t>(graph.recursive_component_count));
     span.attribute("class_recovery.regular_type_graph_traversed_state_count",
                    static_cast<std::int64_t>(graph.traversed_group_states));
+    span.attribute("class_recovery.regular_type_graph_truncation_reason",
+                   graph.truncation_reason.empty() ? std::string{"none"} : graph.truncation_reason);
     span.attribute("class_recovery.regular_type_graph_complete", graph.complete);
     if (graph.recursive_component_count != 0U || !graph.complete) {
         telemetry::log_required(
@@ -355,9 +402,14 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
             "Built a finite contextual type-shape graph",
             std::array{telemetry::Field{"node_count", static_cast<std::int64_t>(graph.nodes.size())},
                        telemetry::Field{"edge_count", static_cast<std::int64_t>(graph.edges.size())},
+                       telemetry::Field{"attached_type_evidence_count",
+                                        static_cast<std::int64_t>(graph.attached_type_evidence_count)},
                        telemetry::Field{"recursive_component_count",
                                         static_cast<std::int64_t>(graph.recursive_component_count)},
-                       telemetry::Field{"complete", graph.complete}});
+                       telemetry::Field{"complete", graph.complete},
+                       telemetry::Field{"truncation_reason",
+                                        graph.truncation_reason.empty() ? std::string{"none"}
+                                                                        : graph.truncation_reason}});
     }
     span.result(graph.complete ? "ok" : "partial");
     return graph;

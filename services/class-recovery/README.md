@@ -88,11 +88,16 @@ report graphs include each relation's boundary occurrence in the edge label so t
 values remain visually distinguishable.
 
 The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`,
-`query_use_observations`, `query_memory_alias`, `query_points_to_facts`, `query_escape_facts`, and `explain` for bounded
+`query_use_observations`, `query_memory_alias`, `query_points_to_facts`, `query_escape_facts`,
+`query_regular_type_graph`, and `explain` for bounded
 client access to contexts, storage origins, candidate fields, explicit machine-use roles, possible target regions and
 byte coordinates, lifetime escape routes, pairwise field-range overlap and exact bit mappings, type evidence,
 provenance relations, and unresolved frontiers. Unknown or unrelated pointer roots remain unresolved rather than
 being treated as disjoint. Object-group queries return the persisted address-space or activation-scoped origin directly.
+The regular type graph additionally attaches context-compatible type-use evidence references to field-content routes,
+including scalar interpretations and pointee read/write requirements. Its independent annotation budget can make the
+query partial without dropping structural routes, and these annotations remain machine evidence rather than nominal
+source type declarations.
 `create_memory_region_overlay` exports a separate immutable Global DFG query view for exact absolute-storage field
 observations. It pins each binding to the source function body revision and target snapshot, uses stable abstract-region
 identity plus signed byte coordinates, and drops access rows whose contextual owners disagree. The initial exporter
