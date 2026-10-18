@@ -59,6 +59,66 @@ export namespace recode::runtime::projections {
 
 namespace core = recode::core;
 
+/// Names the selected durable-history action used to recover a project projection.
+enum class ProjectionRecoveryStrategy {
+    /// The stored SQLite checkpoint exactly matches current event and object history.
+    verified_projection,
+    /// A verified checkpoint is behind history, so only its missing event tail is persisted.
+    tail_replay,
+    /// The checkpoint is absent or invalid, so disposable SQLite rows are recreated from active history.
+    full_rebuild
+};
+
+/// Describes progress after one bounded event-history batch has been applied and durably handled.
+struct ProjectionRecoveryProgress final {
+    /// Number of project events applied to the in-memory model through this batch.
+    std::uint64_t events_read_for_memory{};
+    /// Number of bounded event batches fully processed so far.
+    std::uint64_t batches_completed{};
+    /// Global project revision represented at the end of the latest batch.
+    core::Revision through_revision;
+};
+
+/// Reports progress after a complete bounded history batch.
+using ProjectionRecoveryProgressCallback = std::function<void(const ProjectionRecoveryProgress&)>;
+
+/// Controls cancellation and optional progress reporting for a bounded projection recovery.
+struct ProjectionRecoveryOptions final {
+    /// Stop request checked before recovery and between streamed history events and batches.
+    core::contracts::CancellationToken cancellation;
+    /// Optional callback invoked after a complete batch; exceptions fail recovery with a diagnostic.
+    ProjectionRecoveryProgressCallback progress;
+};
+
+/// Summarizes whether open reused a current projection, replayed its tail, or rebuilt durable rows.
+struct ProjectionRecoverySummary final {
+    /// Durable history strategy selected after checkpoint and object-manifest validation.
+    ProjectionRecoveryStrategy strategy{ProjectionRecoveryStrategy::full_rebuild};
+    /// Project events streamed into the in-memory software model, including already durable history.
+    std::uint64_t events_read_for_memory{};
+    /// Project events newly persisted into SQLite during this recovery.
+    std::uint64_t events_persisted_to_sqlite{};
+    /// Bounded history batches consumed while restoring the in-memory model.
+    std::uint64_t batches_processed{};
+    /// Last global project sequence represented by both recovered projections.
+    core::Revision final_revision;
+};
+
+/// Returns the stable telemetry label assigned to a projection recovery strategy.
+/// @param strategy Selected durable-history recovery path.
+/// @return Low-cardinality English label suitable for traces, logs, and summaries.
+[[nodiscard]] inline std::string_view projection_recovery_strategy_name(ProjectionRecoveryStrategy strategy) {
+    switch (strategy) {
+    case ProjectionRecoveryStrategy::verified_projection:
+        return "verified_projection";
+    case ProjectionRecoveryStrategy::tail_replay:
+        return "tail_replay";
+    case ProjectionRecoveryStrategy::full_rebuild:
+        return "full_rebuild";
+    }
+    return "unknown";
+}
+
 /// Coordinates append, projection apply, checkpoint persistence, and publication.
 class ProjectionCoordinator final {
 public:
@@ -279,83 +339,258 @@ private:
     }
 
 public:
-    /// Rebuilds the in-memory and durable projection from event history.
-    /// @param project Project identity that scopes this operation.
+    /// Reuses a verified durable checkpoint and materializes only any missing SQLite event tail.
+    /// @param project Project identity whose event history and projection are recovered.
+    /// @param options Cancellation and optional bounded-batch progress callback.
+    /// @return Strategy and event counts after recovery, or a history, projection, cancellation, or storage error.
+    [[nodiscard]] core::Result<ProjectionRecoverySummary>
+    recover(const core::ProjectId& project, ProjectionRecoveryOptions options = {}) {
+        return recover_impl(project, false, std::move(options));
+    }
+
+    /// Rebuilds the in-memory model and disposable SQLite projection from the complete active event history.
+    /// @param project Project identity whose event history and projection are rebuilt.
+    /// @return Success after the in-memory and SQLite projections match current history, or the first failure.
     [[nodiscard]] core::Result<void> rebuild(const core::ProjectId& project) {
-        telemetry::Span span{"projection.rebuild", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "projections"};
-        span.attribute("recode.project.id", project.value());
-        span.attribute("recode.projection.rebuild.strategy", "full_history_rebuild");
-        span.attribute("recode.project.revision.checkpoint_before",
-                       static_cast<std::int64_t>(projection_->checkpoint().value));
-        std::scoped_lock lock(mutex_);
-        telemetry::Span read_span{"projection.rebuild.read_history", telemetry::current_operation_id(),
-                                  telemetry::SpanKind::internal, "event_store"};
-        telemetry::Span apply_span{"projection.rebuild.apply_history", telemetry::current_operation_id(),
-                                   telemetry::SpanKind::internal, "projections"};
-        telemetry::Span persist_span{"projection.rebuild.persist_history", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "storage"};
-        std::size_t event_count{};
-        std::size_t batch_count{};
-        const core::contracts::EventHistoryReader read_history = [&](
-            const core::contracts::EventBatchVisitor& visitor) -> core::Result<void> {
-            return store_->for_each_batch(
-                project, core::Revision{1U}, core::contracts::target_event_chunk_count,
-                [&](std::span<const core::events::EventEnvelope> events) -> core::Result<void> {
-                    read_span.attribute("recode.projection.rebuild.event_count",
-                                        static_cast<std::int64_t>(event_count + events.size()));
-                    if (const auto applied = visitor(events); !applied) {
-                        apply_span.fail(applied.error(), "event_batch_apply");
-                        return std::unexpected(applied.error());
-                    }
-                    if (const auto persisted = projection_store_->persist_batch(events); !persisted) {
-                        persist_span.fail(persisted.error(), "event_batch_persist");
-                        return std::unexpected(persisted.error());
-                    }
-                    event_count += events.size();
-                    ++batch_count;
-                    return {};
-                });
-        };
-        if (const auto rebuilt = projection_->rebuild_stream(read_history); !rebuilt) {
-            read_span.fail(rebuilt.error(), "history_stream");
-            span.attribute("recode.projection.rebuild.failure_stage", "stream_apply_or_persist");
-            span.fail("Projection rebuild could not stream, apply, or persist event history");
+        // Explicit rebuild callers request repair even when a checkpoint looks current; normal project open uses recover.
+        auto rebuilt = recover_impl(project, true, {});
+        if (!rebuilt)
             return std::unexpected(rebuilt.error());
-        }
-        read_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
-        read_span.attribute("recode.projection.rebuild.batch_count", static_cast<std::int64_t>(batch_count));
-        read_span.result("streamed");
-        apply_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
-        apply_span.result("rebuilt");
-        persist_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
-        persist_span.attribute("recode.projection.rebuild.batch_count", static_cast<std::int64_t>(batch_count));
-        persist_span.result("persisted");
-        telemetry::Span flush_span{"projection.rebuild.flush", telemetry::current_operation_id(),
-                                   telemetry::SpanKind::internal, "storage"};
-        if (const auto flushed = projection_store_->flush(); !flushed) {
-            flush_span.fail(flushed.error().message);
-            span.attribute("recode.projection.rebuild.failure_stage", "flush");
-            span.fail("Projection rebuild checkpoint flush failed");
-            return flushed;
-        }
-        flush_span.result("passive_checkpoint_requested");
-        span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
-        span.attribute("recode.project.revision.checkpoint_after",
-                       static_cast<std::int64_t>(projection_->checkpoint().value));
-        span.result("full_history_rebuilt");
-        telemetry::log(telemetry::Severity::info, "projections", "Project projection rebuilt from full history",
-                       std::array{telemetry::Field{"recode.project.id", project.value()},
-                                  telemetry::Field{"recode.projection.rebuild.strategy",
-                                                   std::string{"full_history_rebuild"}},
-                                  telemetry::Field{"recode.projection.rebuild.event_count",
-                                                   static_cast<std::int64_t>(event_count)},
-                                  telemetry::Field{"recode.project.revision.checkpoint_after",
-                                                   static_cast<std::int64_t>(projection_->checkpoint().value)}});
         return {};
     }
 
 private:
+    /// Validates a durable checkpoint, then restores memory from bounded history batches and persists only its tail.
+    /// @param project Project identity whose event history and projection are recovered.
+    /// @param force_full_rebuild Whether callers explicitly require an empty SQLite projection before materialization.
+    /// @param options Cancellation and optional progress callback kept alive through the synchronous history scan.
+    /// @return Recovery strategy and bounded event totals, or an integrity, storage, callback, or cancellation error.
+    [[nodiscard]] core::Result<ProjectionRecoverySummary>
+    recover_impl(const core::ProjectId& project, bool force_full_rebuild, ProjectionRecoveryOptions options) {
+        telemetry::Span span{"projection.recover", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projections"};
+        span.attribute("recode.project.id", project.value());
+        const auto cancelled = [] {
+            return core::Error::make(core::DiagnosticCode::cancelled, "Project projection recovery was cancelled");
+        };
+        if (options.cancellation.stop_requested()) {
+            span.result("cancelled_before_recovery");
+            return std::unexpected(cancelled());
+        }
+
+        std::scoped_lock lock(mutex_);
+        const auto head = store_->last_revision(project);
+        if (!head) {
+            span.fail(head.error(), "read_event_history_head");
+            return std::unexpected(head.error());
+        }
+        span.attribute("recode.project.revision.history_head", static_cast<std::int64_t>(head->value));
+
+        std::optional<core::contracts::ProjectionCheckpoint> checkpoint;
+        bool checkpoint_is_current{};
+        std::string fallback_reason{"checkpoint_missing"};
+        if (!force_full_rebuild) {
+            const auto loaded = projection_store_->checkpoint_state(project);
+            if (!loaded) {
+                fallback_reason = "checkpoint_unreadable";
+            } else if (*loaded) {
+                checkpoint = **loaded;
+                if (checkpoint->revision.value > head->value) {
+                    fallback_reason = "checkpoint_ahead_of_history";
+                } else {
+                    const auto position = store_->history_position(project, checkpoint->revision);
+                    if (!position) {
+                        span.fail(position.error(), "verify_checkpoint_history_prefix");
+                        return std::unexpected(position.error());
+                    }
+                    if (!*position) {
+                        fallback_reason = "checkpoint_not_at_event_boundary";
+                    } else {
+                        const auto& exact_prefix = **position;
+                        const auto expected_branch =
+                            core::contracts::projection_branch_identity(project, exact_prefix.prefix_identity);
+                        if (checkpoint->project != project ||
+                            checkpoint->last_event_id != exact_prefix.last_event_id ||
+                            checkpoint->log_prefix_identity != exact_prefix.prefix_identity ||
+                            checkpoint->branch_identity != expected_branch) {
+                            fallback_reason = "checkpoint_history_branch_mismatch";
+                        } else {
+                            const auto current = projection_store_->checkpoint_state_is_current(*checkpoint);
+                            if (!current) {
+                                fallback_reason = "checkpoint_object_manifest_unavailable";
+                            } else if (!*current) {
+                                fallback_reason = "checkpoint_schema_resolver_or_object_manifest_stale";
+                            } else {
+                                checkpoint_is_current = true;
+                                fallback_reason.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            fallback_reason = "explicit_full_rebuild";
+        }
+
+        if (options.cancellation.stop_requested()) {
+            span.result("cancelled_before_materialization");
+            return std::unexpected(cancelled());
+        }
+        if (!checkpoint_is_current) {
+            const auto reset = projection_store_->reset_for_rebuild(project);
+            if (!reset) {
+                span.attribute("recode.projection.recovery.fallback_reason", fallback_reason);
+                span.fail(reset.error(), "reset_disposable_projection");
+                return std::unexpected(reset.error());
+            }
+        }
+
+        ProjectionRecoverySummary summary;
+        summary.strategy = !checkpoint_is_current
+                               ? ProjectionRecoveryStrategy::full_rebuild
+                               : (checkpoint->revision.value == head->value
+                                      ? ProjectionRecoveryStrategy::verified_projection
+                                      : ProjectionRecoveryStrategy::tail_replay);
+        const auto durable_revision = checkpoint_is_current ? checkpoint->revision.value : 0U;
+        span.attribute("recode.projection.recovery.strategy",
+                       projection_recovery_strategy_name(summary.strategy));
+        span.attribute("recode.projection.recovery.fallback_reason", fallback_reason);
+        span.attribute("recode.project.revision.checkpoint_before",
+                       static_cast<std::int64_t>(checkpoint_is_current ? checkpoint->revision.value : 0U));
+        telemetry::Span read_span{"projection.recover.read_history", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "event_store"};
+        telemetry::Span apply_span{"projection.recover.apply_history", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "projections"};
+        telemetry::Span persist_span{"projection.recover.persist_tail", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "storage"};
+        std::uint64_t last_read_sequence{};
+        const core::contracts::EventHistoryReader read_history = [&](
+            const core::contracts::EventBatchVisitor& visitor) -> core::Result<void> {
+            return store_->for_each_batch_with_position(
+                project, core::Revision{1U}, core::contracts::target_event_chunk_count,
+                [&](std::span<const core::events::EventEnvelope> events,
+                    const core::contracts::EventHistoryPosition& history_position) -> core::Result<void> {
+                    if (options.cancellation.stop_requested())
+                        return std::unexpected(cancelled());
+                    for (const auto& event : events) {
+                        if (event.project != project || event.global_sequence <= last_read_sequence ||
+                            event.global_sequence > head->value) {
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Project history contains a wrong project identity or discontinuous event order"));
+                        }
+                        last_read_sequence = event.global_sequence;
+                    }
+                    if (const auto applied = visitor(events); !applied) {
+                        apply_span.fail(applied.error(), "event_batch_apply");
+                        return std::unexpected(applied.error());
+                    }
+                    const auto first_pending = std::ranges::upper_bound(
+                        events, durable_revision, std::ranges::less{}, &core::events::EventEnvelope::global_sequence);
+                    const auto tail = events.subspan(static_cast<std::size_t>(first_pending - events.begin()));
+                    if (!tail.empty()) {
+                        if (const auto persisted = projection_store_->persist_batch(tail, history_position); !persisted) {
+                            persist_span.fail(persisted.error(), "event_batch_persist");
+                            return std::unexpected(persisted.error());
+                        }
+                        summary.events_persisted_to_sqlite += static_cast<std::uint64_t>(tail.size());
+                    }
+                    summary.events_read_for_memory += static_cast<std::uint64_t>(events.size());
+                    ++summary.batches_processed;
+                    if (options.progress) {
+                        const ProjectionRecoveryProgress progress{
+                            summary.events_read_for_memory, summary.batches_processed,
+                            events.empty() ? core::Revision{last_read_sequence}
+                                           : core::Revision{events.back().global_sequence}};
+                        try {
+                            options.progress(progress);
+                        } catch (const std::exception&) {
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::projection_failure,
+                                "Project projection progress callback failed",
+                                "Retry recovery without a throwing progress callback."));
+                        } catch (...) {
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::projection_failure,
+                                "Project projection progress callback failed with an unknown exception",
+                                "Retry recovery without a throwing progress callback."));
+                        }
+                    }
+                    return {};
+                });
+        };
+        if (const auto rebuilt = projection_->rebuild_stream(read_history, options.cancellation); !rebuilt) {
+            read_span.fail(rebuilt.error(), "history_stream");
+            span.attribute("recode.projection.recovery.failure_stage", "stream_apply_or_persist");
+            span.fail(rebuilt.error(), "stream_apply_or_persist");
+            return std::unexpected(rebuilt.error());
+        }
+        if (last_read_sequence != head->value || projection_->checkpoint().value != head->value) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Recovered project projection revision does not match the authoritative event-history head");
+            span.attribute("recode.projection.recovery.last_streamed_sequence",
+                           static_cast<std::int64_t>(last_read_sequence));
+            span.fail(error, "validate_recovered_revision");
+            return std::unexpected(error);
+        }
+        read_span.attribute("recode.projection.recovery.events_read_for_memory",
+                            static_cast<std::int64_t>(summary.events_read_for_memory));
+        read_span.attribute("recode.projection.recovery.batch_count",
+                            static_cast<std::int64_t>(summary.batches_processed));
+        read_span.result("streamed");
+        apply_span.attribute("recode.projection.recovery.events_read_for_memory",
+                             static_cast<std::int64_t>(summary.events_read_for_memory));
+        apply_span.result("rebuilt");
+        persist_span.attribute("recode.projection.recovery.events_persisted_to_sqlite",
+                               static_cast<std::int64_t>(summary.events_persisted_to_sqlite));
+        persist_span.attribute("recode.projection.recovery.batch_count",
+                               static_cast<std::int64_t>(summary.batches_processed));
+        persist_span.result(summary.events_persisted_to_sqlite == 0U ? "no_tail" : "tail_persisted");
+        if (summary.events_persisted_to_sqlite != 0U) {
+            telemetry::Span flush_span{"projection.recover.flush", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "storage"};
+            if (const auto flushed = projection_store_->flush(); !flushed) {
+                flush_span.fail(flushed.error(), "passive_checkpoint");
+                span.attribute("recode.projection.recovery.failure_stage", "flush");
+                span.fail(flushed.error(), "flush");
+                return std::unexpected(flushed.error());
+            }
+            flush_span.result("passive_checkpoint_requested");
+        }
+        const auto durable_head = projection_store_->checkpoint(project);
+        if (!durable_head || durable_head->value != head->value) {
+            const auto error = durable_head
+                                   ? core::Error::make(
+                                         core::DiagnosticCode::projection_failure,
+                                         "Durable SQLite projection checkpoint does not match the event-history head")
+                                   : durable_head.error();
+            span.fail(error, "validate_durable_revision");
+            return std::unexpected(error);
+        }
+        summary.final_revision = *head;
+        span.attribute("recode.projection.recovery.events_read_for_memory",
+                       static_cast<std::int64_t>(summary.events_read_for_memory));
+        span.attribute("recode.projection.recovery.events_persisted_to_sqlite",
+                       static_cast<std::int64_t>(summary.events_persisted_to_sqlite));
+        span.attribute("recode.projection.recovery.batch_count",
+                       static_cast<std::int64_t>(summary.batches_processed));
+        span.attribute("recode.project.revision.checkpoint_after",
+                       static_cast<std::int64_t>(summary.final_revision.value));
+        span.result(projection_recovery_strategy_name(summary.strategy));
+        telemetry::log(telemetry::Severity::info, "projections", "Project projection recovered from event history",
+                       std::array{telemetry::Field{"recode.project.id", project.value()},
+                                  telemetry::Field{"recode.projection.recovery.strategy",
+                                                   std::string{projection_recovery_strategy_name(summary.strategy)}},
+                                  telemetry::Field{"recode.projection.recovery.events_read_for_memory",
+                                                   static_cast<std::int64_t>(summary.events_read_for_memory)},
+                                  telemetry::Field{"recode.projection.recovery.events_persisted_to_sqlite",
+                                                   static_cast<std::int64_t>(summary.events_persisted_to_sqlite)},
+                                  telemetry::Field{"recode.project.revision.checkpoint_after",
+                                                   static_cast<std::int64_t>(summary.final_revision.value)}});
+        return summary;
+    }
+
     /// Serializes event commits with their corresponding projection updates.
     std::mutex mutex_;
     /// The store associated with this projection coordinator.

@@ -1280,5 +1280,302 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies a current checkpoint writes no history, a one-event tail writes one row, and an ahead checkpoint rebuilds.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryReusesCurrentCheckpointAndReplaysOnlyMissingTail) {
+    const auto directory = temporary_project_path("projection-fast-open");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-fast-open-project"};
+    const core::CorrelationId correlation{"projection-fast-open-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    // Stable symbols produce ordinary reducer events without introducing object-store dependencies.
+    const auto make_symbol_event = [&](std::string id, std::string name) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::move(id)};
+        symbol.name = std::move(name);
+        symbol.namespace_name = "recovery";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+    const auto first = make_symbol_event("fast-open-first", "First");
+    const auto first_commit = coordinator.commit(project, std::span{&first, 1U});
+    ASSERT_TRUE(first_commit);
+
+    const auto current_recovery = coordinator.recover(project);
+    ASSERT_TRUE(current_recovery);
+    EXPECT_EQ(current_recovery->strategy, projections::ProjectionRecoveryStrategy::verified_projection);
+    EXPECT_EQ(current_recovery->events_persisted_to_sqlite, 0U);
+    EXPECT_EQ(current_recovery->events_read_for_memory, 1U);
+    auto history = projection_store->event_history_page(core::events::EventHistoryFilter{.page_size = 16U});
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->items.size(), 1U);
+
+    const auto second = make_symbol_event("fast-open-second", "Second");
+    const auto second_append = (*log)->append(project, std::span{&second, 1U});
+    ASSERT_TRUE(second_append);
+    const auto tail_recovery = coordinator.recover(project);
+    ASSERT_TRUE(tail_recovery);
+    EXPECT_EQ(tail_recovery->strategy, projections::ProjectionRecoveryStrategy::tail_replay);
+    EXPECT_EQ(tail_recovery->events_persisted_to_sqlite, 1U);
+    EXPECT_EQ(tail_recovery->final_revision, second_append->committed_revision);
+    EXPECT_EQ(projection->symbols().size(), 2U);
+    history = projection_store->event_history_page(core::events::EventHistoryFilter{.page_size = 16U});
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->items.size(), 2U);
+
+    // A numerically ahead checkpoint cannot be trusted and must trigger a full derivation from the log.
+    auto tamper = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(tamper);
+    ASSERT_TRUE((*tamper)->execute("UPDATE projection_checkpoint SET sequence=99 WHERE project_id='projection-fast-open-project';"));
+    (*tamper).reset();
+    const auto ahead_recovery = coordinator.recover(project);
+    ASSERT_TRUE(ahead_recovery);
+    EXPECT_EQ(ahead_recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(ahead_recovery->events_persisted_to_sqlite, 2U);
+    EXPECT_EQ(projection->checkpoint(), second_append->committed_revision);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies SQLite and RAM reduce an idempotent retry whose caller draft order interleaves old and new revisions.
+TEST(RuntimeInfrastructureTest, ProjectionCommitPersistsMixedIdempotentRetryInSequenceOrder) {
+    const auto directory = temporary_project_path("projection-idempotent-order");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-idempotent-order-project"};
+    const core::CorrelationId correlation{"projection-idempotent-order-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    // Recreating the same symbol yields the same stable event identity for the idempotent duplicate draft.
+    const auto make_symbol_event = [&](std::string id, std::string name) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::move(id)};
+        symbol.name = std::move(name);
+        symbol.namespace_name = "idempotent-order";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+
+    const auto first = make_symbol_event("idempotent-order-first", "First");
+    const auto initial = coordinator.commit(project, std::span{&first, 1U});
+    ASSERT_TRUE(initial);
+    const auto new_event = make_symbol_event("idempotent-order-second", "Second");
+    const std::array retried_drafts{new_event, first};
+    const auto retry = coordinator.commit(project, retried_drafts);
+    ASSERT_TRUE(retry) << (retry ? "" : retry.error().message);
+    ASSERT_EQ(retry->batch.events.size(), 2U);
+    EXPECT_EQ(retry->batch.events[0].global_sequence, 2U);
+    EXPECT_EQ(retry->batch.events[1].global_sequence, 1U);
+    EXPECT_EQ(projection->checkpoint(), core::Revision{2U});
+    EXPECT_EQ(projection->symbols().size(), 2U);
+    const auto checkpoint = projection_store->checkpoint_state(project);
+    ASSERT_TRUE(checkpoint);
+    ASSERT_TRUE(*checkpoint);
+    EXPECT_EQ((**checkpoint).revision, core::Revision{2U});
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies a same-sequence divergent event branch invalidates the stored prefix and replaces all durable rows.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRejectsDivergentHistoryAtTheSameSequence) {
+    const auto directory = temporary_project_path("projection-divergent-branch");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-divergent-project"};
+    const core::CorrelationId correlation{"projection-divergent-correlation"};
+    {
+        auto original_log = event_store::AppendOnlyLog::open(directory / "original.log");
+        ASSERT_TRUE(original_log);
+        auto original_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *original_log);
+        ASSERT_TRUE(original_store->open(project));
+        auto original_projection = std::make_shared<projections::SoftwareModelProjection>(project, original_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator =
+            projections::ProjectionCoordinator{*original_log, original_projection, original_store, bus};
+        core::Symbol original;
+        original.id = core::EntityId{"divergent-symbol"};
+        original.name = "Original branch";
+        original.namespace_name = "recovery";
+        original.source = core::SymbolSource::analysis;
+        const auto draft = core::events::symbol_state_changed(project, original, correlation);
+        const auto committed = coordinator.commit(project, std::span{&draft, 1U});
+        ASSERT_TRUE(committed);
+        EXPECT_EQ(committed->committed_revision, core::Revision{1U});
+    }
+
+    auto divergent_log = event_store::AppendOnlyLog::open(directory / "divergent.log");
+    ASSERT_TRUE(divergent_log);
+    core::Symbol divergent;
+    divergent.id = core::EntityId{"divergent-symbol"};
+    divergent.name = "Replacement branch";
+    divergent.namespace_name = "recovery";
+    divergent.source = core::SymbolSource::analysis;
+    const auto divergent_draft = core::events::symbol_state_changed(project, divergent, correlation);
+    const auto branch_append = (*divergent_log)->append(project, std::span{&divergent_draft, 1U});
+    ASSERT_TRUE(branch_append);
+    ASSERT_EQ(branch_append->committed_revision, core::Revision{1U});
+
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *divergent_log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*divergent_log, projection, projection_store, bus};
+    const auto recovery = coordinator.recover(project);
+    ASSERT_TRUE(recovery);
+    EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
+    const auto symbols = projection->symbols();
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().name, "Replacement branch");
+    const auto checkpoint = projection_store->checkpoint_state(project);
+    ASSERT_TRUE(checkpoint);
+    ASSERT_TRUE(*checkpoint);
+    EXPECT_EQ((**checkpoint).last_event_id, branch_append->batch.events.front().event_id);
+    EXPECT_EQ((**checkpoint).revision, branch_append->committed_revision);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies deleted and malformed SQLite files both rebuild from event history with identical current rows.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlite) {
+    const auto directory = temporary_project_path("projection-disposable-sqlite");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-disposable-project"};
+    const core::CorrelationId correlation{"projection-disposable-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    std::vector<core::Symbol> expected_symbols;
+    {
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        for (std::size_t index = 0U; index < 2U; ++index) {
+            core::Symbol symbol;
+            symbol.id = core::EntityId{"disposable-symbol-" + std::to_string(index)};
+            symbol.name = "Symbol " + std::to_string(index);
+            symbol.namespace_name = "recovery";
+            symbol.source = core::SymbolSource::analysis;
+            expected_symbols.push_back(symbol);
+            const auto draft = core::events::symbol_state_changed(project, symbol, correlation);
+            ASSERT_TRUE(coordinator.commit(project, std::span{&draft, 1U}));
+        }
+    }
+
+    // Remove only the replaceable projection and its SQLite journal sidecars; the event log remains authoritative.
+    const std::array projection_files{database_path, std::filesystem::path{database_path.string() + "-wal"},
+                                      std::filesystem::path{database_path.string() + "-shm"},
+                                      std::filesystem::path{database_path.string() + "-journal"}};
+    for (const auto& path : projection_files) {
+        std::error_code error;
+        static_cast<void>(std::filesystem::remove(path, error));
+        ASSERT_FALSE(error);
+    }
+    {
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        const auto recovery = coordinator.recover(project);
+        ASSERT_TRUE(recovery);
+        EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+        EXPECT_EQ(recovery->events_persisted_to_sqlite, 2U);
+        EXPECT_EQ(projection->symbols().size(), expected_symbols.size());
+        for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
+            EXPECT_EQ(projection->symbols()[index].name, expected_symbols[index].name);
+    }
+
+    {
+        std::ofstream corrupt(database_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(corrupt);
+        corrupt << "not a SQLite database";
+        corrupt.close();
+        ASSERT_TRUE(corrupt);
+    }
+    auto recovered_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(recovered_store->open(project));
+    auto recovered_projection = std::make_shared<projections::SoftwareModelProjection>(project, recovered_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, recovered_projection, recovered_store, bus};
+    const auto corrupt_recovery = coordinator.recover(project);
+    ASSERT_TRUE(corrupt_recovery);
+    EXPECT_EQ(corrupt_recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(corrupt_recovery->events_persisted_to_sqlite, 2U);
+    ASSERT_EQ(recovered_projection->symbols().size(), expected_symbols.size());
+    for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
+        EXPECT_EQ(recovered_projection->symbols()[index].name, expected_symbols[index].name);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies each completed SQLite batch remains resumable when cancellation interrupts a bounded history scan.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryCancellationResumesAfterTheDurableBatch) {
+    constexpr std::size_t event_count{core::contracts::target_event_chunk_count + 6U};
+    const auto directory = temporary_project_path("projection-cancel-resume");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-cancel-resume-project"};
+    const core::CorrelationId correlation{"projection-cancel-resume-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    std::vector<core::events::EventDraft> drafts;
+    drafts.reserve(event_count);
+    for (std::size_t index = 0U; index < event_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"cancel-resume-symbol-" + std::to_string(index)};
+        symbol.name = "Symbol " + std::to_string(index);
+        symbol.namespace_name = "recovery";
+        symbol.source = core::SymbolSource::analysis;
+        drafts.push_back(core::events::symbol_state_changed(project, symbol, correlation));
+    }
+    const auto appended = (*log)->append(project, std::span{drafts});
+    ASSERT_TRUE(appended);
+
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    core::contracts::OperationControl control;
+    projections::ProjectionRecoveryOptions options;
+    options.cancellation = control.cancellation();
+    options.progress = [&control](const projections::ProjectionRecoveryProgress& progress) {
+        if (progress.batches_completed == 1U)
+            control.request_cancel();
+    };
+    const auto interrupted = coordinator.recover(project, std::move(options));
+    ASSERT_FALSE(interrupted);
+    EXPECT_EQ(interrupted.error().code, core::DiagnosticCode::cancelled);
+    const auto durable_prefix = projection_store->checkpoint(project);
+    ASSERT_TRUE(durable_prefix);
+    EXPECT_EQ(durable_prefix->value, core::contracts::target_event_chunk_count);
+
+    const auto resumed = coordinator.recover(project);
+    ASSERT_TRUE(resumed);
+    EXPECT_EQ(resumed->strategy, projections::ProjectionRecoveryStrategy::tail_replay);
+    EXPECT_EQ(resumed->events_persisted_to_sqlite, 6U);
+    EXPECT_EQ(resumed->final_revision, appended->committed_revision);
+    EXPECT_EQ(projection->symbols().size(), event_count);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 } // namespace
 } // namespace recode::runtime::tests

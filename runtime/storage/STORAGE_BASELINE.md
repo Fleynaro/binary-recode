@@ -1,7 +1,7 @@
 # Storage Scaling Baseline and Field Preservation Matrix
 
 The T00 field-preservation matrix and measurements below are historical evidence from before T11. They describe an
-earlier storage layout and are retained for comparison; the active T11 schema and measured results are recorded at the
+earlier storage layout and are retained for comparison; the active T12 recovery behavior and measured results are recorded at the
 end of this document. Compatibility with superseded storage models is out of scope.
 
 ## Purpose and Reproduction
@@ -62,9 +62,11 @@ The source defines 12 named durable project event types. The detailed producer/r
 | `AnalysisRunStateChanged` | 1 | [`analysis_events.cppm`](../../core/events/analysis_events.cppm) | Latest status in `analysis_runs` and event history. |
 
 `EventCodec` encodes the common envelope and payload bytes; it does not semantically encode domain structures. Event
-schema versions are recorded per event. SQLite has no central `PRAGMA user_version` or project schema-version table;
-the current open path creates tables and performs additive, column/table-specific migrations. The event history is
-authoritative. SQLite is rebuilt from `events.log`; RAM is rebuilt from the same history. See
+schema versions are recorded per event. The active projection checkpoint records the projection schema and reducer
+versions alongside the exact event prefix and object-manifest identity. The event history is authoritative; SQLite is
+reused only when its checkpoint matches active history and objects, otherwise disposable projection rows are cleared
+and rebuilt from `events.log`. RAM is restored from the same history on every open. No storage-model translation is
+performed. See
 [`append_only_log.cppm`](../event_store/append_only_log.cppm),
 [`event_codec.cppm`](../event_store/event_codec.cppm),
 [`projection_coordinator.cppm`](../projections/projection_coordinator.cppm),
@@ -94,11 +96,13 @@ provide an alternate durable source.
 
 ### Current query and replay route
 
-`ProjectSession::open` recovers the complete append-only log, opens/migrates SQLite, then
-[`ProjectionCoordinator::rebuild`](../projections/projection_coordinator.cppm) reads the history from revision 1. The
-coordinator rebuilds `SoftwareModelProjection` and replays events into SQLite. Instructions, functions, symbols, memory,
-and types are queried from that RAM model. Reference pages and event-history pages are queried from the SQLite
-projection. Listing/function RPCs serialize the project query contract through
+`ProjectSession::open` recovers the append-only log and asks
+[`ProjectionCoordinator::recover`](../projections/projection_coordinator.cppm) to validate the exact checkpoint. A valid
+head checkpoint causes zero SQLite event writes; a valid earlier checkpoint persists only the event tail. Missing,
+ahead, divergent, unsupported, or corrupt SQLite state is reset and rebuilt from active history. In all cases the
+coordinator streams the complete event history into `SoftwareModelProjection`; warm recovery does not skip RAM
+restoration. Instructions, functions, symbols, memory, and types are queried from that RAM model. Reference pages and
+event-history pages are queried from the SQLite projection. Listing/function RPCs serialize the project query contract through
 [`listing.cppm`](../rpc/service/listing.cppm) and [`functions.cppm`](../rpc/service/functions.cppm), while event-history
 RPCs use [`events.cppm`](../rpc/service/events.cppm); public methods and shapes are catalogued in
 [`API.md`](../rpc/API.md). Consequently, absent payload fields affect replayed query values, while compact SQLite
@@ -250,3 +254,32 @@ The 40 history and FTS rows are the 39 chunk summaries plus one user edit; there
 benchmark printed one OpenTelemetry SDK error diagnostic during the long run, but returned exit code zero and all
 benchmark integrity counters passed. The architecture integration test resets the ignored `build/test-reports`
 directory, so the generated JSON is transient; this table preserves its reviewed measurements.
+
+## T12 Verified Projection Recovery
+
+T12 adds exact projection checkpoints, verified head reuse, missing-tail replay, and disposable SQLite rebuild. The
+checkpoint binds the project and last event to the exact chained SHA-256 history prefix and derived branch, active
+projection/reducer versions, and the digest of the active immutable-object manifest. The coordinator continues to
+restore the complete in-memory model on every open; only SQLite persistence is skipped for already-applied events.
+Cancellation stops at a batch boundary, and completed durable batches remain available to a later recovery attempt.
+
+One Windows x64 run used one million small events and the existing RelWithDebInfo build. Cold open began with no
+projection database; warm open reopened the same database and verified its checkpoint. The benchmark process printed
+one OpenTelemetry SDK error diagnostic but exited successfully with all recovery and event-count invariants satisfied.
+
+| Measurement | T12 1M result |
+|---|---:|
+| Events / append batches | 1,000,000 / 977 |
+| Event-log creation | 19,234.3 ms |
+| Cold open / strategy | 66,055.6 ms / full rebuild |
+| Cold events read for RAM / persisted to SQLite | 1,000,000 / 1,000,000 |
+| Warm open / strategy | 10,372.0 ms / verified projection |
+| Warm events read for RAM / persisted to SQLite | 1,000,000 / 0 |
+| Event log / projection database | 324,697,940 / 1,989,828,608 bytes |
+| Current working set after cold / warm | 21,540,864 / 21,909,504 bytes |
+| Process peak working set | 212,312,064 bytes |
+| Host logical processors / physical memory | 16 / 34,263,728,128 bytes |
+
+This is one end-to-end measurement, not a repeated-run performance claim. It shows that a warm verified projection avoids
+SQLite replay writes while current open still pays to reconstruct the complete in-memory model. The generated project
+was removed after the run; its JSON report is under the ignored `build/test-reports/storage-scaling/` directory.

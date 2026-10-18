@@ -202,6 +202,136 @@ TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentit
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies exact history-prefix identities survive reopen and distinguish divergent content at the same sequence.
+TEST(RuntimeInfrastructureTest, EventLogHistoryPositionFingerprintsExactCommittedPrefix) {
+    const auto directory = temporary_project_path("history-prefix-identity");
+    const auto first_path = directory / "first.log";
+    const auto divergent_path = directory / "divergent.log";
+    const auto batched_path = directory / "batched.log";
+    const core::ProjectId project{"history-prefix-project"};
+    const core::CorrelationId correlation{"history-prefix-correlation"};
+    // The first event on each physical log uses the same project sequence while changing one canonical field.
+    const auto append_one = [&](const std::filesystem::path& path, std::string aggregate, std::string payload) {
+        auto opened = event_store::AppendOnlyLog::open(path);
+        EXPECT_TRUE(opened);
+        if (!opened)
+            return std::optional<core::contracts::EventHistoryPosition>{};
+        auto draft = core::events::EventDraft{project, "history", std::move(aggregate), "HistoryRecordChanged", 1U,
+                                              correlation, std::nullopt, "runtime-test", "history-prefix-key",
+                                              std::move(payload)};
+        const auto appended = (*opened)->append(project, std::span{&draft, 1U});
+        EXPECT_TRUE(appended);
+        if (!appended)
+            return std::optional<core::contracts::EventHistoryPosition>{};
+        auto position = (*opened)->history_position(project, core::Revision{1U});
+        EXPECT_TRUE(position);
+        if (!position || !*position)
+            return std::optional<core::contracts::EventHistoryPosition>{};
+        const auto result = **position;
+        (*opened)->close();
+        return std::optional<core::contracts::EventHistoryPosition>{result};
+    };
+
+    const auto original = append_one(first_path, "same-aggregate", "value=original;");
+    ASSERT_TRUE(original);
+    auto reopened_log = event_store::AppendOnlyLog::open(first_path);
+    ASSERT_TRUE(reopened_log);
+    const auto reopened = (*reopened_log)->history_position(project, core::Revision{1U});
+    ASSERT_TRUE(reopened);
+    ASSERT_TRUE(*reopened);
+    EXPECT_EQ((**reopened).revision, original->revision);
+    EXPECT_EQ((**reopened).last_event_id, original->last_event_id);
+    EXPECT_EQ((**reopened).prefix_identity, original->prefix_identity);
+
+    const auto divergent = append_one(divergent_path, "same-aggregate", "value=divergent;");
+    ASSERT_TRUE(divergent);
+    EXPECT_EQ(divergent->revision, original->revision);
+    EXPECT_NE(divergent->prefix_identity, original->prefix_identity);
+
+    auto batched_log = event_store::AppendOnlyLog::open(batched_path);
+    ASSERT_TRUE(batched_log);
+    auto first_draft = core::events::EventDraft{project, "history", "first", "HistoryRecordChanged", 1U,
+                                                correlation, std::nullopt, "runtime-test", "batched-first-key",
+                                                "value=first;"};
+    auto second_draft = core::events::EventDraft{project, "history", "second", "HistoryRecordChanged", 1U,
+                                                 correlation, std::nullopt, "runtime-test", "batched-second-key",
+                                                 "value=second;"};
+    const std::array batched_drafts{first_draft, second_draft};
+    const auto batch = (*batched_log)->append(project, batched_drafts);
+    ASSERT_TRUE(batch);
+    const auto inside_frame = (*batched_log)->history_position(project, core::Revision{1U});
+    ASSERT_TRUE(inside_frame);
+    ASSERT_TRUE(*inside_frame);
+    EXPECT_EQ((**inside_frame).last_event_id, batch->batch.events.front().event_id);
+    const auto frame_end = (*batched_log)->history_position(project, core::Revision{2U});
+    ASSERT_TRUE(frame_end);
+    ASSERT_TRUE(*frame_end);
+    EXPECT_EQ((**frame_end).last_event_id, batch->batch.events.back().event_id);
+
+    auto empty_log = event_store::AppendOnlyLog::open(directory / "empty.log");
+    ASSERT_TRUE(empty_log);
+    const auto empty_position = (*empty_log)->history_position(project, core::Revision{0U});
+    ASSERT_TRUE(empty_position);
+    ASSERT_TRUE(*empty_position);
+    EXPECT_FALSE((**empty_position).last_event_id);
+    EXPECT_EQ((**empty_position).prefix_identity.size(), 64U);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies positioned batches include unrelated projects in the exact global history prefix.
+TEST(RuntimeInfrastructureTest, EventLogStreamsBatchesWithExactHistoryPositions) {
+    const auto directory = temporary_project_path("positioned-history-batches");
+    const auto project = core::ProjectId{"positioned-history-target"};
+    const auto unrelated = core::ProjectId{"positioned-history-unrelated"};
+    const auto correlation = core::CorrelationId{"positioned-history-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+
+    // Separate project appends make the target's second position cover an interleaved unrelated event.
+    const auto append_one = [&](const core::ProjectId& owner, std::string aggregate, std::string key) {
+        auto draft = core::events::EventDraft{owner, "history", std::move(aggregate), "HistoryRecordChanged", 1U,
+                                              correlation, std::nullopt, "runtime-test", std::move(key),
+                                              "value=position;"};
+        return (*log)->append(owner, std::span{&draft, 1U});
+    };
+    const auto first = append_one(project, "target-first", "position-target-first");
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(append_one(unrelated, "unrelated-middle", "position-unrelated-middle"));
+    const auto last = append_one(project, "target-last", "position-target-last");
+    ASSERT_TRUE(last);
+
+    std::vector<core::contracts::EventHistoryPosition> positions;
+    std::vector<std::uint64_t> delivered_sequences;
+    const auto visited = (*log)->for_each_batch_with_position(
+        project, core::Revision{1U}, 1U,
+        [&](std::span<const core::events::EventEnvelope> batch,
+            const core::contracts::EventHistoryPosition& position) -> core::Result<void> {
+            EXPECT_EQ(batch.size(), 1U);
+            if (batch.size() == 1U)
+                delivered_sequences.push_back(batch.front().global_sequence);
+            positions.push_back(position);
+            return {};
+        });
+    ASSERT_TRUE(visited);
+    ASSERT_EQ(positions.size(), 2U);
+    ASSERT_EQ(delivered_sequences.size(), 2U);
+    EXPECT_EQ(delivered_sequences[0], first->committed_revision.value);
+    EXPECT_EQ(delivered_sequences[1], last->committed_revision.value);
+    for (const auto& position : positions) {
+        const auto exact = (*log)->history_position(project, position.revision);
+        ASSERT_TRUE(exact);
+        ASSERT_TRUE(*exact);
+        EXPECT_EQ(position.last_event_id, (**exact).last_event_id);
+        EXPECT_EQ(position.prefix_identity, (**exact).prefix_identity);
+    }
+    EXPECT_NE(positions[0].prefix_identity, positions[1].prefix_identity);
+    (*log)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Verifies a global-sequence tail read skips older records while retaining only the requested project's suffix.
 TEST(RuntimeInfrastructureTest, EventLogTailReadReturnsOnlyTheRequestedProjectSuffix) {
     const auto directory = temporary_project_path("tail-sequence-read");
@@ -1213,8 +1343,8 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsOversizedFrameHeader) {
     EXPECT_FALSE(cleanup_error);
 }
 
-/// Verifies recovery remembers a committed maximum sequence and refuses a new event instead of wrapping to zero.
-TEST(RuntimeInfrastructureTest, EventLogRejectsSequenceOverflowAfterRecovery) {
+/// Verifies that a near-overflow sequence without its required predecessor is rejected as corrupt history.
+TEST(RuntimeInfrastructureTest, EventLogRejectsDiscontinuousSequenceNearOverflow) {
     const auto directory = temporary_project_path("sequence-overflow");
     const auto path = directory / "events.log";
     const core::ProjectId project{"sequence-overflow-project"};
@@ -1238,7 +1368,7 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsSequenceOverflowAfterRecovery) {
     std::ofstream output(path, std::ios::binary);
     ASSERT_TRUE(output);
     output.write("NGHEVT01", 8);
-    // The hand-authored legacy frame isolates the sequence boundary without billions of preceding records.
+    // The hand-authored frame isolates the near-overflow gap without billions of preceding records.
     // Keep these local writers aligned with the on-disk little-endian integer encoding.
     const auto write_u32 = [&](std::uint32_t value) {
         for (std::size_t index{}; index < sizeof(value); ++index)
@@ -1255,19 +1385,11 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsSequenceOverflowAfterRecovery) {
     output.close();
     ASSERT_TRUE(output);
 
-    auto recovered = event_store::AppendOnlyLog::open(path);
-    ASSERT_TRUE(recovered);
-    const core::events::EventDraft next_event{project, "test", "after-maximum", "TestStateChanged", 1U,
-                                              correlation, std::nullopt, "runtime-test", "next-sequence-key",
-                                              "value=next;"};
-    const auto rejected = (*recovered)->append(project, std::span{&next_event, 1U});
+    // A valid log must begin at sequence one and remain contiguous, so the isolated maximum cannot be recovered.
+    const auto rejected = event_store::AppendOnlyLog::open(path);
     ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::resource_unavailable);
-    const auto history = (*recovered)->read(project, core::Revision{std::numeric_limits<std::uint64_t>::max()});
-    ASSERT_TRUE(history);
-    ASSERT_EQ(history->events.size(), 1U);
-    EXPECT_EQ(history->events.front().global_sequence, std::numeric_limits<std::uint64_t>::max());
-    (*recovered)->close();
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_NE(rejected.error().message.find("discontinuous"), std::string::npos);
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
     EXPECT_FALSE(cleanup_error);

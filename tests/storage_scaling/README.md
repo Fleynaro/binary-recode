@@ -32,6 +32,9 @@ runner builds bounded batches instead of retaining a full generated workload in 
   production object publisher and versioned event factory, reopens the event log, and checks every exact-address chunk
   lookup against a byte-for-byte canonical instruction snapshot oracle. It accepts 1M and 10M records without
   retaining a whole-program draft or instruction collection.
+- [`projection_recovery_benchmark.cpp`](projection_recovery_benchmark.cpp) creates up to one million small committed
+  events, measures cold SQLite projection creation and warm verified-checkpoint recovery through the production
+  coordinator, validates read/persist counts, and records storage and Windows working-set measurements.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
 The projection apply measurement populates a large symbol model, then changes a bounded number of existing rows while
@@ -219,6 +222,23 @@ and the before/after row counts, allowing a ten-million-instruction run to verif
 and one overlay. T11 measurements also record history/FTS row counts, history table/index page bytes from `dbstat`, and
 selected-event detail lookup time; history and FTS rows must scale with chunk publications plus explicit user edits,
 not with the number of contained instructions.
+
+### Cold and warm projection recovery
+
+Measure the production projection checkpoint path at up to one million small events:
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_projection_recovery_benchmark.exe --events=1000000
+```
+
+The cold pass starts with no `projection.sqlite` and must rebuild and persist every event. The warm pass reopens the
+same active event history and database, must validate the checkpoint, and must persist zero events. Both passes still
+read the full event stream to reconstruct the in-memory `SoftwareModelProjection`; the warm measurement therefore
+covers SQLite checkpoint reuse and full RAM restoration, not the query-provider cutover. The JSON report records both
+project-open durations, recovery strategies, memory-model read counts, SQLite persist counts, log/database bytes,
+current working set after each pass, and process peak working set. Generated project files are removed; only the report
+under `build/test-reports/storage-scaling/` remains.
 
 One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use

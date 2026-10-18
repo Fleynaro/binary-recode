@@ -9,8 +9,47 @@ import recode.core.contracts.event_store;
 import recode.core.identifiers;
 import recode.core.diagnostics;
 import recode.core.contracts.operation;
+import recode.core.digest;
 
 export namespace recode::core::contracts {
+
+/// Captures the exact authoritative history and object set represented by a durable projection.
+struct ProjectionCheckpoint final {
+    /// Project whose replaceable current-state rows are represented.
+    ProjectId project;
+    /// Global event sequence fully applied by the durable projection transaction.
+    Revision revision;
+    /// Stable identity of the final event; absent only for the empty event history.
+    std::optional<EventId> last_event_id;
+    /// Branch identity derived from project identity and the exact verified event-log prefix.
+    std::string branch_identity;
+    /// SHA-256 identity of every committed event through revision, independent of a sequence-only match.
+    std::string log_prefix_identity;
+    /// Active SQLite projection schema version that produced these materialized rows.
+    std::uint32_t schema_version{};
+    /// Active reducer/resolver version that produced these materialized rows.
+    std::uint32_t resolver_version{};
+    /// Digest of the active immutable object references represented by the projection.
+    std::string object_manifest_identity;
+};
+
+/// Derives a branch identity from one project and its exact authoritative history prefix.
+/// @param project Project identifier that scopes one event history.
+/// @param prefix_identity SHA-256 identity of the complete verified history prefix.
+/// @return Stable SHA-256 branch identity that cannot match another project or a different event prefix.
+[[nodiscard]] inline std::string projection_branch_identity(const ProjectId& project,
+                                                            std::string_view prefix_identity) {
+    std::string canonical{"recode-projection-branch-v1"};
+    const auto append_field = [&canonical](std::string_view field) {
+        canonical.append(std::to_string(field.size()));
+        canonical.push_back(':');
+        canonical.append(field);
+        canonical.push_back('|');
+    };
+    append_field(project.value());
+    append_field(prefix_identity);
+    return sha256_digest_hex(canonical);
+}
 
 /// Applies committed state events to a replaceable current query model.
 class IProjection {
@@ -39,11 +78,16 @@ public:
 
     /// Rebuilds from a sequential event source, allowing implementations to hold only one bounded batch at a time.
     /// @param read_history Source that invokes its visitor with ordered, hydrated history batches.
+    /// @param cancellation Stop request checked between batches by streaming implementations.
     /// @return Success after the source is fully consumed, or the first read, projection, or rebuild diagnostic.
     /// The default preserves compatibility by materializing history; scalable implementations should override it.
-    [[nodiscard]] virtual Result<void> rebuild_stream(const EventHistoryReader& read_history) {
+    [[nodiscard]] virtual Result<void> rebuild_stream(const EventHistoryReader& read_history,
+                                                       CancellationToken cancellation = {}) {
         std::vector<events::EventEnvelope> history;
-        const EventBatchVisitor collect = [&history](std::span<const events::EventEnvelope> batch) {
+        const EventBatchVisitor collect = [&history, cancellation](std::span<const events::EventEnvelope> batch) {
+            if (cancellation.stop_requested())
+                return Result<void>{std::unexpected(
+                    Error::make(DiagnosticCode::cancelled, "Projection history rebuild was cancelled"))};
             history.insert(history.end(), batch.begin(), batch.end());
             return Result<void>{};
         };
@@ -80,6 +124,36 @@ public:
         }
         return {};
     }
+
+    /// Persists a batch using the already verified event-log position for its final envelope when available.
+    /// @param events Committed event envelopes whose durable records and checkpoint must be advanced.
+    /// @param history_position Exact history boundary produced by the event-store visitor, or empty for ordinary writes.
+    /// @return Success after the batch is stored, or the first persistence error.
+    [[nodiscard]] virtual Result<void>
+    persist_batch(std::span<const events::EventEnvelope> events,
+                  const std::optional<EventHistoryPosition>& history_position) {
+        // Streaming recovery already holds a verified position while the event-log read lock is active; stores that
+        // do not need that optimization can keep their original batch implementation.
+        static_cast<void>(history_position);
+        return persist_batch(events);
+    }
+
+    /// Reads the exact durable history identity stored beside the replaceable projection rows.
+    /// @param project Project identity that scopes this operation.
+    /// @return Persisted checkpoint metadata, empty when no verified checkpoint exists, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::optional<ProjectionCheckpoint>>
+    checkpoint_state(const ProjectId& project) const = 0;
+
+    /// Verifies active schema/resolver versions, current object references, and object contents for a checkpoint.
+    /// @param checkpoint Persisted metadata to compare with this store's current materialized object manifest.
+    /// @return True only when all version and object-integrity conditions match; false selects a safe rebuild.
+    [[nodiscard]] virtual Result<bool>
+    checkpoint_state_is_current(const ProjectionCheckpoint& checkpoint) const = 0;
+
+    /// Discards this derived database so a complete active-history materialization can restart from a clean state.
+    /// @param project Project identity that will be reopened after the disposable database is removed.
+    /// @return Success after the empty projection schema is initialized, or an I/O/SQLite diagnostic.
+    [[nodiscard]] virtual Result<void> reset_for_rebuild(const ProjectId& project) = 0;
 
     /// Returns the durable projection checkpoint.
     /// @param project Project identity that scopes this operation.

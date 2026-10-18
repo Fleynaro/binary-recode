@@ -450,12 +450,17 @@ public:
                 }
                 member_offset += sizeof(std::uint64_t) + static_cast<std::uint64_t>(encoded.size());
             }
+            auto next_prefix_identity = history_prefix_identity_;
+            for (const auto result_index : new_event_result_indices)
+                next_prefix_identity = extend_prefix_identity(next_prefix_identity, result.batch.events[result_index]);
+            const auto& final_event = result.batch.events[new_event_result_indices.back()];
             FrameLocation frame_location{static_cast<std::uint64_t>(original_size), payload_offset,
                                           static_cast<std::uint64_t>(batch_payload->size()), format_version_,
                                           core::events::checksum(*batch_payload),
                                           result.batch.events[new_event_result_indices.front()].global_sequence,
-                                          result.batch.events[new_event_result_indices.back()].global_sequence,
-                                          new_event_result_indices.size()};
+                                          final_event.global_sequence, new_event_result_indices.size(),
+                                          final_event.project.value(), final_event.event_id.value(),
+                                          next_prefix_identity};
             span.attribute("recode.event_store.append.encoded_payload_bytes",
                            static_cast<std::int64_t>(batch_payload->size()));
             span.attribute("recode.event_store.append.frame_bytes",
@@ -522,6 +527,7 @@ public:
             frames_.push_back(frame_location);
             event_id_index_.merge(staged_event_id_index);
             idempotency_index_.merge(staged_location_index);
+            history_prefix_identity_ = std::move(next_prefix_identity);
             for (const auto result_index : new_event_result_indices) {
                 const auto& event = result.batch.events[result_index];
                 last_revision_by_project_.insert_or_assign(event.project.value(), event.global_sequence);
@@ -705,6 +711,22 @@ public:
     [[nodiscard]] core::Result<void> for_each_batch(const core::ProjectId& project, core::Revision from,
                                                     std::size_t maximum_batch_events,
                                                     const core::contracts::EventBatchVisitor& visitor) const override {
+        const core::contracts::EventPositionedBatchVisitor positioned_visitor =
+            [&visitor](std::span<const core::events::EventEnvelope> batch,
+                       const core::contracts::EventHistoryPosition&) { return visitor(batch); };
+        return for_each_batch_with_position(project, from, maximum_batch_events, positioned_visitor);
+    }
+
+    /// Visits an ordered history suffix with the exact chained log position attached to each bounded batch.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each consumer span; the store enforces a safe maximum.
+    /// @param visitor Consumer that runs synchronously while the event-log read lock and batch storage remain valid.
+    /// @return Success after all matching envelopes are consumed, or the first file, integrity, payload, or visitor error.
+    [[nodiscard]] core::Result<void>
+    for_each_batch_with_position(const core::ProjectId& project, core::Revision from,
+                                 std::size_t maximum_batch_events,
+                                 const core::contracts::EventPositionedBatchVisitor& visitor) const override {
         telemetry::Span span{"event_store.visit_batches", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.project.id", project.value());
@@ -732,18 +754,26 @@ public:
         std::size_t event_count{};
         std::uint64_t payload_bytes{};
         std::uint64_t batch_memory_bytes{};
-        const auto flush_batch = [&]() -> core::Result<void> {
-            if (batch.empty())
-                return {};
-            if (const auto delivered = visitor(batch); !delivered)
-                return std::unexpected(delivered.error());
-            batch.clear();
-            batch_memory_bytes = 0U;
-            return {};
-        };
         const auto first_frame = std::lower_bound(
             frames_.begin(), frames_.end(), from.value,
             [](const FrameLocation& frame, std::uint64_t sequence) { return frame.last_sequence < sequence; });
+        auto rolling_prefix_identity =
+            first_frame == frames_.begin() ? empty_prefix_identity() : std::prev(first_frame)->history_prefix_identity;
+        std::optional<core::contracts::EventHistoryPosition> batch_position;
+        const auto flush_batch = [&]() -> core::Result<void> {
+            if (batch.empty())
+                return {};
+            if (!batch_position)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A positioned event-history batch has no verified final event boundary"));
+            if (const auto delivered = visitor(batch, *batch_position); !delivered)
+                return std::unexpected(delivered.error());
+            batch.clear();
+            batch_position.reset();
+            batch_memory_bytes = 0U;
+            return {};
+        };
         for (auto frame = first_frame; frame != frames_.end(); ++frame) {
             ++frames_inspected;
             if (const auto checksum = verify_frame_checksum(input, *frame); !checksum) {
@@ -752,6 +782,8 @@ public:
             }
             const auto consume = [&](core::events::EventEnvelope event, const EventLocation& location)
                 -> core::Result<void> {
+                // The prefix covers every project in the globally ordered log, so unrelated events still advance it.
+                rolling_prefix_identity = extend_prefix_identity(rolling_prefix_identity, event);
                 if (event.global_sequence < from.value || event.project != project)
                     return {};
                 if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
@@ -766,6 +798,10 @@ public:
                 batch_memory_bytes += event_memory_bytes;
                 payload_bytes += event.payload.size();
                 batch.push_back(std::move(event));
+                const auto& final_event = batch.back();
+                batch_position = core::contracts::EventHistoryPosition{
+                    project, core::Revision{final_event.global_sequence}, final_event.event_id,
+                    rolling_prefix_identity};
                 ++event_count;
                 // One event can exceed the target byte budget; deliver it alone so the next decode stays bounded.
                 if (batch.size() == maximum_batch_events ||
@@ -795,6 +831,51 @@ public:
         std::scoped_lock lock(mutex_);
         const auto revision = last_revision_by_project_.find(project.value());
         return core::Revision{revision == last_revision_by_project_.end() ? 0U : revision->second};
+    }
+
+    /// Returns the verified event-log identity at one committed project boundary.
+    /// @param project Project identity whose history prefix is selected.
+    /// @param revision Exact global sequence requested by a durable projection checkpoint.
+    /// @return The empty prefix at revision zero, an exact committed event prefix, no value for an absent project
+    /// sequence, or an integrity/I/O diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::contracts::EventHistoryPosition>>
+    history_position(const core::ProjectId& project, core::Revision revision) const override {
+        std::scoped_lock lock(mutex_);
+        if (revision.value == 0U)
+            return core::contracts::EventHistoryPosition{project, revision, std::nullopt, empty_prefix_identity()};
+        const auto frame = std::ranges::lower_bound(frames_, revision.value, std::ranges::less{},
+                                                    &FrameLocation::last_sequence);
+        if (frame == frames_.end() || frame->first_sequence > revision.value)
+            return std::optional<core::contracts::EventHistoryPosition>{};
+        if (frame->last_sequence == revision.value && frame->last_project_id == project.value())
+            return core::contracts::EventHistoryPosition{
+                project, revision, core::EventId{frame->last_event_id}, frame->history_prefix_identity};
+
+        std::ifstream input(path_, std::ios::binary);
+        if (!input)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to open events.log to verify an exact history prefix"));
+        if (const auto verified = verify_frame_checksum(input, *frame); !verified)
+            return std::unexpected(verified.error());
+        const auto frame_index = static_cast<std::size_t>(std::distance(frames_.begin(), frame));
+        auto prefix_identity =
+            frame_index == 0U ? empty_prefix_identity() : frames_[frame_index - 1U].history_prefix_identity;
+        std::optional<core::contracts::EventHistoryPosition> position;
+        const auto consume = [&](core::events::EventEnvelope event, const EventLocation&) -> core::Result<void> {
+            if (event.global_sequence > revision.value)
+                return {};
+            if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
+                return std::unexpected(hydrated.error());
+            prefix_identity = extend_prefix_identity(prefix_identity, event);
+            if (event.global_sequence == revision.value && event.project == project) {
+                position = core::contracts::EventHistoryPosition{
+                    project, revision, event.event_id, prefix_identity};
+            }
+            return {};
+        };
+        if (const auto decoded = decode_frame_events(input, *frame, consume); !decoded)
+            return std::unexpected(decoded.error());
+        return position;
     }
 
     /// Flushes the physical log after validating that it can be opened.
@@ -863,6 +944,12 @@ private:
         std::uint64_t last_sequence{};
         /// Number of logical events decoded from this frame.
         std::size_t event_count{};
+        /// Project identity carried by every event in this physical commit frame.
+        std::string last_project_id;
+        /// Stable identity of the last event carried by this frame.
+        std::string last_event_id;
+        /// SHA-256 history prefix after the final event in this frame.
+        std::string history_prefix_identity;
     };
 
     /// Maps a hash bucket to event-file locations; full project/key strings remain the equality authority.
@@ -871,6 +958,52 @@ private:
     using EventIdIndex = std::unordered_map<std::string, EventLocation>;
     /// Tracks event ordinals while one bounded caller batch is being classified.
     using StagedIdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+
+    /// Returns a domain-separated identity for an empty event history.
+    /// @return Stable SHA-256 prefix identity used before the first committed event.
+    [[nodiscard]] static std::string empty_prefix_identity() {
+        return core::sha256_digest_hex("recode-event-history-prefix-v1:empty");
+    }
+
+    /// Extends a canonical event-history prefix while keeping payload bytes out of the fingerprint material.
+    /// @param previous Verified prefix identity immediately before the committed event.
+    /// @param event Event envelope with inline bytes or a content-addressed retained-payload reference.
+    /// @return SHA-256 identity for the prefix that includes this event and its exact canonical payload.
+    [[nodiscard]] static std::string extend_prefix_identity(
+        std::string_view previous, const core::events::EventEnvelope& event) {
+        std::string material;
+        material.reserve(previous.size() + event.project.value().size() + event.event_id.value().size() +
+                         event.aggregate_kind.size() + event.aggregate_id.size() + event.event_type.size() +
+                         event.correlation.value().size() + event.source_service.size() +
+                         event.idempotency_key.size() + 192U);
+        const auto append_field = [&material](std::string_view field) {
+            material.append(std::to_string(field.size()));
+            material.push_back(':');
+            material.append(field);
+            material.push_back('|');
+        };
+        append_field("recode-event-history-prefix-v1");
+        append_field(previous);
+        append_field(event.project.value());
+        append_field(event.event_id.value());
+        append_field(std::to_string(event.global_sequence));
+        append_field(std::to_string(event.created_at));
+        append_field(event.aggregate_kind);
+        append_field(event.aggregate_id);
+        append_field(event.event_type);
+        append_field(std::to_string(event.schema_version));
+        append_field(event.correlation.value());
+        append_field(event.causation ? std::string_view{event.causation->value()} : std::string_view{});
+        append_field(event.source_service);
+        append_field(event.idempotency_key);
+        append_field(std::to_string(event.payload_length));
+        // A retained payload reference already carries the SHA-256 of the exact bytes, avoiding blob reads while a
+        // checkpoint scan advances across other projects' events.
+        const auto payload_identity = event.payload_reference ? event.payload_reference->sha256
+                                                              : core::sha256_digest_hex(event.payload);
+        append_field(payload_identity);
+        return core::sha256_digest_hex(material);
+    }
 
     /// Holds a decoded exact match only for the duration of duplicate validation or result construction.
     struct IndexedEventMatch final {
@@ -1342,7 +1475,8 @@ private:
                                                        "events.log declares a frame larger than the supported limit"));
             if (*size > log_size - payload_offset)
                 return repair_incomplete_tail(frame_start);
-            FrameLocation frame{frame_start, payload_offset, *size, *version, *expected_checksum, 0U, 0U, 0U};
+            FrameLocation frame{frame_start, payload_offset, *size, *version, *expected_checksum, 0U, 0U, 0U, {}, {},
+                                history_prefix_identity_};
             if (const auto checksum = verify_frame_checksum(input, frame); !checksum)
                 return fail_recovery("frame_checksum_read", frame_start, checksum.error());
             input.clear();
@@ -1358,7 +1492,13 @@ private:
                     return std::unexpected(sequence.error());
                 if (frame.event_count == 0U)
                     frame.first_sequence = event.global_sequence;
+                if (frame.event_count != 0U && frame.last_project_id != event.project.value())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "An event-log commit frame contains more than one project identity"));
                 frame.last_sequence = event.global_sequence;
+                frame.last_project_id = event.project.value();
+                frame.last_event_id = event.event_id.value();
                 ++frame.event_count;
                 if (const auto indexed = index_recovered_event(event, location, idempotency_index_candidates_examined,
                                                                idempotency_hash_collisions);
@@ -1367,6 +1507,8 @@ private:
                 last_global_sequence_ = event.global_sequence;
                 last_revision_by_project_.insert_or_assign(event.project.value(), event.global_sequence);
                 ++event_count_;
+                history_prefix_identity_ = extend_prefix_identity(history_prefix_identity_, event);
+                frame.history_prefix_identity = history_prefix_identity_;
                 sequence_exhausted_ = event.global_sequence == std::numeric_limits<std::uint64_t>::max();
                 next_sequence_ = sequence_exhausted_ ? event.global_sequence : event.global_sequence + 1U;
                 return {};
@@ -1492,9 +1634,11 @@ private:
     /// @param event Envelope recovered from one physical frame.
     /// @return Success when the global event order remains strictly increasing.
     [[nodiscard]] core::Result<void> validate_next_event(const core::events::EventEnvelope& event) const {
-        if (event.global_sequence == 0U || event.global_sequence <= last_global_sequence_)
+        if (event.global_sequence == 0U || event.global_sequence <= last_global_sequence_ ||
+            (last_global_sequence_ != std::numeric_limits<std::uint64_t>::max() &&
+             event.global_sequence != last_global_sequence_ + 1U))
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "events.log event sequences are not strictly increasing"));
+                                                     "events.log event sequence is duplicate, out of order, or discontinuous"));
         return {};
     }
 
@@ -1633,6 +1777,8 @@ private:
     EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Rolling SHA-256 identity for the complete committed event-log prefix after the last indexed frame.
+    std::string history_prefix_identity_{empty_prefix_identity()};
     /// Compact physical-frame metadata used to seek history without retaining decoded envelopes.
     std::vector<FrameLocation> frames_;
     /// Last global event sequence observed for each project identity.

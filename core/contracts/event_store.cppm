@@ -37,6 +37,18 @@ struct EventStream {
     std::vector<events::EventEnvelope> events;
 };
 
+/// Identifies one verified committed event-history prefix without materializing its envelopes.
+struct EventHistoryPosition final {
+    /// Project whose committed history prefix is described.
+    ProjectId project;
+    /// Global sequence at the end of the selected prefix; zero denotes the empty history.
+    Revision revision;
+    /// Event at the end of a non-empty prefix; the empty history has no event identity.
+    std::optional<EventId> last_event_id;
+    /// SHA-256 chain over every canonical committed event through the selected revision.
+    std::string prefix_identity;
+};
+
 /// Maximum number of envelopes allowed in one atomic physical event-log frame.
 inline constexpr std::size_t maximum_event_batch_event_count{4096U};
 
@@ -82,6 +94,10 @@ inline constexpr std::uint64_t target_event_chunk_input_bytes{8U * 1024U * 1024U
 /// Receives one ordered, bounded slice of hydrated committed events during sequential history traversal.
 using EventBatchVisitor = std::function<Result<void>(std::span<const events::EventEnvelope>)>;
 
+/// Receives a bounded project batch with the exact verified log position at its final event.
+using EventPositionedBatchVisitor =
+    std::function<Result<void>(std::span<const events::EventEnvelope>, const EventHistoryPosition&)>;
+
 /// Supplies bounded event batches to a consumer without materializing the complete history.
 using EventHistoryReader = std::function<Result<void>(const EventBatchVisitor&)>;
 
@@ -122,9 +138,27 @@ public:
                                                        std::size_t maximum_batch_events,
                                                        const EventBatchVisitor& visitor) const = 0;
 
+    /// Visits committed events with the exact event-log position for each delivered batch.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each callback span; implementations may use a smaller bound.
+    /// @param visitor Consumer that must finish before the next batch is read; both arguments are callback-scoped.
+    /// @return Success after traversal and every callback, or the first history, payload, or consumer error.
+    [[nodiscard]] virtual Result<void>
+    for_each_batch_with_position(const ProjectId& project, Revision from, std::size_t maximum_batch_events,
+                                 const EventPositionedBatchVisitor& visitor) const = 0;
+
     /// Returns the last committed project revision.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> last_revision(const ProjectId& project) const = 0;
+
+    /// Returns the immutable identity of one exact committed prefix for checkpoint validation.
+    /// @param project Project identity that scopes this history position.
+    /// @param revision Exact global sequence at the end of the requested prefix; zero selects the empty prefix.
+    /// @return The matching project prefix, empty when the sequence is not a committed project boundary, or an
+    /// integrity/I/O diagnostic.
+    [[nodiscard]] virtual Result<std::optional<EventHistoryPosition>>
+    history_position(const ProjectId& project, Revision revision) const = 0;
 
     /// Flushes durable bytes according to the store policy.
     [[nodiscard]] virtual Result<void> flush() = 0;

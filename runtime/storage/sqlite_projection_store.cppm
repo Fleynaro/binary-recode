@@ -22,6 +22,11 @@ namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
+/// Version of the complete disposable SQLite table layout accepted by this runtime.
+inline constexpr std::uint32_t sqlite_projection_schema_version{1U};
+/// Version of the event reducers whose outcomes are represented by the current SQLite rows.
+inline constexpr std::uint32_t sqlite_projection_resolver_version{1U};
+
 /// Couples reference and listing readers to the same SQLite transaction so one query snapshot cannot mix checkpoints.
 struct SqliteProjectQuerySnapshot final {
     /// Reference projection reader sharing the snapshot's read-only connection.
@@ -55,14 +60,59 @@ public:
         span.attribute("recode.project.id", project.value());
         auto connection = SqliteConnection::open(path_, connection_options_);
         if (!connection) {
+            if (is_rebuildable_sqlite_corruption(connection.error())) {
+                if (const auto removed = remove_projection_database_files(); !removed) {
+                    span.fail(removed.error(), "remove_corrupt_projection");
+                    return removed;
+                }
+                return open(project);
+            }
             span.attribute("recode.storage.sqlite.failure_stage", "open_connection");
             span.fail(connection.error(), "open_connection");
             return std::unexpected(connection.error());
         }
         connection_ = std::move(*connection);
         project_ = project;
+        checkpoint_revision_ = core::Revision{0U};
+        object_manifest_identity_ = empty_object_manifest_identity();
+        const auto prior_checkpoint_columns = connection_->query_text_rows("PRAGMA table_info(projection_checkpoint);");
+        if (!prior_checkpoint_columns) {
+            if (is_rebuildable_sqlite_corruption(prior_checkpoint_columns.error())) {
+                if (const auto removed = remove_projection_database_files(); !removed) {
+                    span.fail(removed.error(), "remove_corrupt_projection");
+                    return removed;
+                }
+                return open(project);
+            }
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_checkpoint_schema");
+            span.fail(prior_checkpoint_columns.error(), "inspect_checkpoint_schema");
+            return std::unexpected(prior_checkpoint_columns.error());
+        }
+        if (!prior_checkpoint_columns->empty()) {
+            const auto has_column = [&](std::string_view name) {
+                return std::ranges::any_of(*prior_checkpoint_columns, [name](const auto& row) {
+                    return row.size() > 1U && row[1] == name;
+                });
+            };
+            const bool checkpoint_is_verified =
+                has_column("last_event_id") && has_column("branch_identity") &&
+                has_column("log_prefix_identity") && has_column("schema_version") &&
+                has_column("resolver_version") && has_column("object_manifest_identity");
+            if (!checkpoint_is_verified) {
+                // Projection rows are disposable; an unsupported checkpoint layout is discarded in full and rebuilt
+                // from the active event log without translating or preserving any previous storage representation.
+                if (const auto removed = remove_projection_database_files(); !removed) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "reset_unsupported_projection_layout");
+                    span.fail(removed.error(), "reset_unsupported_projection_layout");
+                    return removed;
+                }
+                return open(project);
+            }
+        }
         const auto schema = connection_->execute(
-            "CREATE TABLE IF NOT EXISTS projection_checkpoint(project_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS projection_checkpoint(project_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
+            "last_event_id TEXT NOT NULL, branch_identity TEXT NOT NULL, log_prefix_identity TEXT NOT NULL, "
+            "schema_version INTEGER NOT NULL, resolver_version INTEGER NOT NULL, object_manifest_identity TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS applied_events(event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
             "event_type TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS event_history(project_id TEXT NOT NULL, event_id TEXT NOT NULL, "
@@ -141,6 +191,13 @@ public:
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);");
         if (!schema) {
+            if (is_rebuildable_sqlite_corruption(schema.error())) {
+                if (const auto removed = remove_projection_database_files(); !removed) {
+                    span.fail(removed.error(), "remove_corrupt_projection");
+                    return removed;
+                }
+                return open(project);
+            }
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
@@ -311,6 +368,16 @@ public:
     /// @return Success after commit, or the persistence error with the transaction rolled back when possible.
     [[nodiscard]] core::Result<void>
     persist_batch(std::span<const core::events::EventEnvelope> events) override {
+        return persist_batch(events, std::nullopt);
+    }
+
+    /// Persists a batch with the verified log boundary supplied by streaming recovery when available.
+    /// @param events Committed event envelopes whose durable rows and checkpoint must be advanced in input order.
+    /// @param history_position Exact event-log prefix ending at the final envelope, or empty for ordinary writes.
+    /// @return Success after commit, or the persistence error with the transaction rolled back when possible.
+    [[nodiscard]] core::Result<void>
+    persist_batch(std::span<const core::events::EventEnvelope> events,
+                  const std::optional<core::contracts::EventHistoryPosition>& history_position) override {
         telemetry::Span span{"storage.sqlite_projection.persist_batch", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.storage.sqlite.event_count", static_cast<std::int64_t>(events.size()));
@@ -378,15 +445,73 @@ public:
             span.result("empty_batch");
             return {};
         }
-        std::uint64_t maximum_sequence{};
-        std::uint64_t payload_bytes{};
-        // The same pass derives the one checkpoint value and bounded payload-size aggregate for this transaction.
+        const auto durable_checkpoint = checkpoint_revision_;
+        std::vector<const core::events::EventEnvelope*> ordered_events;
+        ordered_events.reserve(events.size());
         for (const auto& event : events) {
-            maximum_sequence = std::max(maximum_sequence, event.global_sequence);
+            if (event.project != *project_ || event.global_sequence == 0U) {
+                auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite projection batch has a wrong project identity or invalid event sequence");
+                span.fail(error, "validate_batch_identity");
+                return std::unexpected(std::move(error));
+            }
+            ordered_events.push_back(&event);
+        }
+        // Idempotent retries preserve draft order, which can interleave older committed events with a new suffix.
+        std::ranges::stable_sort(ordered_events, {}, [](const auto* event) { return event->global_sequence; });
+        for (std::size_t index = 1U; index < ordered_events.size(); ++index) {
+            if (ordered_events[index - 1U]->global_sequence == ordered_events[index]->global_sequence &&
+                ordered_events[index - 1U]->event_id != ordered_events[index]->event_id) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite projection batch assigns one global sequence to different event identities");
+                span.fail(error, "validate_duplicate_sequence");
+                return std::unexpected(error);
+            }
+        }
+        if (history_position &&
+            (history_position->project != *project_ ||
+             history_position->revision.value != ordered_events.back()->global_sequence ||
+             !history_position->last_event_id || *history_position->last_event_id != ordered_events.back()->event_id ||
+             history_position->prefix_identity.empty())) {
+            auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "SQLite projection batch was paired with a mismatched event-log history position");
+            span.fail(error, "validate_history_position");
+            return std::unexpected(std::move(error));
+        }
+        std::vector<const core::events::EventEnvelope*> pending_events;
+        pending_events.reserve(ordered_events.size());
+        for (const auto* event : ordered_events)
+            if (event->global_sequence > durable_checkpoint.value)
+                pending_events.push_back(event);
+        if (pending_events.empty()) {
+            record_statement_metrics();
+            span.attribute("recode.storage.sqlite.event_count_already_checkpointed",
+                           static_cast<std::int64_t>(events.size()));
+            span.result("already_checkpointed");
+            return {};
+        }
+        // A repeated draft can identify one event twice; keep one reducer application per global event sequence.
+        pending_events.erase(std::unique(pending_events.begin(), pending_events.end(), [](const auto* left,
+                                                                                         const auto* right) {
+                                 return left->global_sequence == right->global_sequence;
+                             }),
+                             pending_events.end());
+        const auto maximum_sequence = pending_events.back()->global_sequence;
+        std::uint64_t payload_bytes{};
+        bool object_manifest_changed{};
+        // Only the uncheckpointed suffix is reduced; the same pass derives its checkpoint and payload-byte totals.
+        for (const auto* event : pending_events) {
+            object_manifest_changed = object_manifest_changed || event->event_type == "ListingChunkPublished" ||
+                                     event->event_type == "ListingChunkUnpublished";
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
-            payload_bytes = event.payload_length > maximum - payload_bytes ? maximum : payload_bytes + event.payload_length;
+            payload_bytes = event->payload_length > maximum - payload_bytes ? maximum : payload_bytes + event->payload_length;
         }
         span.attribute("recode.storage.sqlite.batch.count", std::int64_t{1});
+        span.attribute("recode.storage.sqlite.event_count_to_persist",
+                       static_cast<std::int64_t>(pending_events.size()));
         span.attribute("recode.storage.sqlite.batch.payload_bytes",
                        static_cast<std::int64_t>(std::min(
                            payload_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
@@ -413,24 +538,69 @@ public:
             return std::unexpected(error);
         };
 
-        // Event encoding remains unchanged; only its transaction owner moves from each event to the whole batch.
-        for (std::size_t index = 0; index < events.size(); ++index) {
-            if (const auto persisted = persist_event_in_transaction(events[index]); !persisted) {
+        // Event encoding remains unchanged; already durable events are excluded from tail replay.
+        for (std::size_t index = 0U; index < pending_events.size(); ++index) {
+            const auto& event = *pending_events[index];
+            if (const auto persisted = persist_event_in_transaction(event); !persisted) {
                 span.attribute("recode.storage.sqlite.failure_event_index", static_cast<std::int64_t>(index));
-                span.attribute("recode.event.sequence",
-                               static_cast<std::int64_t>(events[index].global_sequence));
-                span.attribute("recode.event.type", events[index].event_type);
+                span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
+                span.attribute("recode.event.type", event.event_type);
                 auto error = rollback(persisted.error());
                 record_statement_metrics();
                 span.fail(error.error(), "persist_event");
                 return error;
             }
         }
+        std::string last_event_id;
+        std::string prefix_identity{"unverified-event-store-not-attached"};
+        std::string branch_identity{
+            core::contracts::projection_branch_identity(*project_, prefix_identity)};
+        if (history_position) {
+            last_event_id = history_position->last_event_id->value();
+            prefix_identity = history_position->prefix_identity;
+            branch_identity = core::contracts::projection_branch_identity(*project_, prefix_identity);
+        } else if (event_store_) {
+            const auto position = event_store_->history_position(*project_, core::Revision{maximum_sequence});
+            if (!position || !*position || (**position).last_event_id != pending_events.back()->event_id ||
+                (**position).revision.value != maximum_sequence) {
+                const auto error =
+                    position ? core::Error::make(
+                                   core::DiagnosticCode::event_corrupt,
+                                   "SQLite checkpoint does not end at an authoritative project event boundary")
+                             : position.error();
+                auto rolled_back = rollback(error);
+                record_statement_metrics();
+                span.fail(rolled_back.error(), "verify_history_prefix");
+                return rolled_back;
+            }
+            last_event_id = (**position).last_event_id->value();
+            prefix_identity = (**position).prefix_identity;
+            branch_identity = core::contracts::projection_branch_identity(*project_, prefix_identity);
+        } else {
+            last_event_id = pending_events.back()->event_id.value();
+        }
+        auto object_manifest_identity = object_manifest_identity_;
+        if (object_manifest_changed) {
+            const auto updated_manifest = current_object_manifest_identity(false);
+            if (!updated_manifest) {
+                auto error = rollback(updated_manifest.error());
+                record_statement_metrics();
+                span.fail(error.error(), "fingerprint_object_manifest");
+                return error;
+            }
+            object_manifest_identity = *updated_manifest;
+        }
         const std::vector<SqliteParameter> checkpoint_values{
-            project_->value(), sqlite_integer_or_text(std::to_string(maximum_sequence))};
+            project_->value(), sqlite_integer_or_text(std::to_string(maximum_sequence)), last_event_id,
+            branch_identity, prefix_identity, static_cast<std::int64_t>(sqlite_projection_schema_version),
+            static_cast<std::int64_t>(sqlite_projection_resolver_version), object_manifest_identity};
         if (const auto checkpoint = connection_->execute_cached(
-                "INSERT INTO projection_checkpoint(project_id,sequence) VALUES(?,?) ON CONFLICT(project_id) DO "
-                "UPDATE SET sequence=MAX(projection_checkpoint.sequence,excluded.sequence);",
+                "INSERT INTO projection_checkpoint(project_id,sequence,last_event_id,branch_identity,log_prefix_identity,"
+                "schema_version,resolver_version,object_manifest_identity) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(project_id) DO UPDATE SET sequence=excluded.sequence,last_event_id=excluded.last_event_id,"
+                "branch_identity=excluded.branch_identity,log_prefix_identity=excluded.log_prefix_identity,"
+                "schema_version=excluded.schema_version,resolver_version=excluded.resolver_version,"
+                "object_manifest_identity=excluded.object_manifest_identity;",
                 checkpoint_values);
             !checkpoint) {
             span.attribute("recode.storage.sqlite.failure_stage", "advance_batch_checkpoint");
@@ -445,6 +615,8 @@ public:
             span.fail(error.error(), "commit_transaction");
             return error;
         }
+        checkpoint_revision_ = core::Revision{maximum_sequence};
+        object_manifest_identity_ = std::move(object_manifest_identity);
         record_statement_metrics();
         span.result("persisted");
         return {};
@@ -639,6 +811,90 @@ public:
     }
 
 private:
+    /// Recomputes the active listing-object manifest and optionally verifies every referenced immutable pack.
+    /// @param verify_objects Whether each object must pass its full content digest and segment checks.
+    /// @return Stable digest of current scope-to-publication bindings, or a SQL/object integrity diagnostic.
+    [[nodiscard]] core::Result<std::string> current_object_manifest_identity(bool verify_objects) const {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite object-manifest validation requires an open store"));
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT a.space,a.module_id,a.producer_id,a.candidate_id,a.scope_start,a.publication_id,"
+            "c.object_id,c.object_namespace,c.object_schema,c.object_byte_length,c.entry_count "
+            "FROM listing_active_publications a LEFT JOIN listing_chunks c "
+            "ON c.project_id=a.project_id AND c.publication_id=a.publication_id "
+            "WHERE a.project_id=? ORDER BY a.space,a.module_id,a.producer_id,a.candidate_id,a.scope_start_key;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::string canonical{"recode-active-listing-object-manifest-v1"};
+        const auto append_field = [&canonical](std::string_view field) {
+            canonical.append(std::to_string(field.size()));
+            canonical.push_back(':');
+            canonical.append(field);
+            canonical.push_back('|');
+        };
+        for (const auto& row : *rows) {
+            if (row.size() != 11U || row[6].empty() || row[7].empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "An active listing publication has no complete immutable object reference"));
+            const auto schema = parse_decimal(row[8]);
+            const auto byte_length = parse_decimal(row[9]);
+            const auto entry_count = parse_decimal(row[10]);
+            if (!schema || !byte_length || !entry_count || *schema == 0U ||
+                *schema > std::numeric_limits<std::uint32_t>::max() || *byte_length == 0U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "An active listing object reference is malformed"));
+            const auto schema_version = static_cast<std::uint32_t>(*schema);
+            const storage_objects::ObjectReference reference{
+                storage_objects::ObjectId{row[6]}, row[7], schema_version, *byte_length};
+            if (verify_objects) {
+                if (!object_store_)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The active listing manifest cannot be verified without its object store"));
+                if (const auto verified = object_store_->verify(reference); !verified)
+                    return std::unexpected(verified.error());
+            }
+            for (std::size_t index = 0U; index < 8U; ++index)
+                append_field(row[index]);
+            append_field(std::to_string(schema_version));
+            append_field(std::to_string(*byte_length));
+            append_field(std::to_string(*entry_count));
+        }
+        return core::sha256_digest_hex(canonical);
+    }
+
+    /// Returns the manifest fingerprint for a projection with no active immutable listing publications.
+    /// @return Stable SHA-256 identity matching the canonical manifest encoding before any entries are appended.
+    [[nodiscard]] static std::string empty_object_manifest_identity() {
+        return core::sha256_digest_hex("recode-active-listing-object-manifest-v1");
+    }
+
+    /// Closes SQLite and removes only the disposable database plus its known journal sidecars.
+    /// @return Success when every existing projection file is removed, or an actionable filesystem diagnostic.
+    [[nodiscard]] core::Result<void> remove_projection_database_files() {
+        connection_.reset();
+        project_.reset();
+        checkpoint_revision_ = core::Revision{0U};
+        object_manifest_identity_ = empty_object_manifest_identity();
+        const std::array paths{path_, std::filesystem::path{path_.string() + "-wal"},
+                               std::filesystem::path{path_.string() + "-shm"},
+                               std::filesystem::path{path_.string() + "-journal"}};
+        for (const auto& path : paths) {
+            std::error_code error;
+            static_cast<void>(std::filesystem::remove(path, error));
+            if (error)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure,
+                    "Unable to remove a disposable SQLite projection file",
+                    "Close other project readers and verify write access to the project runtime directory."));
+        }
+        return {};
+    }
+
     /// Upserts one compatibility listing row and its derived direct-flow reference in the active event transaction.
     /// @param event Owning committed event whose source and sequence define deterministic projection ordering.
     /// @param fields Escaped instruction snapshot fields from either legacy or chunk-backed storage.
@@ -1727,6 +1983,124 @@ public:
         return core::Revision{*sequence};
     }
 
+    /// Reads the complete durable history identity stored with this project's replaceable rows.
+    /// @param project Project identity used to select one checkpoint row.
+    /// @return Verified-shape metadata, an empty optional when no row exists, or a storage/corruption diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::contracts::ProjectionCheckpoint>>
+    checkpoint_state(const core::ProjectId& project) const override {
+        if (!connection_ || !project_ || *project_ != project)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite projection checkpoint requires the matching project store to be open"));
+        const std::vector<std::string> values{project.value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT project_id,sequence,last_event_id,branch_identity,log_prefix_identity,schema_version,"
+            "resolver_version,object_manifest_identity FROM projection_checkpoint WHERE project_id=?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::contracts::ProjectionCheckpoint>{};
+        if (rows->size() != 1U || rows->front().size() != 8U || rows->front()[0] != project.value())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite projection checkpoint row has an invalid shape"));
+        const auto& row = rows->front();
+        const auto sequence = parse_decimal(row[1]);
+        const auto schema = parse_decimal(row[5]);
+        const auto resolver = parse_decimal(row[6]);
+        if (!sequence || !schema || !resolver ||
+            *schema > std::numeric_limits<std::uint32_t>::max() ||
+            *resolver > std::numeric_limits<std::uint32_t>::max() ||
+            ((*sequence == 0U) != row[2].empty()) || row[3].empty() || row[4].empty() || row[7].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite projection checkpoint metadata is malformed"));
+        core::contracts::ProjectionCheckpoint checkpoint{
+            project,
+            core::Revision{*sequence},
+            row[2].empty() ? std::nullopt : std::optional<core::EventId>{core::EventId{row[2]}},
+            row[3],
+            row[4],
+            static_cast<std::uint32_t>(*schema),
+            static_cast<std::uint32_t>(*resolver),
+            row[7]};
+        checkpoint_revision_ = checkpoint.revision;
+        object_manifest_identity_ = checkpoint.object_manifest_identity;
+        return std::optional<core::contracts::ProjectionCheckpoint>{std::move(checkpoint)};
+    }
+
+    /// Confirms this checkpoint uses active reducers and exactly matches verified current listing objects.
+    /// @param checkpoint Persisted metadata selected by checkpoint_state.
+    /// @return True only when versions and all active immutable object references agree; false selects a rebuild.
+    [[nodiscard]] core::Result<bool> checkpoint_state_is_current(
+        const core::contracts::ProjectionCheckpoint& checkpoint) const override {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
+        if (checkpoint.project != *project_ || checkpoint.schema_version != sqlite_projection_schema_version ||
+            checkpoint.resolver_version != sqlite_projection_resolver_version)
+            return false;
+        const auto manifest_identity = current_object_manifest_identity(true);
+        if (!manifest_identity)
+            return std::unexpected(manifest_identity.error());
+        return *manifest_identity == checkpoint.object_manifest_identity;
+    }
+
+    /// Clears every derived project row in one transaction while preserving the open database and its readers.
+    /// @param project Project identity whose disposable current-state rows are being reset.
+    /// @return Success after all projection tables are empty, or the first SQLite rollback/storage diagnostic.
+    [[nodiscard]] core::Result<void> reset_for_rebuild(const core::ProjectId& project) override {
+        telemetry::Span span{"storage.sqlite_projection.reset_for_rebuild", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
+        if (!connection_ || !project_ || *project_ != project) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite projection reset requires the matching project database to be open");
+            span.fail(error, "validate_open_store");
+            return std::unexpected(error);
+        }
+        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+            span.fail(begun.error(), "begin_reset_transaction");
+            return std::unexpected(begun.error());
+        }
+        static constexpr std::array<std::string_view, 19> derived_tables{
+            "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
+            "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
+            "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
+            "analysis_runs", "data_objects", "data_types", "data_type_files", "references_projection"};
+        for (const auto table : derived_tables) {
+            const auto deleted = connection_->execute("DELETE FROM " + std::string{table} + ";");
+            if (!deleted) {
+                const auto rolled_back = connection_->execute("ROLLBACK;");
+                auto error = deleted.error();
+                if (!rolled_back) {
+                    error.message.append("; projection-reset rollback also failed: ");
+                    error.message.append(rolled_back.error().message);
+                }
+                span.fail(error, "clear_derived_table");
+                return std::unexpected(std::move(error));
+            }
+        }
+        if (const auto committed = connection_->execute("COMMIT;"); !committed) {
+            const auto rolled_back = connection_->execute("ROLLBACK;");
+            auto error = committed.error();
+            if (!rolled_back) {
+                error.message.append("; projection-reset rollback also failed: ");
+                error.message.append(rolled_back.error().message);
+            }
+            span.fail(error, "commit_reset_transaction");
+            return std::unexpected(std::move(error));
+        }
+        checkpoint_revision_ = core::Revision{0U};
+        object_manifest_identity_ = empty_object_manifest_identity();
+        span.result("derived_rows_cleared");
+        telemetry::log(telemetry::Severity::info, "storage", "Cleared disposable SQLite projection rows",
+                       std::array{telemetry::Field{"recode.project.id", project.value()},
+                                  telemetry::Field{"recode.storage.sqlite.reset.reason",
+                                                   std::string{"checkpoint_invalid_or_full_rebuild"}}});
+        return {};
+    }
+
     /// Flushes the SQLite connection using an explicit checkpoint command.
     [[nodiscard]] core::Result<void> flush() override {
         telemetry::Span span{"storage.sqlite_projection.flush", telemetry::current_operation_id(),
@@ -1781,6 +2155,19 @@ public:
     }
 
 private:
+    /// Identifies SQLite's structural corruption diagnostics that can be repaired by rebuilding disposable rows.
+    /// @param error Diagnostic returned by opening, inspecting, or creating the projection schema.
+    /// @return True only for recognized malformed-database errors; unrelated I/O and permission failures stay visible.
+    [[nodiscard]] static bool is_rebuildable_sqlite_corruption(const core::Error& error) {
+        std::string message{error.message};
+        std::ranges::transform(message, message.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return message.find("malformed") != std::string::npos ||
+               message.find("not a database") != std::string::npos ||
+               message.find("database disk image") != std::string::npos;
+    }
+
     /// Formats an unsigned sequence or timestamp so SQLite's lexical order matches its full uint64 value.
     /// @param value Unsigned decimal value whose order must survive SQLite's signed-integer limit.
     /// @return A fixed-width, twenty-digit decimal key suitable for equality and range comparisons.
@@ -2720,6 +3107,10 @@ private:
     std::shared_ptr<SqliteConnection> connection_;
     /// Project identity that scopes this value or operation.
     std::optional<core::ProjectId> project_;
+    /// Last committed projection sequence cached between single-writer SQLite batch transactions.
+    mutable core::Revision checkpoint_revision_;
+    /// Active immutable listing-manifest identity cached until a publication event changes the manifest.
+    mutable std::string object_manifest_identity_{empty_object_manifest_identity()};
 };
 
 } // namespace recode::runtime::storage

@@ -171,6 +171,7 @@ public:
         span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
         const auto previous_revision = revision_;
+        const auto previous_event_id = last_event_id_;
         ChangeJournal journal;
         std::size_t event_index{};
         const core::events::EventEnvelope* active_event{};
@@ -178,6 +179,7 @@ public:
         const auto rollback = [&] {
             journal.rollback();
             revision_ = previous_revision;
+            last_event_id_ = previous_event_id;
         };
         const auto cancellation_error = [] {
             return core::Error::make(core::DiagnosticCode::cancelled,
@@ -277,7 +279,7 @@ public:
         types_.clear();
         type_files_.clear();
         last_modified_at_.clear();
-        applied_events_.clear();
+        last_event_id_.reset();
         revision_ = core::Revision{0};
         for (std::size_t event_index = 0; event_index < events.size(); ++event_index) {
             const auto& event = events[event_index];
@@ -296,9 +298,12 @@ public:
 
     /// Rebuilds directly from ordered bounded batches without retaining or copying the complete event history.
     /// @param read_history Source that invokes its visitor with hydrated history batches in global-sequence order.
+    /// @param cancellation Stop request checked between events so an interrupted rebuild can be retried from durable batches.
     /// @return Success after every event is applied, or the first source or event-reducer diagnostic.
     /// @pre The caller serializes projection lifecycle changes; the projection mutex remains held for the full scan.
-    [[nodiscard]] core::Result<void> rebuild_stream(const core::contracts::EventHistoryReader& read_history) override {
+    [[nodiscard]] core::Result<void> rebuild_stream(
+        const core::contracts::EventHistoryReader& read_history,
+        core::contracts::CancellationToken cancellation = {}) override {
         telemetry::Span span{"projection.rebuild_stream", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.project.id", project_.value());
@@ -314,12 +319,18 @@ public:
         types_.clear();
         type_files_.clear();
         last_modified_at_.clear();
-        applied_events_.clear();
+        last_event_id_.reset();
         revision_ = core::Revision{0};
         std::size_t event_count{};
         const core::contracts::EventBatchVisitor apply_batch = [&](
             std::span<const core::events::EventEnvelope> batch) -> core::Result<void> {
             for (const auto& event : batch) {
+                if (cancellation.stop_requested()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::cancelled, "Projection history rebuild was cancelled");
+                    span.result("cancelled");
+                    return std::unexpected(error);
+                }
                 if (const auto applied = apply_locked(event); !applied) {
                     span.attribute("recode.projection.rebuild.failure_event_index",
                                    static_cast<std::int64_t>(event_count));
@@ -358,7 +369,7 @@ public:
             {
                 std::shared_lock lock(mutex_);
                 snapshot->revision_ = revision_;
-                snapshot->applied_events_ = applied_events_;
+                snapshot->last_event_id_ = last_event_id_;
                 snapshot->instructions_ = instructions_;
                 snapshot->instruction_sequences_ = instruction_sequences_;
                 snapshot->listing_chunk_scopes_ = listing_chunk_scopes_;
@@ -1407,17 +1418,20 @@ private:
         if (event.project != project_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Projection received an event for another project"));
-        if (applied_events_.contains(event.event_id))
+        if (event.global_sequence < revision_.value)
             return {};
-        if (event.global_sequence <= revision_.value)
+        if (event.global_sequence == revision_.value) {
+            if (last_event_id_ && *last_event_id_ == event.event_id)
+                return {};
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Projection event sequence is not strictly increasing"));
+                                                     "Projection event identity conflicts at the current sequence"));
+        }
         if (event.event_type == "ListingChunkPublished" || event.event_type == "ListingChunkUnpublished") {
             if (const auto applied = apply_listing_chunk_locked(event, journal); !applied)
                 return std::unexpected(applied.error());
             replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
-            insert_member(applied_events_, event.event_id, journal);
             revision_ = core::Revision{event.global_sequence};
+            last_event_id_ = event.event_id;
             return {};
         }
         const auto fields = core::events::decode_fields(event.payload);
@@ -1497,8 +1511,8 @@ private:
                 const auto legacy_id = legacy.id;
                 replace_row(types_, legacy_id, std::move(legacy), journal);
                 replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
-                insert_member(applied_events_, event.event_id, journal);
                 revision_ = core::Revision{event.global_sequence};
+                last_event_id_ = event.event_id;
                 return {};
             }
             auto id = require("id");
@@ -2078,8 +2092,8 @@ private:
             replace_row(symbols_, symbol_id, std::move(symbol), journal);
         }
         replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
-        insert_member(applied_events_, event.event_id, journal);
         revision_ = core::Revision{event.global_sequence};
+        last_event_id_ = event.event_id;
         return {};
     }
 
@@ -2089,8 +2103,8 @@ private:
     mutable std::shared_mutex mutex_;
     /// Project revision associated with this snapshot.
     core::Revision revision_;
-    /// Event identities already applied, used to keep replay idempotent.
-    std::set<core::EventId> applied_events_;
+    /// Last event identity applied, sufficient to make the ordered reducer idempotent without retaining all history IDs.
+    std::optional<core::EventId> last_event_id_;
     /// Decoded instructions that make up the represented function or range.
     std::map<core::Address, core::Instruction> instructions_;
     /// Event sequence used to resolve a legacy point row against a newer or older chunk publication.

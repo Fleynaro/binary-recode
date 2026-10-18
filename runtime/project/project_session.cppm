@@ -123,13 +123,21 @@ public:
             !registered) {
             return fail_open("register_core_analyzer", registered.error());
         }
-        telemetry::Span rebuild_span{"project.open.recovery", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "project"};
-        if (const auto rebuilt = session->coordinator_.rebuild(session->config_.id); !rebuilt) {
-            rebuild_span.fail(rebuilt.error().message);
-            return fail_open("recovery", rebuilt.error());
+        // Recover committed project state before installing optional analyzer-trigger subscriptions.
+        telemetry::Span recovery_span{"project.open.recovery", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "project"};
+        const auto recovery = session->coordinator_.recover(session->config_.id);
+        if (!recovery) {
+            recovery_span.fail(recovery.error(), "projection_recovery");
+            return fail_open("recovery", recovery.error());
         }
-        rebuild_span.result("rebuilt");
+        recovery_span.attribute("recode.projection.recovery.strategy",
+                                projections::projection_recovery_strategy_name(recovery->strategy));
+        recovery_span.attribute("recode.projection.recovery.events_read_for_memory",
+                                static_cast<std::int64_t>(recovery->events_read_for_memory));
+        recovery_span.attribute("recode.projection.recovery.events_persisted_to_sqlite",
+                                static_cast<std::int64_t>(recovery->events_persisted_to_sqlite));
+        recovery_span.result("recovered");
         session->state_.status = ProjectStatus::open;
         session->state_.revision = session->projection_->checkpoint();
         const bool created = session->state_.revision.value == 0U;
