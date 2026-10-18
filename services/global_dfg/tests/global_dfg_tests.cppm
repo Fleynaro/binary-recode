@@ -5496,8 +5496,8 @@ TEST(GlobalDfgMemory, RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUn
     }));
 }
 
-/// Verifies predecessor-aware memory resolution returns a guarded source for each branch-local must-alias store.
-/// The join has no single dominating store, so retaining both edge-specific contents protects conditional memory flow.
+/// Verifies predecessor-aware memory resolution returns guarded sources for each branch-local must-alias store.
+/// Both raw absolute matching and the semantic region overlay must retain the edge alternatives at the CFG join.
 TEST(GlobalDfgMemory, DiamondJoinRetainsBothGuardedStores) {
     constexpr std::uint64_t entry = 0x4a80U;
     constexpr std::uint64_t join = entry + 4U;
@@ -5551,6 +5551,48 @@ TEST(GlobalDfgMemory, DiamondJoinRetainsBothGuardedStores) {
     EXPECT_TRUE(std::ranges::any_of(contents->alternatives, [](const auto& alternative) {
         return alternative.value.constant_value == 0x22U && alternative.guard.find("register:144:1") != std::string::npos;
     })) << "guards/values: " << contents->alternatives[0].guard << ", " << contents->alternatives[1].guard;
+
+    // Re-run the same merge with a symbolic query location so only the semantic address bindings identify stores.
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-guarded-diamond";
+    overlay->source_target_snapshot_version = service.get_function_inventory_snapshot().target_snapshot_version;
+    overlay->epoch = 1U;
+    for (const auto& store : (*graph)->operations) {
+        if (store.low_pcode.opcode != PcodeOpcode::store || store.low_pcode.inputs.size() < 3U)
+            continue;
+        const auto access = std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+            return candidate.operation == store.id;
+        });
+        ASSERT_NE(access, (*graph)->memory_accesses.end());
+        overlay->ranges_by_access.emplace(
+            GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, access->id},
+            GlobalDfgMemoryRegionCoordinate{"object:guarded-diamond", 0x10, 4U, true,
+                                            GlobalDfgProofState::must});
+    }
+    GlobalDfgLocation semantic_query{storage("unique", 0x500U, 4U), true, AddressSpaceId{"ram"}};
+    semantic_query.semantic_memory_range = GlobalDfgMemoryRegionCoordinate{
+        "object:guarded-diamond", 0x10, 4U, true, GlobalDfgProofState::must};
+    GlobalDfgQueryPolicy semantic_policy;
+    semantic_policy.expected_graph_version = (*graph)->graph_version;
+    semantic_policy.expected_target_snapshot_version = overlay->source_target_snapshot_version;
+    semantic_policy.memory_region_overlay = std::move(overlay);
+    const auto semantic_contents = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        semantic_query, semantic_policy);
+    ASSERT_TRUE(semantic_contents)
+        << (semantic_contents ? std::string{} : semantic_contents.error().message);
+    EXPECT_FALSE(semantic_contents->has_unresolved_remainder)
+        << "A complete diamond with one exact store on each path must remain complete under semantic addressing.";
+    ASSERT_EQ(semantic_contents->alternatives.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(semantic_contents->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x11U &&
+               alternative.guard.find("register:144:1") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(semantic_contents->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x22U &&
+               alternative.guard.find("register:144:1") != std::string::npos;
+    }));
 }
 
 /// Verifies an exceptional predecessor retains a possible exact memory write but cannot claim it is the only state.

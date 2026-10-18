@@ -237,6 +237,8 @@ rows are intentionally omitted until their mapping and update semantics are cove
 The focused Global DFG contract tests also distinguish a strong partial write (the exact written bytes replace older
 bytes while untouched fragments survive), a weak may-alias write (Unknown and the pre-write value remain separate
 alternatives), and the same strong-fragment composition across a direct call boundary.
+The guarded-diamond case also replays a two-path memory query with semantic region coordinates and confirms that each
+branch's value retains its own predicate instead of becoming one unconditional write.
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.

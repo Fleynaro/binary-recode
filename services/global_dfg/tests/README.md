@@ -27,7 +27,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   exclusion, open-target may-clobber retention, stale-snapshot rejection, malformed-width rejection, and overlay epoch
   telemetry. Companion cases verify that exact partial writes replace only their byte lanes, a weak may-alias write
   keeps both the unresolved clobber and old-value route, and interprocedural caller/callee stores compose through one
-  revision-pinned overlay. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
+  revision-pinned overlay. `GlobalDfgMemory.DiamondJoinRetainsBothGuardedStores` runs the same two-path memory query
+  with semantic region coordinates and requires both values to retain their distinct CFG predicates.
+  `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
   through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental
