@@ -424,8 +424,9 @@ documentation-only oracles and are never passed to the analyzer.
   logical widths from 16-bit carrier widths; its raw Global DFG report includes both traversal directions.
 - `ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins` also checks the first session-overlay exporter: only
   the exact global-storage LOAD/STORE pair receives coordinates, while thread-local and function-stack observations
-  are omitted. The Global DFG resolver's separate regression verifies composition across distinct pointer SSA bases
-  and preservation of Unknown for open points-to sets.
+  are omitted. It then passes the exported global STORE coordinate into Global DFG with a synthetic query storage and
+  resolves the stored `0x2a` value, exercising the producer and consumer contracts end to end. The Global DFG's own
+  regressions verify composition across distinct pointer SSA bases and preservation of Unknown for open points-to sets.
 - [reports/README.md](reports/README.md) describes generated semantic-model report snapshots. Field tables now show
   type-use candidates for the exact logical contents occurrence after composing packed read and write ranges, while
   leaving untyped or ambiguous accesses explicit. Client hypothesis reports mark each proposal as hypothesis-strength

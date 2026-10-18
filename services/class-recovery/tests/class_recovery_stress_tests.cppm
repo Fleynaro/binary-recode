@@ -4439,6 +4439,37 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                item.first.function == inputs[4].function.key || item.first.function == inputs[5].function.key;
     })) << "TLS instances and activation-local stack frames need distinct lifetime/context handling.";
 
+    // Exercise the exported row through Global DFG using a synthetic query storage that has no native address.
+    const auto writer_return = std::ranges::find_if((*graph_batch)[1]->operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::return_op;
+    });
+    ASSERT_NE(writer_return, (*graph_batch)[1]->operations.end());
+    const auto exported_store_access = std::ranges::find_if(
+        (*graph_batch)[1]->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            return access.id == global_write_binding->first.access_id;
+        });
+    ASSERT_NE(exported_store_access, (*graph_batch)[1]->memory_accesses.end());
+    GlobalDfgLocation exported_global_query{storage("unique", 0x900U, 4U), true, AddressSpaceId{"ram"}};
+    exported_global_query.semantic_memory_range = global_write_binding->second;
+    GlobalDfgQueryPolicy exported_query_policy;
+    exported_query_policy.expected_graph_version = (*graph_batch)[1]->graph_version;
+    exported_query_policy.expected_target_snapshot_version = model.target_snapshot_version;
+    exported_query_policy.memory_region_overlay = *memory_overlay;
+    const auto exported_value = global_dfg->resolve_value_at(
+        inputs[1].function.key,
+        GlobalDfgProgramPoint{writer_return->id, GlobalDfgPointPosition::before,
+                              (*graph_batch)[1]->graph_version},
+        exported_global_query, exported_query_policy);
+    ASSERT_TRUE(exported_value) << (exported_value ? std::string{} : exported_value.error().message);
+    EXPECT_FALSE(exported_value->has_unresolved_remainder) << exported_value->incomplete_reason;
+    ASSERT_EQ(exported_value->alternatives.size(), 1U);
+    EXPECT_EQ(exported_value->alternatives.front().value.constant_value, 0x2aU)
+        << "The real Class Recovery binding must let Global DFG match a query without a constant address.";
+    EXPECT_TRUE(std::ranges::any_of(exported_value->alternatives.front().provenance,
+                                   [&](const GlobalDfgNodeRef& node) {
+        return node.function == inputs[1].function.key && node.id == exported_store_access->operation;
+    })) << "The resolved route should retain the exact source STORE identity.";
+
     EXPECT_EQ(global_read->byte_offset, 0);
     EXPECT_EQ(global_write->byte_offset, 0);
     EXPECT_EQ(tls_read->byte_offset, 0);

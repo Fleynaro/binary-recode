@@ -1494,9 +1494,10 @@ regions can prove overlap/disjointness, while open target sets remain may-clobbe
 composition, disjointness, open targets, stale snapshots, malformed widths, overlay telemetry, exact partial strong
 updates, weak may-alias alternatives that preserve the older value, a guarded diamond join with separate path values,
 and interprocedural fragment composition across a direct CALL. The Class Recovery stress test proves that global
-bindings are produced and TLS/stack bindings remain omitted. This is a partial G07 hook, not a complete memory-state
-solver: byte/bit-aware reaching-def/use traversal across CFG branches, interprocedural guard-qualified alternatives,
-volatile/atomic and opaque-call clobber coverage, and broader P4 fixture coverage remain open.
+bindings are produced, consumed by Global DFG to resolve the stored value through a synthetic query location, and that
+TLS/stack bindings remain omitted. This is a partial G07 hook, not a complete memory-state solver: byte/bit-aware
+reaching-def/use traversal across CFG branches, interprocedural guard-qualified alternatives, volatile/atomic and
+opaque-call clobber coverage, and broader P4 fixture coverage remain open.
 
 ### P5 — Scalar, pointer and recursive type constraints
 

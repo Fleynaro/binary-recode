@@ -97,6 +97,8 @@ observations. It pins each binding to the source function body revision and targ
 identity plus signed byte coordinates, and drops access rows whose contextual owners disagree. The initial exporter
 deliberately omits stack/TLS, affine-array, dynamic, open-target, and otherwise ambiguous mappings; it does not yet
 implement general strong/weak updates, CFG-wide byte reaching definitions, or opaque-call memory summaries.
+The stress fixture passes an exported global-field row back into Global DFG with a synthetic query storage and
+resolves the original STORE value, checking that the two service contracts work together rather than only in isolation.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
