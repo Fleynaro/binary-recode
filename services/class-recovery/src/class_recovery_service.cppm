@@ -1837,7 +1837,7 @@ void append_pcode_operand(std::string& destination, const GlobalDfgLocalGraph& g
 /// @param operation P-code operation and its exact ordered operands.
 /// @param source_manifest Validated mapped-image facts for address normalization.
 /// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
-/// @return No value; operation identity preserves opcode, width, order, memory space, and volatility.
+/// @return No value; operation identity preserves opcode, width, order, memory space, volatility, and atomicity.
 void append_pcode_fingerprint(std::string& destination, const GlobalDfgLocalGraph& graph,
                               const GlobalDfgOperation& operation,
                               const SemanticProgramSourceManifest& source_manifest,
@@ -1853,6 +1853,9 @@ void append_pcode_fingerprint(std::string& destination, const GlobalDfgLocalGrap
     else
         append_component(destination, "no-memory-space");
     append_component(destination, operation.low_pcode.volatile_access ? "volatile" : "ordinary");
+    // Keep pre-existing non-atomic semantic identities stable while distinguishing provider-marked atomic ops.
+    if (operation.low_pcode.atomic_access)
+        append_component(destination, "atomic");
     append_component(destination, operation.synthetic ? "synthetic" : "machine");
 }
 
@@ -2365,6 +2368,8 @@ struct DurableNodeIdentityMaterial final {
         append_integer(canonical, access.size_bytes);
         append_component(canonical, access.is_write ? "write" : "read");
         append_component(canonical, access.volatile_access ? "volatile" : "ordinary");
+        if (access.atomic_access)
+            append_component(canonical, "atomic");
         if (access.normalized_base) {
             if (access.normalized_base->space.name() == "const" && access.memory_space &&
                 access.normalized_offset) {
@@ -3434,8 +3439,10 @@ struct VirtualTableMetadataReadCapture final {
         }
         if (operation.low_pcode.opcode == PcodeOpcode::load && operation.memory_access) {
             const auto access_position = memory_accesses.find(*operation.memory_access);
+            // A volatile or atomic load can observe state outside the stable image/STORE chain used for dispatch.
             if (access_position == memory_accesses.end() || access_position->second->is_write ||
-                access_position->second->volatile_access || !access_position->second->memory_space ||
+                access_position->second->volatile_access || access_position->second->atomic_access ||
+                !access_position->second->memory_space ||
                 !access_position->second->address_value || access_position->second->size_bytes == 0U ||
                 access_position->second->size_bytes > sizeof(std::uint64_t)) {
                 result.complete = false;

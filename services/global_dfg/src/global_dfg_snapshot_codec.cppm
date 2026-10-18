@@ -406,6 +406,7 @@ using Json = nlohmann::json;
                                   {"inputs", std::move(inputs)},
                                   {"memorySpace", operation.memory_space ? Json(operation.memory_space->name()) : Json{}},
                                   {"volatileAccess", operation.volatile_access},
+                                  {"atomicAccess", operation.atomic_access},
                                   {"sequence", operation.sequence_index},
                                   {"sourceOperand", operation.source_operand ? Json(*operation.source_operand) : Json{}}});
     }
@@ -452,6 +453,7 @@ using Json = nlohmann::json;
             inputs.push_back(decode_storage(input));
         std::optional<AddressSpaceId> memory_space;
         const bool volatile_access = operation_value.value("volatileAccess", false);
+        const bool atomic_access = operation_value.value("atomicAccess", false);
         if (!operation_value.at("memorySpace").is_null()) {
             const auto name = operation_value.at("memorySpace").get<std::string>();
             if (name.empty())
@@ -465,7 +467,7 @@ using Json = nlohmann::json;
                                                    decode_optional_storage(operation_value.at("output")),
                                                    std::move(inputs), std::move(memory_space),
                                                    operation_value.at("sequence").get<std::size_t>(), source_operand,
-                                                   volatile_access);
+                                                   volatile_access, atomic_access);
     }
     return instruction;
 }
@@ -598,7 +600,7 @@ export namespace recode::services::global_dfg {
     const recode::core::contracts::GlobalDfgPortableSnapshot& snapshot) {
     using namespace recode::services::global_dfg::snapshot_detail;
     try {
-        if (snapshot.schema_version != 5U)
+        if (snapshot.schema_version != 6U)
             return std::unexpected(invalid_snapshot_error());
         std::vector<const GlobalDfgFunctionInput*> functions;
         functions.reserve(snapshot.functions.size());
@@ -696,7 +698,7 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
         const auto root = Json::parse(encoded_snapshot);
         const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
         if ((schema_version != 1U && schema_version != 2U && schema_version != 3U && schema_version != 4U &&
-             schema_version != 5U) ||
+             schema_version != 5U && schema_version != 6U) ||
             !root.at("functions").is_array() || !root.at("callTargets").is_array() ||
             root.at("functions").size() > maximum_function_count ||
             root.at("callTargets").size() > maximum_target_count)

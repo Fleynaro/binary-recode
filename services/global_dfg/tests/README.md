@@ -24,7 +24,7 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
   dominance/control dependence, and malformed persistence rollback. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
-  through schema-v5 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
+  through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental
   publication, no-return state changes, removal, a typed no-return edge, and telemetry; `BatchNoReturnTargetsAreOrderIndependentAndAliasConservative`
   checks complete-catalog batch building, portable reload, and a returning alias that must keep continuation open.

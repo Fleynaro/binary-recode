@@ -157,7 +157,7 @@ TEST(GlobalDfgSnapshot, PreservesDigestOnlySourceBodyManifest) {
 
     const auto encoded = source_service.save_portable_snapshot();
     ASSERT_TRUE(encoded) << (encoded ? std::string{} : encoded.error().message);
-    EXPECT_NE(encoded->find("\"schemaVersion\":5"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schemaVersion\":6"), std::string::npos);
     EXPECT_NE(encoded->find("\"sourceBodyManifest\":"), std::string::npos);
     EXPECT_EQ(encoded->find("\"bytes\":"), std::string::npos)
         << "Portable source-body provenance must remain digest-only and must not copy raw decoder bytes.";
@@ -1088,9 +1088,9 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
     }));
 
     auto legacy_v3 = *encoded;
-    const auto schema_v4 = legacy_v3.find("\"schemaVersion\":5");
+    const auto schema_v4 = legacy_v3.find("\"schemaVersion\":6");
     ASSERT_NE(schema_v4, std::string::npos);
-    legacy_v3.replace(schema_v4, std::string{"\"schemaVersion\":5"}.size(), "\"schemaVersion\":3");
+    legacy_v3.replace(schema_v4, std::string{"\"schemaVersion\":6"}.size(), "\"schemaVersion\":3");
     const auto decoded_v3 = decode_global_dfg_snapshot(legacy_v3);
     ASSERT_TRUE(decoded_v3);
     EXPECT_EQ(decoded_v3->functions.front().explicit_successors.front().transfer_kind,
@@ -1098,9 +1098,9 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
         << "Schema v3 must preserve its exceptional edge tag when schema v4 adds no-return routes.";
 
     auto legacy_v2 = *encoded;
-    const auto schema_version = legacy_v2.find("\"schemaVersion\":5");
+    const auto schema_version = legacy_v2.find("\"schemaVersion\":6");
     ASSERT_NE(schema_version, std::string::npos);
-    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":5"}.size(), "\"schemaVersion\":2");
+    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":6"}.size(), "\"schemaVersion\":2");
     const auto typed_route = legacy_v2.find(",\"transferKind\":1");
     ASSERT_NE(typed_route, std::string::npos);
     legacy_v2.erase(typed_route, std::string{",\"transferKind\":1"}.size());
@@ -7439,6 +7439,61 @@ TEST(GlobalDfgPersistence, PersistenceReload) {
     EXPECT_EQ(after_rejected_load->alternatives.size(), before_rejected_load->alternatives.size());
     EXPECT_EQ(after_rejected_load->alternatives.front().value.value_id,
               before_rejected_load->alternatives.front().value.value_id);
+}
+
+/// Verifies atomic access metadata survives schema-v6 persistence and defaults conservatively when loading schema v5.
+/// A legacy snapshot had no atomicity bit, so reload must not invent one for older ordinary memory operations.
+TEST(GlobalDfgPersistence, AtomicAccessMetadataRoundTripsAndLegacySnapshotsDefaultIt) {
+    constexpr std::uint64_t entry = 0x6f00U;
+    auto input = function_input("portable_atomic_access", "ram", entry, {
+        one_operation_instruction("portable_atomic_access", "ram", entry,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", 0x9000U, 8U),
+                       storage("register", 0x08U, 4U)}, memory_space("ram"), false, true)),
+        one_operation_instruction("portable_atomic_access", "ram", entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", 0x9004U, 8U),
+                       storage("register", 0x10U, 4U)}, memory_space("ram"), true, false)),
+        one_operation_instruction("portable_atomic_access", "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ((*graph)->memory_accesses.size(), 2U);
+    EXPECT_TRUE((*graph)->memory_accesses[0].atomic_access);
+    EXPECT_FALSE((*graph)->memory_accesses[0].volatile_access);
+    EXPECT_TRUE((*graph)->memory_accesses[1].volatile_access);
+    EXPECT_FALSE((*graph)->memory_accesses[1].atomic_access);
+
+    const auto encoded = service.save_portable_snapshot();
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schemaVersion\":6"), std::string::npos);
+    EXPECT_NE(encoded->find("\"atomicAccess\":true"), std::string::npos);
+    const auto decoded = decode_global_dfg_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto& restored_operations = decoded->functions.front().instructions.front().pcode.operations;
+    ASSERT_EQ(restored_operations.size(), 1U);
+    EXPECT_TRUE(restored_operations.front().atomic_access);
+
+    auto legacy_v5 = *encoded;
+    const auto schema_marker = legacy_v5.find("\"schemaVersion\":6");
+    ASSERT_NE(schema_marker, std::string::npos);
+    legacy_v5.replace(schema_marker, std::string{"\"schemaVersion\":6"}.size(), "\"schemaVersion\":5");
+    // The migration fixture emulates a v5 producer, which had no atomicAccess property in operation records.
+    for (const auto property : {std::string{"\"atomicAccess\":true,"},
+                                std::string{"\"atomicAccess\":false,"}}) {
+        std::size_t property_position{};
+        while ((property_position = legacy_v5.find(property)) != std::string::npos)
+            legacy_v5.erase(property_position, property.size());
+    }
+    const auto legacy_decoded = decode_global_dfg_snapshot(legacy_v5);
+    ASSERT_TRUE(legacy_decoded) << legacy_decoded.error().message;
+    const auto& legacy_operations = legacy_decoded->functions.front().instructions.front().pcode.operations;
+    ASSERT_EQ(legacy_operations.size(), 1U);
+    EXPECT_FALSE(legacy_operations.front().atomic_access)
+        << "Schema-v5 inputs have no atomic fact and must retain the historical ordinary-access default.";
 }
 
 /// Verifies exact image coverage, relocation provenance, hard bounds, and stale revision rejection.

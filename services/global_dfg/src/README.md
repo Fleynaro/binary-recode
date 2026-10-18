@@ -10,7 +10,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   preserve normal continuation. A provider-marked terminal instruction with an unsupported flow kind retains an
   `unknown_terminal_transfer` edge and incomplete-CFG telemetry; disconnected decoded blocks stay unknown rather than
   being labeled unreachable. The builder counts these frontiers in a span attribute and emits one aggregate debug
-  log. It also computes digest-only source-body coverage and exact contiguous instruction
+  log. Memory accesses retain volatile and atomic flags. Atomic and volatile accesses stop exact local memory-state
+  resolution with distinct incomplete reasons until a concurrency/external-state model is available. The builder
+  also computes digest-only source-body coverage and exact contiguous instruction
   ranges before releasing the decoded inputs; missing or partial encodings cannot produce a complete-body digest.
   Schema-v7 local CFG graphs retain that provenance, while schema-v6 edges retain typed predicates for
   simple SSA comparisons, including operand identities, bit widths, signedness, BOOL_NEGATE, and taken/fallthrough
@@ -61,9 +63,10 @@ The source modules implement a Low P-code-only function graph builder and a read
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
   Low P-code inputs and image facts, then rebuilds derived graph IDs and alias-safe no-return caller edges for direct
-  calls and exact constant-target `CALLIND` operations on load. Computed indirect targets remain conservative. Schema v5
-  persists typed exceptional/no-return successor tags and digest-only source-body provenance without raw instruction
-  bytes; the decoder also accepts schema-v1/v2/v3/v4 snapshots, defaults their untagged routes to normal, and leaves
+  calls and exact constant-target `CALLIND` operations on load. Computed indirect targets remain conservative. Schema v6
+  persists typed exceptional/no-return successor tags, digest-only source-body provenance, and atomic-access
+  annotations without raw instruction bytes; the decoder also accepts schema-v1/v2/v3/v4/v5/v6 snapshots, defaults
+  their untagged routes to normal and missing atomic facts to false, and leaves
   their unavailable source-byte provenance explicitly absent.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the

@@ -1094,9 +1094,20 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             inputs += "V" + std::to_string(operation.inputs[input_index]);
         }
         const auto guard = graph.operation_guards.find(operation.id);
+        auto opcode_label = std::string{recode::core::pcode_opcode_name(operation.low_pcode.opcode)};
+        if (operation.low_pcode.volatile_access || operation.low_pcode.atomic_access) {
+            opcode_label += " [";
+            if (operation.low_pcode.volatile_access)
+                opcode_label += "volatile";
+            if (operation.low_pcode.volatile_access && operation.low_pcode.atomic_access)
+                opcode_label += ", ";
+            if (operation.low_pcode.atomic_access)
+                opcode_label += "atomic";
+            opcode_label += "]";
+        }
         output << "| O" << operation.id << " | B" << operation.parent_block << " | "
                << address_text(operation.instruction_address) << " + " << operation.pcode_ordinal << " | "
-               << recode::core::pcode_opcode_name(operation.low_pcode.opcode) << " | " << inputs << " | "
+               << opcode_label << " | " << inputs << " | "
                << value_id_text(operation.output) << " | "
                << (guard == graph.operation_guards.end()
                        ? "unknown"

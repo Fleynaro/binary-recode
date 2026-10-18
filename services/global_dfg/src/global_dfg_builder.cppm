@@ -280,7 +280,7 @@ private:
             !recode::core::contracts::global_dfg_source_body_manifest_is_valid(*input_.source_body_manifest))
             return std::unexpected(Error::make(
                 DiagnosticCode::invalid_argument, "Global DFG source-body manifest is malformed",
-                "Restore source-body provenance only from a validated schema-v5 portable snapshot."));
+                "Restore source-body provenance only from a validated schema-v5-or-newer portable snapshot."));
         if (input_.calling_convention_profile) {
             if (const auto valid = recode::core::validate_abi_calling_convention_profile(
                     *input_.calling_convention_profile);
@@ -1797,6 +1797,7 @@ private:
                                            : 0U);
             access.is_write = is_store;
             access.volatile_access = operation.low_pcode.volatile_access;
+            access.atomic_access = operation.low_pcode.atomic_access;
             access.has_unknown_effect = preceding_unknown_call || graph_.cfg_incomplete;
             if (operation.inputs.size() > 1U) {
                 access.address_value = operation.inputs[1];

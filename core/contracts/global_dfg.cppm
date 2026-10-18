@@ -565,6 +565,8 @@ struct GlobalDfgMemoryAccess final {
     bool is_write{};
     /// True when the original P-code source marks this operation volatile or externally observable.
     bool volatile_access{};
+    /// True when atomic ordering is present but no concurrency model can prove a stable memory value.
+    bool atomic_access{};
     /// Immediate predecessor access IDs in the compact ordered memory chain. Transitive may-reach candidates are
     /// recovered by following predecessor links, avoiding one stored edge for every earlier access.
     std::vector<GlobalDfgId> may_reach_accesses;
@@ -1699,7 +1701,7 @@ struct GlobalDfgMachineDataReadPolicy final {
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
 struct GlobalDfgPortableSnapshot final {
     /// Snapshot schema version used by the deterministic JSON codec.
-    std::uint32_t schema_version{5U};
+    std::uint32_t schema_version{6U};
     /// Raw function snapshots in canonical function-key order when serialized.
     std::vector<GlobalDfgFunctionInput> functions;
     /// Service default retained so later function builds after restore use the same optional convention policy.

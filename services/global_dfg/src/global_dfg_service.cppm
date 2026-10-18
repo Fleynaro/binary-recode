@@ -6931,7 +6931,8 @@ private:
             const auto operation_id = block.operations[--operation_limit];
             ++probe.visited_states;
             const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
-            if (operation.low_pcode.volatile_access &&
+            // Either annotation can change the observed bytes independently of the sequential STORE chain.
+            if ((operation.low_pcode.volatile_access || operation.low_pcode.atomic_access) &&
                 (!operation.low_pcode.memory_space ||
                  operation.low_pcode.memory_space == location.memory_space))
                 break;
@@ -7110,15 +7111,20 @@ private:
             const auto selected_ordinal = std::min(position.second, selected_block.operations.size() - 1U);
             const auto selected_operation_id = selected_block.operations[selected_ordinal];
             const auto& selected_operation = graph.operations[static_cast<std::size_t>(selected_operation_id - 1U)];
-            if (location.memory_contents && selected_operation.low_pcode.volatile_access &&
+            if (location.memory_contents &&
+                (selected_operation.low_pcode.volatile_access || selected_operation.low_pcode.atomic_access) &&
                 (!selected_operation.low_pcode.memory_space ||
                  selected_operation.low_pcode.memory_space == location.memory_space)) {
-                // A volatile LOAD/STORE can observe or change device state outside the local memory chain.
+                // Volatile and atomic accesses lack a stable single-thread memory proof in this service model.
                 result.has_unresolved_remainder = true;
-                result.incomplete_reason = "volatile_memory_access";
+                result.incomplete_reason = selected_operation.low_pcode.atomic_access
+                                                ? "atomic_memory_access"
+                                                : "volatile_memory_access";
                 append_alternative(result, unknown_alternative(
                                                graph.function, location.storage,
-                                               "volatile memory cannot be treated as a stable local value"));
+                                               selected_operation.low_pcode.atomic_access
+                                                   ? "atomic memory cannot be treated as a stable local value without a concurrency model"
+                                                   : "volatile memory cannot be treated as a stable local value"));
                 return result;
             }
         }
@@ -7409,14 +7415,18 @@ private:
                 const auto operation_id = block.operations[--point.operation_limit];
                 ++result.visited_states;
                 const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
-                if (operation.low_pcode.volatile_access &&
+                if ((operation.low_pcode.volatile_access || operation.low_pcode.atomic_access) &&
                     (!operation.low_pcode.memory_space ||
                      operation.low_pcode.memory_space == location.memory_space)) {
                     result.has_unresolved_remainder = true;
-                    result.incomplete_reason = "volatile_memory_access";
+                    result.incomplete_reason = operation.low_pcode.atomic_access
+                                                    ? "atomic_memory_access"
+                                                    : "volatile_memory_access";
                     auto unknown = unknown_alternative(
                         graph.function, location.storage,
-                        "volatile access interrupts the local memory-state proof");
+                        operation.low_pcode.atomic_access
+                            ? "atomic access interrupts the local memory-state proof without a concurrency model"
+                            : "volatile access interrupts the local memory-state proof");
                     unknown.guard = guarded_by_operation(point.guard, operation);
                     append_alternative(result, std::move(unknown));
                     path_stopped = true;
@@ -8493,7 +8503,8 @@ private:
                 if (block == local.operation_blocks.end()) {
                     // Missing block ownership is not evidence that an opaque effect or call is unreachable.
                     if (semantics.effects.unknown_effect || semantics.effects.writes_memory ||
-                        semantics.effects.may_call || operation.low_pcode.volatile_access)
+                        semantics.effects.may_call || operation.low_pcode.volatile_access ||
+                        operation.low_pcode.atomic_access)
                         summary.locally_preserving = false;
                     continue;
                 }
@@ -8504,9 +8515,9 @@ private:
                 const bool memory_space_matches = !memory_space || !operation.low_pcode.memory_space ||
                                                   operation.low_pcode.memory_space == memory_space;
 
-                // A volatile access can have externally observable memory effects even when its P-code opcode is a
-                // read, so it is a barrier only in the queried space (or when the producer omitted the space).
-                if (operation.low_pcode.volatile_access && memory_space_matches)
+                // Volatile and atomic accesses can observe or mutate memory outside a stable sequential summary.
+                // Keep the barrier local when the provider identifies another address space precisely.
+                if ((operation.low_pcode.volatile_access || operation.low_pcode.atomic_access) && memory_space_matches)
                     summary.locally_preserving = false;
                 // A recognized call is summarized through its complete target set below; treating CALL's generic
                 // opaque effect bit as an unknown write here would prevent every recursive call SCC from converging.

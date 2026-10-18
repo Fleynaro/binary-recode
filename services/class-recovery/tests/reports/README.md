@@ -88,6 +88,14 @@ Markdown golden snapshot comparison.
   retains its exact MUST evidence, while the later +0x10 read remains unknown instead of being mislabeled unreachable.
   Its [raw CFG and traversal report](global_dfg/control_flow/S3_8UnsupportedTerminalTransferRemainsAnOpenFrontier.md)
   shows the unresolved terminal edge and both data-flow directions.
+- [Partial discriminator overlap report](semantic_model/S3_9PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen.md)
+  compares unaligned one-, two-, and four-byte writes into a four-byte tag. Each paired
+  [raw Global DFG report](global_dfg/interprocedural/S3_9PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen.md)
+  preserves the physical overlap width and shows the current-state uncertainty.
+- [Volatile and atomic state report](semantic_model/S3_9VolatileAndAtomicTagStoresKeepCurrentStateOpen.md)
+  contrasts externally mutable volatile memory with concurrent atomic memory; the paired
+  [raw Global DFG report](global_dfg/control_flow/S3_9VolatileAndAtomicTagStoresKeepCurrentStateOpen.md)
+  marks each operation's machine annotation and unresolved state frontier.
 - [S3.7 BRANCHIND/CALLIND report](semantic_model/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md)
   shows two recovered local switch successors without treating the computed branch target as a function. The paired
   [raw CFG report](global_dfg/control_flow/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md) retains the

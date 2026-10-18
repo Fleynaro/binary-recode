@@ -14,6 +14,9 @@ documentation-only oracles and are never passed to the analyzer.
   address space, call kind, and direct target. The oracle consumes only function keys and immutable graphs, so main
   integration tests can use it without importing report-only source sketches. It never supplies fixture type names as
   analyzer inputs.
+- [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 width-overlap and
+  volatile/atomic access fixtures from the broad stress module. It emits paired semantic/raw-DFG snapshots for the
+  one-, two-, and four-byte unaligned tag writes and for distinct volatile versus atomic state frontiers.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
@@ -349,6 +352,13 @@ documentation-only oracles and are never passed to the analyzer.
   path. The Global DFG memory resolver keeps the prior tag value as a may alternative and attaches the possible `q`
   STORE to the unresolved alias route's provenance; class recovery keeps the payload field and exposes the stale
   current-tag frontier. Its paired report makes the two pointer routes and incomplete memory state inspectable.
+- `ClassRecoveryStress.PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen` compares unaligned one-, two-, and
+  four-byte STOREs beginning at tag byte +1. All three retain their actual width, invalidate a unique current tag,
+  and preserve the historical branch and both payload reads in a paired semantic/raw-DFG report.
+- `ClassRecoveryStress.VolatileAndAtomicTagStoresKeepCurrentStateOpen` compares a volatile STORE with a provider-marked
+  atomic STORE of the same known value. The memory resolver returns the corresponding open-state reason, the model
+  refuses a must-current tag, and the paired raw report labels the access semantics. Atomic annotations round-trip in
+  Global DFG schema v6; schema-v5 operations default to non-atomic.
 - The S1.2 scalar repeated-call fixture invokes one `x + 1` callee with `0x111` and `0x222`, checks both resolved RCX
   inputs and RAX outputs, and traverses each route to ensure one callsite's input cannot reach the other callsite's
   result effect. It writes paired semantic-model and raw Global DFG reports.

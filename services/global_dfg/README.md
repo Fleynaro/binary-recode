@@ -59,9 +59,10 @@ explicit local successors stays local control flow.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
 return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
-they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v5 persists the
-image map, typed successor routes, function no-return metadata, and digest-only source-body coverage while the decoder
-continues to accept schema-v1/v2/v3/v4 snapshots. Older snapshots retain their graph facts but explicitly lack source
+they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v6 persists the
+image map, typed successor routes, function no-return metadata, digest-only source-body coverage, and atomic P-code
+access annotations while the decoder continues to accept schema-v1/v2/v3/v4/v5/v6 snapshots. Older snapshots retain
+their graph facts and default the unavailable atomic annotation to false; schemas before v5 explicitly lack source
 byte provenance. Graphs also derive a typed non-returning call edge when an exact direct `CALL` target is
 installed, every function identity
 at that entry is explicitly marked no-return, and no residual target remains. Batch loads and target returnability
@@ -71,6 +72,10 @@ an `unknown_terminal_transfer` CFG frontier, marks the CFG incomplete, and emits
 `recode.global_dfg.unsupported_terminal_transfer_count` span attribute plus an aggregate debug log. A disconnected
 decoded block under any incomplete CFG receives an unknown path guard rather than an `unreachable` claim; known
 normal and exceptional successors retain their own route-local guards.
+Volatile and provider-marked atomic accesses form explicit memory-state barriers in `resolve_value_at` and in
+preservation summaries. Volatile routes report `volatile_memory_access`; atomic routes report
+`atomic_memory_access`, because this service does not model inter-thread ordering. Both flags remain visible on
+`GlobalDfgMemoryAccess` and in nonordinary raw Low P-code report rows.
 Image replacement advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
 model assembled from mixed graph, target, and image generations.
 
