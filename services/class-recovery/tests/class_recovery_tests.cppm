@@ -57,6 +57,8 @@ namespace telemetry = recode::runtime::telemetry;
         case SemanticRelationKind::memory_value: return "memory value";
         case SemanticRelationKind::address_expression: return "address expression";
         case SemanticRelationKind::semantic_quantity: return "semantic quantity";
+        case SemanticRelationKind::external_callback_capture: return "external callback context capture";
+        case SemanticRelationKind::external_callback_event: return "external callback event binding";
     }
     return "unknown relation";
 }
@@ -72,7 +74,8 @@ namespace telemetry = recode::runtime::telemetry;
            left.destination_bits == right.destination_bits && left.boundary_occurrence == right.boundary_occurrence &&
            left.context_id == right.context_id && left.strength == right.strength && left.guard == right.guard &&
            left.transformation == right.transformation && left.user_hypothesis_id == right.user_hypothesis_id &&
-           left.byte_displacement == right.byte_displacement;
+           left.byte_displacement == right.byte_displacement &&
+           left.environment_contract_id == right.environment_contract_id;
 }
 
 /// Counts repeated semantic relation identities in small integration fixtures.
@@ -1800,8 +1803,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << "| O"
                << relation.destination_occurrence << "\n";
     }
-    output << "```\n\n| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |\n"
-              "|---|---|---:|---|---:|---|---:|---|---|---:|\n";
+    const bool has_environment_contract = std::ranges::any_of(relation_indexes, [&](std::size_t index) {
+        return !model.relations[index].environment_contract_id.empty();
+    });
+    output << "```\n\n| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary";
+    if (has_environment_contract)
+        output << " | Environment contract";
+    output << " |\n|---|---|---:|---|---:|---|---:|---|---|---:|";
+    if (has_environment_contract)
+        output << "---|";
+    output << "\n";
     for (const auto index : relation_indexes) {
         const auto& relation = model.relations[index];
         output << "| " << relation_name(relation.kind)
@@ -1815,7 +1826,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
                        ? ""
                        : " / client hypothesis `" + escape_markdown_table_cell(relation.user_hypothesis_id) + "`")
                << " | "
-               << (relation.boundary_occurrence ? std::to_string(*relation.boundary_occurrence) : "-") << " |\n";
+               << (relation.boundary_occurrence ? std::to_string(*relation.boundary_occurrence) : "-");
+        if (has_environment_contract)
+            output << " | " << (relation.environment_contract_id.empty()
+                                     ? "-"
+                                     : "`" + escape_markdown_table_cell(relation.environment_contract_id) + "`");
+        output << " |\n";
     }
 
     output << "\n## Independent machine oracle\n\n### MUST\n\n";
@@ -2796,10 +2812,40 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Removes the schema-v25 callback provenance field to recreate the immediately preceding schema-v24 contract.
+/// @param snapshot Deterministic schema-v25 JSON emitted by the current semantic snapshot encoder.
+/// @return Schema-v24 bytes when no callback relation requires the new field, or no value when unsafe to downgrade.
+export [[nodiscard]] std::optional<std::string> schema_v24_snapshot_from_v25(std::string snapshot) {
+    constexpr std::string_view schema_marker{"\"schema\":25"};
+    if (snapshot.find(schema_marker) == std::string::npos)
+        return std::nullopt;
+
+    // Schema 24 has no place to retain a provider callback-contract identity, so refuse to erase nonempty IDs.
+    const std::string property_key{"\"environment_contract_id\":"};
+    for (auto property = snapshot.find(property_key); property != std::string::npos;
+         property = snapshot.find(property_key, property + property_key.size())) {
+        const auto value = snapshot.find_first_not_of(" \t\r\n", property + property_key.size());
+        if (value == std::string::npos || value + 1U >= snapshot.size() || snapshot[value] != '"' ||
+            snapshot[value + 1U] != '"')
+            return std::nullopt;
+    }
+    if (!erase_json_property(snapshot, "environment_contract_id"))
+        return std::nullopt;
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":24");
+    return snapshot;
+}
+
 /// Removes optional table-metadata evidence to reproduce the schema-v23 persistence boundary.
-/// @param snapshot Deterministic schema-v24 JSON emitted by the current semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v24 or callback-free schema-v25 JSON emitted by the production encoder.
 /// @return Schema-v23 bytes with all earlier machine facts retained, or no value when conversion is unsafe.
 export [[nodiscard]] std::optional<std::string> schema_v23_snapshot_from_v24(std::string snapshot) {
+    if (snapshot.find("\"schema\":25") != std::string::npos) {
+        auto schema_v24 = schema_v24_snapshot_from_v25(std::move(snapshot));
+        if (!schema_v24)
+            return std::nullopt;
+        snapshot = std::move(*schema_v24);
+    }
     if (snapshot.find("\"schema\":24") == std::string::npos ||
         !erase_json_property(snapshot, "virtual_table_metadata"))
         return std::nullopt;
@@ -2811,7 +2857,7 @@ export [[nodiscard]] std::optional<std::string> schema_v23_snapshot_from_v24(std
 }
 
 /// Downgrades image-set provenance to the schema-v22 data-manifest contract.
-/// @param snapshot Deterministic schema-v23 or current schema-v24 JSON from the production encoder.
+/// @param snapshot Deterministic schema-v23, schema-v24, or callback-free current schema-v25 JSON.
 /// @return Schema-v22 bytes with the image-set field removed and its data contract marked version one.
 export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std::string snapshot);
 
@@ -2819,7 +2865,8 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 /// @param snapshot Deterministic schema-v23 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v20 bytes with durable node/edge/storage identities retained, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
         if (!schema_v22)
@@ -2851,10 +2898,11 @@ export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std
 }
 
 /// Removes schema-v22 source-data provenance to expose the schema-v21 source-body compatibility boundary.
-/// @param snapshot Deterministic schema-v22, schema-v23, or schema-v24 JSON emitted by the production encoder.
+/// @param snapshot Deterministic schema-v22 through schema-v25 JSON emitted by the production encoder.
 /// @return Schema-v21 bytes with all source-body facts retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
         if (!schema_v22)
@@ -2871,10 +2919,11 @@ export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std
 }
 
 /// Downgrades image-set provenance to the schema-v22 data-manifest contract.
-/// @param snapshot Deterministic schema-v23 or current schema-v24 JSON from the semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v23, schema-v24, or callback-free schema-v25 JSON from the encoder.
 /// @return Schema-v22 bytes with the image-set field removed and its data contract marked version one.
 export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos) {
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos) {
         auto schema_v23 = schema_v23_snapshot_from_v24(std::move(snapshot));
         if (!schema_v23)
             return std::nullopt;
@@ -2896,10 +2945,11 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 
 /// Removes durable node/edge/storage identity directories to reproduce the schema-v19 compatibility boundary.
 /// @param snapshot Deterministic schema-v20 JSON emitted by the production semantic snapshot encoder, or current
-/// schema-v21/schema-v22/schema-v23/schema-v24 bytes whose newer provenance rows are first removed by the downgrade helpers.
+/// schema-v21 through schema-v25 bytes whose newer provenance rows are first removed by the downgrade helpers.
 /// @return Schema-v19 bytes with module mappings retained and new identity fields removed, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos) {
@@ -2927,7 +2977,8 @@ export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v18 bytes with all earlier fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
@@ -2953,7 +3004,8 @@ export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v17 bytes with all pre-v18 fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
@@ -2980,7 +3032,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
-    if (snapshot.find("\"schema\":24") != std::string::npos ||
+    if (snapshot.find("\"schema\":25") != std::string::npos ||
+        snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
@@ -3610,7 +3663,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -3900,7 +3953,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4049,7 +4102,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4234,7 +4287,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -4481,7 +4534,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -4965,7 +5018,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -5061,7 +5114,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -5405,7 +5458,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -5655,7 +5708,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -5790,7 +5843,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":25"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -6096,7 +6149,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":24"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":25"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

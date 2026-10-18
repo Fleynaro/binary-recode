@@ -1369,11 +1369,19 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
     const auto decoded_snapshot = semantic_service->decode_snapshot(*encoded_snapshot);
     ASSERT_TRUE(decoded_snapshot) << decoded_snapshot.error().message;
     EXPECT_EQ((*decoded_snapshot)->virtual_table_metadata, model.virtual_table_metadata)
-        << "Schema-v24 persistence must preserve exact metadata interpretation and read provenance.";
+        << "Schema-v25 persistence must preserve exact metadata interpretation and read provenance.";
+    const auto schema_v24_snapshot =
+        recode::services::class_recovery::tests::schema_v24_snapshot_from_v25(*encoded_snapshot);
+    ASSERT_TRUE(schema_v24_snapshot)
+        << "A callback-free model must downgrade while removing only the schema-v25 callback provenance field.";
+    const auto decoded_schema_v24 = semantic_service->decode_snapshot(*schema_v24_snapshot);
+    ASSERT_TRUE(decoded_schema_v24) << decoded_schema_v24.error().message;
+    EXPECT_EQ((*decoded_schema_v24)->virtual_table_metadata, model.virtual_table_metadata)
+        << "Schema-v24 migration must retain the prior table metadata interpretation and read provenance.";
     const auto legacy_snapshot =
         recode::services::class_recovery::tests::schema_v23_snapshot_from_v24(*encoded_snapshot);
     ASSERT_TRUE(legacy_snapshot)
-        << "The compatibility helper must remove only the schema-v24 metadata field.";
+        << "The compatibility helpers must remove only fields introduced after schema v23.";
     const auto decoded_legacy_snapshot = semantic_service->decode_snapshot(*legacy_snapshot);
     ASSERT_TRUE(decoded_legacy_snapshot) << decoded_legacy_snapshot.error().message;
     EXPECT_TRUE((*decoded_legacy_snapshot)->virtual_table_metadata.empty())

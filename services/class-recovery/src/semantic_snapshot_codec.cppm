@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 24U},
+    Json root{{"schema", 25U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -658,6 +658,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                  {"guard", relation.guard},
                                  {"transformation", std::to_underlying(relation.transformation)},
                                  {"user_hypothesis_id", relation.user_hypothesis_id},
+                                 {"environment_contract_id", relation.environment_contract_id},
                                  {"byte_displacement", relation.byte_displacement
                                                               ? Json(*relation.byte_displacement)
                                                               : Json(nullptr)}});
@@ -1491,11 +1492,24 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             (relation.source_bits && relation.source_bits->begin_bit >= relation.source_bits->end_bit) ||
             (relation.destination_bits &&
              relation.destination_bits->begin_bit >= relation.destination_bits->end_bit) ||
-            relation.user_hypothesis_id.size() > 256U ||
+            relation.user_hypothesis_id.size() > 256U || relation.environment_contract_id.size() > 256U ||
             (!relation.user_hypothesis_id.empty() &&
              relation.strength != SemanticEvidenceStrength::hypothesis) ||
-            std::to_underlying(relation.kind) > std::to_underlying(SemanticRelationKind::semantic_quantity) ||
+            std::to_underlying(relation.kind) >
+                std::to_underlying(SemanticRelationKind::external_callback_event) ||
             std::to_underlying(relation.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            ((relation.kind == SemanticRelationKind::external_callback_capture ||
+              relation.kind == SemanticRelationKind::external_callback_event) &&
+             (relation.environment_contract_id.empty() ||
+              relation.strength != SemanticEvidenceStrength::hypothesis ||
+              relation.transformation != SemanticTransformationKind::exact_identity ||
+              !relation.source_bits || !relation.destination_bits || !relation.boundary_occurrence ||
+              relation.support_occurrences.size() < 2U ||
+              relation.source_bits->end_bit - relation.source_bits->begin_bit !=
+                  relation.destination_bits->end_bit - relation.destination_bits->begin_bit)) ||
+            ((relation.kind != SemanticRelationKind::external_callback_capture &&
+              relation.kind != SemanticRelationKind::external_callback_event) &&
+             !relation.environment_contract_id.empty()) ||
             (relation.byte_displacement &&
              ((relation.kind != SemanticRelationKind::address_expression &&
                relation.kind != SemanticRelationKind::subobject) ||
@@ -1746,7 +1760,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
                                   root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
-                                  root.value("schema", 0U) != 24U))
+                                  root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2247,7 +2261,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             const auto strength = row.at("strength").get<std::uint8_t>();
             const auto transformation = row.at("transformation").get<std::uint8_t>();
-            if (kind > std::to_underlying(SemanticRelationKind::semantic_quantity) ||
+            const auto maximum_relation_kind = schema >= 25U
+                ? std::to_underlying(SemanticRelationKind::external_callback_event)
+                : std::to_underlying(SemanticRelationKind::semantic_quantity);
+            if (kind > maximum_relation_kind ||
                 strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 transformation > std::to_underlying(SemanticTransformationKind::unresolved))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2271,7 +2288,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 static_cast<SemanticEvidenceStrength>(strength), row.at("guard").get<std::string>(),
                 static_cast<SemanticTransformationKind>(transformation),
                 schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
-                byte_displacement});
+                byte_displacement,
+                schema >= 25U ? row.value("environment_contract_id", std::string{}) : std::string{}});
         }
         if (schema >= 3U) {
             for (const auto& row : root.at("machine_data_reads")) {

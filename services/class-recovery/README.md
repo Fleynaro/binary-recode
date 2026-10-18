@@ -65,6 +65,11 @@ can widen a seeded candidate set and reopens a seeded closed row if it finds an 
 facts and residual status are retained in the immutable model's indirect-call table, while the build policy remains
 focused on bounded computation controls.
 
+`ClassRecoveryBuildPolicy::external_callback_relation_contracts` supports selected asynchronous callback lifecycles
+across opaque registration and dispatch calls. It validates exact callsite graph references, ABI storage slices, and
+the registered callback code pointer before adding separate hypothesis-strength context-capture and event-binding
+relations. Opaque effects remain incomplete, and no synchronous callback frame is fabricated.
+
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
 data-pointer interpretation, the model also emits a normalized `subobject` adjusted-view relation; a negative
 adjustment is oriented from the lower-address endpoint to the higher-address view. This relation retains its
@@ -109,8 +114,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v24 while
-retaining read compatibility with schemas v2-v24. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v25 while
+retaining read compatibility with schemas v2-v25. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -120,7 +125,9 @@ in the function manifest. Schema v22 persists the pinned digest-only machine-dat
 normalized range IDs, module-relative relocation coordinates, coverage counts, and derived full-module IDs without
 raw bytes; schema v23 adds the relocation-stable derived image-set identity without replacing the provider ID.
 Schema v24 adds bounded, digest-only table[-1] metadata reads and separate optional Itanium `type_info` and MSVC x64
-Complete Object Locator evidence. The analyzer first obtains the actual table address point from the object-vptr
+Complete Object Locator evidence. Schema v25 adds provider contract IDs to asynchronous callback capture/event
+relations and preserves the new relation kinds while older snapshots remain readable without fabricated callback
+facts. The analyzer first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain
 unresolved evidence, and an unmapped slot does not prove that RTTI is absent.

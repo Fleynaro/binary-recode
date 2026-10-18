@@ -18,7 +18,8 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v24 digest-only optional virtual-table metadata, schema-v23 source-data inventories and relocation-stable
+  `SameType` and field-layout hypotheses, schema-v25 asynchronous callback relation provenance, schema-v24 digest-only
+  optional virtual-table metadata, schema-v23 source-data inventories and relocation-stable
   whole-image-set identities (with schema-v22 migration), schema-v21 source-body byte coverage and mapped ranges, schema-v20 durable
   node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
   and policy-manifest snapshot round trips plus schema-v18/v17/v16/v15/v13/v12 compatibility migrations,
@@ -176,12 +177,18 @@ documentation-only oracles and are never passed to the analyzer.
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through schema-v23 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v25 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
+  `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
+  callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
+  applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,
+  captured context and event-value source ranges, the guarded callback field read, hypothesis strength, exact callsite
+  provenance, schema-v25 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
+  asynchronous context/event relations separate from synchronous call edges.
   `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
   starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
   method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
-  bytes unresolved. It checks digest-only provenance, query explanations, schema-v24 persistence and schema-v23
+  bytes unresolved. It checks digest-only provenance, query explanations, schema-v25 persistence and schema-v23
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).

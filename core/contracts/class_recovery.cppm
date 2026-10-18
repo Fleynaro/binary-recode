@@ -65,6 +65,10 @@ enum class SemanticRelationKind : std::uint8_t {
     address_expression,
     /// Two distinct machine values represent one quantity under an approved update policy.
     semantic_quantity,
+    /// A registered context value is supplied later to an explicitly modeled asynchronous callback.
+    external_callback_capture,
+    /// An opaque dispatch event is supplied to the callback selected by an explicit environment relation.
+    external_callback_event,
 };
 
 /// Names the bit-level transformation carried by one semantic dependency edge.
@@ -1077,6 +1081,8 @@ struct SemanticRelationFact final {
     /// Signed byte displacement for an address expression, or a byte-relative destination view for a subobject
     /// relation. A subobject relation describes an adjusted pointer view, not allocation identity or type equality.
     std::optional<std::int64_t> byte_displacement;
+    /// Stable provider contract authorizing this opaque asynchronous callback edge; empty for other relations.
+    std::string environment_contract_id;
 };
 
 /// Selects one reversible client assertion that adds an interpretation without editing machine-derived facts.
@@ -1347,8 +1353,40 @@ struct SemanticExternalLifetimeEffectContract final {
                            const SemanticExternalLifetimeEffectContract&) = default;
 };
 
+/// Installs one narrowly scoped environment relation across opaque registration and event-dispatch calls.
+/// Registration does not imply that the callback runs synchronously. This contract only relates one selected
+/// registration's callback/context ABI inputs and one selected dispatch's event input to the callback's ABI entries;
+/// all other registrations, events, and callback targets remain unresolved.
+struct SemanticExternalCallbackRelationContract final {
+    /// Stable provider-owned identity for this exact external callback interpretation.
+    std::string contract_id;
+    /// Exact function-local CALL operation that registers the callback and its captured context.
+    GlobalDfgNodeRef registration_call;
+    /// Exact installed machine function hypothesized as the registered callback implementation.
+    FunctionKey callback_function;
+    /// ABI storage slice carrying the callback code pointer at the registration boundary.
+    StorageLocation callback_argument_storage;
+    /// ABI storage slice carrying the context pointer captured by this registration.
+    StorageLocation captured_context_argument_storage;
+    /// Exact function-local CALL operation that asks an opaque source to dispatch an event.
+    GlobalDfgNodeRef dispatch_call;
+    /// ABI storage slice carrying the event value at the opaque dispatch boundary.
+    StorageLocation dispatch_event_argument_storage;
+    /// Callback entry storage receiving the previously captured context pointer.
+    StorageLocation callback_context_entry_storage;
+    /// Callback entry storage receiving the event delivered by the opaque dispatcher.
+    StorageLocation callback_event_entry_storage;
+
+    /// Compares the complete provider statement, including both external boundaries and ABI slices.
+    friend bool operator==(const SemanticExternalCallbackRelationContract&,
+                           const SemanticExternalCallbackRelationContract&) = default;
+};
+
 /// Bounds trusted external lifetime summaries so malformed clients cannot inflate build or snapshot state.
 inline constexpr std::size_t semantic_external_lifetime_contract_limit{65536U};
+
+/// Bounds explicit callback relations before call-input resolution or model publication.
+inline constexpr std::size_t semantic_external_callback_contract_limit{65536U};
 
 /// Persists the deterministic controls that bounded one whole-program model build.
 struct SemanticBuildPolicyManifest final {
@@ -1765,6 +1803,8 @@ struct ClassRecoveryBuildPolicy final {
     GlobalDfgQueryPolicy query;
     /// Complete lifetime-effect summaries for exact external code addresses; other external effects remain unknown.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
+    /// Explicit, per-registration relations for callbacks invoked later by opaque external dispatchers.
+    std::vector<SemanticExternalCallbackRelationContract> external_callback_relation_contracts;
     /// True to return a partial model with explicit frontiers when a work budget is reached.
     bool allow_partial_results{true};
     /// Optional cancellation check invoked between graph and fixed-point stages.

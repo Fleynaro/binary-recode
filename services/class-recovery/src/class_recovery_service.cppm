@@ -70,6 +70,27 @@ struct FunctionWork final {
     std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
 };
 
+/// Pins the exact function-local work records selected by one validated opaque-callback contract.
+/// These pointers are staging-only and remain valid because the work inventory is immutable after sorting.
+struct ExternalCallbackRelationWork final {
+    /// Provider contract whose exact registration, dispatch, and ABI entry mapping was validated.
+    const SemanticExternalCallbackRelationContract* contract{};
+    /// Graph containing the selected opaque registration call.
+    FunctionWork* registration_owner{};
+    /// Direct external call boundary where the callback and its context are registered.
+    const GlobalDfgCallBoundary* registration_boundary{};
+    /// Graph containing the selected opaque event-dispatch call.
+    FunctionWork* dispatch_owner{};
+    /// Direct external call boundary that may invoke the registered callback later.
+    const GlobalDfgCallBoundary* dispatch_boundary{};
+    /// Graph containing the explicitly selected callback implementation.
+    FunctionWork* callback_owner{};
+    /// Callback local-entry value that receives the captured context pointer.
+    const GlobalDfgValue* callback_context_entry{};
+    /// Callback local-entry value that receives the dispatched event argument.
+    const GlobalDfgValue* callback_event_entry{};
+};
+
 /// Names one exact subrange observed after composing operations over a memory-backed value.
 struct PackedReadProjection final {
     /// Final extracted SSA value that carries the logical field contents.
@@ -213,6 +234,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
         relation.boundary_occurrence.has_value(), relation.boundary_occurrence.value_or(0U), relation.context_id,
         std::to_underlying(relation.strength), std::string_view{relation.guard},
         std::to_underlying(relation.transformation), std::string_view{relation.user_hypothesis_id},
+        std::string_view{relation.environment_contract_id},
         relation.byte_displacement.has_value(), relation.byte_displacement.value_or(std::int64_t{0})};
 }
 
@@ -1367,6 +1389,10 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         if (!relation.user_hypothesis_id.empty()) {
             identity.component("user-relation-hypothesis.v1");
             identity.component(relation.user_hypothesis_id);
+        }
+        if (!relation.environment_contract_id.empty()) {
+            identity.component("environment-relation-contract.v1");
+            identity.component(relation.environment_contract_id);
         }
     }
     identity.integer(model.type_evidence.size());
@@ -4356,7 +4382,8 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                                        relation.transformation == SemanticTransformationKind::address_calculation;
         if (!address_transform && relation.kind != SemanticRelationKind::exact_bits &&
             relation.kind != SemanticRelationKind::call_argument &&
-            relation.kind != SemanticRelationKind::call_return)
+            relation.kind != SemanticRelationKind::call_return &&
+            relation.kind != SemanticRelationKind::external_callback_capture)
             continue;
         const bool full_width_transfer = relation.source_bits && relation.destination_bits &&
             relation.source_bits->begin_bit == 0U && relation.destination_bits->begin_bit == 0U &&
@@ -4485,7 +4512,8 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
             continue;
         if (relation.kind != SemanticRelationKind::exact_bits &&
             relation.kind != SemanticRelationKind::call_argument &&
-            relation.kind != SemanticRelationKind::call_return)
+            relation.kind != SemanticRelationKind::call_return &&
+            relation.kind != SemanticRelationKind::external_callback_capture)
             continue;
         if (!relation.source_bits || !relation.destination_bits || relation.source_bits->begin_bit != 0U ||
             relation.destination_bits->begin_bit != 0U ||
@@ -4610,6 +4638,8 @@ public:
                        static_cast<std::int64_t>(policy.initial_analysis_call_targets.size()));
         span.attribute("class_recovery.external_lifetime_contract_count",
                        static_cast<std::int64_t>(policy.external_lifetime_effect_contracts.size()));
+        span.attribute("class_recovery.external_callback_contract_count",
+                       static_cast<std::int64_t>(policy.external_callback_relation_contracts.size()));
         if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
             policy.maximum_field_observations == 0U || policy.maximum_value_flow_queries == 0U ||
             policy.maximum_work_items == 0U || policy.maximum_pointer_depth == 0U ||
@@ -4631,6 +4661,47 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_external_lifetime_contracts", error);
             return std::unexpected(error);
+        }
+        if (policy.external_callback_relation_contracts.size() > semantic_external_callback_contract_limit) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "External callback relations exceed the configured contract limit");
+            span.fail(error, "external_callback_contract_budget");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_external_callback_contracts", error);
+            return std::unexpected(error);
+        }
+        std::set<std::string, std::less<>> external_callback_contract_ids;
+        for (const auto& contract : policy.external_callback_relation_contracts) {
+            const auto valid_storage = [](const StorageLocation& storage) {
+                return !storage.space.name().empty() && storage.size != 0U &&
+                       storage.size <= std::numeric_limits<std::uint32_t>::max() / 8U;
+            };
+            if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
+                !external_callback_contract_ids.insert(contract.contract_id).second ||
+                contract.registration_call.global_memory_location || !contract.registration_call.is_operation ||
+                contract.registration_call.graph_version == 0U || contract.registration_call.id == 0U ||
+                contract.dispatch_call.global_memory_location || !contract.dispatch_call.is_operation ||
+                contract.dispatch_call.graph_version == 0U || contract.dispatch_call.id == 0U ||
+                contract.callback_function.entity.value().empty() ||
+                contract.callback_function.entry.space.name().empty() ||
+                !valid_storage(contract.callback_argument_storage) ||
+                !valid_storage(contract.captured_context_argument_storage) ||
+                !valid_storage(contract.dispatch_event_argument_storage) ||
+                !valid_storage(contract.callback_context_entry_storage) ||
+                !valid_storage(contract.callback_event_entry_storage) ||
+                contract.callback_argument_storage.size > sizeof(std::uint64_t) ||
+                contract.captured_context_argument_storage.size !=
+                    contract.callback_context_entry_storage.size ||
+                contract.dispatch_event_argument_storage.size != contract.callback_event_entry_storage.size) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External callback relations require unique IDs, exact call operations, a function target, "
+                    "and width-compatible ABI storage slices");
+                span.fail(error, "invalid_external_callback_contract_shape");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_external_callback_contracts", error);
+                return std::unexpected(error);
+            }
         }
         if (policy.initial_analysis_call_targets.size() > 65536U) {
             const auto error = Error::make(DiagnosticCode::invalid_argument,
@@ -4885,6 +4956,109 @@ public:
             const auto found = index.find(node.id);
             return found == index.end() ? std::nullopt : std::optional<std::uint32_t>{found->second};
         };
+
+        std::vector<const SemanticExternalCallbackRelationContract*> ordered_callback_contracts;
+        ordered_callback_contracts.reserve(policy.external_callback_relation_contracts.size());
+        for (const auto& contract : policy.external_callback_relation_contracts)
+            ordered_callback_contracts.push_back(&contract);
+        std::ranges::sort(ordered_callback_contracts, {}, [](const auto* contract) {
+            return contract->contract_id;
+        });
+        std::vector<ExternalCallbackRelationWork> external_callback_work;
+        external_callback_work.reserve(ordered_callback_contracts.size());
+        const auto has_integer_argument_slot = [](const FunctionWork& owner, const StorageLocation& storage) {
+            if (!owner.graph->calling_convention_profile)
+                return false;
+            return std::ranges::any_of(owner.graph->calling_convention_profile->argument_register_slots,
+                                       [&](const auto& slot) {
+                                           return slot.value_class == recode::core::AbiValueClass::integer_or_pointer &&
+                                                  slot.storage.space == storage.space &&
+                                                  slot.storage.size != 0U && storage.size != 0U &&
+                                                  slot.storage.offset <= std::numeric_limits<std::uint64_t>::max() -
+                                                                             slot.storage.size &&
+                                                  storage.offset <= std::numeric_limits<std::uint64_t>::max() -
+                                                                        storage.size &&
+                                                  slot.storage.offset < storage.offset + storage.size &&
+                                                  storage.offset < slot.storage.offset + slot.storage.size;
+                                       });
+        };
+        const auto find_boundary = [](const FunctionWork& owner, GlobalDfgId operation)
+            -> const GlobalDfgCallBoundary* {
+            const auto boundary = std::ranges::find(owner.graph->call_boundaries, operation,
+                                                    &GlobalDfgCallBoundary::operation);
+            return boundary == owner.graph->call_boundaries.end() ? nullptr : &*boundary;
+        };
+        const auto is_opaque_direct_call = [&](const FunctionWork& owner,
+                                               const GlobalDfgCallBoundary* boundary) {
+            if (!boundary || boundary->kind != GlobalDfgCallKind::direct || !boundary->direct_target)
+                return false;
+            const auto operation = std::ranges::find(owner.graph->operations, boundary->operation,
+                                                     &GlobalDfgOperation::id);
+            if (operation == owner.graph->operations.end() || operation->low_pcode.opcode != PcodeOpcode::call)
+                return false;
+            return std::ranges::none_of(work, [&](const FunctionWork& candidate) {
+                return candidate.graph->function.entry.space == owner.graph->function.entry.space &&
+                       candidate.graph->function.entry.offset == *boundary->direct_target;
+            });
+        };
+        const auto find_local_entry = [](const FunctionWork& owner, const StorageLocation& storage)
+            -> const GlobalDfgValue* {
+            const auto entry = std::ranges::find_if(owner.graph->values, [&](const GlobalDfgValue& value) {
+                return value.kind == GlobalDfgValueKind::local_entry &&
+                       value.storage == std::optional<StorageLocation>{storage};
+            });
+            return entry == owner.graph->values.end() ? nullptr : &*entry;
+        };
+        for (const auto* contract : ordered_callback_contracts) {
+            auto* registration_owner = find_work(contract->registration_call.function,
+                                                 contract->registration_call.graph_version);
+            auto* dispatch_owner = find_work(contract->dispatch_call.function,
+                                             contract->dispatch_call.graph_version);
+            const auto callback = work_by_anchor.find(
+                make_function_anchor(contract->callback_function, canonical_source_manifest));
+            if (!registration_owner || !dispatch_owner || callback == work_by_anchor.end() ||
+                callback->second->graph->function != contract->callback_function) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External callback relation references a stale call graph or an uninstalled callback body");
+                span.fail(error, "resolve_external_callback_functions");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "resolve_external_callback_contract", error);
+                return std::unexpected(error);
+            }
+            const auto* registration_boundary = contract->registration_call.is_operation
+                ? find_boundary(*registration_owner, contract->registration_call.id) : nullptr;
+            const auto* dispatch_boundary = contract->dispatch_call.is_operation
+                ? find_boundary(*dispatch_owner, contract->dispatch_call.id) : nullptr;
+            auto* callback_owner = callback->second;
+            const auto* callback_context_entry = find_local_entry(
+                *callback_owner, contract->callback_context_entry_storage);
+            const auto* callback_event_entry = find_local_entry(
+                *callback_owner, contract->callback_event_entry_storage);
+            if (!is_opaque_direct_call(*registration_owner, registration_boundary) ||
+                !is_opaque_direct_call(*dispatch_owner, dispatch_boundary) ||
+                registration_boundary->operation != contract->registration_call.id ||
+                dispatch_boundary->operation != contract->dispatch_call.id ||
+                !has_integer_argument_slot(*registration_owner, contract->callback_argument_storage) ||
+                !has_integer_argument_slot(*registration_owner, contract->captured_context_argument_storage) ||
+                !has_integer_argument_slot(*dispatch_owner, contract->dispatch_event_argument_storage) ||
+                !has_integer_argument_slot(*callback_owner, contract->callback_context_entry_storage) ||
+                !has_integer_argument_slot(*callback_owner, contract->callback_event_entry_storage) ||
+                !callback_context_entry || !callback_event_entry ||
+                contract->callback_context_entry_storage == contract->callback_event_entry_storage) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External callback relations must select distinct direct opaque calls and exact integer/pointer "
+                    "ABI register entries");
+                span.fail(error, "validate_external_callback_boundaries");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_external_callback_contract", error);
+                return std::unexpected(error);
+            }
+            external_callback_work.push_back(ExternalCallbackRelationWork{
+                contract, registration_owner, registration_boundary, dispatch_owner, dispatch_boundary,
+                callback_owner, callback_context_entry, callback_event_entry});
+        }
 
         auto model = std::make_shared<ProgramSemanticModel>();
         model->program_identity = std::string{program_identity};
@@ -8508,6 +8682,266 @@ public:
                     }
                 }
             }
+        }
+
+        std::uint64_t external_callback_context_binding_count{};
+        std::uint64_t external_callback_event_binding_count{};
+        const auto callback_source_occurrence = [&](const GlobalDfgResolutionAlternative& alternative)
+            -> std::optional<std::pair<std::uint32_t, const GlobalDfgValue*>> {
+            if (!alternative.value.function)
+                return std::nullopt;
+            FunctionWork* owner{};
+            if (alternative.value.graph_version) {
+                owner = find_work(*alternative.value.function, *alternative.value.graph_version);
+            } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
+                const auto found = work_by_anchor.find(
+                    make_function_anchor(*alternative.value.function, canonical_source_manifest));
+                if (found != work_by_anchor.end())
+                    owner = found->second;
+            }
+            if (!owner)
+                return std::nullopt;
+            auto value_id = alternative.value.value_id;
+            if (!value_id && alternative.value.kind == GlobalDfgValueKind::local_entry && alternative.value.storage) {
+                const auto entry = std::ranges::find_if(owner->graph->values, [&](const GlobalDfgValue& value) {
+                    return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                           *value.storage == *alternative.value.storage;
+                });
+                if (entry != owner->graph->values.end())
+                    value_id = entry->id;
+            }
+            if (!value_id)
+                return std::nullopt;
+            const auto value = std::ranges::find(owner->graph->values, *value_id, &GlobalDfgValue::id);
+            const auto occurrence = owner->value_occurrences.find(*value_id);
+            if (value == owner->graph->values.end() || occurrence == owner->value_occurrences.end())
+                return std::nullopt;
+            return std::pair{occurrence->second, &*value};
+        };
+        const auto append_external_callback_binding = [&](const ExternalCallbackRelationWork& relation_work,
+                                                          FunctionWork& call_owner,
+                                                          const GlobalDfgCallBoundary& call,
+                                                          const StorageLocation& argument_storage,
+                                                          const StorageLocation& formal_storage,
+                                                          SemanticRelationKind relation_kind,
+                                                          std::uint32_t boundary_occurrence,
+                                                          std::uint64_t& binding_count) {
+            const GlobalDfgNodeRef formal_ref{relation_work.callback_owner->graph->function,
+                                               relation_work.callback_owner->graph->graph_version,
+                                               relation_kind == SemanticRelationKind::external_callback_capture
+                                                   ? relation_work.callback_context_entry->id
+                                                   : relation_work.callback_event_entry->id,
+                                               false};
+            const auto formal_occurrence = find_occurrence(formal_ref);
+            if (!formal_occurrence)
+                return;
+            auto query_policy = policy.query;
+            query_policy.expected_graph_version = call_owner.graph->graph_version;
+            query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+            query_policy.analysis_target_overlay = analysis_target_overlay;
+            auto resolved = global_dfg.resolve_call_input(
+                call.id, GlobalDfgLocation{argument_storage, false, {}}, query_policy);
+            ++model->statistics.call_input_queries;
+            if (!resolved) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "external_callback_input_resolution_failed", *formal_occurrence, std::nullopt,
+                    "The explicit asynchronous callback relation could not resolve its selected ABI input: " +
+                        relation_work.contract->contract_id});
+                return;
+            }
+            // An opaque CALL may not make preserved entry bits appear as an explicit P-code operand. In that case,
+            // ask for the same ABI slice immediately before the call so an unchanged sparse entry remains visible
+            // without fabricating a definition or treating the callback as a synchronous target.
+            if (std::ranges::none_of(resolved->alternatives, [](const auto& alternative) {
+                    return alternative.value.function.has_value();
+                })) {
+                const auto before_call = global_dfg.resolve_value_at(
+                    call_owner.graph->function,
+                    GlobalDfgProgramPoint{call.operation, GlobalDfgPointPosition::before,
+                                          call_owner.graph->graph_version},
+                    GlobalDfgLocation{argument_storage, false, {}}, query_policy);
+                if (before_call && std::ranges::any_of(before_call->alternatives, [](const auto& alternative) {
+                        return alternative.value.function.has_value();
+                    }))
+                    resolved = *before_call;
+            }
+            if (resolved->has_unresolved_remainder) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    resolved->incomplete_reason.empty() ? "external_callback_input_incomplete"
+                                                       : resolved->incomplete_reason,
+                    *formal_occurrence, std::nullopt,
+                    "The callback ABI input retains unknown alternatives: " +
+                        relation_work.contract->contract_id});
+            }
+            const auto formal_value = std::ranges::find(
+                relation_work.callback_owner->graph->values, formal_ref.id, &GlobalDfgValue::id);
+            if (formal_value == relation_work.callback_owner->graph->values.end())
+                return;
+            const auto destination_bits = full_bit_range(formal_value->storage);
+            bool emitted_binding{};
+            for (const auto& alternative : resolved->alternatives) {
+                const auto source = callback_source_occurrence(alternative);
+                if (!source) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "external_callback_input_origin_unresolved", *formal_occurrence, std::nullopt,
+                        "The opaque callback ABI slice resolved without a durable local source occurrence: " +
+                            relation_work.contract->contract_id});
+                    continue;
+                }
+                const auto [source_occurrence, source_value] = *source;
+                const auto source_bits = full_bit_range(source_value->storage);
+                if (!source_bits || !destination_bits ||
+                    source_bits->end_bit - source_bits->begin_bit !=
+                        destination_bits->end_bit - destination_bits->begin_bit) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "external_callback_width_mismatch", source_occurrence, std::nullopt,
+                        "The asynchronous callback edge does not preserve one full-width value: " +
+                            relation_work.contract->contract_id});
+                    continue;
+                }
+                const auto registration_occurrence = relation_work.registration_owner->operation_occurrences.at(
+                    relation_work.registration_boundary->operation);
+                const auto dispatch_occurrence = relation_work.dispatch_owner->operation_occurrences.at(
+                    relation_work.dispatch_boundary->operation);
+                SemanticRelationFact relation{
+                    relation_kind, source_occurrence, *formal_occurrence, source_bits, destination_bits,
+                    boundary_occurrence, std::numeric_limits<std::uint32_t>::max(),
+                    {registration_occurrence, dispatch_occurrence}, SemanticEvidenceStrength::hypothesis,
+                    alternative.guard, SemanticTransformationKind::exact_identity};
+                relation.environment_contract_id = relation_work.contract->contract_id;
+                model->relations.push_back(std::move(relation));
+                emitted_binding = true;
+                if (relation_kind == SemanticRelationKind::external_callback_capture) {
+                    const auto pointer_width_bits = static_cast<std::uint32_t>(source_bits->end_bit);
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        source_occurrence, SemanticTypeKind::data_pointer, pointer_width_bits,
+                        registration_occurrence, SemanticEvidenceStrength::hypothesis,
+                        std::numeric_limits<std::uint32_t>::max()});
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        *formal_occurrence, SemanticTypeKind::data_pointer, pointer_width_bits,
+                        boundary_occurrence, SemanticEvidenceStrength::hypothesis,
+                        std::numeric_limits<std::uint32_t>::max()});
+                    ++binding_count;
+                } else {
+                    ++binding_count;
+                }
+            }
+            if (!emitted_binding && resolved->alternatives.empty()) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "external_callback_input_without_value", *formal_occurrence, std::nullopt,
+                    "The selected opaque callback ABI slice produced no symbolic value alternative: " +
+                        relation_work.contract->contract_id});
+            }
+        };
+
+        const auto callback_target_constant = [&](const GlobalDfgResolutionAlternative& alternative)
+            -> std::optional<std::uint64_t> {
+            if (alternative.value.constant_value)
+                return alternative.value.constant_value;
+            const auto source = callback_source_occurrence(alternative);
+            if (!source || source->first >= model->occurrences.size())
+                return std::nullopt;
+            const auto owner = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                return candidate.function_index == model->occurrences[source->first].function_index;
+            });
+            if (owner == work.end())
+                return std::nullopt;
+            if (source->second->constant_value)
+                return source->second->constant_value;
+            // Only transparent COPY chains are followed. A computed code pointer remains unresolved and requires
+            // a future environment or relocation contract instead of being matched by address coincidence.
+            std::set<GlobalDfgId> visited;
+            auto current_id = source->second->id;
+            for (std::uint32_t depth = 0U; depth < 32U && visited.insert(current_id).second; ++depth) {
+                const auto current = std::ranges::find(owner->graph->values, current_id, &GlobalDfgValue::id);
+                if (current == owner->graph->values.end() || !current->defining_operation)
+                    break;
+                const auto operation = std::ranges::find(owner->graph->operations, *current->defining_operation,
+                                                         &GlobalDfgOperation::id);
+                if (operation == owner->graph->operations.end() ||
+                    operation->low_pcode.opcode != PcodeOpcode::copy || operation->inputs.size() != 1U)
+                    break;
+                current_id = operation->inputs.front();
+                const auto input = std::ranges::find(owner->graph->values, current_id, &GlobalDfgValue::id);
+                if (input == owner->graph->values.end())
+                    break;
+                if (input->constant_value)
+                    return input->constant_value;
+            }
+            return std::nullopt;
+        };
+        for (const auto& relation_work : external_callback_work) {
+            const auto& contract = *relation_work.contract;
+            auto query_policy = policy.query;
+            query_policy.expected_graph_version = relation_work.registration_owner->graph->graph_version;
+            query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+            query_policy.analysis_target_overlay = analysis_target_overlay;
+            const auto registered_target = global_dfg.resolve_call_input(
+                relation_work.registration_boundary->id,
+                GlobalDfgLocation{contract.callback_argument_storage, false, {}}, query_policy);
+            ++model->statistics.call_input_queries;
+            const bool selected_target_supported = registered_target &&
+                std::ranges::any_of(registered_target->alternatives, [&](const auto& alternative) {
+                    return callback_target_constant(alternative) == contract.callback_function.entry.offset;
+                });
+            const auto context_entry_ref = GlobalDfgNodeRef{
+                relation_work.callback_owner->graph->function,
+                relation_work.callback_owner->graph->graph_version,
+                relation_work.callback_context_entry->id, false};
+            const auto context_entry_occurrence = find_occurrence(context_entry_ref);
+            if (!selected_target_supported) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "external_callback_target_unresolved", context_entry_occurrence, std::nullopt,
+                    "The registered code-pointer input does not resolve to the selected callback; no cross-function "
+                    "binding was emitted for contract " + contract.contract_id + "."});
+                continue;
+            }
+            if (registered_target->has_unresolved_remainder) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    registered_target->incomplete_reason.empty() ? "external_callback_target_incomplete"
+                                                                 : registered_target->incomplete_reason,
+                    context_entry_occurrence, std::nullopt,
+                    "The registered callback pointer retains additional unresolved alternatives: " +
+                        contract.contract_id});
+            }
+            const auto registration_occurrence = relation_work.registration_owner->operation_occurrences.at(
+                relation_work.registration_boundary->operation);
+            const auto dispatch_occurrence = relation_work.dispatch_owner->operation_occurrences.at(
+                relation_work.dispatch_boundary->operation);
+            append_external_callback_binding(
+                relation_work, *relation_work.registration_owner, *relation_work.registration_boundary,
+                contract.captured_context_argument_storage, contract.callback_context_entry_storage,
+                SemanticRelationKind::external_callback_capture, registration_occurrence,
+                external_callback_context_binding_count);
+            // Keep the later event transfer independent from the registration capture so registration is never
+            // represented as an ordinary synchronous CALL to the callback implementation.
+            append_external_callback_binding(
+                relation_work, *relation_work.dispatch_owner, *relation_work.dispatch_boundary,
+                contract.dispatch_event_argument_storage, contract.callback_event_entry_storage,
+                SemanticRelationKind::external_callback_event, dispatch_occurrence,
+                external_callback_event_binding_count);
+        }
+        span.attribute("class_recovery.external_callback_context_binding_count",
+                       static_cast<std::int64_t>(external_callback_context_binding_count));
+        span.attribute("class_recovery.external_callback_event_binding_count",
+                       static_cast<std::int64_t>(external_callback_event_binding_count));
+        if (!external_callback_work.empty()) {
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery",
+                "Applied explicit asynchronous callback environment relations",
+                std::array{telemetry::Field{"contract_count",
+                                            static_cast<std::int64_t>(external_callback_work.size())},
+                           telemetry::Field{"context_binding_count",
+                                            static_cast<std::int64_t>(external_callback_context_binding_count)},
+                           telemetry::Field{"event_binding_count",
+                                            static_cast<std::int64_t>(external_callback_event_binding_count)}});
         }
 
         // Exact parameter and return mappings inherit pointer interpretation without joining unrelated callsites.
