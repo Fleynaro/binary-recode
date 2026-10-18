@@ -234,6 +234,9 @@ graph revision, and local access ID, and pinned to the Global DFG target snapsho
 does not mutate installed graphs or shared call-target state. The first Class Recovery exporter currently publishes
 only unambiguous must-strength absolute-storage coordinates; stack/TLS, affine-array, dynamic, and context-conflicting
 rows are intentionally omitted until their mapping and update semantics are covered.
+The focused Global DFG contract tests also distinguish a strong partial write (the exact written bytes replace older
+bytes while untouched fragments survive), a weak may-alias write (Unknown and the pre-write value remain separate
+alternatives), and the same strong-fragment composition across a direct call boundary.
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.

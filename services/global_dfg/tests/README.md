@@ -25,7 +25,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   dominance/control dependence, and malformed persistence rollback. The semantic-region overlay regression binds two
   stores with distinct SSA pointer bases to one exact region and proves four-byte fragment composition, closed-region
   exclusion, open-target may-clobber retention, stale-snapshot rejection, malformed-width rejection, and overlay epoch
-  telemetry. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
+  telemetry. Companion cases verify that exact partial writes replace only their byte lanes, a weak may-alias write
+  keeps both the unresolved clobber and old-value route, and interprocedural caller/callee stores compose through one
+  revision-pinned overlay. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
   through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental

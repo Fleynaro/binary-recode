@@ -1490,11 +1490,13 @@ overlapping/disjoint static intervals and ensure different unresolved pointer ro
 The first G07 memory-session overlay now connects the model to Global DFG resolution: it keys semantic coordinates by
 function body revision and access identity, and a query can compose exact byte fragments across different SSA pointer
 bases. The exporter currently publishes only unambiguous must-strength absolute-storage observations; exact closed
-regions can prove overlap/disjointness, while open target sets remain may-clobbers. A focused service test covers
-composition, disjointness, open targets, stale snapshots, malformed widths, and overlay telemetry, while the Class
-Recovery stress test proves that global bindings are produced and TLS/stack bindings remain omitted. This is a partial
-G07 hook, not a complete memory-state solver: byte/bit-aware reaching-def/use traversal across CFG branches, strong
-and weak update rules, volatile/atomic semantics, opaque-call clobbers, and broader P4 fixture coverage remain open.
+regions can prove overlap/disjointness, while open target sets remain may-clobbers. Focused Global DFG tests cover
+composition, disjointness, open targets, stale snapshots, malformed widths, overlay telemetry, exact partial strong
+updates, weak may-alias alternatives that preserve the older value, and interprocedural fragment composition across a
+direct CALL. The Class Recovery stress test proves that global bindings are produced and TLS/stack bindings remain
+omitted. This is a partial G07 hook, not a complete memory-state solver: byte/bit-aware reaching-def/use traversal
+across CFG branches, guard-qualified memory alternatives, volatile/atomic and opaque-call clobbers, and broader P4
+fixture coverage remain open.
 
 ### P5 — Scalar, pointer and recursive type constraints
 

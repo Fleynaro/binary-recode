@@ -4693,6 +4693,321 @@ TEST(GlobalDfgMemory, SemanticRegionOverlayComposesDistinctPointerBasesConservat
         << "A memory-query span must expose the bounded overlay epoch used for this resolution.";
 }
 
+/// Verifies exact region coordinates implement byte-precise strong updates over an earlier wider STORE.
+/// The newer one-byte writes replace only their own lanes; untouched bytes retain the older source operation.
+TEST(GlobalDfgMemory, SemanticRegionOverlayAppliesStrongPartialByteUpdates) {
+    constexpr std::uint64_t entry = 0x4a16U;
+    const auto first_base = storage("unique", 0x300U, 8U);
+    const auto second_base = storage("unique", 0x308U, 8U);
+    const auto third_base = storage("unique", 0x310U, 8U);
+    const auto loaded_value = storage("unique", 0x318U, 4U);
+    auto input = function_input(
+        "semantic_region_strong_update", "ram", entry,
+        {one_operation_instruction("semantic_region_strong_update", "ram", entry,
+                                   operation(PcodeOpcode::int_add, first_base,
+                                             {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), first_base, storage("const", 0x11223344U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 2U,
+                                   operation(PcodeOpcode::int_add, second_base,
+                                             {storage("register", 0x10U, 8U), storage("const", 0x11U, 8U)})),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), second_base, storage("const", 0xaaU, 1U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 4U,
+                                   operation(PcodeOpcode::int_add, third_base,
+                                             {storage("register", 0x18U, 8U), storage("const", 0x13U, 8U)})),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 5U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), third_base, storage("const", 0xbbU, 1U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 6U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), storage("register", 0x20U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_strong_update", "ram", entry + 7U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    const auto snapshot = service.get_function_inventory_snapshot();
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-strong-update-test";
+    overlay->source_target_snapshot_version = snapshot.target_snapshot_version;
+    overlay->epoch = 1U;
+    std::array<GlobalDfgId, 3U> store_operation_ids{};
+    const std::array<std::uint64_t, 3U> stored_values{0x11223344U, 0xaaU, 0xbbU};
+    const std::array<std::int64_t, 3U> byte_offsets{0x10, 0x11, 0x13};
+    const std::array<std::uint32_t, 3U> widths{4U, 1U, 1U};
+    for (std::size_t index = 0U; index < stored_values.size(); ++index) {
+        const auto store = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+                   candidate.low_pcode.inputs[2].offset == stored_values[index] &&
+                   candidate.low_pcode.inputs[2].size == widths[index];
+        });
+        ASSERT_NE(store, (*graph)->operations.end());
+        const auto access = std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+            return candidate.operation == store->id;
+        });
+        ASSERT_NE(access, (*graph)->memory_accesses.end());
+        // Memory components cite the source STORE operation, while the overlay itself is keyed by access identity.
+        store_operation_ids[index] = store->id;
+        overlay->ranges_by_access.emplace(
+            GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, access->id},
+            GlobalDfgMemoryRegionCoordinate{"object:strong-update", byte_offsets[index], widths[index], true,
+                                            GlobalDfgProofState::must});
+    }
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    GlobalDfgLocation query{storage("unique", 0x400U, 4U), true, memory_space("ram")};
+    query.semantic_memory_range = GlobalDfgMemoryRegionCoordinate{
+        "object:strong-update", 0x10, 4U, true, GlobalDfgProofState::must};
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+    policy.memory_region_overlay = std::move(overlay);
+    const auto resolved = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, policy);
+    ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+    ASSERT_FALSE(resolved->has_unresolved_remainder) << resolved->incomplete_reason;
+    ASSERT_EQ(resolved->alternatives.size(), 1U);
+    const auto& components = resolved->alternatives.front().value.memory_components;
+    ASSERT_EQ(components.size(), 4U);
+    const std::array<std::uint32_t, 4U> expected_destinations{0U, 1U, 2U, 3U};
+    const std::array<GlobalDfgId, 4U> expected_sources{
+        store_operation_ids[0], store_operation_ids[1], store_operation_ids[0], store_operation_ids[2]};
+    for (std::size_t index = 0U; index < components.size(); ++index) {
+        EXPECT_EQ(components[index].destination_byte_offset, expected_destinations[index]);
+        EXPECT_EQ(components[index].size_bytes, 1U);
+        EXPECT_EQ(components[index].source_store->id, expected_sources[index]);
+    }
+}
+
+/// Verifies a non-singleton semantic store is a weak update: the prior value remains one possible route.
+/// The result also retains an Unknown route carrying the potentially clobbering STORE's provenance.
+TEST(GlobalDfgMemory, SemanticRegionOverlayPreservesValueAcrossMayAliasStore) {
+    constexpr std::uint64_t entry = 0x4a17U;
+    const auto exact_base = storage("unique", 0x500U, 8U);
+    const auto possible_base = storage("unique", 0x508U, 8U);
+    const auto loaded_value = storage("unique", 0x510U, 4U);
+    auto input = function_input(
+        "semantic_region_weak_update", "ram", entry,
+        {one_operation_instruction("semantic_region_weak_update", "ram", entry,
+                                   operation(PcodeOpcode::int_add, exact_base,
+                                             {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_weak_update", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), exact_base,
+                                              storage("const", 0x11223344U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_weak_update", "ram", entry + 2U,
+                                   operation(PcodeOpcode::int_add, possible_base,
+                                             {storage("register", 0x10U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_weak_update", "ram", entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), possible_base,
+                                              storage("const", 0xaabbccddU, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_weak_update", "ram", entry + 4U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), storage("register", 0x18U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_weak_update", "ram", entry + 5U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    const auto snapshot = service.get_function_inventory_snapshot();
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-weak-update-test";
+    overlay->source_target_snapshot_version = snapshot.target_snapshot_version;
+    overlay->epoch = 1U;
+    const auto store_for_value = [&](std::uint64_t value) {
+        return std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+                   candidate.low_pcode.inputs[2].offset == value;
+        });
+    };
+    const auto exact_store = store_for_value(0x11223344U);
+    const auto possible_store = store_for_value(0xaabbccddU);
+    ASSERT_NE(exact_store, (*graph)->operations.end());
+    ASSERT_NE(possible_store, (*graph)->operations.end());
+    const auto exact_access = std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+        return candidate.operation == exact_store->id;
+    });
+    const auto possible_access = std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+        return candidate.operation == possible_store->id;
+    });
+    ASSERT_NE(exact_access, (*graph)->memory_accesses.end());
+    ASSERT_NE(possible_access, (*graph)->memory_accesses.end());
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, exact_access->id},
+        GlobalDfgMemoryRegionCoordinate{"object:weak-update", 0x10, 4U, true, GlobalDfgProofState::must});
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, possible_access->id},
+        GlobalDfgMemoryRegionCoordinate{"object:possibly-aliased", 0x10, 4U, false,
+                                        GlobalDfgProofState::may});
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    GlobalDfgLocation query{storage("unique", 0x600U, 4U), true, memory_space("ram")};
+    query.semantic_memory_range = GlobalDfgMemoryRegionCoordinate{
+        "object:weak-update", 0x10, 4U, true, GlobalDfgProofState::must};
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+    policy.memory_region_overlay = std::move(overlay);
+    const auto resolved = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, policy);
+    ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+    EXPECT_TRUE(resolved->has_unresolved_remainder) << "A weak store can replace the queried bytes.";
+    EXPECT_TRUE(std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               std::ranges::any_of(alternative.provenance, [&](const auto& node) {
+                   return node.id == possible_store->id;
+               });
+    })) << "The uncertain write must remain visible as a possible memory clobber.";
+    EXPECT_TRUE(std::ranges::any_of(resolved->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == 0x11223344U;
+    })) << "The non-aliasing execution route must preserve the earlier exact value.";
+}
+
+/// Verifies one semantic memory interval composes caller and callee writes across an exact CALL boundary.
+/// Both functions use different SSA address bases for the same object, so the overlay must carry byte identity.
+TEST(GlobalDfgMemory, SemanticRegionOverlayComposesInterproceduralPartialWrites) {
+    constexpr std::uint64_t caller_entry = 0x4a30U;
+    constexpr std::uint64_t callee_entry = 0x4a40U;
+    const auto caller_address = storage("unique", 0x700U, 8U);
+    const auto caller_load_output = storage("unique", 0x708U, 4U);
+    const auto callee_address = storage("unique", 0x710U, 8U);
+    const auto callee = function_input(
+        "semantic_region_callee", "ram", callee_entry,
+        {one_operation_instruction("semantic_region_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::int_add, callee_address,
+                                             {storage("register", 0x08U, 8U), storage("const", 0x11U, 8U)})),
+         one_operation_instruction("semantic_region_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), callee_address,
+                                              storage("const", 0xaabbU, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_callee", "ram", callee_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+    const auto caller = function_input(
+        "semantic_region_caller", "ram", caller_entry,
+        {one_operation_instruction("semantic_region_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_add, caller_address,
+                                             {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), caller_address,
+                                              storage("const", 0x11223344U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry), storage("register", 0x08U, 8U)}),
+                                   call_flow),
+         one_operation_instruction("semantic_region_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::load, caller_load_output,
+                                             {storage("const", 1U), storage("register", 0x18U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_caller", "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph) << (callee_graph ? std::string{} : callee_graph.error().message);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto snapshot = service.get_function_inventory_snapshot();
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-interprocedural-test";
+    overlay->source_target_snapshot_version = snapshot.target_snapshot_version;
+    overlay->epoch = 1U;
+    const auto access_for_value = [](const GlobalDfgLocalGraph& graph, std::uint64_t value) {
+        const auto operation = std::ranges::find_if(graph.operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::store && candidate.low_pcode.inputs.size() >= 3U &&
+                   candidate.low_pcode.inputs[2].offset == value;
+        });
+        if (operation == graph.operations.end())
+            return graph.memory_accesses.end();
+        return std::ranges::find_if(graph.memory_accesses, [&](const auto& candidate) {
+            return candidate.operation == operation->id;
+        });
+    };
+    const auto caller_store = access_for_value(**caller_graph, 0x11223344U);
+    const auto callee_store = access_for_value(**callee_graph, 0xaabbU);
+    ASSERT_NE(caller_store, (*caller_graph)->memory_accesses.end());
+    ASSERT_NE(callee_store, (*callee_graph)->memory_accesses.end());
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{caller.function.key, (*caller_graph)->graph_version, caller_store->id},
+        GlobalDfgMemoryRegionCoordinate{"object:call-boundary", 0x10, 4U, true, GlobalDfgProofState::must});
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{callee.function.key, (*callee_graph)->graph_version, callee_store->id},
+        GlobalDfgMemoryRegionCoordinate{"object:call-boundary", 0x11, 2U, true, GlobalDfgProofState::must});
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& candidate) {
+        return candidate.operation != 0U;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    GlobalDfgLocation query{storage("unique", 0x720U, 4U), true, memory_space("ram")};
+    query.semantic_memory_range = GlobalDfgMemoryRegionCoordinate{
+        "object:call-boundary", 0x10, 4U, true, GlobalDfgProofState::must};
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*caller_graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+    policy.memory_region_overlay = std::move(overlay);
+
+    const auto call_output = service.resolve_call_output(call->id, query, policy);
+    ASSERT_TRUE(call_output) << (call_output ? std::string{} : call_output.error().message);
+    ASSERT_FALSE(call_output->has_unresolved_remainder) << call_output->incomplete_reason;
+    ASSERT_EQ(call_output->alternatives.size(), 1U);
+    const auto& components = call_output->alternatives.front().value.memory_components;
+    ASSERT_EQ(components.size(), 3U);
+    EXPECT_EQ(components[0].destination_byte_offset, 0U);
+    EXPECT_EQ(components[0].size_bytes, 1U);
+    EXPECT_EQ(components[0].source_value.function.entity.value(), caller.function.key.entity.value());
+    EXPECT_EQ(components[1].destination_byte_offset, 1U);
+    EXPECT_EQ(components[1].size_bytes, 2U);
+    EXPECT_EQ(components[1].source_value.function.entity.value(), callee.function.key.entity.value());
+    EXPECT_EQ(components[2].destination_byte_offset, 3U);
+    EXPECT_EQ(components[2].size_bytes, 1U);
+    EXPECT_EQ(components[2].source_value.function.entity.value(), caller.function.key.entity.value());
+
+    const auto load = std::ranges::find_if((*caller_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*caller_graph)->operations.end());
+    const auto after_call = service.resolve_value_at(
+        caller.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                   (*caller_graph)->graph_version},
+        query, policy);
+    ASSERT_TRUE(after_call) << (after_call ? std::string{} : after_call.error().message);
+    ASSERT_FALSE(after_call->has_unresolved_remainder) << after_call->incomplete_reason;
+    ASSERT_EQ(after_call->alternatives.size(), 1U);
+    EXPECT_EQ(after_call->alternatives.front().value.memory_components, components);
+}
+
 /// Verifies a callee's partial STORE replaces only its bytes while untouched memory remains from the caller.
 /// The joined result carries source graph revisions across the call boundary and excludes the callee-entry Unknown.
 TEST(GlobalDfgMemory, OverlappingCalleeStoresComposeCallerMemoryBytes) {
