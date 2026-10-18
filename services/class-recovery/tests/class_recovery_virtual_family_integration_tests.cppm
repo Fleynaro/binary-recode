@@ -179,6 +179,39 @@ using recode::services::global_dfg::tests::storage;
     return input;
 }
 
+/// Builds a shared ABI method body that reads one receiver field and adds its 32-bit delta argument.
+/// @param name Analyzer-visible function name, independent of the report-only source method name.
+/// @param entry Exact code address referenced by the selected slot in both fixture tables.
+/// @param profile Calling-convention description that maps the receiver and delta to their machine registers.
+/// @return Low-P-code body with one receiver-relative LOAD, an integer addition, and a return through RAX.
+/// @post The function identity is shared by both callsites even though their table and slot storage are distinct.
+[[nodiscard]] GlobalDfgFunctionInput make_shared_table_update(
+    std::string name, std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string function_name = name;
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 8U);
+    const auto widened_delta = storage("unique", entry + 0x110U, 8U);
+    const auto sum = storage("unique", entry + 0x118U, 8U);
+    auto input = function_input(std::move(name), "ram", entry, {
+        one_operation_instruction(function_name, "ram", entry,
+            operation(PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 8U, 8U)})),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_zext, widened_delta, {storage("register", 0x10U, 4U)})),
+        one_operation_instruction(function_name, "ram", entry + 3U,
+            operation(PcodeOpcode::int_add, sum, {field_value, widened_delta})),
+        one_operation_instruction(function_name, "ram", entry + 4U,
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {sum})),
+        one_operation_instruction(function_name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
 /// Finds the static-dispatch target fact associated with one exact caller function.
 /// @param model Completed immutable semantic generation containing resolved CALLIND candidates.
 /// @param function Stable function identity of the generic machine callsite.
@@ -758,6 +791,318 @@ TEST(ClassRecoveryVirtualFamilyIntegration, FunctionPointerTableDispatchDoesNotP
          "Raw transparent traversal stops at the LOAD memory-content frontier because local Global DFG memory does "
          "not include image bytes; the semantic static-dispatch read separately follows the captured relocation to "
          "the callback candidate."},
+        std::numeric_limits<std::size_t>::max(), flow_policy);
+}
+
+/// Verifies that two distinct read-only table and slot identities may resolve to one shared code implementation.
+/// The fixture prevents a common semantic overreach: a shared function body is evidence of implementation reuse,
+/// not proof that the receiver views or source-level table types are identical.
+TEST(ClassRecoveryVirtualFamilyIntegration, MultipleTablesMayShareOneImplementation) {
+    constexpr std::uint64_t dispatcher_a_entry = 0xD40000U;
+    constexpr std::uint64_t dispatcher_b_entry = 0xD40100U;
+    constexpr std::uint64_t object_a_address = 0xD41000U;
+    constexpr std::uint64_t object_b_address = 0xD41008U;
+    constexpr std::uint64_t table_a_address = 0xD41100U;
+    constexpr std::uint64_t table_b_address = 0xD41200U;
+    constexpr std::uint64_t shared_update_entry = 0xD42000U;
+    constexpr std::uint64_t destroy_a_entry = 0xD42100U;
+    constexpr std::uint64_t self_a_entry = 0xD42200U;
+    constexpr std::uint64_t destroy_b_entry = 0xD42300U;
+    constexpr std::uint64_t self_b_entry = 0xD42400U;
+
+    auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    // Generic machine labels keep source hierarchy and vtable terminology out of analyzer-visible identities.
+    std::vector<GlobalDfgFunctionInput> inputs{
+        make_image_dispatcher("dispatch_view_a", dispatcher_a_entry, object_a_address, profile),
+        make_image_dispatcher("dispatch_view_b", dispatcher_b_entry, object_b_address, profile),
+        make_shared_table_update("shared_table_update", shared_update_entry, profile),
+    };
+    EXPECT_TRUE(std::ranges::all_of(inputs, [](const GlobalDfgFunctionInput& input) {
+        return input.function.name.find("fx_") == std::string::npos &&
+               input.function.name.find("VT_") == std::string::npos;
+    })) << "Oracle-only class and table names must not bias semantic identity or target resolution.";
+
+    std::vector<GlobalDfgMachineDataRegion> regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_a_address},
+                                  std::vector<std::uint8_t>(8U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_b_address},
+                                  std::vector<std::uint8_t>(8U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, table_a_address},
+                                  std::vector<std::uint8_t>(0x18U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, table_b_address},
+                                  std::vector<std::uint8_t>(0x18U, 0U), true, false, false},
+    };
+    std::vector<GlobalDfgMachineDataRelocation> relocations{
+        {Address{AddressSpaceId{"ram"}, object_a_address}, 8U,
+         Address{AddressSpaceId{"ram"}, table_a_address}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_a_address}, 8U,
+         Address{AddressSpaceId{"ram"}, destroy_a_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_a_address + 8U}, 8U,
+         Address{AddressSpaceId{"ram"}, shared_update_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_a_address + 0x10U}, 8U,
+         Address{AddressSpaceId{"ram"}, self_a_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_b_address}, 8U,
+         Address{AddressSpaceId{"ram"}, table_b_address}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_b_address}, 8U,
+         Address{AddressSpaceId{"ram"}, destroy_b_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_b_address + 8U}, 8U,
+         Address{AddressSpaceId{"ram"}, shared_update_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_b_address + 0x10U}, 8U,
+         Address{AddressSpaceId{"ram"}, self_b_entry}, 0, GlobalDfgRelocationKind::absolute},
+    };
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "S2.5_distinct_tables_shared_implementation";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, dispatcher_a_entry}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_a_entry + 2U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[1].function.key, Address{AddressSpaceId{"ram"}, dispatcher_b_entry}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_b_entry + 2U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[2].function.key,
+                                   Address{AddressSpaceId{"ram"}, shared_update_entry + 1U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+    };
+    machine_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_a_entry + 4U}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_b_entry + 4U}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+    };
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(graph_batch->size());
+    for (const auto& graph : *graph_batch) {
+        ASSERT_TRUE(graph);
+        graphs.push_back(graph);
+    }
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {inputs[0].function.key, graphs[0]},
+        {inputs[1].function.key, graphs[1]},
+        {inputs[2].function.key, graphs[2]},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, oracle_graphs));
+
+    ASSERT_EQ(regions.size(), 4U);
+    ASSERT_EQ(relocations.size(), 8U);
+    EXPECT_TRUE(std::ranges::all_of(regions, [](const GlobalDfgMachineDataRegion& region) {
+        return region.read_only && !region.executable;
+    })) << "The separate object and table images are immutable data, distinct from method code.";
+    EXPECT_EQ(relocations[0].target, (Address{AddressSpaceId{"ram"}, table_a_address}));
+    EXPECT_EQ(relocations[4].target, (Address{AddressSpaceId{"ram"}, table_b_address}));
+    EXPECT_NE(relocations[0].target, relocations[4].target)
+        << "Different object slots retain separate table identities.";
+    EXPECT_EQ(relocations[2].place, (Address{AddressSpaceId{"ram"}, table_a_address + 8U}));
+    EXPECT_EQ(relocations[6].place, (Address{AddressSpaceId{"ram"}, table_b_address + 8U}));
+    EXPECT_NE(relocations[2].place, relocations[6].place)
+        << "Equal slot offsets do not collapse the distinct physical slot identities.";
+    EXPECT_EQ(relocations[2].target, (Address{AddressSpaceId{"ram"}, shared_update_entry}));
+    EXPECT_EQ(relocations[6].target, (Address{AddressSpaceId{"ram"}, shared_update_entry}))
+        << "Both update slots intentionally share one exact implementation entry.";
+    EXPECT_NE(relocations[1].target, relocations[5].target);
+    EXPECT_NE(relocations[3].target, relocations[7].target);
+
+    const auto image_revision = global_dfg->replace_machine_data(std::move(regions), std::move(relocations));
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, machine_manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(machine_manifest, model, oracle_graphs);
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    ASSERT_EQ(model.indirect_call_targets.size(), 2U);
+    ASSERT_EQ(model.machine_data_reads.size(), 4U);
+
+    const auto* call_a = find_target_for_function(model, inputs[0].function.key);
+    const auto* call_b = find_target_for_function(model, inputs[1].function.key);
+    ASSERT_NE(call_a, nullptr);
+    ASSERT_NE(call_b, nullptr);
+    EXPECT_NE(call_a->call_occurrence, call_b->call_occurrence)
+        << "The two dispatch sites remain separate semantic call facts.";
+    EXPECT_EQ(call_a->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, shared_update_entry}}));
+    EXPECT_EQ(call_b->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, shared_update_entry}}));
+    ASSERT_EQ(call_a->candidate_function_indexes.size(), 1U);
+    ASSERT_EQ(call_b->candidate_function_indexes.size(), 1U);
+    EXPECT_EQ(call_a->candidate_function_indexes.front(), call_b->candidate_function_indexes.front())
+        << "One shared entry maps to one stable function implementation identity.";
+    EXPECT_EQ(model.functions[call_a->candidate_function_indexes.front()].function, inputs[2].function.key);
+    EXPECT_EQ(model.functions[call_b->candidate_function_indexes.front()].function, inputs[2].function.key);
+    EXPECT_TRUE(call_a->expression_resolution_complete);
+    EXPECT_TRUE(call_b->expression_resolution_complete);
+    EXPECT_TRUE(call_a->residual_unknown);
+    EXPECT_TRUE(call_b->residual_unknown);
+
+    /// Confirms that each CALLIND keeps its own receiver and selected table slot as image-read provenance.
+    /// @param target One callsite-specific resolved indirect-target fact.
+    /// @param expected_reads Exact object-pointer and table-slot addresses for that callsite.
+    /// @return No value; emits test failures if either provenance route is missing, aliased, or imprecise.
+    const auto verify_image_path = [&](const SemanticIndirectCallTargetFact& target,
+                                       const std::set<std::uint64_t>& expected_reads) {
+        ASSERT_EQ(target.image_read_indexes.size(), 2U);
+        std::set<std::uint64_t> actual_reads;
+        for (const auto read_index : target.image_read_indexes) {
+            ASSERT_LT(read_index, model.machine_data_reads.size());
+            const auto& read = model.machine_data_reads[read_index];
+            actual_reads.insert(read.address.offset);
+            EXPECT_EQ(read.width_bytes, 8U);
+            EXPECT_EQ(read.mapped_byte_count, 8U);
+            EXPECT_TRUE(read.read_only);
+            EXPECT_FALSE(read.executable);
+            EXPECT_EQ(read.relocation_kind, GlobalDfgRelocationKind::absolute);
+            EXPECT_EQ(read.resolution, SemanticMachineDataReadResolution::absolute_relocation);
+        }
+        EXPECT_EQ(actual_reads, expected_reads);
+    };
+    verify_image_path(*call_a, {object_a_address, table_a_address + 8U});
+    verify_image_path(*call_b, {object_b_address, table_b_address + 8U});
+
+    const auto* table_value_a = find_value(
+        *graphs[0], GlobalDfgValueKind::operation_output, storage("unique", dispatcher_a_entry + 0x100U, 8U));
+    const auto* target_value_a = find_value(
+        *graphs[0], GlobalDfgValueKind::operation_output, storage("unique", dispatcher_a_entry + 0x110U, 8U));
+    const auto* table_value_b = find_value(
+        *graphs[1], GlobalDfgValueKind::operation_output, storage("unique", dispatcher_b_entry + 0x100U, 8U));
+    const auto* target_value_b = find_value(
+        *graphs[1], GlobalDfgValueKind::operation_output, storage("unique", dispatcher_b_entry + 0x110U, 8U));
+    ASSERT_NE(table_value_a, nullptr);
+    ASSERT_NE(target_value_a, nullptr);
+    ASSERT_NE(table_value_b, nullptr);
+    ASSERT_NE(target_value_b, nullptr);
+
+    /// Maps a function-local value ID into the generation-wide occurrence space used by semantic relations.
+    /// @param function Stable function key that owns the local graph value.
+    /// @param value Local Global DFG value whose semantic occurrence is needed.
+    /// @return Its model occurrence index, or no value if the expected local node was not indexed.
+    const auto value_occurrence = [&](const FunctionKey& function,
+                                      const GlobalDfgValue* value) -> std::optional<std::uint32_t> {
+        const auto function_manifest = std::ranges::find(model.functions, function,
+                                                         &SemanticFunctionManifest::function);
+        if (function_manifest == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(
+            std::distance(model.functions.begin(), function_manifest));
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::value &&
+                   candidate.local_id == value->id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::distance(model.occurrences.begin(), occurrence));
+    };
+    const auto table_occurrence_a = value_occurrence(inputs[0].function.key, table_value_a);
+    const auto table_occurrence_b = value_occurrence(inputs[1].function.key, table_value_b);
+    const auto target_occurrence_a = value_occurrence(inputs[0].function.key, target_value_a);
+    const auto target_occurrence_b = value_occurrence(inputs[1].function.key, target_value_b);
+    ASSERT_TRUE(table_occurrence_a.has_value());
+    ASSERT_TRUE(table_occurrence_b.has_value());
+    ASSERT_TRUE(target_occurrence_a.has_value());
+    ASSERT_TRUE(target_occurrence_b.has_value());
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const bool nominal_identity = relation.kind == SemanticRelationKind::same_type ||
+                                      relation.kind == SemanticRelationKind::subobject;
+        const bool links_distinct_tables =
+            (relation.source_occurrence == *table_occurrence_a &&
+             relation.destination_occurrence == *table_occurrence_b) ||
+            (relation.source_occurrence == *table_occurrence_b &&
+             relation.destination_occurrence == *table_occurrence_a);
+        return nominal_identity && links_distinct_tables;
+    })) << "Shared code alone must not merge the two table-pointer views into one nominal receiver type.";
+    for (const auto target_occurrence : {*target_occurrence_a, *target_occurrence_b}) {
+        EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == target_occurrence &&
+                   evidence.kind == SemanticTypeKind::code_pointer &&
+                   evidence.strength == SemanticEvidenceStrength::must;
+        })) << "Each indirect call independently establishes mandatory code-pointer use.";
+    }
+
+    const std::string table_oracle =
+        "struct fx_VirtualSlotTable {\n"
+        "    codeptr destroy; // +0x00\n"
+        "    codeptr update;  // +0x08\n"
+        "    codeptr self;    // +0x10\n"
+        "};\n"
+        "u64 fx_shared_noop_update(addr self, u32 dt) { return read64(self + 8) + dt; }\n"
+        "static fx_VirtualSlotTable VT_SIBLING_A = {fx_a_destroy, fx_shared_noop_update, fx_a_self};\n"
+        "static fx_VirtualSlotTable VT_SIBLING_B = {fx_b_destroy, fx_shared_noop_update, fx_b_self};\n"
+        "u64 fx_dispatch_sibling_a(void) { return call_indirect(read64(read64(0xD41000) + 8), 0xD41000); }\n"
+        "u64 fx_dispatch_sibling_b(void) { return call_indirect(read64(read64(0xD41008) + 8), 0xD41008); }\n";
+    const std::vector<SemanticReportFunction> report_functions{
+        {inputs[0], graphs[0], table_oracle},
+        {inputs[1], graphs[1],
+         "u64 fx_dispatch_sibling_b(void) {\n"
+         "    return call_indirect(read64(read64(0xD41008) + 8), 0xD41008);\n"
+         "}"},
+        {inputs[2], graphs[2],
+         "u64 fx_shared_noop_update(addr self, u32 dt) {\n"
+         "    return read64(self + 8) + dt;\n"
+         "}"},
+    };
+    const std::vector<GlobalDfgValueFlowOrigin> value_flow_origins{
+        {graphs[0]->function, table_value_a->id, graphs[0]->graph_version, {{0U, 64U}}},
+        {graphs[1]->function, table_value_b->id, graphs[1]->graph_version, {{0U, 64U}}},
+    };
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {graphs[0]->function, table_value_a->id, false, graphs[0]->graph_version},
+        {graphs[0]->function, target_value_a->id, false, graphs[0]->graph_version},
+        {graphs[1]->function, table_value_b->id, false, graphs[1]->graph_version},
+        {graphs[1]->function, target_value_b->id, false, graphs[1]->graph_version},
+    };
+    GlobalDfgValueFlowPolicy flow_policy;
+    flow_policy.include_address_dependencies = true;
+    verify_semantic_reports(
+        *global_dfg, "S2_5MultipleTablesShareOneImplementation",
+        "Two object views use different immutable tables and different physical update slots. Both selected slots point "
+        "to one implementation entry, so the model must preserve table, slot, callsite, and implementation identity "
+        "without claiming that the receiver types are nominally equal.",
+        report_functions, model,
+        {"The object at 0xD41000 reaches table 0xD41100 and its +0x08 slot; the object at 0xD41008 reaches table "
+         "0xD41200 and its separate +0x08 slot.",
+         "Both selected relocations resolve to the same installed `shared_table_update` function identity.",
+         "The shared body reads receiver+0x08 and adds the 32-bit delta argument; the receiver-specific call facts "
+         "remain separately addressable."},
+        {"Each exact immutable-image path resolves its supported target, while residual unknown remains open for "
+         "runtime changes or unmodeled dispatch alternatives."},
+        {"The two physical table identities or their selected slot identities are merged merely because they point "
+         "to the same code address.",
+         "Shared implementation reuse is treated as proof that both receiver views have the same nominal source type "
+         "or inheritance relation.",
+         "Two distinct virtual function implementations are invented for the two callsites even though their "
+         "selected entry address is identical."},
+        value_flow_origins, traversal_origins,
+        {"The source sketch is report-only; analyzer inputs contain generic function names, Low P-code and explicit "
+         "object/table bytes and relocations.",
+         "The shared slot offset is +0x08 in each table, but the absolute slot locations differ at 0xD41108 and "
+         "0xD41208.",
+         "The distinct destroy/self slot relocations remain in the canonical image even though these callsites read "
+         "only the update slot.",
+         "The two image-read routes are attached to different CALLIND facts; raw local value flow does not include "
+         "the immutable image bytes themselves."},
         std::numeric_limits<std::size_t>::max(), flow_policy);
 }
 

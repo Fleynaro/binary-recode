@@ -1040,6 +1040,17 @@ retains the relocation provenance. The paired
 and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/memory/S2_4FunctionPointerTableDispatchDoesNotProveCxxVtable.md)
 show both views and their different memory boundaries. This closes the S2.4 fixture gate; S2.5 and later remain required.
 
+S2.5 is covered by
+[MultipleTablesMayShareOneImplementation](../../services/class-recovery/tests/class_recovery_virtual_family_integration_tests.cppm).
+Two separate object image slots reference different three-entry table images; each selected `+0x08` slot has its own
+absolute address, but both relocations point to the same installed Low-P-code implementation. The test requires two
+separate CALLIND facts and two distinct image-read routes while requiring one shared function identity. It also rejects
+a SameType or subobject relation between the two table-pointer views based solely on that shared target. The paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/S2_5MultipleTablesShareOneImplementation.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_5MultipleTablesShareOneImplementation.md)
+show the separate callsite routes and their shared image target. Focused snapshot rewrite and full Class Recovery
+verification both passed, including Mermaid parsing. This closes the S2.5 fixture gate; S2.6 and later remain required.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
