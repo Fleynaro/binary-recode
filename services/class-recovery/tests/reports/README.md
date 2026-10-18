@@ -51,6 +51,11 @@ Markdown golden snapshot comparison.
   traces sign-bit replication in both directions; [compressed-handle report](semantic_model/CompressedHandleRemainsAnIndexedScalarBeforePoolDereference.md)
   shows zero-fill bits and the 16-byte pool stride as an affine index. All three paired raw DFG reports live under
   [global_dfg/memory/](global_dfg/memory/).
+- [Pool-slot lifetime and vptr report](semantic_model/PoolPointerVptrLifetimeEpochs.md) traces one indexed 0x20-byte
+  slot through Vehicle and Ped occupants, checks the exact vptr-store and table-relocation routes, and keeps their
+  field groups and receiver views separate after an opaque possible lifetime boundary. The paired raw graph report
+  under [global_dfg/memory/](global_dfg/memory/PoolPointerVptrLifetimeEpochs.md) includes the `PTRADD` index/stride
+  route and forward/backward traversals.
 - [Non-first ABI pointer report](semantic_model/NonFirstAbiPointerArgumentOwnsItsFieldView.md) verifies that the field
   owner is rooted at argument ordinal 1 (RDX) when RCX is a separate scalar slot; the paired raw traversal starts at
   RDX and reaches the `+0x20` LOAD under [global_dfg/memory/](global_dfg/memory/).

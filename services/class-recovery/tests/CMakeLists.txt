@@ -14,6 +14,7 @@ target_sources(class_recovery_tests
             class_recovery_packed_integration_tests.cppm
             class_recovery_abi_integration_tests.cppm
             class_recovery_dispatch_integration_tests.cppm
+            class_recovery_pool_lifetime_integration_tests.cppm
             class_recovery_lifetime_integration_tests.cppm
             class_recovery_decoy_integration_tests.cppm
             class_recovery_virtual_family_integration_tests.cppm

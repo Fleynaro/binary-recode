@@ -198,6 +198,12 @@ documentation-only oracles and are never passed to the analyzer.
   declared but unread +0x18 field. Its paired [semantic-model report](reports/semantic_model/S2_11DirectIndirectInlineFieldEquivalence.md)
   and [raw graph report](reports/global_dfg/control_flow/S2_11DirectIndirectInlineFieldEquivalence.md) render all
   three field-value traversals and the actual vptr/slot path.
+  `ClassRecoveryPoolLifetimeIntegration.KeepsReusedPoolSlotVptrViewsInSeparateLifetimeEpochs` selects a pool slot
+  with `PTRADD(index, 0x20)`, resolves Vehicle and Ped dispatch from separate relocation-backed tables, and checks
+  that field groups and receiver interpretations stay distinct after an opaque possible lifetime end. Its
+  [semantic-model report](reports/semantic_model/PoolPointerVptrLifetimeEpochs.md) and paired
+  [raw Global DFG report](reports/global_dfg/memory/PoolPointerVptrLifetimeEpochs.md) show the affine slot path,
+  phase-specific target provenance, lifetime frontier, and traversals.
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.
   `VtableDiscoveryUnlocksMoreDiscovery` first resolves an image-relocated CALLIND to a writer callee, then uses the
