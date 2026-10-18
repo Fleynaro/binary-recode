@@ -1413,16 +1413,50 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         std::optional<std::uint64_t> common_constant;
         bool all_alternatives_constant = true;
         for (const auto& alternative : fact.alternatives) {
+            const auto access_function = fact.access_operation_occurrence < model.occurrences.size()
+                                             ? model.occurrences[fact.access_operation_occurrence].function_index
+                                             : std::numeric_limits<std::uint32_t>::max();
+            const auto source_function = alternative.source_operation_occurrence < model.occurrences.size()
+                                             ? model.occurrences[alternative.source_operation_occurrence].function_index
+                                             : std::numeric_limits<std::uint32_t>::max();
+            const auto value_function = alternative.value_occurrence < model.occurrences.size()
+                                            ? model.occurrences[alternative.value_occurrence].function_index
+                                            : std::numeric_limits<std::uint32_t>::max();
+            const bool same_function_route = source_function == access_function &&
+                                              value_function == access_function;
+            // A memory-state alternative may be introduced by a callee STORE, but its source operation and written
+            // SSA value must still belong to that same callee. The call-argument edge is the durable bridge back to
+            // the object view whose later access owns the state fact.
+            const bool cross_function_route = source_function != access_function &&
+                source_function == value_function &&
+                std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+                    if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
+                        relation.source_occurrence >= model.occurrences.size() ||
+                        relation.destination_occurrence >= model.occurrences.size() ||
+                        *relation.boundary_occurrence >= model.occurrences.size() ||
+                        model.occurrences[relation.source_occurrence].function_index != access_function ||
+                        model.occurrences[relation.destination_occurrence].function_index != source_function ||
+                        model.occurrences[*relation.boundary_occurrence].function_index != access_function ||
+                        model.occurrences[*relation.boundary_occurrence].kind != SemanticNodeKind::operation ||
+                        model.occurrences[*relation.boundary_occurrence].local_id >=
+                            model.occurrences[fact.access_operation_occurrence].local_id)
+                        return false;
+                    const auto selected_targets = std::ranges::find(
+                        model.indirect_call_targets, *relation.boundary_occurrence,
+                        &SemanticIndirectCallTargetFact::call_occurrence);
+                    // Direct-call argument relations have no indirect target row. If this is a CALLIND, however,
+                    // the source function must be one of the candidates retained for that exact callsite.
+                    return selected_targets == model.indirect_call_targets.end() ||
+                           std::ranges::find(selected_targets->candidate_function_indexes, source_function) !=
+                               selected_targets->candidate_function_indexes.end();
+                });
             if (alternative.source_operation_occurrence >= model.occurrences.size() ||
                 alternative.value_occurrence >= model.occurrences.size() || alternative.guard.empty() ||
                 std::to_underlying(alternative.strength) >
                     std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 model.occurrences[alternative.source_operation_occurrence].kind != SemanticNodeKind::operation ||
                 model.occurrences[alternative.value_occurrence].kind != SemanticNodeKind::value ||
-                model.occurrences[alternative.source_operation_occurrence].function_index !=
-                    model.occurrences[fact.access_operation_occurrence].function_index ||
-                model.occurrences[alternative.value_occurrence].function_index !=
-                    model.occurrences[fact.access_operation_occurrence].function_index)
+                (!same_function_route && !cross_function_route))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state alternative has invalid provenance"));
             if (!alternative.constant_value) {

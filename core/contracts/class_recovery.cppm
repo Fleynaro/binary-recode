@@ -1750,6 +1750,10 @@ struct ClassRecoveryBuildPolicy final {
     std::uint64_t maximum_work_items{100000000U};
     /// Maximum productive overlay epochs used to discover indirect targets exposed by earlier callees.
     std::uint32_t maximum_static_dispatch_feedback_rounds{8U};
+    /// Optional query-local target facts that seed one fresh semantic build without mutating Global DFG's registry.
+    /// Rows must name installed indirect-call boundaries; this supports deterministic overlays and external analysis
+    /// producers while preserving the Global DFG graph revision. Automatic discovery can add candidates afterward.
+    std::vector<GlobalDfgAnalysisCallTargetFact> initial_analysis_call_targets;
     /// Maximum number of logical fields followed through nested pointer loads.
     std::uint32_t maximum_pointer_depth{32U};
     /// Maximum transfer-graph hops for propagating a pointer interpretation across exact value/call relations.

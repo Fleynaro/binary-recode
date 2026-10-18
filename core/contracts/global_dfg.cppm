@@ -1467,6 +1467,10 @@ struct GlobalDfgAnalysisCallTargetFact final {
     std::vector<Address> candidate_entries;
     /// True while the producer cannot prove that its listed candidates are exhaustive.
     bool residual_unknown{true};
+
+    /// Compares every durable target fact so overlays and snapshots can validate canonical row order.
+    friend bool operator==(const GlobalDfgAnalysisCallTargetFact&,
+                           const GlobalDfgAnalysisCallTargetFact&) = default;
 };
 
 /// Supplies one immutable, isolated set of dynamically discovered targets to a family of Global DFG queries.

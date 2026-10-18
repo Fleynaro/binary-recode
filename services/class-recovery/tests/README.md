@@ -119,6 +119,13 @@ documentation-only oracles and are never passed to the analyzer.
   read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
   semantic-model report and a paired raw Global DFG report with backward and forward traversals. The same raw stage
   also checks the vptr and method-slot relocations and the final LOAD-to-CALLIND operand path.
+- [class_recovery_target_overlay_integration_tests.cppm](class_recovery_target_overlay_integration_tests.cppm)
+  implements S3.1 by rebuilding seven fresh semantic models from one unchanged set of four local graphs while the
+  initial immutable CALLIND target overlay advances through T0-T6. It verifies candidate and call-argument support
+  replacement, open-residual uncertainty, current `kind == 3` only for closed preserving/mutating candidate sets,
+  stable independent `+0x00` evidence, unchanged graph/target revisions, and persistence of each selected target fact.
+  Every stage writes a semantic-model report and a matching raw Global DFG report under the existing report
+  categories, making target additions, removals, closure, and reopening directly comparable.
   The canonical positive-route test fixes the image layout to the plan's left/right vbptr slots at `+0x08` and `+0x20`,
   uses signed table entries `+0x38` and `+0x20`, and emits the right-hand route first in Low P-code. It requires both
   `SubobjectAt(+0x40)` relations to cite their own table LOADs, one shared field owner, and a separate right-base

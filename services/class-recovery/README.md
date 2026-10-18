@@ -58,6 +58,12 @@ shared Global DFG registry. Long call relays therefore do not consume the budget
 Static target evaluation follows both P-code MULTIEQUAL operations and canonical Global DFG PHI values, so a known
 first-entry target remains available while loop-carried inputs are still unresolved; productive feedback can then add
 new candidates without turning a partial target set into a closed effect guarantee.
+`ClassRecoveryBuildPolicy::initial_analysis_call_targets` optionally seeds one build with immutable facts from an
+upstream target producer. Rows must reference installed indirect-call boundaries and installed candidate bodies;
+they seed only the build's query overlay and never mutate Global DFG's shared target registry. Automatic discovery
+can widen a seeded candidate set and reopens a seeded closed row if it finds an omitted address. The selected target
+facts and residual status are retained in the immutable model's indirect-call table, while the build policy remains
+focused on bounded computation controls.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
 data-pointer interpretation, the model also emits a normalized `subobject` adjusted-view relation; a negative

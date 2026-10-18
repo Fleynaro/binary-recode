@@ -4626,7 +4626,7 @@ public:
                                     return storage_overlaps(volatile_slice, *tag_access->normalized_base);
                                 });
                         });
-                    std::vector<std::tuple<GlobalDfgId, std::string, GlobalDfgProofState, std::uint64_t>>
+                    std::vector<std::tuple<GlobalDfgNodeRef, std::string, GlobalDfgProofState, std::uint64_t>>
                         reaching_store_alternatives;
                     if (current_store_state_proven) {
                         const auto point = operation_position(graph, field_access.operation);
@@ -4654,33 +4654,69 @@ public:
                                         break;
                                     }
                                     const auto path_value = *alternative.value.constant_value & width_mask;
-                                    const auto store = std::ranges::find_if(
-                                        alternative.provenance, [&](const GlobalDfgNodeRef& reference) {
-                                            if (reference.function != graph.function ||
-                                                reference.graph_version != graph.graph_version ||
-                                                !reference.is_operation)
-                                                return false;
-                                            const auto operation = find_operation(graph, reference.id);
-                                            if (operation == graph.operations.end() ||
-                                                operation->low_pcode.opcode != PcodeOpcode::store ||
-                                                !operation->memory_access)
-                                                return false;
-                                            const auto access = std::ranges::find(
-                                                graph.memory_accesses, *operation->memory_access,
-                                                &GlobalDfgMemoryAccess::id);
-                                            return access != graph.memory_accesses.end() && access->is_write &&
-                                                   access->normalized_base == tag_access->normalized_base &&
-                                                   access->normalized_offset == tag_access->normalized_offset &&
-                                                   access->size_bytes == tag_access->size_bytes;
-                                        });
-                                    if (store == alternative.provenance.end()) {
+                                    std::optional<GlobalDfgNodeRef> reaching_store;
+                                    for (const auto& reference : alternative.provenance) {
+                                        if (!reference.is_operation)
+                                            continue;
+                                        const GlobalDfgLocalGraph* store_graph = nullptr;
+                                        if (reference.function == graph.function &&
+                                            reference.graph_version == graph.graph_version) {
+                                            store_graph = &graph;
+                                        } else {
+                                            const auto installed_store_graph =
+                                                functions_.find(function_key(reference.function));
+                                            if (installed_store_graph == functions_.end() ||
+                                                installed_store_graph->second->graph_version != reference.graph_version)
+                                                continue;
+                                            // A cross-function STORE is current only when this caller's exact call
+                                            // boundary selected that installed callee in the same target overlay.
+                                            const auto boundary = std::ranges::find_if(
+                                                graph.call_boundaries, [&](const GlobalDfgCallBoundary& candidate_call) {
+                                                    if (candidate_call.operation <= tag_access->operation ||
+                                                        candidate_call.operation >= field_access.operation ||
+                                                        !std::ranges::any_of(alternative.provenance,
+                                                            [&](const GlobalDfgNodeRef& call_reference) {
+                                                                return call_reference.function == graph.function &&
+                                                                       call_reference.graph_version == graph.graph_version &&
+                                                                       call_reference.is_operation &&
+                                                                       call_reference.id == candidate_call.operation;
+                                                            }))
+                                                        return false;
+                                                    const auto [targets, residual, revision] = target_keys_locked(
+                                                        candidate_call.id, candidate_call, &policy);
+                                                    static_cast<void>(residual);
+                                                    static_cast<void>(revision);
+                                                    return std::ranges::find(
+                                                        targets, function_key(reference.function)) != targets.end();
+                                                });
+                                            if (boundary == graph.call_boundaries.end())
+                                                continue;
+                                            store_graph = installed_store_graph->second.get();
+                                        }
+                                        const auto operation = find_operation(*store_graph, reference.id);
+                                        if (operation == store_graph->operations.end() ||
+                                            operation->low_pcode.opcode != PcodeOpcode::store ||
+                                            !operation->memory_access)
+                                            continue;
+                                        const auto access = std::ranges::find(
+                                            store_graph->memory_accesses, *operation->memory_access,
+                                            &GlobalDfgMemoryAccess::id);
+                                        if (access == store_graph->memory_accesses.end() || !access->is_write ||
+                                            access->memory_space != tag_access->memory_space ||
+                                            access->normalized_offset != tag_access->normalized_offset ||
+                                            access->size_bytes != tag_access->size_bytes)
+                                            continue;
+                                        reaching_store = reference;
+                                        break;
+                                    }
+                                    if (!reaching_store) {
                                         current_store_state_proven = false;
                                         break;
                                     }
                                     // A complete path set may carry different exact tags. Preserve each
                                     // store/value route independently; only unknown or untraced alternatives
                                     // invalidate the state proof.
-                                    const auto route = std::tuple{store->id, alternative.guard,
+                                    const auto route = std::tuple{*reaching_store, alternative.guard,
                                                                   alternative.certainty, path_value};
                                     if (std::ranges::find(reaching_store_alternatives, route) ==
                                         reaching_store_alternatives.end())
@@ -4690,16 +4726,26 @@ public:
                         }
                     }
                     if (current_store_state_proven && !reaching_store_alternatives.empty()) {
-                        for (const auto& [store_id, state_guard, state_certainty, state_value] :
+                        for (const auto& [store_reference, state_guard, state_certainty, state_value] :
                              reaching_store_alternatives) {
-                            const auto store_operation = find_operation(graph, store_id);
-                            if (store_operation == graph.operations.end() || !store_operation->memory_access)
+                            const auto store_graph = store_reference.function == graph.function
+                                ? std::shared_ptr<const GlobalDfgLocalGraph>{found->second}
+                                : functions_.at(function_key(store_reference.function));
+                            if (!store_graph || store_graph->graph_version != store_reference.graph_version)
+                                continue;
+                            const auto store_operation = find_operation(*store_graph, store_reference.id);
+                            if (store_operation == store_graph->operations.end() || !store_operation->memory_access)
+                                continue;
+                            const auto store_access = std::ranges::find(
+                                store_graph->memory_accesses, *store_operation->memory_access,
+                                &GlobalDfgMemoryAccess::id);
+                            if (store_access == store_graph->memory_accesses.end())
                                 continue;
                             GlobalDfgDiscriminatorEvidence evidence;
                             evidence.function = graph.function;
                             evidence.field_access = field_access.id;
-                            evidence.discriminator_access = *store_operation->memory_access;
-                            evidence.discriminator_function = graph.function;
+                            evidence.discriminator_access = store_access->id;
+                            evidence.discriminator_function = store_graph->function;
                             evidence.discriminator_value = state_value;
                             evidence.discriminator_offset = constraint.field_offset;
                             evidence.guard = field_guard->second.expression;
@@ -4710,8 +4756,7 @@ public:
                             evidence.state_alternative_certainty = state_certainty;
                             evidence.state_guard = state_guard;
                             evidence.state_alternatives_complete = true;
-                            evidence.provenance.push_back(GlobalDfgNodeRef{
-                                graph.function, graph.graph_version, store_id, true});
+                            evidence.provenance.push_back(store_reference);
                             evidence.provenance.push_back(GlobalDfgNodeRef{
                                 graph.function, graph.graph_version, field_access.operation, true});
                             result.evidence.push_back(std::move(evidence));
@@ -9182,6 +9227,82 @@ private:
                 const auto reachable_blocks = reachable_block_ids(*target->second);
                 auto target_memory_location = location;
                 bool target_stores_proven_disjoint = false;
+                if (location.memory_base && location.memory_offset &&
+                    location.memory_base->space.name() != "const") {
+                    // A caller may preserve an object pointer in a nonvolatile register while the callee accesses
+                    // that same object through an ABI argument register. Translate the symbolic base only when
+                    // both views resolve to one identical caller SSA value after exact full-width COPY aliases.
+                    const auto caller_point = GlobalDfgProgramPoint{
+                        call.boundary->operation, GlobalDfgPointPosition::before, call.graph->graph_version};
+                    auto caller_calls = active_calls;
+                    const auto caller_base_state = resolve_local_locked(
+                        *call.graph, caller_point,
+                        GlobalDfgLocation{*location.memory_base, false, {}}, policy, caller_calls, call_depth);
+                    if (caller_base_state && !caller_base_state->has_unresolved_remainder &&
+                        caller_base_state->alternatives.size() == 1U) {
+                        // COPY normalization is deliberately narrower than general value-flow equivalence: computed
+                        // pointer arithmetic or a PHI must not manufacture an exact same-object memory alias.
+                        const auto canonical_caller_pointer = [&](const GlobalDfgSymbolicValue& symbolic)
+                            -> std::optional<std::string> {
+                            if (symbolic.function != std::optional<FunctionKey>{call.graph->function} ||
+                                (symbolic.graph_version &&
+                                 symbolic.graph_version != std::optional<std::uint64_t>{call.graph->graph_version}))
+                                return std::nullopt;
+                            auto value_id = symbolic.value_id;
+                            if (!value_id && symbolic.kind == GlobalDfgValueKind::local_entry && symbolic.storage)
+                                // Transit-only ABI input references are intentionally nonpersistent; their exact
+                                // storage is a sufficient identity within this one caller graph and pinned call.
+                                return "entry:" + storage_key(*symbolic.storage);
+                            if (!value_id)
+                                return std::nullopt;
+                            auto current_value = *value_id;
+                            std::set<GlobalDfgId> visited_values;
+                            while (visited_values.insert(current_value).second) {
+                                const auto value = find_value(*call.graph, current_value);
+                                if (value == call.graph->values.end())
+                                    return std::nullopt;
+                                if (value->kind == GlobalDfgValueKind::local_entry && value->storage)
+                                    return "entry:" + storage_key(*value->storage);
+                                if (!value->defining_operation)
+                                    return "value:" + std::to_string(current_value);
+                                const auto definition = find_operation(*call.graph, *value->defining_operation);
+                                if (definition == call.graph->operations.end() ||
+                                    definition->low_pcode.opcode != PcodeOpcode::copy ||
+                                    definition->inputs.size() != 1U ||
+                                    definition->low_pcode.inputs.size() != 1U || !value->storage ||
+                                    definition->low_pcode.inputs.front().size != value->storage->size)
+                                    return "value:" + std::to_string(current_value);
+                                current_value = definition->inputs.front();
+                            }
+                            return std::nullopt;
+                        };
+                        const auto caller_pointer = canonical_caller_pointer(
+                            caller_base_state->alternatives.front().value);
+                        if (caller_pointer) {
+                            for (const auto& access : target->second->memory_accesses) {
+                                if (!access.normalized_base || !access.normalized_offset ||
+                                    access.memory_space != location.memory_space ||
+                                    !target->second->operation_blocks.contains(access.operation) ||
+                                    !reachable_blocks.contains(target->second->operation_blocks.at(access.operation)))
+                                    continue;
+                                std::set<std::string> input_calls = active_calls;
+                                const auto mapped_base = resolve_call_input_locked(
+                                    call, GlobalDfgLocation{*access.normalized_base, false, {}}, policy,
+                                    input_calls, call_depth);
+                                if (!mapped_base || mapped_base->has_unresolved_remainder ||
+                                    mapped_base->alternatives.size() != 1U)
+                                    continue;
+                                const auto callee_pointer = canonical_caller_pointer(
+                                    mapped_base->alternatives.front().value);
+                                if (!callee_pointer || *callee_pointer != *caller_pointer)
+                                    continue;
+                                target_memory_location.memory_base = access.normalized_base;
+                                target_memory_location.memory_offset = location.memory_offset;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (location.storage.space.name() == "const" && target->second->call_boundaries.empty()) {
                     bool saw_reachable_store = false;
                     bool every_store_address_known = true;

@@ -825,6 +825,29 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     return "psm-image-read-sha256-v1-" + identity.finish();
 }
 
+/// Canonicalizes call-target seeds so equivalent immutable overlays have one durable policy representation.
+/// @param facts Caller-provided rows that will seed a fresh semantic query overlay.
+/// @return No value; candidates, entries, and call-site rows are sorted and deduplicated in place.
+/// @invariants Candidate ordering is based only on stable function identity, never pointer or insertion order.
+void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTargetFact>& facts) {
+    const auto function_key_less = [](const recode::core::FunctionKey& left,
+                                      const recode::core::FunctionKey& right) {
+        return std::tuple{left.entry.space.name(), left.entry.offset, left.entity.value()} <
+               std::tuple{right.entry.space.name(), right.entry.offset, right.entity.value()};
+    };
+    for (auto& fact : facts) {
+        std::ranges::sort(fact.candidates, function_key_less);
+        fact.candidates.erase(std::unique(fact.candidates.begin(), fact.candidates.end()), fact.candidates.end());
+        // Preserve both stable identities and addresses because Global DFG resolves either representation lazily.
+        for (const auto& candidate : fact.candidates)
+            fact.candidate_entries.push_back(candidate.entry);
+        std::ranges::sort(fact.candidate_entries);
+        fact.candidate_entries.erase(
+            std::unique(fact.candidate_entries.begin(), fact.candidate_entries.end()), fact.candidate_entries.end());
+    }
+    std::ranges::sort(facts, {}, &GlobalDfgAnalysisCallTargetFact::call_site);
+}
+
 /// Hashes every reproducibility-relevant build-policy field while omitting callbacks and pinned runtime revisions.
 /// @param policy Captured policy snapshot whose numerical limits and proof modes must be stable across reload.
 /// @return Versioned digest used to detect malformed or stale policy metadata in a semantic snapshot.
@@ -4583,6 +4606,8 @@ public:
         span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
         span.attribute("class_recovery.maximum_static_dispatch_feedback_rounds",
                        static_cast<std::int64_t>(policy.maximum_static_dispatch_feedback_rounds));
+        span.attribute("class_recovery.seeded_call_target_site_count",
+                       static_cast<std::int64_t>(policy.initial_analysis_call_targets.size()));
         span.attribute("class_recovery.external_lifetime_contract_count",
                        static_cast<std::int64_t>(policy.external_lifetime_effect_contracts.size()));
         if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
@@ -4605,6 +4630,14 @@ public:
             span.fail(error, "external_lifetime_contract_budget");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_external_lifetime_contracts", error);
+            return std::unexpected(error);
+        }
+        if (policy.initial_analysis_call_targets.size() > 65536U) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Initial call-target overlay exceeds the configured site limit");
+            span.fail(error, "initial_target_overlay_budget");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_initial_target_overlay", error);
             return std::unexpected(error);
         }
         auto canonical_source_manifest = source_manifest;
@@ -4794,6 +4827,50 @@ public:
         std::map<std::string, FunctionWork*, std::less<>> work_by_anchor;
         for (auto& item : work)
             work_by_anchor.emplace(item.function_anchor, &item);
+        auto initial_analysis_call_targets = policy.initial_analysis_call_targets;
+        canonicalize_analysis_call_target_facts(initial_analysis_call_targets);
+        std::map<std::string, const GlobalDfgCallBoundary*, std::less<>> indirect_calls_by_id;
+        using FunctionIdentity = std::tuple<std::string, std::uint64_t, std::string>;
+        std::set<FunctionIdentity> installed_functions;
+        for (const auto& item : work) {
+            installed_functions.emplace(item.graph->function.entry.space.name(), item.graph->function.entry.offset,
+                                         item.graph->function.entity.value());
+            for (const auto& call : item.graph->call_boundaries)
+                if (call.kind == GlobalDfgCallKind::indirect)
+                    indirect_calls_by_id.emplace(call.id, &call);
+        }
+        for (auto& fact : initial_analysis_call_targets) {
+            const auto call = indirect_calls_by_id.find(fact.call_site);
+            if (fact.call_site.empty() || fact.call_site.size() > 1024U || call == indirect_calls_by_id.end() ||
+                fact.candidates.size() > 4096U || fact.candidate_entries.size() > 4096U ||
+                std::ranges::any_of(fact.candidate_entries, [](const Address& entry) {
+                    return entry.space.name().empty();
+                }) || std::ranges::any_of(fact.candidates, [&](const recode::core::FunctionKey& candidate) {
+                    return candidate.entity.value().empty() || candidate.entry.space.name().empty() ||
+                           !installed_functions.contains(FunctionIdentity{candidate.entry.space.name(),
+                                                                          candidate.entry.offset,
+                                                                          candidate.entity.value()});
+                })) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Initial call-target facts must reference bounded installed indirect-call sites and functions");
+                span.fail(error, "invalid_initial_target_overlay_fact");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_initial_target_overlay", error);
+                return std::unexpected(error);
+            }
+        }
+        for (std::size_t index = 1U; index < initial_analysis_call_targets.size(); ++index) {
+            if (initial_analysis_call_targets[index - 1U].call_site ==
+                initial_analysis_call_targets[index].call_site) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Initial call-target overlay repeats an indirect call site");
+                span.fail(error, "duplicate_initial_target_overlay_site");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_initial_target_overlay", error);
+                return std::unexpected(error);
+            }
+        }
         const auto find_work = [&](const FunctionKey& function, std::uint64_t graph_version) -> FunctionWork* {
             const auto found = work_by_anchor.find(make_function_anchor(function, canonical_source_manifest));
             if (found == work_by_anchor.end() || found->second->graph->graph_version != graph_version)
@@ -7479,6 +7556,8 @@ public:
         auto analysis_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
         analysis_target_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
         analysis_target_overlay->epoch = 1U;
+        for (const auto& fact : initial_analysis_call_targets)
+            analysis_target_overlay->facts_by_call_site.emplace(fact.call_site, fact);
         std::uint64_t static_dispatch_feedback_round_count{};
         std::uint64_t static_dispatch_feedback_productive_round_count{};
         std::uint64_t static_dispatch_feedback_evaluation_count{};
@@ -7507,6 +7586,21 @@ public:
                 "psm-target-view-sha256-v2-" + recode::core::hypothesis_digest_hex(overlay_identity);
         };
         refresh_overlay_identity(*analysis_target_overlay);
+        if (!initial_analysis_call_targets.empty()) {
+            // A nonempty seed is an explicit immutable analysis input; expose only bounded counts in telemetry.
+            std::uint64_t candidate_entry_count{};
+            for (const auto& fact : initial_analysis_call_targets)
+                candidate_entry_count += fact.candidate_entries.size();
+            span.attribute("class_recovery.initial_target_overlay_candidate_entry_count",
+                           static_cast<std::int64_t>(candidate_entry_count));
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery", "Initial immutable call-target overlay installed",
+                std::array{telemetry::Field{"call_site_count",
+                                            static_cast<std::int64_t>(initial_analysis_call_targets.size())},
+                           telemetry::Field{"overlay_epoch", static_cast<std::int64_t>(analysis_target_overlay->epoch)},
+                           telemetry::Field{"target_snapshot_version",
+                                            static_cast<std::int64_t>(inventory.target_snapshot_version)}});
+        }
         if (model->functions.size() == inventory.total_function_count) {
             std::map<Address, std::vector<std::uint32_t>> function_indexes_by_entry;
             for (std::uint32_t function_index = 0; function_index < model->functions.size(); ++function_index)
@@ -7630,6 +7724,11 @@ public:
                     target_fact.call_occurrence = call_operation->second;
                     target_fact.residual_unknown = true;
                     target_fact.expression_resolution_complete = evaluated.complete;
+                    const auto overlay_row = analysis_target_overlay->facts_by_call_site.find(call.id);
+                    const bool has_overlay_target_row =
+                        overlay_row != analysis_target_overlay->facts_by_call_site.end();
+                    if (has_overlay_target_row)
+                        target_fact.residual_unknown = overlay_row->second.residual_unknown;
                     for (const auto& [source_id, destination_id, kind, strength] : evaluated.value_flow_edges) {
                         const auto source = caller.operation_occurrences.find(source_id);
                         const auto destination = caller.operation_occurrences.find(destination_id);
@@ -7703,6 +7802,38 @@ public:
                                 functions_at_entry->second.begin(), functions_at_entry->second.end());
                         }
                     }
+                    if (has_overlay_target_row) {
+                        // Query-local target seeds and feedback facts are part of the model's target provenance even
+                        // when the raw CALLIND operand itself is an unresolved incoming function-pointer value.
+                        for (const auto& candidate_entry : overlay_row->second.candidate_entries) {
+                            target_fact.candidate_entries.push_back(candidate_entry);
+                            if (const auto functions_at_entry = function_indexes_by_entry.find(candidate_entry);
+                                functions_at_entry != function_indexes_by_entry.end())
+                                target_fact.candidate_function_indexes.insert(
+                                    target_fact.candidate_function_indexes.end(),
+                                    functions_at_entry->second.begin(), functions_at_entry->second.end());
+                        }
+                        for (const auto& candidate : overlay_row->second.candidates) {
+                            target_fact.candidate_entries.push_back(candidate.entry);
+                            if (const auto functions_at_entry = function_indexes_by_entry.find(candidate.entry);
+                                functions_at_entry != function_indexes_by_entry.end())
+                                target_fact.candidate_function_indexes.insert(
+                                    target_fact.candidate_function_indexes.end(),
+                                    functions_at_entry->second.begin(), functions_at_entry->second.end());
+                        }
+                        // A complete external row is an explicit exhaustive target contract. If static discovery
+                        // independently finds an omitted address, retain the candidate but reopen the row below.
+                        if (!overlay_row->second.residual_unknown && std::ranges::any_of(
+                                evaluated.values, [&](const auto& scalar) {
+                                    const Address discovered{scalar.address_space.value_or(
+                                        caller.graph->function.entry.space), scalar.bits};
+                                    return std::ranges::find(overlay_row->second.candidate_entries, discovered) ==
+                                               overlay_row->second.candidate_entries.end() &&
+                                           std::ranges::none_of(overlay_row->second.candidates,
+                                               [&](const auto& candidate) { return candidate.entry == discovered; });
+                                }))
+                            target_fact.residual_unknown = true;
+                    }
                     std::ranges::sort(target_fact.candidate_entries);
                     target_fact.candidate_entries.erase(
                         std::unique(target_fact.candidate_entries.begin(), target_fact.candidate_entries.end()),
@@ -7716,11 +7847,19 @@ public:
                     target_fact.image_read_indexes.erase(
                         std::unique(target_fact.image_read_indexes.begin(), target_fact.image_read_indexes.end()),
                         target_fact.image_read_indexes.end());
-                    if (target_fact.image_read_indexes.empty() && target_fact.candidate_entries.empty())
+                    if (target_fact.image_read_indexes.empty() && target_fact.candidate_entries.empty() &&
+                        !has_overlay_target_row)
                         continue;
 
                     static_dispatch_candidate_count += target_fact.candidate_entries.size();
-                    if (!evaluated.complete) {
+                    const auto explicit_target_seed = std::ranges::find(
+                        initial_analysis_call_targets, call.id, &GlobalDfgAnalysisCallTargetFact::call_site);
+                    const bool closed_explicit_target_seed =
+                        explicit_target_seed != initial_analysis_call_targets.end() &&
+                        !explicit_target_seed->residual_unknown;
+                    // Internally discovered candidate rows remain partial evidence and cannot erase an unresolved
+                    // expression frontier. Only a caller-supplied closed row independently closes that target set.
+                    if (!evaluated.complete && !closed_explicit_target_seed) {
                         model->complete = false;
                         model->frontiers.push_back(SemanticFrontier{
                             evaluated.incomplete_reason.empty() ? "static_dispatch_expression_unresolved"
@@ -8668,6 +8807,9 @@ public:
                 GlobalDfgQueryPolicy discriminator_policy;
                 discriminator_policy.expected_graph_version = source->graph->graph_version;
                 discriminator_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                // Keep discriminator and current-memory proofs on the same discovered target epoch as call binding;
+                // otherwise a closed preserving candidate set is incorrectly treated as an opaque mutating call.
+                discriminator_policy.analysis_target_overlay = analysis_target_overlay;
                 const auto evidence = global_dfg.analyze_discriminator(
                     GlobalDfgObjectFamilyCandidate{source->graph->function, *root_value->storage,
                                                    *first, *end, source->graph->graph_version},
@@ -8719,25 +8861,34 @@ public:
                         item_evidence.discriminator_access && item_evidence.discriminator_value &&
                         item_evidence.discriminator_offset &&
                         item_evidence.state_alternatives_complete) {
+                        // Current state may have been written by a selected callee. The occurrence index is global
+                        // to the model, so resolve the STORE in its declared owner instead of assuming that the
+                        // caller's field graph also owns the discriminator operation ID.
+                        const auto discriminator_owner = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                            return candidate.graph->function == item_evidence.discriminator_function.value_or(
+                                access_function->graph->function);
+                        });
+                        if (discriminator_owner == work.end())
+                            continue;
                         const auto state_access = std::ranges::find(
-                            access_function->graph->memory_accesses, *item_evidence.discriminator_access,
+                            discriminator_owner->graph->memory_accesses, *item_evidence.discriminator_access,
                             &GlobalDfgMemoryAccess::id);
                         const auto field_operation_occurrence = model->fields[field->second].operation_occurrence;
-                        const auto state_store = state_access == access_function->graph->memory_accesses.end()
-                            ? access_function->graph->operations.end()
-                            : std::ranges::find(access_function->graph->operations, state_access->operation,
+                        const auto state_store = state_access == discriminator_owner->graph->memory_accesses.end()
+                            ? discriminator_owner->graph->operations.end()
+                            : std::ranges::find(discriminator_owner->graph->operations, state_access->operation,
                                                 &GlobalDfgOperation::id);
-                        if (state_access != access_function->graph->memory_accesses.end() &&
+                        if (state_access != discriminator_owner->graph->memory_accesses.end() &&
                             state_access->is_write && state_access->size_bytes > 0U &&
-                            state_store != access_function->graph->operations.end() &&
+                            state_store != discriminator_owner->graph->operations.end() &&
                             state_store->low_pcode.opcode == PcodeOpcode::store &&
                             state_store->inputs.size() >= 3U) {
-                            const auto written_value = access_function->value_occurrences.find(
+                            const auto written_value = discriminator_owner->value_occurrences.find(
                                 state_store->inputs[2]);
-                            const auto store_occurrence = access_function->operation_occurrences.find(
+                            const auto store_occurrence = discriminator_owner->operation_occurrences.find(
                                 state_store->id);
-                            if (written_value != access_function->value_occurrences.end() &&
-                                store_occurrence != access_function->operation_occurrences.end()) {
+                            if (written_value != discriminator_owner->value_occurrences.end() &&
+                                store_occurrence != discriminator_owner->operation_occurrences.end()) {
                                 auto& owner_group = model->object_groups[model->fields[field->second].owner_group];
                                 auto state_fact = std::ranges::find_if(
                                     model->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
