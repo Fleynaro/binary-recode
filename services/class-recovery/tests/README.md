@@ -34,11 +34,15 @@ documentation-only oracles and are never passed to the analyzer.
   current-schema round trips, schema-v7 migration without fabricating later guard facts, and aggregate span counters for
   mapped routes, atoms, incomplete alternatives, and masked operands. A masked-guard case maps chained constant masks
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
+  `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
+  roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
+  schema-v27 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
+  replace the detailed field/range or interprocedural relation tables.
   The disjunctive-guard and signed-address cases also assert canonical fact rows: repeated staging passes must not
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
   relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
-  unmapped fallback ranges, schema-v26 persistence, conservative schema-v25 migration, schema-v22 migration, and a
+  unmapped fallback ranges, current schema-v27 persistence, conservative schema-v25 migration, schema-v22 migration, and a
   paired detailed semantic/Global DFG report.
   `DerivesImageSetIdentityAcrossRelocationFormulaKinds` checks absolute cross-module, place-relative, and image-relative
   formulas across rebased complete modules whose runtime address order can reverse, confirms formula and architecture
@@ -214,18 +218,18 @@ documentation-only oracles and are never passed to the analyzer.
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v26 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v27 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
   callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
   applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,
   captured context and event-value source ranges, the guarded callback field read, hypothesis strength, exact callsite
-  provenance, schema-v26 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
+  provenance, schema-v27 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
   asynchronous context/event relations separate from synchronous call edges.
   `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
   starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
   method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
-  bytes unresolved. It checks digest-only provenance, query explanations, schema-v26 persistence and schema-v23
+  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v27 persistence and schema-v23
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).

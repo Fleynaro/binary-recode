@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 26U},
+    Json root{{"schema", 27U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -740,6 +740,25 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                              {"provenance", evidence.provenance_occurrence},
                              {"strength", std::to_underlying(evidence.strength)},
                              {"context", evidence.context_id}});
+
+    auto& uses = root["use_observations"] = Json::array();
+    for (const auto& use : model.use_observations)
+        uses.push_back(Json{{"subject", use.subject_occurrence},
+                            {"provenance", use.provenance_occurrence},
+                            {"role", std::to_underlying(use.role)},
+                            {"operation_input_ordinal", use.operation_input_ordinal
+                                                              ? Json(*use.operation_input_ordinal) : Json(nullptr)},
+                            {"abi_argument_ordinal", use.abi_argument_ordinal
+                                                          ? Json(*use.abi_argument_ordinal) : Json(nullptr)},
+                            {"related", use.related_occurrence ? Json(*use.related_occurrence) : Json(nullptr)},
+                            {"relation", use.relation_index ? Json(*use.relation_index) : Json(nullptr)},
+                            {"subject_bits", use.subject_bits
+                                                   ? Json{{"begin", use.subject_bits->begin_bit},
+                                                          {"end", use.subject_bits->end_bit}}
+                                                   : Json(nullptr)},
+                            {"width", use.bit_width},
+                            {"context", use.context_id},
+                            {"strength", std::to_underlying(use.strength)}});
 
     auto& contexts = root["contexts"] = Json::array();
     for (const auto& context : model.contexts) {
@@ -1675,6 +1694,55 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic type evidence contains an invalid handle"));
     }
+    for (const auto& use : model.use_observations) {
+        const auto valid_context = use.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                                   use.context_id < model.contexts.size();
+        const auto valid_relation = !use.relation_index || *use.relation_index < model.relations.size();
+        const auto valid_related = !use.related_occurrence ||
+                                   *use.related_occurrence < model.occurrences.size();
+        const auto valid_bits = !use.subject_bits ||
+                                use.subject_bits->begin_bit < use.subject_bits->end_bit;
+        if (use.subject_occurrence >= model.occurrences.size() ||
+            model.occurrences[use.subject_occurrence].kind != SemanticNodeKind::value ||
+            use.provenance_occurrence >= model.occurrences.size() || !valid_context || !valid_relation ||
+            !valid_related || !valid_bits ||
+            (use.operation_input_ordinal &&
+             model.occurrences[use.provenance_occurrence].kind != SemanticNodeKind::operation) ||
+            (use.abi_argument_ordinal && use.role != SemanticUseRole::call_argument) ||
+            std::to_underlying(use.role) > std::to_underlying(SemanticUseRole::callback_event) ||
+            std::to_underlying(use.strength) > std::to_underlying(SemanticEvidenceStrength::unknown))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic use observation contains an invalid source or handle"));
+        if (use.relation_index) {
+            const auto& relation = model.relations[*use.relation_index];
+            const auto expected_kind = [&]() -> std::optional<SemanticRelationKind> {
+                switch (use.role) {
+                    case SemanticUseRole::call_argument:
+                        return SemanticRelationKind::call_argument;
+                    case SemanticUseRole::returned_value:
+                        return SemanticRelationKind::call_return;
+                    case SemanticUseRole::phi_alternative:
+                        return SemanticRelationKind::phi_alternative;
+                    case SemanticUseRole::callback_context:
+                        return SemanticRelationKind::external_callback_capture;
+                    case SemanticUseRole::callback_event:
+                        return SemanticRelationKind::external_callback_event;
+                    default:
+                        return std::nullopt;
+                }
+            }();
+            if (relation.source_occurrence != use.subject_occurrence ||
+                relation.destination_occurrence != use.related_occurrence.value_or(
+                    std::numeric_limits<std::uint32_t>::max()) ||
+                relation.context_id != use.context_id || relation.strength != use.strength ||
+                relation.boundary_occurrence.value_or(relation.destination_occurrence) !=
+                    use.provenance_occurrence || relation.source_bits != use.subject_bits ||
+                !expected_kind || relation.kind != *expected_kind)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic use observation disagrees with its supporting relation endpoints or context"));
+        }
+    }
     for (std::size_t index = 0; index < model.contexts.size(); ++index) {
         if (model.contexts[index].id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1762,7 +1830,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
                                   root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
                                   root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
-                                  root.value("schema", 0U) != 26U))
+                                  root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2453,6 +2521,31 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 row.at("subject").get<std::uint32_t>(), static_cast<SemanticTypeKind>(kind),
                 row.at("width").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>()});
+        }
+        if (schema >= 27U) {
+            for (const auto& row : root.at("use_observations")) {
+                const auto role = row.at("role").get<std::uint8_t>();
+                const auto strength = row.at("strength").get<std::uint8_t>();
+                if (role > std::to_underlying(SemanticUseRole::callback_event) ||
+                    strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Semantic use observation contains an unknown role or evidence-strength value"));
+                const auto optional_u32 = [](const Json& value) -> std::optional<std::uint32_t> {
+                    return value.is_null() ? std::nullopt
+                                           : std::optional<std::uint32_t>{value.get<std::uint32_t>()};
+                };
+                std::optional<SemanticBitRange> subject_bits;
+                if (!row.at("subject_bits").is_null())
+                    subject_bits = SemanticBitRange{row.at("subject_bits").at("begin").get<std::uint32_t>(),
+                                                    row.at("subject_bits").at("end").get<std::uint32_t>()};
+                model.use_observations.push_back(SemanticUseObservation{
+                    row.at("subject").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
+                    static_cast<SemanticUseRole>(role), optional_u32(row.at("operation_input_ordinal")),
+                    optional_u32(row.at("abi_argument_ordinal")), optional_u32(row.at("related")),
+                    optional_u32(row.at("relation")), subject_bits, row.at("width").get<std::uint32_t>(),
+                    row.at("context").get<std::uint32_t>(), static_cast<SemanticEvidenceStrength>(strength)});
+            }
         }
         for (const auto& row : root.at("contexts")) {
             const auto strength = row.at("strength").get<std::uint8_t>();

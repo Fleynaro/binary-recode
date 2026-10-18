@@ -7,8 +7,8 @@ A branch-selected pointer from two distinct register arguments reaches one commo
 | Item | Value |
 |---|---|
 | Program identity | `stress-phi-owner-v1` |
-| Model identity | `psm-model-sha256-v16-90fb55e5c0a5cf61d3fae73785b32b4c3e02271d96dc513db836871baca93fb2` |
-| Rule set | `program-semantic-model.rules.v15` |
+| Model identity | `psm-model-sha256-v17-4504ad719825a7cffb7f400d15f34b9784e4f1b26411b7baa9c3a560f3127fe9` |
+| Rule set | `program-semantic-model.rules.v16` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

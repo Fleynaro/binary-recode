@@ -295,6 +295,276 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     return {removed_relations, removed_type_evidence};
 }
 
+/// Collects explicit value-use roles after relation canonicalization so every derived row can retain a compact link.
+/// @param model Staging model with final occurrences, field observations, and canonical relation rows.
+/// @param work Deterministically ordered graph work records whose operation/value maps own those occurrences.
+/// @param maximum_observations Hard bound shared with the existing semantic work-item budget.
+/// @return True only when a new role row was omitted after the configured bound was reached.
+/// @post Local operands and resolved memory, call, control, PHI, and callback uses are preserved independently.
+[[nodiscard]] bool derive_semantic_use_observations(
+    ProgramSemanticModel& model, std::span<const FunctionWork> work, std::uint64_t maximum_observations) {
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    bool observation_budget_exhausted{};
+    std::optional<std::uint32_t> first_omitted_occurrence;
+    std::vector<const FunctionWork*> function_work(model.functions.size());
+    for (const auto& item : work)
+        if (item.function_index < function_work.size())
+            function_work[item.function_index] = &item;
+
+    /// Returns the exact storage width of a value occurrence without treating operations as values.
+    /// @param occurrence Dense source occurrence to resolve through its function-local value directory.
+    /// @return Width in bits, or zero when the source graph does not expose a bounded storage range.
+    const auto value_width = [&](std::uint32_t occurrence) -> std::uint32_t {
+        if (occurrence >= model.occurrences.size())
+            return 0U;
+        const auto& source = model.occurrences[occurrence];
+        if (source.kind != SemanticNodeKind::value || source.function_index >= function_work.size() ||
+            !function_work[source.function_index])
+            return 0U;
+        const auto& graph = *function_work[source.function_index]->graph;
+        const auto value_position = graph.value_index.find(source.local_id);
+        if (value_position == graph.value_index.end() || value_position->second >= graph.values.size())
+            return 0U;
+        const auto& value = graph.values[value_position->second];
+        if (!value.storage || value.storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+            return 0U;
+        return static_cast<std::uint32_t>(value.storage->size * 8U);
+    };
+
+    /// Resolves a callee entry to one logical ABI argument only when its exact register slice is unique.
+    /// @param occurrence Callee-side value occurrence selected by a resolved call-argument relation.
+    /// @return Profile ordinal for an exact unique register slot; absent for stack, partial, or ambiguous mappings.
+    const auto abi_argument_ordinal = [&](std::uint32_t occurrence) -> std::optional<std::uint32_t> {
+        if (occurrence >= model.occurrences.size())
+            return std::nullopt;
+        const auto& source = model.occurrences[occurrence];
+        if (source.kind != SemanticNodeKind::value || source.function_index >= function_work.size() ||
+            !function_work[source.function_index] ||
+            !function_work[source.function_index]->graph->calling_convention_profile)
+            return std::nullopt;
+        const auto& graph = *function_work[source.function_index]->graph;
+        const auto value_position = graph.value_index.find(source.local_id);
+        if (value_position == graph.value_index.end() || value_position->second >= graph.values.size() ||
+            !graph.values[value_position->second].storage)
+            return std::nullopt;
+        const auto& storage = *graph.values[value_position->second].storage;
+        std::optional<std::uint32_t> result;
+        for (const auto& slot : graph.calling_convention_profile->argument_register_slots) {
+            if (slot.storage != storage)
+                continue;
+            if (result && *result != slot.ordinal)
+                return std::nullopt;
+            result = slot.ordinal;
+        }
+        return result;
+    };
+
+    /// Appends one bounded role row only when both endpoints are indexed machine values/operations.
+    /// @param subject Value occurrence whose role is described.
+    /// @param provenance Operation or callsite occurrence establishing the role.
+    /// @param role Exact supported role category.
+    /// @param operation_ordinal Optional local Low P-code input position.
+    /// @param related Optional value occurrence at the opposite side of a typed relation.
+    /// @param relation_index Optional canonical relation-table row supporting an interprocedural role.
+    /// @param bits Optional exact subject-side bit interval.
+    /// @param context Context and certainty copied from the supporting machine fact.
+    /// @param strength Certainty of this role relation, independent of source-language type claims.
+    const auto append = [&](std::uint32_t subject, std::uint32_t provenance, SemanticUseRole role,
+                            std::optional<std::uint32_t> operation_ordinal,
+                            std::optional<std::uint32_t> related, std::optional<std::uint32_t> relation_index,
+                            std::optional<SemanticBitRange> bits, std::uint32_t context,
+                            SemanticEvidenceStrength strength,
+                            std::optional<std::uint32_t> abi_ordinal = std::nullopt) {
+        if (subject >= model.occurrences.size() || provenance >= model.occurrences.size() ||
+            model.occurrences[subject].kind != SemanticNodeKind::value)
+            return;
+        if (model.use_observations.size() >= maximum_observations) {
+            if (!observation_budget_exhausted)
+                first_omitted_occurrence = subject;
+            observation_budget_exhausted = true;
+            return;
+        }
+        SemanticUseObservation observation;
+        observation.subject_occurrence = subject;
+        observation.provenance_occurrence = provenance;
+        observation.role = role;
+        observation.operation_input_ordinal = operation_ordinal;
+        observation.abi_argument_ordinal = abi_ordinal;
+        observation.related_occurrence = related;
+        observation.relation_index = relation_index;
+        observation.subject_bits = bits;
+        observation.bit_width = value_width(subject);
+        observation.context_id = context;
+        observation.strength = strength;
+        model.use_observations.push_back(std::move(observation));
+    };
+
+    for (const auto& item : work) {
+        if (observation_budget_exhausted)
+            break;
+        const auto& graph = *item.graph;
+        std::unordered_map<GlobalDfgId, const GlobalDfgMemoryAccess*> memory_access_by_id;
+        for (const auto& access : graph.memory_accesses)
+            memory_access_by_id.emplace(access.id, &access);
+        std::unordered_map<GlobalDfgId, const GlobalDfgCallBoundary*> call_boundary_by_operation;
+        for (const auto& boundary : graph.call_boundaries)
+            call_boundary_by_operation.emplace(boundary.operation, &boundary);
+
+        for (const auto& operation : graph.operations) {
+            if (observation_budget_exhausted)
+                break;
+            const auto provenance = item.operation_occurrences.find(operation.id);
+            if (provenance == item.operation_occurrences.end())
+                continue;
+            const GlobalDfgMemoryAccess* access{};
+            if (operation.memory_access) {
+                const auto found = memory_access_by_id.find(*operation.memory_access);
+                if (found != memory_access_by_id.end())
+                    access = found->second;
+            }
+            const GlobalDfgCallBoundary* call_boundary{};
+            if (const auto found = call_boundary_by_operation.find(operation.id);
+                found != call_boundary_by_operation.end())
+                call_boundary = found->second;
+
+            for (std::uint32_t ordinal = 0; ordinal < operation.inputs.size(); ++ordinal) {
+                const auto subject = item.value_occurrences.find(operation.inputs[ordinal]);
+                if (subject == item.value_occurrences.end())
+                    continue;
+                bool has_specific_role{};
+                // A machine input can occupy two roles when a STORE writes a value back to its own address;
+                // preserve both facts instead of letting one equality test hide the other.
+                if (access && access->address_value == operation.inputs[ordinal]) {
+                    append(subject->second, provenance->second, SemanticUseRole::memory_address, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                }
+                if (access && access->is_write && access->content_value == operation.inputs[ordinal]) {
+                    append(subject->second, provenance->second, SemanticUseRole::memory_write_value, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                }
+                if ((call_boundary && call_boundary->target_value == operation.inputs[ordinal]) ||
+                    ((operation.low_pcode.opcode == PcodeOpcode::call ||
+                      operation.low_pcode.opcode == PcodeOpcode::call_ind) && ordinal == 0U)) {
+                    append(subject->second, provenance->second, SemanticUseRole::call_target, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                }
+                if (operation.low_pcode.opcode == PcodeOpcode::cbranch && ordinal == 0U) {
+                    append(subject->second, provenance->second, SemanticUseRole::branch_target, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                } else if (operation.low_pcode.opcode == PcodeOpcode::cbranch && ordinal == 1U) {
+                    append(subject->second, provenance->second, SemanticUseRole::branch_condition, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                } else if (operation.low_pcode.opcode == PcodeOpcode::branch ||
+                           operation.low_pcode.opcode == PcodeOpcode::branch_ind) {
+                    append(subject->second, provenance->second, SemanticUseRole::branch_target, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                }
+                if (operation.low_pcode.opcode == PcodeOpcode::multiequal) {
+                    append(subject->second, provenance->second, SemanticUseRole::phi_alternative, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+                    has_specific_role = true;
+                }
+                if (!has_specific_role)
+                    append(subject->second, provenance->second, SemanticUseRole::operation_operand, ordinal,
+                           std::nullopt, std::nullopt, std::nullopt, no_context,
+                           SemanticEvidenceStrength::must);
+            }
+
+            // LOAD results are machine uses of memory even though Low P-code models them as definitions.
+            if (access && !access->is_write && operation.output) {
+                if (const auto subject = item.value_occurrences.find(*operation.output);
+                    subject != item.value_occurrences.end())
+                    append(subject->second, provenance->second, SemanticUseRole::memory_read_value,
+                           std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                           no_context, SemanticEvidenceStrength::must);
+            }
+        }
+    }
+
+    // Field rows retain packed logical ranges and path contexts that are more precise than the raw LOAD output.
+    for (const auto& field : model.fields) {
+        if (observation_budget_exhausted)
+            break;
+        if (!field.content_occurrence)
+            continue;
+        append(*field.content_occurrence, field.operation_occurrence,
+               field.is_write ? SemanticUseRole::memory_write_value : SemanticUseRole::memory_read_value,
+               std::nullopt, std::nullopt, std::nullopt, field.logical_bits,
+               field.context_id, field.strength);
+    }
+
+    // These relations are the authoritative source for call/return, PHI, and explicit callback role bindings.
+    for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
+        if (observation_budget_exhausted)
+            break;
+        const auto& relation = model.relations[relation_index];
+        SemanticUseRole role{};
+        switch (relation.kind) {
+            case SemanticRelationKind::call_argument:
+                role = SemanticUseRole::call_argument;
+                break;
+            case SemanticRelationKind::call_return:
+                role = SemanticUseRole::returned_value;
+                break;
+            case SemanticRelationKind::phi_alternative:
+                role = SemanticUseRole::phi_alternative;
+                break;
+            case SemanticRelationKind::external_callback_capture:
+                role = SemanticUseRole::callback_context;
+                break;
+            case SemanticRelationKind::external_callback_event:
+                role = SemanticUseRole::callback_event;
+                break;
+            default:
+                continue;
+        }
+        const auto provenance = relation.boundary_occurrence.value_or(relation.destination_occurrence);
+        append(relation.source_occurrence, provenance, role, std::nullopt,
+               relation.destination_occurrence, relation_index, relation.source_bits,
+               relation.context_id, relation.strength,
+               role == SemanticUseRole::call_argument
+                   ? abi_argument_ordinal(relation.destination_occurrence) : std::nullopt);
+    }
+
+    /// Orders use rows by semantic subject and full provenance before removing exact duplicates.
+    /// @param left First role row in the canonical sequence.
+    /// @param right Second role row compared by every identity coordinate.
+    /// @return True when left precedes right in the durable deterministic ordering.
+    const auto less = [](const SemanticUseObservation& left, const SemanticUseObservation& right) {
+        const auto key = [](const SemanticUseObservation& row) {
+            return std::tuple{
+                row.subject_occurrence, row.provenance_occurrence, row.role,
+                row.operation_input_ordinal, row.abi_argument_ordinal, row.related_occurrence, row.relation_index,
+                row.subject_bits.has_value(), row.subject_bits ? row.subject_bits->begin_bit : 0U,
+                row.subject_bits ? row.subject_bits->end_bit : 0U, row.bit_width, row.context_id, row.strength};
+        };
+        return key(left) < key(right);
+    };
+    std::ranges::sort(model.use_observations, less);
+    model.use_observations.erase(std::unique(model.use_observations.begin(), model.use_observations.end()),
+                                 model.use_observations.end());
+    if (observation_budget_exhausted) {
+        model.complete = false;
+        model.frontiers.push_back(SemanticFrontier{
+            "use_observation_budget", first_omitted_occurrence, std::nullopt,
+            "The configured semantic work-item budget omitted additional machine-use role observations."});
+    }
+    return observation_budget_exhausted;
+}
+
 /// Assigns each object view to a compact observed-layout signature without merging its object or type identity.
 /// @param model Staging model with final fields, contents-use evidence, and frontiers already collected.
 /// @sideeffects Adds deterministic shape buckets and writes their generation-local IDs into each eligible object view.
@@ -963,6 +1233,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
+    const bool has_use_observation_contract =
+        model.rule_set_version == "program-semantic-model.rules.v16";
     const bool has_source_data_manifest = model.data_manifest.manifest_version >= 1U &&
                                           model.data_manifest.manifest_version <= 3U;
     const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 3U;
@@ -970,7 +1242,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_derived_image_set_identity ? "recode.program_semantic_model.identity.v13"
+    identity.component(has_use_observation_contract ? "recode.program_semantic_model.identity.v14"
+                       : has_derived_image_set_identity ? "recode.program_semantic_model.identity.v13"
                        : has_source_data_manifest ? "recode.program_semantic_model.identity.v11"
                        : has_source_body_manifest ? "recode.program_semantic_model.identity.v10"
                                                   : "recode.program_semantic_model.identity.v9");
@@ -1427,6 +1700,29 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(std::to_underlying(evidence.strength));
         identity.integer(evidence.context_id);
     }
+    if (has_use_observation_contract) {
+        identity.component("semantic-use-observation-table.v1");
+        identity.integer(model.use_observations.size());
+        for (const auto& use : model.use_observations) {
+            identity.integer(use.subject_occurrence);
+            identity.integer(use.provenance_occurrence);
+            identity.integer(std::to_underlying(use.role));
+            identity.integer(use.operation_input_ordinal.has_value());
+            if (use.operation_input_ordinal)
+                identity.integer(*use.operation_input_ordinal);
+            identity.integer(use.abi_argument_ordinal.has_value());
+            if (use.abi_argument_ordinal)
+                identity.integer(*use.abi_argument_ordinal);
+            append_optional_occurrence(use.related_occurrence);
+            identity.integer(use.relation_index.has_value());
+            if (use.relation_index)
+                identity.integer(*use.relation_index);
+            append_range(use.subject_bits);
+            identity.integer(use.bit_width);
+            identity.integer(use.context_id);
+            identity.integer(std::to_underlying(use.strength));
+        }
+    }
     identity.integer(model.contexts.size());
     for (const auto& context : model.contexts) {
         identity.integer(context.id);
@@ -1494,7 +1790,12 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_derived_image_set_identity ? "psm-model-sha256-v16-"
+    const auto model_id_prefix = has_use_observation_contract
+                                     ? (has_derived_image_set_identity ? "psm-model-sha256-v17-"
+                                        : has_source_data_manifest ? "psm-model-sha256-v15-"
+                                        : has_source_body_manifest ? "psm-model-sha256-v14-"
+                                                                   : "psm-model-sha256-v13-")
+                                : has_derived_image_set_identity ? "psm-model-sha256-v16-"
                                 : has_source_data_manifest ? "psm-model-sha256-v14-"
                                 : has_source_body_manifest ? "psm-model-sha256-v13-"
                                                            : "psm-model-sha256-v12-";
@@ -9719,6 +10020,10 @@ public:
         // Two solver passes can rediscover the same fact through different stages. Keep one interpretation row and
         // union its provenance before hashing or indexing, so staged discovery is idempotent for clients.
         const auto [removed_relation_facts, removed_type_evidence] = canonicalize_semantic_facts(*model);
+        // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
+        // relation-table indexes that must remain stable in snapshots and offline client queries.
+        const auto use_observation_budget_exhausted = derive_semantic_use_observations(
+            *model, work, std::min(policy.maximum_work_items, policy.maximum_occurrences));
         derive_observed_layout_shapes(*model);
         // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
         // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.
@@ -9841,6 +10146,10 @@ public:
                        static_cast<std::int64_t>(removed_relation_facts));
         span.attribute("class_recovery.duplicate_type_evidence_count",
                        static_cast<std::int64_t>(removed_type_evidence));
+        span.attribute("class_recovery.use_observation_count",
+                       static_cast<std::int64_t>(model->use_observations.size()));
+        span.attribute("class_recovery.use_observation_budget_exhausted",
+                       use_observation_budget_exhausted);
         span.attribute("class_recovery.pointer_call_input_query_count",
                        static_cast<std::int64_t>(pointer_call_input_query_count));
         span.attribute("class_recovery.pointer_call_address_root_count",
@@ -9861,7 +10170,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 40>{
+            std::array<telemetry::Field, 42>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -9884,6 +10193,9 @@ public:
                                  static_cast<std::int64_t>(model->cfg_edge_identities.size())},
                 telemetry::Field{"global_storage_identity_count",
                                  static_cast<std::int64_t>(model->global_storage_identities.size())},
+                telemetry::Field{"use_observation_count",
+                                 static_cast<std::int64_t>(model->use_observations.size())},
+                telemetry::Field{"use_observation_budget_exhausted", use_observation_budget_exhausted},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
@@ -10181,6 +10493,16 @@ public:
             else
                 context_ids_for_node.insert(context);
         }
+        for (const auto& posting : postings_for_occurrence(
+                 model.query_index.use_observations_by_occurrence, occurrence_index)) {
+            if (posting.row_index >= model.use_observations.size())
+                continue;
+            const auto context = model.use_observations[posting.row_index].context_id;
+            if (context == std::numeric_limits<std::uint32_t>::max())
+                has_unconditional_evidence = true;
+            else
+                context_ids_for_node.insert(context);
+        }
         if (!postings_for_occurrence(model.query_index.frontiers_by_occurrence, occurrence_index).empty())
             has_unconditional_evidence = true;
         if (context_ids_for_node.empty() || has_unconditional_evidence)
@@ -10247,6 +10569,16 @@ public:
                     view_contexts.contains(evidence.context_id))
                     view.type_evidence_indexes.push_back(posting.row_index);
             }
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.use_observations_by_occurrence, occurrence_index)) {
+                if (posting.row_index >= model.use_observations.size())
+                    continue;
+                const auto& use = model.use_observations[posting.row_index];
+                if (use.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    view_contexts.contains(use.context_id))
+                    view.use_observation_indexes.push_back(posting.row_index);
+            }
             for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
                                                                occurrence_index)) {
                 if (posting.row_index >= model.relations.size())
@@ -10264,7 +10596,8 @@ public:
             view.explicitly_unknown = !view.exact_value_group && !view.semantic_domain &&
                                       view.object_groups.empty() && view.relation_indexes.empty() &&
                                       view.memory_state_fact_indexes.empty() &&
-                                      view.type_evidence_indexes.empty() && view.frontier_indexes.empty();
+                                      view.type_evidence_indexes.empty() && view.use_observation_indexes.empty() &&
+                                      view.frontier_indexes.empty();
             views.push_back(std::move(view));
         }
         const auto begin = std::min<std::uint64_t>(page.offset, views.size());
@@ -10479,6 +10812,45 @@ public:
         return result;
     }
 
+    /// Returns explicit machine-use roles selected by value, operation, or call-boundary occurrence.
+    /// @param model Immutable semantic generation whose use-role table is queried.
+    /// @param occurrence Optional subject, provenance, or related occurrence restriction.
+    /// @param page Offset and maximum result count for the deterministic filtered roles.
+    /// @return Bounded use-role page and its full matching-row count.
+    /// @errors Returns invalid_argument for an invalid page, occurrence, or query index.
+    [[nodiscard]] Result<SemanticFactPage<SemanticUseObservation>> query_use_observations(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_use_observations", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Use-role query has an invalid page or occurrence handle");
+            span.fail(error, "validate_use_observation_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticUseObservation> matches;
+        if (occurrence) {
+            std::set<std::uint32_t> row_indexes;
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.use_observations_by_occurrence, *occurrence))
+                if (posting.row_index < model.use_observations.size())
+                    row_indexes.insert(posting.row_index);
+            for (const auto row_index : row_indexes)
+                matches.push_back(model.use_observations[row_index]);
+        } else {
+            matches = model.use_observations;
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.use_observation_match_count",
+                       static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.use_observation_page_count",
+                       static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
     /// Returns current memory-state facts filtered by owner group and/or source occurrence.
     /// @param model Immutable semantic generation whose current-state table is queried.
     /// @param group_id Optional owner group restriction.
@@ -10597,6 +10969,7 @@ public:
         std::set<std::uint32_t> field_indexes;
         std::set<std::uint32_t> memory_state_fact_indexes;
         std::set<std::uint32_t> type_indexes;
+        std::set<std::uint32_t> use_indexes;
         std::set<std::uint32_t> frontier_indexes;
         for (const auto& view : explanation.views) {
             relation_indexes.insert(view.relation_indexes.begin(), view.relation_indexes.end());
@@ -10604,6 +10977,7 @@ public:
             memory_state_fact_indexes.insert(view.memory_state_fact_indexes.begin(),
                                              view.memory_state_fact_indexes.end());
             type_indexes.insert(view.type_evidence_indexes.begin(), view.type_evidence_indexes.end());
+            use_indexes.insert(view.use_observation_indexes.begin(), view.use_observation_indexes.end());
             frontier_indexes.insert(view.frontier_indexes.begin(), view.frontier_indexes.end());
         }
         std::vector<SemanticRelationFact> relations;
@@ -10660,6 +11034,17 @@ public:
         explanation.fields = make_fact_page(std::move(fields), page);
         explanation.memory_state_facts = make_fact_page(std::move(memory_state_facts), page);
         explanation.type_evidence = make_fact_page(std::move(type_evidence), page);
+        std::vector<SemanticUseObservation> use_observations;
+        for (const auto index : use_indexes) {
+            if (index >= model.use_observations.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references a missing use observation");
+                span.fail(error, "validate_explain_use_observation_handle");
+                return std::unexpected(error);
+            }
+            use_observations.push_back(model.use_observations[index]);
+        }
+        explanation.use_observations = make_fact_page(std::move(use_observations), page);
         explanation.frontiers = make_fact_page(std::move(frontiers), page);
         std::vector<SemanticIndirectCallTargetFact> indirect_call_targets;
         for (const auto& posting : postings_for_occurrence(
@@ -10725,6 +11110,8 @@ public:
                        static_cast<std::int64_t>(explanation.indirect_call_targets.total_count));
         span.attribute("class_recovery.explanation_virtual_table_metadata_count",
                        static_cast<std::int64_t>(explanation.virtual_table_metadata.total_count));
+        span.attribute("class_recovery.explanation_use_observation_count",
+                       static_cast<std::int64_t>(explanation.use_observations.total_count));
         span.result("ok");
         return explanation;
     }

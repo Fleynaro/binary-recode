@@ -840,6 +840,63 @@ struct SemanticTypeEvidence final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
 };
 
+/// Classifies how one source value participates at a machine operation or resolved interprocedural boundary.
+enum class SemanticUseRole : std::uint8_t {
+    /// Value occupies an ordinary Low P-code input slot whose more specific role is not modeled.
+    operation_operand,
+    /// Value computes the address read by a LOAD or written by a STORE.
+    memory_address,
+    /// Value supplies the payload written by a STORE.
+    memory_write_value,
+    /// Value is the result materialized by a LOAD from the addressed memory range.
+    memory_read_value,
+    /// Value computes the target of a CALL or CALLIND.
+    call_target,
+    /// Caller value is transferred into one exact callee entry by a resolved ABI binding.
+    call_argument,
+    /// Callee value is selected as the result crossing a matched return boundary.
+    returned_value,
+    /// Value selects a BRANCH or CBRANCH destination.
+    branch_target,
+    /// Value controls whether a CBRANCH takes its selected edge.
+    branch_condition,
+    /// Value supplies one alternative of a PHI-like merge.
+    phi_alternative,
+    /// Value is explicitly related to an asynchronous callback's captured context entry.
+    callback_context,
+    /// Value is explicitly related to an asynchronous callback's dispatched event entry.
+    callback_event,
+};
+
+/// Retains one value-use role with exact source, boundary, range, context, and relation provenance.
+struct SemanticUseObservation final {
+    /// Value occurrence that occupies or supplies this role.
+    std::uint32_t subject_occurrence{};
+    /// Operation, merge result, or call-boundary occurrence that establishes the role.
+    std::uint32_t provenance_occurrence{};
+    /// Machine or interprocedural role assigned from graph facts, never from a source declaration.
+    SemanticUseRole role{SemanticUseRole::operation_operand};
+    /// Low P-code operand ordinal for a local operation role, absent for roles derived only from a boundary fact.
+    std::optional<std::uint32_t> operation_input_ordinal;
+    /// ABI argument ordinal for a resolved call-argument role, when the machine profile exposes one.
+    std::optional<std::uint32_t> abi_argument_ordinal;
+    /// Related value occurrence, such as a callee entry or the other endpoint of a PHI/call relation.
+    std::optional<std::uint32_t> related_occurrence;
+    /// Relation-table row that proves an interprocedural or PHI role; absent for direct local operand uses.
+    std::optional<std::uint32_t> relation_index;
+    /// Subject bit interval when the role names a proper slice rather than the complete value.
+    std::optional<SemanticBitRange> subject_bits;
+    /// Storage width of the value in bits, or zero when the graph does not provide a bounded width.
+    std::uint32_t bit_width{};
+    /// Context qualifying this particular role, or UINT32_MAX when the source facts are unconditional/unknown.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Certainty of the role relation, kept distinct from the value's inferred source type.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+
+    /// Compares every provenance and context coordinate so distinct call alternatives remain separate.
+    friend bool operator==(const SemanticUseObservation&, const SemanticUseObservation&) = default;
+};
+
 /// Describes one canonical byte/bit slot in a machine-observed aggregate layout candidate.
 struct SemanticObservedLayoutField final {
     /// Signed byte displacement from the candidate view's current origin.
@@ -1302,6 +1359,8 @@ struct SemanticModelQueryIndex final {
     std::vector<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
     /// Type-use rows grouped by constrained occurrence.
     std::vector<SemanticOccurrencePosting> type_evidence_by_occurrence;
+    /// Machine-use role rows grouped by subject, operation/boundary, and related value occurrence.
+    std::vector<SemanticOccurrencePosting> use_observations_by_occurrence;
     /// Frontier rows grouped by their affected occurrence.
     std::vector<SemanticOccurrencePosting> frontiers_by_occurrence;
     /// Candidate object groups grouped by each supporting root occurrence.
@@ -1484,6 +1543,8 @@ struct ProgramSemanticModel final {
     std::vector<SemanticVirtualTableMetadataFact> virtual_table_metadata;
     /// Machine-use constraints for scalar, pointer, vector, and aggregate interpretations.
     std::vector<SemanticTypeEvidence> type_evidence;
+    /// Explicit operand, memory, control-flow, PHI, and call-boundary roles for indexed source values.
+    std::vector<SemanticUseObservation> use_observations;
     /// Interned path and caller-context facts used by field and type observations.
     std::vector<SemanticContextFact> contexts;
     /// Bounded unresolved dependencies that prevent a stronger claim.
@@ -1499,7 +1560,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v15"};
+    std::string rule_set_version{"program-semantic-model.rules.v16"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
@@ -1609,6 +1670,16 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     order_postings(index.fields_by_occurrence);
     order_postings(index.memory_state_facts_by_occurrence);
     order_postings(index.type_evidence_by_occurrence);
+    for (std::uint32_t use_index = 0; use_index < model.use_observations.size(); ++use_index) {
+        const auto& use = model.use_observations[use_index];
+        std::set<std::uint32_t> occurrences{use.subject_occurrence, use.provenance_occurrence};
+        if (use.related_occurrence)
+            occurrences.insert(*use.related_occurrence);
+        for (const auto occurrence : occurrences)
+            index.use_observations_by_occurrence.push_back(
+                SemanticOccurrencePosting{occurrence, use_index});
+    }
+    order_postings(index.use_observations_by_occurrence);
     order_postings(index.frontiers_by_occurrence);
     order_postings(index.object_groups_by_root);
     order_postings(index.machine_data_reads_by_occurrence);
@@ -1840,6 +1911,8 @@ struct SemanticNodeViews final {
     std::vector<std::uint32_t> memory_state_fact_indexes;
     /// Type-use evidence rows directly constraining this source occurrence.
     std::vector<std::uint32_t> type_evidence_indexes;
+    /// Explicit machine-use role rows whose subject or provenance is this source occurrence.
+    std::vector<std::uint32_t> use_observation_indexes;
     /// Frontier rows that explain unresolved interpretations affecting this occurrence.
     std::vector<std::uint32_t> frontier_indexes;
     /// True when no specific interpretation was discovered but the source occurrence is indexed.
@@ -1928,6 +2001,8 @@ struct SemanticExplanation final {
     SemanticFactPage<SemanticMemoryStateFact> memory_state_facts;
     /// Type-use constraints directly attached to the node.
     SemanticFactPage<SemanticTypeEvidence> type_evidence;
+    /// Machine operand and boundary roles directly attached to the node.
+    SemanticFactPage<SemanticUseObservation> use_observations;
     /// Unresolved dependencies directly attached to the node.
     SemanticFactPage<SemanticFrontier> frontiers;
 };
@@ -2001,6 +2076,16 @@ public:
     [[nodiscard]] virtual Result<SemanticFactPage<SemanticFieldObservation>> query_fields(
         const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries machine-use roles across the model or for one subject, operation, or boundary occurrence.
+    /// @param model Immutable semantic generation whose explicit use-role table is queried.
+    /// @param occurrence Optional subject/provenance/related value occurrence restriction.
+    /// @param page Offset and maximum row count for the deterministic filtered sequence.
+    /// @return Matching role observations and their pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page or occurrence handle.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticUseObservation>> query_use_observations(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
 
     /// Queries current memory-state facts globally or by owner group/access/source/value occurrence.

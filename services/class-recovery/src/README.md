@@ -12,8 +12,9 @@ semantic model.
   client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
   Version 5 function fingerprints include ABI and machine-effect profiles, machine graph facts, digest-only
   source-body coverage; they normalize unmapped constant BRANCH/CBRANCH targets only when a matching instruction is
-  present in the owning graph, while direct calls and static data addresses keep exact bits. New version 15 model
-  identities use a bounded-memory digest chain over canonical semantic rows and exclude
+  present in the owning graph, while direct calls and static data addresses keep exact bits. Rule set v16 adds explicit
+  machine-use roles. Model identities use source-manifest-qualified version prefixes and a bounded-memory digest chain
+  over canonical semantic rows while excluding
   process-local snapshot counters. Published models pin machine-data image revisions alongside
   graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
@@ -24,7 +25,9 @@ semantic model.
   loop-carried routes remain cyclic or unresolved; those alternatives never close the residual target/effect set.
   CALLIND facts retain bounded value and memory operation edges with their must/may strength for offline explanation.
   Scalar type-use rules classify operation operands and outputs independently, including Boolean comparison results,
-  Boolean operators, integer/float conversions, and the condition operand of CBRANCH.
+  Boolean operators, integer/float conversions, and the condition operand of CBRANCH. Explicit use-role rows preserve
+  the distinction between memory addresses and values, call targets and arguments, branch destinations and conditions,
+  plus relation-backed call returns, PHI alternatives, and configured callback bindings.
   Exact reaching stores can also publish context-qualified current-memory-state facts beside historical guard paths.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
   INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed
@@ -48,8 +51,10 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v26 value-only model
-  generations and reads schemas v2-v26 independently of source graph residency. The optional source manifest retains
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v27 value-only model
+  generations and reads schemas v2-v27 independently of source graph residency. Schema v27 persists explicit machine-use
+  roles with range/context/certainty provenance and relation indexes; schemas v2-v26 reload with no fabricated role rows.
+  The optional source manifest retains
   target architecture, whole-image-set identity, exhaustive-module attestation, and canonically ordered module content/mapping facts; mapped function
   manifests record module identity and RVA. Durable node and CFG-edge anchors store only node/edge-local descriptors;
   their function owner is reconstructed from the deduplicated manifest when validating snapshot digests. Snapshot
@@ -67,12 +72,13 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v26 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v27 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous
-  temporary; masks, signed address deltas, and callsite-qualified field projections participate in the v9 model
-  identity v13 and schema-v18 profile validation.
+  temporary; masks, signed address deltas, callsite-qualified field projections, and use-role rows participate in the
+  versioned semantic model identity. ABI and machine-effect profile validation is persisted with the schema-v18
+  function-profile contract.
 - [Parent service documentation](../README.md) explains the public responsibilities and focused build.
 - [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
 - [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec

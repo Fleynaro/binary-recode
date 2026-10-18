@@ -2,9 +2,13 @@
 
 This service builds a compact whole-program semantic model from the isolated, type-independent Global DFG. It records
 stable provenance, value identity, semantic quantity relations, object field observations, contextual uncertainty, and
-type-use evidence. Scalar use evidence distinguishes comparison operands from Boolean results and keeps conversion
-source and destination interpretations separate. Packed field observations bind exact extracted reads to their
-logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide LOAD.
+type-use evidence. Explicit use-role observations distinguish address operands from loaded or stored values, branch
+predicates from destinations, call targets from argument bindings, and relation-backed return/PHI/callback flows.
+They retain range, context, certainty, and source-occurrence provenance so clients do not need to decode operation
+shapes to identify the role. Scalar use evidence distinguishes comparison operands from Boolean results and keeps
+conversion source and destination interpretations separate. Packed field observations bind exact extracted reads to
+their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
+LOAD.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is
@@ -82,9 +86,10 @@ remove only repeated copies of the same edge atom, preserving distinct CFG edges
 report graphs include each relation's boundary occurrence in the edge label so two observations between the same
 values remain visually distinguishable.
 
-The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`, and `explain` for
-bounded client access to contexts, storage origins, candidate fields, type evidence, provenance relations, and
-unresolved frontiers. Object-group queries return the persisted address-space or activation-scoped origin directly.
+The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`,
+`query_use_observations`, and `explain` for bounded client access to contexts, storage origins, candidate fields,
+explicit machine-use roles, type evidence, provenance relations, and unresolved frontiers. Object-group queries return
+the persisted address-space or activation-scoped origin directly.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future

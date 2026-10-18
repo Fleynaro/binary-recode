@@ -1441,11 +1441,25 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 ### P3 — Automatic observations and value relations
 
-- [ ] Complete deterministic seed scan plus fallback coverage.
-- [ ] Add fact store, exact range/whole-value relations, use-role observations and pending dependencies.
-- [ ] Expose node lookup for unknown and interior values.
+- [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.
+- [x] Persist canonical fact rows for exact range/whole-value relations, computed dependencies, and explicit machine-use roles.
+- [x] Expose stable paged node lookup for known, unknown, and interior value occurrences.
+- [ ] Add an explicit resumable pending-dependency worklist whose keys include bit demand, role, context, memory epoch,
+  and session; frontiers currently explain unresolved work but do not schedule a later delta pass.
 
-**Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass.
+**Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass. The
+role contract and schema-v27 persistence passed the focused Class Recovery suite and Mermaid report validation. The
+overall gate remains open until the pending-dependency worklist is implemented or the design is deliberately revised
+with equivalent tested behavior.
+
+2026-10-18 continuation: Added `SemanticUseRole` and durable `SemanticUseObservation` rows for local operands,
+LOAD/STORE address and contents, call targets, control-flow operands, and relation-backed call arguments, returns,
+PHI alternatives, and explicit callback bindings. Rows preserve source ranges, call/guard context, certainty, and
+relation-table provenance, are available through paged node views and `query_use_observations`, and participate in the
+model identity. Schema v27 persists the role table; older snapshots load it as empty rather than fabricating facts.
+Focused coverage distinguishes the LOAD address from the returned content, CBRANCH target from predicate, direct
+call target from ABI argument, and call argument/return relations. This is a P3 progress savepoint; unresolved-frontier
+diagnostics are still not an actionable pending-dependency worklist.
 
 ### P4 — Context and symbolic memory
 
