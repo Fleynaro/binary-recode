@@ -976,7 +976,7 @@ TEST(RuntimeInfrastructureTest, ListingChunkRangeAndPointQueriesKeepAddressSpace
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.
+/// Verifies the active symbol schema preserves classification, provenance, data types, and address spaces on replay.
 TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) {
     const core::ProjectId project_id{"symbol-event-replay"};
     core::Symbol imported;
@@ -999,7 +999,7 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     ASSERT_TRUE(projection->apply(event));
     core::Symbol typed_global;
     typed_global.id = core::EntityId{"pdb-global-array"};
-    typed_global.address = core::Address{core::AddressSpaceId{"ram"}, 0x14001A000U};
+    typed_global.address = core::Address{core::AddressSpaceId{"register"}, 0x14001A000U};
     typed_global.name = "function_pointers";
     typed_global.kind = core::SymbolKind::data;
     typed_global.primary = true;
@@ -1029,6 +1029,7 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     });
     ASSERT_NE(projected_global, projected_symbols.end());
     EXPECT_EQ(projected_global->data_type, typed_global.data_type);
+    EXPECT_EQ(projected_global->address, typed_global.address);
 
     // Rebuilding from the durable envelope is the path used after project reopen, so it must keep the same contract.
     auto replayed = std::make_shared<projections::SoftwareModelProjection>(project_id);
@@ -1050,7 +1051,7 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     ASSERT_NE(replayed_global, replayed_symbols.end());
     EXPECT_EQ(replayed_global->data_type, typed_global.data_type);
 
-    // Existing project logs use v1 payloads without classification; the stable PE import ID recovers its known role.
+    // Superseded event formats fail closed instead of inferring facts from entity-name conventions.
     core::events::EventDraft legacy_draft = draft;
     legacy_draft.aggregate_id = "import-legacy";
     legacy_draft.idempotency_key = "symbol-import-v1";
@@ -1062,18 +1063,121 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
                                                         {"priority", std::to_string(imported.source_priority)}});
     const auto legacy_event = make_projection_test_envelope(std::move(legacy_draft), 1U, "symbol-import-v1");
     auto legacy_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
-    ASSERT_TRUE(legacy_projection->apply(legacy_event));
-    const auto legacy_symbols = legacy_projection->symbols();
-    const auto restored_legacy_import = std::ranges::find_if(legacy_symbols, [](const core::Symbol& symbol) {
-        return symbol.id == core::EntityId{"import-legacy"};
-    });
-    ASSERT_NE(restored_legacy_import, legacy_symbols.end());
-    EXPECT_EQ(restored_legacy_import->kind, core::SymbolKind::external);
-    EXPECT_EQ(restored_legacy_import->source, core::SymbolSource::import);
-    EXPECT_TRUE(restored_legacy_import->primary);
-    ASSERT_TRUE(restored_legacy_import->address);
-    EXPECT_EQ(restored_legacy_import->address->space, core::AddressSpaceId{"ram"});
-    EXPECT_EQ(restored_legacy_import->address->offset, imported.address->offset);
+    const auto unsupported = legacy_projection->apply(legacy_event);
+    ASSERT_FALSE(unsupported);
+    EXPECT_EQ(unsupported.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(legacy_projection->symbols().empty());
+
+    auto unknown_symbol_draft = draft;
+    auto unknown_symbol_fields = core::events::decode_fields(unknown_symbol_draft.payload);
+    unknown_symbol_fields.emplace("symbol.unrecognized", "unexpected");
+    unknown_symbol_draft.payload = core::events::encode_fields(unknown_symbol_fields);
+    auto unknown_symbol_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const auto unknown_symbol_result = unknown_symbol_projection->apply(make_projection_test_envelope(
+        unknown_symbol_draft, 1U, "symbol-unrecognized-field"));
+    ASSERT_FALSE(unknown_symbol_result);
+    EXPECT_EQ(unknown_symbol_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_symbol_projection->symbols().empty());
+}
+
+/// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.
+TEST(RuntimeInfrastructureTest, EntityEventSchemasRejectUnsupportedVersionsAndFields) {
+    const core::ProjectId project{"strict-entity-event-project"};
+    const core::CorrelationId correlation{"strict-entity-event-correlation"};
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"strict-function"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1000U}};
+    function.name = "strict_function";
+    function.body.add(core::AddressRange{function.key.entry, function.key.entry});
+    auto function_draft = core::events::function_state_changed(project, function, correlation);
+    auto old_function_draft = function_draft;
+    old_function_draft.schema_version = 1U;
+    auto old_function_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto old_function_result = old_function_projection->apply(
+        make_projection_test_envelope(old_function_draft, 1U, "strict-function-old-version"));
+    ASSERT_FALSE(old_function_result);
+    EXPECT_EQ(old_function_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(old_function_projection->functions().empty());
+
+    auto function_fields = core::events::decode_fields(function_draft.payload);
+    function_fields.emplace("function.unknown", "unexpected");
+    function_draft.payload = core::events::encode_fields(function_fields);
+    auto unknown_function_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto unknown_function_result = unknown_function_projection->apply(
+        make_projection_test_envelope(function_draft, 1U, "strict-function-unknown-field"));
+    ASSERT_FALSE(unknown_function_result);
+    EXPECT_EQ(unknown_function_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_function_projection->functions().empty());
+
+    core::DataTypeDescriptor type;
+    type.id = "strict-type";
+    type.name = "StrictType";
+    type.kind = core::DataTypeKind::structure;
+    auto type_draft = core::events::type_state_changed(project, type, correlation);
+    auto old_type_draft = type_draft;
+    old_type_draft.schema_version = 1U;
+    auto old_type_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto old_type_result = old_type_projection->apply(
+        make_projection_test_envelope(old_type_draft, 1U, "strict-type-old-version"));
+    ASSERT_FALSE(old_type_result);
+    EXPECT_EQ(old_type_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(old_type_projection->data_types().empty());
+
+    auto type_fields = core::events::decode_fields(type_draft.payload);
+    type_fields.emplace("field.0.unknown", "unexpected");
+    type_draft.payload = core::events::encode_fields(type_fields);
+    auto unknown_type_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto unknown_type_result = unknown_type_projection->apply(
+        make_projection_test_envelope(type_draft, 1U, "strict-type-unknown-field"));
+    ASSERT_FALSE(unknown_type_result);
+    EXPECT_EQ(unknown_type_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_type_projection->data_types().empty());
+}
+
+/// Verifies the in-memory materialization preserves multiple function candidates with shared or overlapping ranges.
+TEST(RuntimeInfrastructureTest, InMemoryProjectionPreservesOverlappingFunctionCandidates) {
+    const core::ProjectId project{"overlapping-function-candidates-project"};
+    const core::CorrelationId correlation{"overlapping-function-candidates-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const core::AddressSpaceId ram{"ram"};
+
+    core::FunctionSnapshot first;
+    first.key = core::FunctionKey{core::EntityId{"candidate-first"}, core::Address{ram, 0x1000U}};
+    first.name = "first_candidate";
+    first.body.add(core::AddressRange{core::Address{ram, 0x1000U}, core::Address{ram, 0x1010U}});
+    core::FunctionSnapshot same_entry;
+    same_entry.key = core::FunctionKey{core::EntityId{"candidate-same-entry"}, core::Address{ram, 0x1000U}};
+    same_entry.name = "same_entry_candidate";
+    same_entry.body.add(core::AddressRange{core::Address{ram, 0x1000U}, core::Address{ram, 0x1002U}});
+    core::FunctionSnapshot overlapping;
+    overlapping.key = core::FunctionKey{core::EntityId{"candidate-overlap"}, core::Address{ram, 0x1004U}};
+    overlapping.name = "overlapping_candidate";
+    overlapping.body.add(core::AddressRange{core::Address{ram, 0x1004U}, core::Address{ram, 0x1008U}});
+
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, first, correlation), 1U, "candidate-first-event"),
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, same_entry, correlation), 2U, "candidate-same-entry-event"),
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, overlapping, correlation), 3U, "candidate-overlap-event"),
+    };
+    ASSERT_TRUE(projection->apply_batch(events));
+    ASSERT_EQ(projection->functions().size(), 3U);
+
+    const auto at_shared_entry = projection->function_candidates_containing(core::Address{ram, 0x1000U});
+    ASSERT_TRUE(at_shared_entry) << (at_shared_entry ? "" : at_shared_entry.error().message);
+    ASSERT_EQ(at_shared_entry->size(), 2U);
+    const auto shared_tail = projection->function_candidates_containing(core::Address{ram, 0x1005U});
+    ASSERT_TRUE(shared_tail) << (shared_tail ? "" : shared_tail.error().message);
+    ASSERT_EQ(shared_tail->size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(*shared_tail, [](const auto& function) {
+        return function.key.entity == core::EntityId{"candidate-first"};
+    }));
+    EXPECT_TRUE(std::ranges::any_of(*shared_tail, [](const auto& function) {
+        return function.key.entity == core::EntityId{"candidate-overlap"};
+    }));
 }
 
 /// Confirms a malformed priority throws after an earlier row replacement, while the batch journal restores its row,
@@ -1312,6 +1416,8 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                           ? "shared-name"
                           : "indexed-name-" + std::to_string(index);
         symbol.namespace_name = index == 3U ? "different" : index == 1U || index == 2U ? "shared" : "indexed";
+        if (index == 1U)
+            symbol.address = core::Address{core::AddressSpaceId{"register"}, 0x222U};
         symbol.source = core::SymbolSource::analysis;
         initial_events.push_back(core::events::symbol_state_changed(project, symbol, correlation));
     }
@@ -1322,7 +1428,13 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     function.name = "indexed_function";
     function.namespace_name = "runtime";
     function.body.add(core::AddressRange{function.key.entry,
-                                         core::Address{function.key.entry.space, function.key.entry.offset + 3U}});
+                                         core::Address{function.key.entry.space, function.key.entry.offset + 1U}});
+    function.body.add(core::AddressRange{
+        core::Address{function.key.entry.space, function.key.entry.offset + 4U},
+        core::Address{function.key.entry.space, function.key.entry.offset + 5U}});
+    core::FunctionSignature prototype;
+    prototype.return_type = core::DataTypeId{"indexed-type"};
+    function.signature = prototype;
     initial_events.push_back(core::events::function_state_changed(project, function, correlation, "runtime-test"));
 
     core::FunctionSnapshot overloaded_function;
@@ -1431,6 +1543,27 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).size(), 1U);
     EXPECT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).front().id,
               core::EntityId{"indexed-symbol-1"});
+    const auto sqlite = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(sqlite) << (sqlite ? "" : sqlite.error().message);
+    const auto scoped_symbol_row = (*sqlite)->query_text_rows(
+        "SELECT space,address FROM symbols WHERE entity_id=?;", std::array<std::string, 1>{"indexed-symbol-1"});
+    ASSERT_TRUE(scoped_symbol_row) << (scoped_symbol_row ? "" : scoped_symbol_row.error().message);
+    ASSERT_EQ(scoped_symbol_row->size(), 1U);
+    ASSERT_EQ(scoped_symbol_row->front().size(), 2U);
+    EXPECT_EQ(scoped_symbol_row->front()[0], "register");
+    EXPECT_EQ(scoped_symbol_row->front()[1], "546");
+    const auto type_payload_size = (*sqlite)->scalar_u64(
+        "SELECT length(payload) FROM data_types WHERE entity_id='indexed-type';");
+    ASSERT_TRUE(type_payload_size);
+    EXPECT_EQ(*type_payload_size, 0U);
+    const auto type_file_payload_size = (*sqlite)->scalar_u64(
+        "SELECT length(payload) FROM data_type_files WHERE entity_id='indexed-type-file';");
+    ASSERT_TRUE(type_file_payload_size);
+    EXPECT_EQ(*type_file_payload_size, 0U);
+    const auto prototype_id_size = (*sqlite)->scalar_u64(
+        "SELECT length(signature_id) FROM function_current_prototypes WHERE entity_id='indexed-function';");
+    ASSERT_TRUE(prototype_id_size);
+    EXPECT_EQ(*prototype_id_size, 64U);
     const auto second_named_symbol = pinned->project_model_name_search_page(shared_symbols, 1U, 1U);
     ASSERT_TRUE(second_named_symbol) << (second_named_symbol ? "" : second_named_symbol.error().message);
     ASSERT_EQ(std::get<std::vector<core::Symbol>>(second_named_symbol->rows).front().id,
@@ -1461,12 +1594,22 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_EQ(entry_candidates->size(), 2U);
     EXPECT_EQ(entry_candidates->front().key.entity, function.key.entity);
     const auto containing_candidates = pinned->function_candidates_containing(
-        core::Address{function.key.entry.space, function.key.entry.offset + 2U});
+        core::Address{function.key.entry.space, function.key.entry.offset + 1U});
     ASSERT_TRUE(containing_candidates) << (containing_candidates ? "" : containing_candidates.error().message);
-    ASSERT_EQ(containing_candidates->size(), 1U);
+    ASSERT_EQ(containing_candidates->size(), 2U);
     EXPECT_EQ(containing_candidates->front().key.entity, function.key.entity);
-    const auto containing_function = pinned->function_containing(
+    const auto gap_candidates = pinned->function_candidates_containing(
         core::Address{function.key.entry.space, function.key.entry.offset + 2U});
+    ASSERT_TRUE(gap_candidates) << (gap_candidates ? "" : gap_candidates.error().message);
+    EXPECT_TRUE(gap_candidates->empty());
+    const auto disconnected_candidates = pinned->function_candidates_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 4U});
+    ASSERT_TRUE(disconnected_candidates)
+        << (disconnected_candidates ? "" : disconnected_candidates.error().message);
+    ASSERT_EQ(disconnected_candidates->size(), 1U);
+    EXPECT_EQ(disconnected_candidates->front().key.entity, function.key.entity);
+    const auto containing_function = pinned->function_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 1U});
     ASSERT_TRUE(containing_function);
     EXPECT_EQ(containing_function->key.entity, function.key.entity);
     const auto pinned_type = pinned->data_type(type.id);

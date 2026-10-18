@@ -336,31 +336,38 @@ public:
         std::string entry_id = entry_block != function.blocks.end() ? entry_block->id.value()
                                : function.blocks.empty()            ? "block.unknown"
                                                                     : function.blocks.front().id.value();
+        const auto block_instruction_facts = [&](const core::BasicBlock& block)
+            -> std::pair<std::size_t, const core::Instruction*> {
+            std::size_t count{};
+            const core::Instruction* last{};
+            // The pinned address index supplies only decoded instructions that intersect a block's durable ranges.
+            for (const auto& range : block.ranges.ranges()) {
+                for (auto current = context_.instruction_index_by_address.lower_bound(range.start);
+                     current != context_.instruction_index_by_address.end() && current->first <= range.end; ++current) {
+                    ++count;
+                    last = std::addressof(context_.instructions[current->second]);
+                }
+            }
+            return {count, last};
+        };
         for (const auto& block : function.blocks) {
             const auto start = block.ranges.ranges().empty() ? function.key.entry : block.ranges.ranges().front().start;
             const auto end = block.ranges.ranges().empty() ? start : block.ranges.ranges().back().end;
+            const auto [instruction_count, terminal_instruction] = block_instruction_facts(block);
             blocks.push_back(object({{"id", block.id.value()},
                                      {"functionId", function.key.entity.value()},
                                      {"start", context_.address_string(start)},
                                      {"end", context_.address_string(end)},
-                                     {"instructionCount", static_cast<std::int64_t>(block.instruction_starts.size())},
+                                     {"instructionCount", static_cast<std::int64_t>(instruction_count)},
                                      {"isEntry", block.id.value() == entry_id}}));
-            const core::Instruction* terminal_instruction = nullptr;
-            if (!block.instruction_starts.empty()) {
-                const auto address = core::Address{function.key.entry.space, block.instruction_starts.back()};
-                if (const auto found = context_.instruction_index_by_address.find(address);
-                    found != context_.instruction_index_by_address.end())
-                    terminal_instruction = &context_.instructions[found->second];
-            }
             for (const auto& successor : block.successors) {
                 std::string kind = "unconditional";
                 std::string label;
                 const auto target_block = std::ranges::find(function.blocks, successor, &core::BasicBlock::id);
                 if (terminal_instruction != nullptr &&
                     terminal_instruction->flow.kind == core::FlowKind::conditional_branch &&
-                    target_block != function.blocks.end() && !target_block->instruction_starts.empty()) {
-                    const auto target_start =
-                        core::Address{function.key.entry.space, target_block->instruction_starts.front()};
+                    target_block != function.blocks.end() && !target_block->ranges.ranges().empty()) {
+                    const auto target_start = target_block->ranges.ranges().front().start;
                     if (terminal_instruction->flow.target == target_start) {
                         kind = "conditional-true";
                         label = "taken";
@@ -1035,30 +1042,31 @@ private:
     /// Builds deterministic local call relationships from decoded calls and cross-function tail branches.
     /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
     [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
-        std::map<core::Address, const core::FunctionSnapshot*> functions_by_entry;
-        std::map<core::Address, const core::FunctionSnapshot*> functions_by_instruction;
+        std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_entry;
+        std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_instruction;
         std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
         std::map<std::string, std::set<std::string>> callees_by_function;
         std::map<std::string, std::set<std::string>> callers_by_function;
         std::map<std::string, std::size_t> tail_branch_call_sites_by_function;
-        std::vector<const core::FunctionSnapshot*> body_fallback_functions;
 
         for (const auto& function : context_.functions) {
             if (function.external)
                 continue;
             const auto* function_pointer = std::addressof(function);
             const auto& function_id = function.key.entity.value();
-            functions_by_entry.emplace(function.key.entry, function_pointer);
+            functions_by_entry[function.key.entry].push_back(function_pointer);
             functions_by_id.emplace(function_id, function_pointer);
             callees_by_function.try_emplace(function_id);
             callers_by_function.try_emplace(function_id);
-            if (function.instruction_starts.empty()) {
-                // Old snapshots can lack instruction ownership indexes, so retain body-range lookup as a fallback.
-                body_fallback_functions.push_back(function_pointer);
-                continue;
+            // Build a request-local lookup from the shared listing; persisted function snapshots keep only ranges.
+            for (const auto& range : function.body.ranges()) {
+                const auto first = std::ranges::lower_bound(
+                    context_.instructions, range.start, {},
+                    [](const core::Instruction& instruction) { return instruction.key.address; });
+                for (auto current = first;
+                     current != context_.instructions.end() && current->key.address <= range.end; ++current)
+                    functions_by_instruction[current->key.address].push_back(function_pointer);
             }
-            for (const auto offset : function.instruction_starts)
-                functions_by_instruction.try_emplace(core::Address{function.key.entry.space, offset}, function_pointer);
         }
 
         for (const auto& instruction : context_.instructions) {
@@ -1068,39 +1076,32 @@ private:
             if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
                 continue;
 
-            const core::FunctionSnapshot* caller{};
-            if (const auto owner = functions_by_instruction.find(instruction.key.address);
-                owner != functions_by_instruction.end()) {
-                caller = owner->second;
-            } else {
-                for (const auto* fallback : body_fallback_functions) {
-                    if (fallback->key.entry.space == instruction.key.address.space &&
-                        fallback->body.contains(instruction.key.address)) {
-                        caller = fallback;
-                        break;
-                    }
-                }
-            }
-            if (caller == nullptr)
+            const auto owners = functions_by_instruction.find(instruction.key.address);
+            if (owners == functions_by_instruction.end())
                 continue;
 
-            const auto callee = functions_by_entry.find(*instruction.flow.target);
+            const auto callees = functions_by_entry.find(*instruction.flow.target);
             // Imported or unresolved targets have no local address-named function report to link from this export.
-            if (callee == functions_by_entry.end())
+            if (callees == functions_by_entry.end())
                 continue;
 
-            const auto& caller_id = caller->key.entity.value();
-            const auto& callee_id = callee->second->key.entity.value();
-            if (direct_branch_candidate) {
-                // A branch to a different function entry outside the caller's body transfers the original
-                // continuation, so report it as a tail call even when the instruction remains BRANCH in P-Code.
-                if (caller_id == callee_id || caller->body.contains(*instruction.flow.target))
-                    continue;
-                ++tail_branch_call_sites_by_function[caller_id];
+            for (const auto* caller : owners->second) {
+                const auto& caller_id = caller->key.entity.value();
+                bool is_tail_call_site{};
+                for (const auto* callee : callees->second) {
+                    const auto& callee_id = callee->key.entity.value();
+                    if (direct_branch_candidate) {
+                        // A branch outside the caller's body transfers its continuation to each target candidate.
+                        if (caller_id == callee_id || caller->body.contains(*instruction.flow.target))
+                            continue;
+                        is_tail_call_site = true;
+                    }
+                    callees_by_function[caller_id].insert(callee_id);
+                    callers_by_function[callee_id].insert(caller_id);
+                }
+                if (is_tail_call_site)
+                    ++tail_branch_call_sites_by_function[caller_id];
             }
-
-            callees_by_function[caller_id].insert(callee_id);
-            callers_by_function[callee_id].insert(caller_id);
         }
 
         std::map<std::string, FunctionCallRelationships> relationships;
@@ -1362,13 +1363,8 @@ private:
             body_ranges_text = "<empty body>";
 
         std::vector<const core::Instruction*> owned_instructions;
-        std::set<std::uint64_t> instruction_starts(function.instruction_starts.begin(),
-                                                   function.instruction_starts.end());
         for (const auto& instruction : context_.instructions) {
             if (instruction.key.address.space != function.key.entry.space || !function.body.contains(instruction.key.address))
-                continue;
-            // Older snapshots may omit instruction starts, so the canonical body ranges remain the fallback owner.
-            if (!instruction_starts.empty() && !instruction_starts.contains(instruction.key.address.offset))
                 continue;
             owned_instructions.push_back(std::addressof(instruction));
         }

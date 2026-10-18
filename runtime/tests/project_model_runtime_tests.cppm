@@ -345,7 +345,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOvers
     core::Revision revision{};
     std::map<std::string, std::uint64_t> modified_at;
     std::map<core::Address, core::Instruction> instructions;
-    std::map<core::Address, core::FunctionSnapshot> functions;
+    std::map<core::EntityId, core::FunctionSnapshot> functions;
     std::map<core::EntityId, core::MemoryRegion> regions;
     std::map<core::EntityId, core::Symbol> symbols;
     const core::Address source{core::AddressSpaceId{"ram"}, 0xA000U};
@@ -356,7 +356,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOvers
             core::InstructionKey{core::EntityId{"over-limit-instruction-" + std::to_string(index)}, address};
         instructions.emplace(address, std::move(instruction));
     }
-    std::map<std::string, core::DataTypeDescriptor> types;
+    std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> types;
     std::map<std::string, core::DataTypeFileBinding> type_files;
     const projections::software_model::query::QueryContext context{
         mutex, revision, modified_at, instructions, functions, regions, symbols, types, type_files};

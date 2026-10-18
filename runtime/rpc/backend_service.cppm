@@ -1322,11 +1322,15 @@ private:
         }
         query_state_.instructions = query->instructions();
         query_state_.symbols = query->symbols();
-        std::ranges::sort(query_state_.functions,
-                          [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
+        // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
+        std::ranges::sort(query_state_.functions, [](const auto& left, const auto& right) {
+            if (left.key.entry != right.key.entry)
+                return left.key.entry < right.key.entry;
+            return left.key.entity.value() < right.key.entity.value();
+        });
         std::ranges::sort(query_state_.instructions,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
-        // Older persisted function events did not contain CFG fields, so recover their views from canonical flow facts.
+        // Current snapshots may omit an unbuilt CFG; derive this transient view from canonical listing facts when needed.
         for (auto& function : query_state_.functions)
             if (function.blocks.empty() && !function.listing_state_stale)
                 function.blocks = core::build_basic_blocks(function, query_state_.instructions);

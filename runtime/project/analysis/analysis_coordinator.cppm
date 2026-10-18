@@ -778,26 +778,67 @@ public:
                 .stage = "publishing_analysis_results",
                 .message = "Publishing validated analyzer results to the project",
             });
-            std::vector<core::events::EventDraft> mutations;
-            mutations.reserve(report->commands.size() + legacy_output.promoted_mutations.size());
-            for (const auto& command : report->commands)
-                mutations.push_back(core::events::EventDraft{
+            const auto publication_started = std::chrono::steady_clock::now();
+            constexpr std::size_t maximum_automatic_events_per_commit{128U};
+            std::vector<core::events::EventDraft> mutation_batch;
+            mutation_batch.reserve(maximum_automatic_events_per_commit);
+            std::size_t published_mutation_count{};
+            std::size_t publication_batch_count{};
+            const auto commit_mutation_batch = [&]() -> core::Result<void> {
+                if (mutation_batch.empty())
+                    return {};
+                // Automatic upserts are independently replayable facts; bounded batches cap SQLite and envelope
+                // staging memory while the run-complete event remains behind every successful batch.
+                const auto committed = commit(mutation_batch, state.revision);
+                if (!committed)
+                    return std::unexpected(committed.error());
+                published_mutation_count += mutation_batch.size();
+                ++publication_batch_count;
+                mutation_batch.clear();
+                return {};
+            };
+            const auto append_mutation = [&](core::events::EventDraft event) -> core::Result<void> {
+                mutation_batch.push_back(std::move(event));
+                if (mutation_batch.size() == maximum_automatic_events_per_commit)
+                    return commit_mutation_batch();
+                return {};
+            };
+            core::Result<void> publication_result;
+            for (auto& command : report->commands) {
+                // Move serialized payloads into the bounded commit buffer so the full result does not retain a second copy.
+                auto appended = append_mutation(core::events::EventDraft{
                     config.id, command.aggregate_kind, command.aggregate_id, command.event_type, 1, correlation,
                     std::nullopt, command.source_service,
                     "mutation-" + command.aggregate_kind + "-" + command.aggregate_id + "-" + command.event_type,
-                    command.payload});
-            mutations.insert(mutations.end(), std::make_move_iterator(legacy_output.promoted_mutations.begin()),
-                             std::make_move_iterator(legacy_output.promoted_mutations.end()));
-            const auto publication_started = std::chrono::steady_clock::now();
-            if (const auto committed = commit(mutations, state.revision); !committed) {
+                    std::move(command.payload)});
+                if (!appended) {
+                    publication_result = std::unexpected(appended.error());
+                    break;
+                }
+            }
+            if (publication_result)
+                for (auto& mutation : legacy_output.promoted_mutations) {
+                    auto appended = append_mutation(std::move(mutation));
+                    if (!appended) {
+                        publication_result = std::unexpected(appended.error());
+                        break;
+                    }
+                }
+            if (publication_result)
+                publication_result = commit_mutation_batch();
+            span.attribute("recode.analysis.publication_mutation_count",
+                           static_cast<std::int64_t>(published_mutation_count));
+            span.attribute("recode.analysis.publication_batch_count",
+                           static_cast<std::int64_t>(publication_batch_count));
+            if (!publication_result) {
                 span.attribute("recode.analysis.publication_duration_ms",
                                std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - publication_started)
                                    .count());
                 state.status = ProjectStatus::failed;
                 span.fail("Analysis result commit failed");
-                log_failure("combined_result_publication", committed.error());
-                return std::unexpected(committed.error());
+                log_failure("combined_result_publication", publication_result.error());
+                return std::unexpected(publication_result.error());
             }
             span.attribute("recode.analysis.publication_duration_ms",
                            std::chrono::duration<double, std::milli>(

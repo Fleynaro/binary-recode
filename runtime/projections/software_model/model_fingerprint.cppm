@@ -176,12 +176,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
             !address_fields(output, prefix + ".end", range.end))
             return false;
     }
-    if (!number_field(output, "function.instruction_start.count", function.instruction_starts.size()))
-        return false;
-    for (std::size_t index = 0; index < function.instruction_starts.size(); ++index)
-        if (!number_field(output, "function.instruction_start." + std::to_string(index),
-                          function.instruction_starts[index]))
-            return false;
+    // Instruction membership is derived from the listing and body ranges, so it must not affect durable query identity.
     if (!number_field(output, "function.block.count", function.blocks.size()))
         return false;
     for (std::size_t index = 0; index < function.blocks.size(); ++index) {
@@ -198,11 +193,6 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
                 !address_fields(output, range_prefix + ".end", range.end))
                 return false;
         }
-        if (!number_field(output, prefix + ".instruction_count", block.instruction_starts.size()))
-            return false;
-        for (std::size_t item = 0; item < block.instruction_starts.size(); ++item)
-            if (!number_field(output, prefix + ".instruction." + std::to_string(item), block.instruction_starts[item]))
-                return false;
         if (!number_field(output, prefix + ".successor_count", block.successors.size()))
             return false;
         for (std::size_t item = 0; item < block.successors.size(); ++item)

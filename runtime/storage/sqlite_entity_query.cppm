@@ -316,14 +316,14 @@ public:
         return read_verified_events(*rows, "function", "FunctionStateChanged");
     }
 
-    /// Finds interval candidates for one address before their authoritative bodies are checked by the model decoder.
+    /// Finds exact body-range candidates for one address before their authoritative bodies are checked by the model decoder.
     /// @param address Address whose containing function is requested.
-    /// @return At most 4,096 entry-ordered candidate events, or a resource/integrity diagnostic.
+    /// @return At most 4,096 stable-identity-ordered candidate events, or a resource/integrity diagnostic.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
     functions_containing(core::Address address) const {
         const auto rows = connection_->query_text_rows(
-            "SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? AND space=? "
-            "AND entry_key<=? AND end_key>=? ORDER BY entry_key,entity_id LIMIT 4097;",
+            "SELECT DISTINCT event_id,entity_id FROM function_current_by_range WHERE project_id=? AND space=? "
+            "AND start_key<=? AND end_key>=? ORDER BY entity_id LIMIT 4097;",
             std::array<std::string, 4>{project_.value(), address.space.name(), padded_decimal(address.offset),
                                        padded_decimal(address.offset)});
         if (!rows)

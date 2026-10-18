@@ -7,6 +7,9 @@ import recode.core;
 import recode.core.contracts.event_store;
 import recode.core.contracts.projection;
 import recode.core.events.event;
+import recode.core.events.function;
+import recode.core.events.symbol;
+import recode.core.events.type;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.sqlite_reference_query;
@@ -24,9 +27,9 @@ namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
 /// Version of the complete disposable SQLite table layout accepted by this runtime.
-inline constexpr std::uint32_t sqlite_projection_schema_version{5U};
+inline constexpr std::uint32_t sqlite_projection_schema_version{6U};
 /// Version of the event reducers whose outcomes are represented by the current SQLite rows.
-inline constexpr std::uint32_t sqlite_projection_resolver_version{5U};
+inline constexpr std::uint32_t sqlite_projection_resolver_version{6U};
 
 /// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
@@ -205,6 +208,17 @@ public:
             "entity_id);"
             "CREATE INDEX IF NOT EXISTS function_current_by_body ON function_current_by_entry(project_id,space,"
             "end_key,entry_key,entity_id);"
+            "CREATE TABLE IF NOT EXISTS function_current_by_range(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "start_key TEXT NOT NULL,end_key TEXT NOT NULL,range_ordinal INTEGER NOT NULL,entity_id TEXT NOT NULL,"
+            "event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,entity_id,range_ordinal));"
+            "CREATE INDEX IF NOT EXISTS function_current_by_range_address ON function_current_by_range(project_id,"
+            "space,start_key,end_key,entity_id);"
+            "CREATE TABLE IF NOT EXISTS function_current_prototypes(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
+            "signature_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,entity_id));"
+            "CREATE INDEX IF NOT EXISTS function_current_prototypes_identity ON function_current_prototypes(project_id,"
+            "signature_id,entity_id);"
             "CREATE TABLE IF NOT EXISTS function_current_by_name(project_id TEXT NOT NULL,entity_id TEXT NOT NULL,"
             "name TEXT NOT NULL,namespace TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,entity_id));"
@@ -221,6 +235,7 @@ public:
             "entity_id);"
             "CREATE INDEX IF NOT EXISTS functions_by_name ON functions(name,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_scope_address ON symbols(namespace,space,address,entity_id);"
             "CREATE INDEX IF NOT EXISTS regions_by_address ON memory_regions(space,start_address,end_address);");
         if (!schema) {
             if (is_rebuildable_sqlite_corruption(schema.error())) {
@@ -1698,7 +1713,7 @@ private:
         } else if (event.event_type == "SymbolStateChanged") {
             const auto address = field("address");
             const std::vector<SqliteParameter> values{
-                field("id"), address.empty() ? "" : "ram", sqlite_integer_or_text(address), field("name"),
+                field("id"), field("address_space"), sqlite_integer_or_text(address), field("name"),
                 field("namespace"), sqlite_integer_or_text(field("priority"))};
             entity_result = execute_entity(
                 "INSERT INTO symbols(entity_id,space,address,name,namespace,priority) VALUES(?,?,?,?,?,?) "
@@ -1716,7 +1731,7 @@ private:
             if (!size)
                 return fail(size.error());
             const std::vector<SqliteParameter> values{
-                field("id"), field("name"), field("kind"), sqlite_integer_or_text(*size), event.payload,
+                field("id"), field("name"), field("kind"), sqlite_integer_or_text(*size), std::string{},
                 sqlite_integer_or_text(std::to_string(event.global_sequence))};
             entity_result = execute_entity(
                 "INSERT INTO data_types(entity_id,name,kind,size,payload,revision) VALUES(?,?,?,?,?,?) "
@@ -1725,7 +1740,7 @@ private:
                 values);
         } else if (event.event_type == "TypeFileStateChanged") {
             const std::vector<SqliteParameter> values{
-                field("id"), field("relative_path"), event.payload,
+                field("id"), field("relative_path"), std::string{},
                 sqlite_integer_or_text(std::to_string(event.global_sequence))};
             entity_result = execute_entity(
                 "INSERT INTO data_type_files(entity_id,relative_path,payload,revision) VALUES(?,?,?,?) "
@@ -1787,6 +1802,21 @@ private:
 
         const bool function_event = event.event_type == "FunctionStateChanged";
         const bool direct_instruction_event = event.event_type == "ListingStateChanged";
+        if (function_event &&
+            (event.schema_version != core::events::function_event_schema_version ||
+             !core::events::has_supported_function_event_fields_v2(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Function event schema or field set is unsupported"));
+        if (event.event_type == "SymbolStateChanged" &&
+            (event.schema_version != core::events::symbol_event_schema_version ||
+             !core::events::has_supported_symbol_event_fields_v3(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Symbol event schema or field set is unsupported"));
+        if (event.event_type == "TypeStateChanged" &&
+            (event.schema_version != core::events::type_event_schema_version ||
+             !core::events::has_supported_type_event_fields_v2(fields)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
         const bool indexed_entity_event = function_event || direct_instruction_event ||
                                           event.event_type == "MemoryStateChanged" ||
                                           event.event_type == "SymbolStateChanged" ||
@@ -1814,6 +1844,8 @@ private:
             const auto space = field("space");
             const auto name = field("name");
             const auto name_space = field("namespace");
+            const auto has_signature = field("has_signature");
+            const auto signature_id = field("signature_id");
             const auto entry = parse_offset(field("entry"));
             const auto end = parse_offset(field("end"));
             if (space.empty() || name.empty() || !entry || !end)
@@ -1821,6 +1853,15 @@ private:
                                              : !end ? end.error()
                                                     : core::Error::make(core::DiagnosticCode::event_corrupt,
                                                                         "Function query index is missing its address or name"));
+            if (has_signature == "1" ? signature_id.size() != 64U
+                                      : has_signature != "0" || !signature_id.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Function query index received an invalid prototype ID"));
+            const auto range_count = parse_offset(field("body_range_count"));
+            if (!range_count || *range_count > fields.size())
+                return std::unexpected(!range_count ? range_count.error()
+                                                    : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                        "Function body range count exceeds its fields"));
             const auto key = padded_decimal(*entry);
             // The entity index removes only this candidate's stale entry; a distinct function may share the address.
             if (const auto removed = execute(
@@ -1833,6 +1874,16 @@ private:
                     {project_->value(), entity_id});
                 !removed)
                 return removed;
+            if (const auto removed = execute(
+                    "DELETE FROM function_current_by_range WHERE project_id=? AND entity_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
+            if (const auto removed = execute(
+                    "DELETE FROM function_current_prototypes WHERE project_id=? AND entity_id=?;",
+                    {project_->value(), entity_id});
+                !removed)
+                return removed;
             if (const auto named = execute(
                     "INSERT INTO function_current_by_name(project_id,entity_id,name,namespace,event_id,sequence_key) "
                     "VALUES(?,?,?,?,?,?);",
@@ -1840,6 +1891,32 @@ private:
                      padded_decimal(event.global_sequence)});
                 !named)
                 return named;
+            for (std::uint64_t index = 0; index < *range_count; ++index) {
+                const auto prefix = "body_range." + std::to_string(index) + ".";
+                const auto range_space = field(prefix + "start_space");
+                const auto range_end_space = field(prefix + "end_space");
+                const auto range_start = parse_offset(field(prefix + "start"));
+                const auto range_end = parse_offset(field(prefix + "end"));
+                if (!range_start || !range_end || *range_start > *range_end || range_space != space ||
+                    range_end_space != space)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Function range index received an invalid address range"));
+                if (const auto indexed_range = execute(
+                        "INSERT INTO function_current_by_range(project_id,space,start_key,end_key,range_ordinal,"
+                        "entity_id,event_id,sequence_key) VALUES(?,?,?,?,?,?,?,?);",
+                        {project_->value(), space, padded_decimal(*range_start), padded_decimal(*range_end),
+                         sqlite_integer_or_text(std::to_string(index)), entity_id, event.event_id.value(),
+                         padded_decimal(event.global_sequence)});
+                    !indexed_range)
+                    return indexed_range;
+            }
+            if (const auto indexed_prototype = execute(
+                    "INSERT INTO function_current_prototypes(project_id,entity_id,signature_id,event_id,sequence_key) "
+                    "VALUES(?,?,?,?,?);",
+                    {project_->value(), entity_id, signature_id, event.event_id.value(),
+                     padded_decimal(event.global_sequence)});
+                !indexed_prototype)
+                return indexed_prototype;
             return execute(
                 "INSERT INTO function_current_by_entry(project_id,space,entry_key,end_key,entity_id,event_id,sequence_key) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,space,entry_key,entity_id) DO UPDATE SET "
@@ -2263,12 +2340,13 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 24> derived_tables{
+        static constexpr std::array<std::string_view, 26> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
             "analysis_runs", "data_objects", "data_types", "data_type_files", "references_projection",
-            "current_entity_events", "function_current_by_entry", "function_current_by_name",
+            "current_entity_events", "function_current_by_entry", "function_current_by_range",
+            "function_current_by_name", "function_current_prototypes",
             "current_type_file_members", "instruction_current_by_address"};
         for (const auto table : derived_tables) {
             const auto deleted = connection_->execute("DELETE FROM " + std::string{table} + ";");
@@ -2457,6 +2535,11 @@ private:
         if (!schema_version || *schema_version > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite type history schema version is malformed"));
+        if (row[1] == "TypeStateChanged" &&
+            *schema_version != core::events::type_event_schema_version)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The preceding type event uses a schema that is unsupported by the active runtime"));
         auto prior = event_store_->read_event(*project_, core::EventId{row[0]});
         if (!prior)
             return std::unexpected(prior.error());
@@ -2797,65 +2880,47 @@ private:
                 changes.push_back(std::move(change));
         };
         const auto compare_text = [&](std::string_view key, std::string_view label) {
-            // Older schemas may not have serialized a newer fact; absence is unknown, not an empty prior value.
-            if (!has_field(previous_fields, key) || !has_field(fields, key))
-                return;
             const auto before = readable(previous_fields, key);
             const auto after = readable(fields, key);
             if (before != after)
                 add_change("Changed its " + std::string{label} + " from \"" + before + "\" to \"" + after + "\"");
         };
         const auto old_name = readable(previous_fields, "name");
-        if (has_field(previous_fields, "name") && has_field(fields, "name") && old_name != name) {
+        if (old_name != name) {
             if (!old_name.empty() && !name.empty())
                 add_change("Renamed it from \"" + old_name + "\" to \"" + name + "\"");
             else
                 add_change("Changed its name");
         }
         compare_text("kind", "kind");
-        if (has_field(previous_fields, "size") && has_field(fields, "size"))
-            if (const auto previous_size = number(previous_fields, "size"); previous_size != size)
-                add_change("Changed its size from " +
-                           (previous_size ? std::to_string(*previous_size) : std::string{"unknown"}) + " to " +
-                           (size ? std::to_string(*size) : std::string{"unknown"}) + " bytes");
-        if (has_field(previous_fields, "alignment") && has_field(fields, "alignment"))
-            if (const auto previous_alignment = number(previous_fields, "alignment");
-                previous_alignment != alignment)
-                add_change("Changed its alignment");
-        if (has_field(previous_fields, "signed") && has_field(fields, "signed") &&
-            value(previous_fields, "signed") != value(fields, "signed"))
+        if (const auto previous_size = number(previous_fields, "size"); previous_size != size)
+            add_change("Changed its size from " +
+                       (previous_size ? std::to_string(*previous_size) : std::string{"unknown"}) + " to " +
+                       (size ? std::to_string(*size) : std::string{"unknown"}) + " bytes");
+        if (const auto previous_alignment = number(previous_fields, "alignment"); previous_alignment != alignment)
+            add_change("Changed its alignment");
+        if (value(previous_fields, "signed") != value(fields, "signed"))
             add_change("Changed its signedness");
-        if (has_field(previous_fields, "element_type") && has_field(fields, "element_type") &&
-            value(previous_fields, "element_type") != value(fields, "element_type"))
+        if (value(previous_fields, "element_type") != value(fields, "element_type"))
             add_change("Changed its referenced element type");
-        if (has_field(previous_fields, "element_count") && has_field(fields, "element_count") &&
-            value(previous_fields, "element_count") != value(fields, "element_count"))
+        if (value(previous_fields, "element_count") != value(fields, "element_count"))
             add_change("Changed its element count");
-        if (has_field(previous_fields, "declaration") && has_field(fields, "declaration") &&
-            value(previous_fields, "declaration") != value(fields, "declaration"))
+        if (value(previous_fields, "declaration") != value(fields, "declaration"))
             add_change("Updated its recorded declaration");
-        if (has_field(previous_fields, "comment") && has_field(fields, "comment") &&
-            value(previous_fields, "comment") != value(fields, "comment"))
+        if (value(previous_fields, "comment") != value(fields, "comment"))
             add_change("Updated its comment");
-        if (has_field(previous_fields, "path") && has_field(fields, "path") &&
-            value(previous_fields, "path") != value(fields, "path"))
+        if (value(previous_fields, "path") != value(fields, "path"))
             add_change("Changed its project path");
-        if (has_field(previous_fields, "source_archive") && has_field(fields, "source_archive") &&
-            value(previous_fields, "source_archive") != value(fields, "source_archive"))
+        if (value(previous_fields, "source_archive") != value(fields, "source_archive"))
             add_change("Changed its source archive association");
-        if (has_field(previous_fields, "file_id") && has_field(fields, "file_id") &&
-            value(previous_fields, "file_id") != value(fields, "file_id"))
+        if (value(previous_fields, "file_id") != value(fields, "file_id"))
             add_change("Changed its generated type-file association");
-        if (has_field(previous_fields, "has_signature") && has_field(fields, "has_signature") &&
-            value(previous_fields, "has_signature") != value(fields, "has_signature"))
+        if (value(previous_fields, "has_signature") != value(fields, "has_signature"))
             add_change("Added or removed its function signature");
-        if (has_field(previous_fields, "signature.return_type") && has_field(fields, "signature.return_type") &&
-            value(previous_fields, "signature.return_type") != value(fields, "signature.return_type"))
+        if (value(previous_fields, "signature.return_type") != value(fields, "signature.return_type"))
             add_change("Changed its signature return type");
         compare_text("signature.calling_convention", "signature calling convention");
-        if (has_field(previous_fields, "signature.parameter_count") &&
-            has_field(fields, "signature.parameter_count") &&
-            value(previous_fields, "signature.parameter_count") != value(fields, "signature.parameter_count"))
+        if (value(previous_fields, "signature.parameter_count") != value(fields, "signature.parameter_count"))
             add_change("Changed its signature parameter count");
         static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> signature_flags{{
             {"signature.variadic", "variadic signature flag"},
@@ -2863,8 +2928,7 @@ private:
             {"signature.inline", "inline signature flag"},
             {"signature.this_call", "this-call signature flag"}}};
         for (const auto& [key, label] : signature_flags) {
-            if (has_field(previous_fields, key) && has_field(fields, key) &&
-                value(previous_fields, key) != value(fields, key))
+            if (value(previous_fields, key) != value(fields, key))
                 add_change("Changed its " + std::string{label});
         }
 
@@ -2900,11 +2964,7 @@ private:
                                                                   std::span{field_properties});
         const auto [new_fields, new_field_order] = load_children(fields, "field.", "field_count",
                                                                   std::span{field_properties});
-        const bool field_details_comparable = number(previous_fields, "field_count").has_value() &&
-                                             number(fields, "field_count").has_value();
-        if (!field_details_comparable && number(fields, "field_count").value_or(0U) > 0U &&
-            !number(previous_fields, "field_count"))
-            add_change("Recorded current member details that the prior event schema did not retain");
+        const bool field_details_comparable = true;
         if (field_details_comparable) {
             for (const auto& id : new_field_order) {
                 const auto& current = new_fields.at(id);
@@ -2963,11 +3023,7 @@ private:
                                                                std::span{enum_properties});
         const auto [new_enums, new_enum_order] = load_children(fields, "enum.", "enum_count",
                                                                std::span{enum_properties});
-        const bool enum_details_comparable = number(previous_fields, "enum_count").has_value() &&
-                                             number(fields, "enum_count").has_value();
-        if (!enum_details_comparable && number(fields, "enum_count").value_or(0U) > 0U &&
-            !number(previous_fields, "enum_count"))
-            add_change("Recorded current enumeration details that the prior event schema did not retain");
+        const bool enum_details_comparable = true;
         if (enum_details_comparable) {
             for (const auto& id : new_enum_order) {
                 const auto& current = new_enums.at(id);
@@ -3008,11 +3064,7 @@ private:
             previous_fields, "signature.parameter.", "signature.parameter_count", std::span{parameter_properties});
         const auto [new_parameters, new_parameter_order] = load_children(
             fields, "signature.parameter.", "signature.parameter_count", std::span{parameter_properties});
-        const bool parameter_details_comparable = number(previous_fields, "signature.parameter_count").has_value() &&
-                                                  number(fields, "signature.parameter_count").has_value();
-        if (!parameter_details_comparable && number(fields, "signature.parameter_count").value_or(0U) > 0U &&
-            !number(previous_fields, "signature.parameter_count"))
-            add_change("Recorded current parameter details that the prior event schema did not retain");
+        const bool parameter_details_comparable = true;
         if (parameter_details_comparable) {
             for (const auto& id : new_parameter_order) {
                 const auto& current = new_parameters.at(id);
@@ -3059,9 +3111,7 @@ private:
                                           number(fields, "signature.parameter_count").value_or(0U) > 4096U ||
                                           number(previous_fields, "signature.parameter_count").value_or(0U) > 4096U;
         if (changes.empty()) {
-            description += ". No difference was found in the compared top-level and stable-ID member facts; "
-                           "the prior event schema or unrendered metadata may contain details this comparison cannot "
-                           "establish.";
+            description += ". No difference was found in the compared top-level and stable-ID child facts.";
             if (comparison_truncated)
                 description += " Some child records exceeded the bounded comparison limit.";
             return description;
@@ -3216,15 +3266,14 @@ private:
                            "available in project history.";
         } else if (event.event_type == "FunctionStateChanged") {
             const auto name = readable_field("name");
-            const auto instructions = count_phrase(field("instruction_start_count"), "instruction start",
-                                                    "instruction starts");
+            const auto ranges = count_phrase(field("body_range_count"), "body range", "body ranges");
             const auto blocks = count_phrase(field("block_count"), "control-flow block", "control-flow blocks");
             description = "Stored a function body snapshot" + named(name);
-            if (!instructions.empty() || !blocks.empty()) {
-                description += " containing ";
-                description += instructions.empty() ? blocks : instructions;
-                if (!instructions.empty() && !blocks.empty())
-                    description += " across " + blocks;
+            if (!ranges.empty() || !blocks.empty()) {
+                description += " with ";
+                description += ranges.empty() ? blocks : ranges;
+                if (!ranges.empty() && !blocks.empty())
+                    description += " and " + blocks;
             }
             if (!field("status").empty())
                 description += "; its recorded analysis status is \"" + readable_field("status") + "\"";

@@ -12,7 +12,102 @@ import recode.core.identifiers;
 
 export namespace recode::core::events {
 
-/// Computes a process-stable fingerprint for the instruction ownership and topology of one function snapshot.
+/// Current durable schema for compact FunctionStateChanged snapshots.
+inline constexpr std::uint32_t function_event_schema_version{2U};
+
+/// Validates the exact field set emitted by the active compact function snapshot format.
+/// @param fields Decoded key-value payload from one FunctionStateChanged event.
+/// @return True only when every declared range, block, edge, and signature child is present without extras.
+[[nodiscard]] inline bool has_supported_function_event_fields_v2(const std::map<std::string, std::string>& fields) {
+    const auto count_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
+        const auto iterator = fields.find(std::string{key});
+        if (iterator == fields.end() || iterator->second.empty())
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto& text = iterator->second;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size() || value > fields.size())
+            return std::nullopt;
+        return value;
+    };
+    static constexpr std::array<std::string_view, 12> fixed_fields{
+        "id", "space", "entry", "name", "namespace", "end", "status", "no_return", "has_signature",
+        "body_range_count", "block_count", "signature_id"};
+    if (fields.size() < fixed_fields.size() ||
+        !std::ranges::all_of(fixed_fields, [&](std::string_view field) {
+            return fields.contains(std::string{field});
+        }))
+        return false;
+    const auto body_range_count = count_field("body_range_count");
+    const auto block_count = count_field("block_count");
+    const auto has_signature = fields.find("has_signature");
+    if (!body_range_count || !block_count || has_signature == fields.end() ||
+        (has_signature->second != "0" && has_signature->second != "1"))
+        return false;
+
+    std::set<std::string> expected;
+    for (const auto field : fixed_fields)
+        expected.emplace(field);
+    for (std::uint64_t index = 0; index < *body_range_count; ++index) {
+        const auto prefix = "body_range." + std::to_string(index) + ".";
+        for (const auto field : {"start_space", "start", "end_space", "end"})
+            expected.insert(prefix + field);
+    }
+    for (std::uint64_t index = 0; index < *block_count; ++index) {
+        const auto prefix = "block." + std::to_string(index) + ".";
+        for (const auto field : {"id", "kind", "range_count", "successor_count", "predecessor_count"})
+            expected.insert(prefix + field);
+        const auto range_count = count_field(prefix + "range_count");
+        const auto successor_count = count_field(prefix + "successor_count");
+        const auto predecessor_count = count_field(prefix + "predecessor_count");
+        if (!range_count || !successor_count || !predecessor_count)
+            return false;
+        for (std::uint64_t range_index = 0; range_index < *range_count; ++range_index) {
+            const auto range_prefix = prefix + "range." + std::to_string(range_index) + ".";
+            for (const auto field : {"start_space", "start", "end_space", "end"})
+                expected.insert(range_prefix + field);
+        }
+        for (std::uint64_t edge = 0; edge < *successor_count; ++edge)
+            expected.insert(prefix + "successor." + std::to_string(edge));
+        for (std::uint64_t edge = 0; edge < *predecessor_count; ++edge)
+            expected.insert(prefix + "predecessor." + std::to_string(edge));
+    }
+    if (has_signature->second == "1") {
+        static constexpr std::array<std::string_view, 11> signature_fields{
+            "signature.comment", "signature.return_type", "signature.calling_convention",
+            "signature.compiler_spec_id", "signature.variadic", "signature.no_return", "signature.inline",
+            "signature.this_call", "signature.source", "signature.parameter_count",
+            "signature.return_storage_count"};
+        for (const auto field : signature_fields)
+            expected.emplace(field);
+        const auto parameter_count = count_field("signature.parameter_count");
+        const auto return_storage_count = count_field("signature.return_storage_count");
+        if (!parameter_count || !return_storage_count)
+            return false;
+        for (std::uint64_t index = 0; index < *return_storage_count; ++index) {
+            const auto prefix = "signature.return_storage." + std::to_string(index) + ".";
+            for (const auto field : {"space", "offset", "size"})
+                expected.insert(prefix + field);
+        }
+        for (std::uint64_t index = 0; index < *parameter_count; ++index) {
+            const auto prefix = "signature.parameter." + std::to_string(index) + ".";
+            for (const auto field : {"name", "type", "id", "ordinal", "indirect", "comment", "storage_count"})
+                expected.insert(prefix + field);
+            const auto storage_count = count_field(prefix + "storage_count");
+            if (!storage_count)
+                return false;
+            for (std::uint64_t piece = 0; piece < *storage_count; ++piece) {
+                const auto storage_prefix = prefix + "storage." + std::to_string(piece) + ".";
+                for (const auto field : {"space", "offset", "size"})
+                    expected.insert(storage_prefix + field);
+            }
+        }
+    }
+    return fields.size() == expected.size() &&
+           std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
+}
+
+/// Computes a process-stable fingerprint for the CFG topology of one function snapshot.
 /// @param function Function snapshot whose basic-block graph participates in event idempotency.
 /// @return Decimal FNV-1a fingerprint, stable across process launches and standard-library implementations.
 [[nodiscard]] inline std::string function_cfg_fingerprint(const FunctionSnapshot& function) {
@@ -31,9 +126,8 @@ export namespace recode::core::events {
             mix_byte(byte);
     };
 
-    mix_integer(static_cast<std::uint64_t>(function.instruction_starts.size()));
-    for (const auto start : function.instruction_starts)
-        mix_integer(start);
+    // Instruction starts are reproducible from the listing and function body ranges, so they do not define durable
+    // function identity or event idempotency.
     mix_integer(static_cast<std::uint64_t>(function.blocks.size()));
     for (const auto& block : function.blocks) {
         mix_text(block.id.value());
@@ -45,9 +139,6 @@ export namespace recode::core::events {
             mix_text(range.end.space.name());
             mix_integer(range.end.offset);
         }
-        mix_integer(static_cast<std::uint64_t>(block.instruction_starts.size()));
-        for (const auto start : block.instruction_starts)
-            mix_integer(start);
         mix_integer(static_cast<std::uint64_t>(block.successors.size()));
         for (const auto& successor : block.successors)
             mix_text(successor.value());
@@ -58,7 +149,7 @@ export namespace recode::core::events {
     return std::to_string(hash);
 }
 
-/// Creates a function snapshot upsert event with either complete-content snapshot or command-scoped deduplication.
+/// Creates a compact function snapshot event with either content-based or command-scoped deduplication.
 /// @param project Project that owns the function snapshot.
 /// @param function Current function state serialized into the event payload.
 /// @param correlation Trace identifier associated with the command or analysis operation.
@@ -89,11 +180,9 @@ export namespace recode::core::events {
         {"status", function.analysis_status},
         {"no_return", function.no_return ? "1" : "0"},
         {"has_signature", function.signature ? "1" : "0"},
-        {"instruction_start_count", std::to_string(function.instruction_starts.size())},
         {"body_range_count", std::to_string(function.body.ranges().size())},
         {"block_count", std::to_string(function.blocks.size())}};
-    // The legacy end field remains a cheap compatibility summary; indexed ranges are required to preserve cold
-    // fragments and other non-contiguous function bodies across event replay.
+    // This maximum is a derived SQL candidate-pruning bound; exact membership is represented by every body range.
     for (std::size_t index = 0; index < function.body.ranges().size(); ++index) {
         const auto prefix = "body_range." + std::to_string(index) + ".";
         const auto& range = function.body.ranges()[index];
@@ -102,9 +191,6 @@ export namespace recode::core::events {
         fields.emplace(prefix + "end_space", range.end.space.name());
         fields.emplace(prefix + "end", std::to_string(range.end.offset));
     }
-    for (std::size_t index = 0; index < function.instruction_starts.size(); ++index)
-        fields.emplace("instruction_start." + std::to_string(index),
-                       std::to_string(function.instruction_starts[index]));
     for (std::size_t index = 0; index < function.blocks.size(); ++index) {
         const auto prefix = "block." + std::to_string(index) + ".";
         const auto& block = function.blocks[index];
@@ -119,11 +205,6 @@ export namespace recode::core::events {
             fields.emplace(range_prefix + "end_space", range.end.space.name());
             fields.emplace(range_prefix + "end", std::to_string(range.end.offset));
         }
-        fields.emplace(prefix + "instruction_count", std::to_string(block.instruction_starts.size()));
-        for (std::size_t instruction_index = 0; instruction_index < block.instruction_starts.size();
-             ++instruction_index)
-            fields.emplace(prefix + "instruction." + std::to_string(instruction_index),
-                           std::to_string(block.instruction_starts[instruction_index]));
         fields.emplace(prefix + "successor_count", std::to_string(block.successors.size()));
         for (std::size_t successor_index = 0; successor_index < block.successors.size(); ++successor_index)
             fields.emplace(prefix + "successor." + std::to_string(successor_index),
@@ -133,6 +214,7 @@ export namespace recode::core::events {
             fields.emplace(prefix + "predecessor." + std::to_string(predecessor_index),
                            block.predecessors[predecessor_index].value());
     }
+    std::string signature_id;
     if (function.signature) {
         fields.emplace("signature.comment", function.signature->comment);
         fields.emplace("signature.return_type", function.signature->return_type.value());
@@ -170,17 +252,25 @@ export namespace recode::core::events {
                 fields.emplace(storage_prefix + "size", std::to_string(storage.size));
             }
         }
+        // The compact projection keeps a stable prototype key while the authoritative event owns its full signature.
+        std::string signature_payload;
+        for (auto current = fields.lower_bound("signature.");
+             current != fields.end() && current->first.starts_with("signature."); ++current)
+            signature_payload += encode_fields({{current->first, current->second}});
+        signature_id = sha256_digest_hex(signature_payload);
     }
+    fields.emplace("signature_id", std::move(signature_id));
     auto payload = encode_fields(fields);
     if (idempotency_key.empty()) {
         // Changed termination or CFG facts must not be deduplicated against an older function snapshot.
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);
         idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
                           "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function) +
-                          "-snapshot-sha256-v1-" + sha256_digest_hex(payload);
+                          "-snapshot-sha256-v2-" + sha256_digest_hex(payload);
     }
-    return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
-                      std::nullopt, source,     std::move(idempotency_key),  std::move(payload)};
+    return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged",
+                      function_event_schema_version, correlation, std::nullopt, source,
+                      std::move(idempotency_key),  std::move(payload)};
 }
 
 } // namespace recode::core::events

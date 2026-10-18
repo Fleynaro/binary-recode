@@ -33,7 +33,7 @@ struct FunctionSnapshot {
     std::string namespace_name;
     /// Address ranges occupied by the function's instructions.
     AddressRangeSet body;
-    /// Instruction addresses used to delimit the decoded function body.
+    /// Optional transient instruction membership cache; durable ownership comes from `body` ranges.
     std::vector<std::uint64_t> instruction_starts;
     /// Basic blocks that partition the function body.
     std::vector<BasicBlock> blocks;

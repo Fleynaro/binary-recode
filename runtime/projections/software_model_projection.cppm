@@ -9,7 +9,9 @@ import recode.core;
 import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
+import recode.core.events.function;
 import recode.core.events.symbol;
+import recode.core.events.type;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.sqlite_listing_query;
@@ -699,7 +701,7 @@ public:
             case Kind::data_types: {
                 Page page{Kind::data_types, offset, types_.size(), std::vector<core::DataTypeDescriptor>{}};
                 if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model data-type page offset is out of range"));
-                std::get<std::vector<core::DataTypeDescriptor>>(page.rows) = copy_stable_map_page(types_, offset, limit); return page;
+                std::get<std::vector<core::DataTypeDescriptor>>(page.rows) = copy_type_map_page(types_, offset, limit); return page;
             }
             case Kind::data_type_files: {
                 Page page{Kind::data_type_files, offset, type_files_.size(), std::vector<core::DataTypeFileBinding>{}};
@@ -1058,7 +1060,7 @@ public:
 
     /// Returns active function bodies overlapping one address through the SQLite interval index.
     /// @param address Address whose body candidates are requested.
-    /// @return At most 4,096 matching snapshots in stable entry/entity order, or a storage/decode diagnostic.
+    /// @return At most 4,096 matching snapshots in stable entity-identity order, or a storage/decode diagnostic.
     [[nodiscard]] core::Result<std::vector<core::FunctionSnapshot>>
     function_candidates_containing(core::Address address) const override {
         const auto query = entity_query_handle();
@@ -1830,6 +1832,25 @@ private:
         return result;
     }
 
+    /// Copies one bounded page by value from maps that retain shared immutable type descriptors.
+    /// @param rows Canonical descriptor map whose shared owners remain valid for the duration of the copy.
+    /// @param offset Zero-based first descriptor to copy.
+    /// @param limit Maximum number of descriptors copied into the result.
+    /// @return At most `limit` owned descriptors beginning at `offset`.
+    [[nodiscard]] static std::vector<core::DataTypeDescriptor>
+    copy_type_map_page(
+        const std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>>& rows,
+        std::size_t offset, std::size_t limit) {
+        std::vector<core::DataTypeDescriptor> result;
+        const auto count = std::min(limit, rows.size() - offset);
+        result.reserve(count);
+        auto current = rows.begin();
+        std::ranges::advance(current, static_cast<std::ptrdiff_t>(offset));
+        for (std::size_t index = 0U; index < count; ++index, ++current)
+            result.push_back(*current->second);
+        return result;
+    }
+
     /// Materializes a legacy whole-collection result by consuming one stable provider page at a time.
     /// @tparam Row Owned row family returned by the requested enumeration.
     /// @param kind Collection identity exposed by the semantic project-query contract.
@@ -1923,6 +1944,7 @@ private:
         snapshot.functions_ = functions_;
         snapshot.regions_ = regions_;
         snapshot.symbols_ = symbols_;
+        // Snapshot copies share immutable nested type graphs instead of duplicating every field and parameter vector.
         snapshot.types_ = types_;
         snapshot.type_files_ = type_files_;
         snapshot.last_modified_at_ = last_modified_at_;
@@ -2130,26 +2152,10 @@ private:
                 return std::unexpected(id.error());
             erase_row(type_files_, *id, journal);
         } else if (event.event_type == "TypeStateChanged") {
-            if (event.schema_version == 1) {
-                auto id = require("id");
-                auto name = require("name");
-                auto size = required_number("size");
-                if (!id || !name || !size)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid legacy type state event"));
-                core::DataTypeDescriptor legacy;
-                legacy.id = std::move(*id);
-                legacy.name = std::move(*name);
-                legacy.kind = core::DataTypeKind::unknown;
-                legacy.size = static_cast<std::uint32_t>(*size);
-                legacy.alignment = legacy.size == 0 ? 1 : std::min<std::uint32_t>(legacy.size, 8);
-                const auto legacy_id = legacy.id;
-                replace_row(types_, legacy_id, std::move(legacy), journal);
-                replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
-                revision_ = core::Revision{event.global_sequence};
-                last_event_id_ = event.event_id;
-                return {};
-            }
+            if (event.schema_version != core::events::type_event_schema_version ||
+                !core::events::has_supported_type_event_fields_v2(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
             auto id = require("id");
             auto name = require("name");
             auto kind = require("kind");
@@ -2285,7 +2291,8 @@ private:
                 type.function_signature = std::move(signature);
             }
             const auto type_id = type.id;
-            replace_row(types_, type_id, std::move(type), journal);
+            auto immutable_type = std::make_shared<const core::DataTypeDescriptor>(std::move(type));
+            replace_row(types_, type_id, std::move(immutable_type), journal);
         } else if (event.event_type == "TypeFileStateChanged") {
             auto id = require("id");
             auto path = require("relative_path");
@@ -2371,23 +2378,21 @@ private:
                                               : address.offset + maximum_boundary_lookaround;
             const core::AddressRange invalidation_range{
                 core::Address{address.space, invalidation_start}, core::Address{address.space, invalidation_end}};
-            for (const auto& [entry, current] : functions_) {
-                if (entry.space != address.space)
+            for (const auto& [entity, current] : functions_) {
+                if (current.key.entry.space != address.space)
                     continue;
                 const bool body_overlaps = std::ranges::any_of(current.body.ranges(), [&](const auto& range) {
                     return range.start.space == address.space && range.start.offset <= invalidation_range.end.offset &&
                            invalidation_range.start.offset <= range.end.offset;
                 });
-                const bool membership_overlaps = std::ranges::any_of(current.instruction_starts, [&](std::uint64_t start) {
-                    return invalidation_start <= start && start <= invalidation_end;
-                });
-                if (!body_overlaps && !membership_overlaps)
+                if (!body_overlaps)
                     continue;
                 auto invalidated = current;
+                // Clear producer-side transient caches and CFG ranges so edited listing facts are rebuilt on demand.
                 invalidated.instruction_starts.clear();
                 invalidated.blocks.clear();
                 invalidated.listing_state_stale = true;
-                replace_row(functions_, entry, std::move(invalidated), journal);
+                replace_row(functions_, entity, std::move(invalidated), journal);
             }
         } else if (event.event_type == "ListingStateChanged") {
             auto id = require("id");
@@ -2446,24 +2451,37 @@ private:
             replace_row(instructions_, instruction_address, std::move(instruction), journal);
             replace_row(instruction_sequences_, instruction_address, event.global_sequence, journal);
         } else if (event.event_type == "FunctionStateChanged") {
+            if (event.schema_version != core::events::function_event_schema_version ||
+                !core::events::has_supported_function_event_fields_v2(fields))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Function event schema is unsupported"));
             auto id = require("id");
             auto space = require("space");
             auto entry = number("entry");
             auto end = number("end");
             auto name = require("name");
-            if (!id || !space || !entry || !end || !name ||
-                (!fields.contains("body_range_count") && *entry > *end))
+            auto name_space = require("namespace");
+            auto status = require("status");
+            auto no_return = require("no_return");
+            auto has_signature = require("has_signature");
+            auto signature_id = require("signature_id");
+            if (!id || !space || !entry || !end || !name || !name_space || !status || !no_return || !has_signature ||
+                !signature_id || (*no_return != "0" && *no_return != "1") ||
+                (*has_signature != "0" && *has_signature != "1"))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid function state event"));
+            if ((*has_signature == "1" && signature_id->size() != 64U) ||
+                (*has_signature == "0" && !signature_id->empty()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Function prototype identity is invalid"));
             core::FunctionSnapshot function;
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
             function.name = std::move(*name);
-            // Historical function events had no namespace field, so absence remains the global namespace.
-            function.namespace_name = fields.contains("namespace") ? fields.at("namespace") : std::string{};
-            function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
-            function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
-            // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.
+            function.namespace_name = std::move(*name_space);
+            function.analysis_status = std::move(*status);
+            function.no_return = *no_return == "1";
+            // Collection sizes are bounded by the number of encoded fields before allocating any child vectors.
             const auto bounded_count = [&](std::string_view field) -> core::Result<std::uint64_t> {
                 if (!fields.contains(std::string{field}))
                     return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -2476,53 +2494,33 @@ private:
                 return *value;
             };
             {
-                if (fields.contains("body_range_count")) {
-                    auto count = bounded_count("body_range_count");
-                    if (!count)
-                        return std::unexpected(count.error());
-                    std::optional<std::uint64_t> maximum_end;
-                    for (std::uint64_t index = 0; index < *count; ++index) {
-                        const auto prefix = "body_range." + std::to_string(index) + ".";
-                        auto start_space = require(prefix + "start_space");
-                        auto start = number(prefix + "start");
-                        auto end_space = require(prefix + "end_space");
-                        auto range_end = number(prefix + "end");
-                        if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
-                            *start_space != function.key.entry.space.name() ||
-                            *end_space != function.key.entry.space.name() || !fields.contains(prefix + "start") ||
-                            !fields.contains(prefix + "end"))
-                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                     "Function body range is invalid"));
-                        function.body.add(core::AddressRange{
-                            core::Address{function.key.entry.space, *start},
-                            core::Address{function.key.entry.space, *range_end}});
-                        maximum_end = maximum_end ? std::max(*maximum_end, *range_end) : *range_end;
-                    }
-                    if ((maximum_end && *maximum_end != *end) || (!maximum_end && *end != 0U))
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Function body range summary disagrees with its serialized regions"));
-                } else {
-                    // Historical schema-1 snapshots stored only the maximum end and necessarily implied one range.
-                    function.body.add(
-                        core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
-                }
-            }
-            if (fields.contains("instruction_start_count")) {
-                auto count = bounded_count("instruction_start_count");
+                auto count = bounded_count("body_range_count");
                 if (!count)
                     return std::unexpected(count.error());
-                function.instruction_starts.reserve(static_cast<std::size_t>(*count));
+                std::optional<std::uint64_t> maximum_end;
                 for (std::uint64_t index = 0; index < *count; ++index) {
-                    const auto field = "instruction_start." + std::to_string(index);
-                    auto start = number(field);
-                    if (!fields.contains(field) || !start)
+                    const auto prefix = "body_range." + std::to_string(index) + ".";
+                    auto start_space = require(prefix + "start_space");
+                    auto start = number(prefix + "start");
+                    auto end_space = require(prefix + "end_space");
+                    auto range_end = number(prefix + "end");
+                    if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
+                        *start_space != function.key.entry.space.name() ||
+                        *end_space != function.key.entry.space.name())
                         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                 "Function instruction-start list is incomplete"));
-                    function.instruction_starts.push_back(*start);
+                                                                 "Function body range is invalid"));
+                    function.body.add(core::AddressRange{
+                        core::Address{function.key.entry.space, *start},
+                        core::Address{function.key.entry.space, *range_end}});
+                    maximum_end = maximum_end ? std::max(*maximum_end, *range_end) : *range_end;
                 }
+                if ((maximum_end && *maximum_end != *end) || (!maximum_end && *end != 0U) ||
+                    (maximum_end && *entry > *maximum_end))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function body range summary disagrees with its serialized regions"));
             }
-            if (fields.contains("block_count")) {
+            {
                 auto block_count = bounded_count("block_count");
                 if (!block_count)
                     return std::unexpected(block_count.error());
@@ -2532,14 +2530,9 @@ private:
                     auto id = require(prefix + "id");
                     auto kind = number(prefix + "kind");
                     auto range_count = bounded_count(prefix + "range_count");
-                    auto instruction_count = bounded_count(prefix + "instruction_count");
                     auto successor_count = bounded_count(prefix + "successor_count");
                     auto predecessor_count = bounded_count(prefix + "predecessor_count");
-                    if (!id || !kind || !range_count || !instruction_count || !successor_count || !predecessor_count ||
-                        !fields.contains(prefix + "kind") || !fields.contains(prefix + "range_count") ||
-                        !fields.contains(prefix + "instruction_count") ||
-                        !fields.contains(prefix + "successor_count") ||
-                        !fields.contains(prefix + "predecessor_count") ||
+                    if (!id || !kind || !range_count || !successor_count || !predecessor_count ||
                         *kind > std::to_underlying(core::BasicBlockKind::unknown))
                         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                                  "Function basic-block metadata is invalid"));
@@ -2553,30 +2546,24 @@ private:
                         auto end_space = require(range_prefix + "end_space");
                         auto range_end = number(range_prefix + "end");
                         if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
-                            !fields.contains(range_prefix + "start") || !fields.contains(range_prefix + "end"))
+                            *start_space != function.key.entry.space.name() ||
+                            *end_space != function.key.entry.space.name())
                             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                                      "Function basic-block range is invalid"));
                         block.ranges.add(
-                            core::AddressRange{core::Address{core::AddressSpaceId{std::move(*start_space)}, *start},
-                                               core::Address{core::AddressSpaceId{std::move(*end_space)}, *range_end}});
-                    }
-                    for (std::uint64_t index = 0; index < *instruction_count; ++index) {
-                        const auto field = prefix + "instruction." + std::to_string(index);
-                        auto address = number(field);
-                        if (!fields.contains(field) || !address)
-                            return std::unexpected(
-                                core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                  "Function basic-block instruction list is incomplete"));
-                        block.instruction_starts.push_back(*address);
+                            core::AddressRange{core::Address{function.key.entry.space, *start},
+                                               core::Address{function.key.entry.space, *range_end}});
                     }
                     for (std::uint64_t index = 0; index < *successor_count; ++index) {
-                        auto successor = require(prefix + "successor." + std::to_string(index));
+                        const auto field = prefix + "successor." + std::to_string(index);
+                        auto successor = require(field);
                         if (!successor)
                             return std::unexpected(successor.error());
                         block.successors.push_back(core::EntityId{std::move(*successor)});
                     }
                     for (std::uint64_t index = 0; index < *predecessor_count; ++index) {
-                        auto predecessor = require(prefix + "predecessor." + std::to_string(index));
+                        const auto field = prefix + "predecessor." + std::to_string(index);
+                        auto predecessor = require(field);
                         if (!predecessor)
                             return std::unexpected(predecessor.error());
                         block.predecessors.push_back(core::EntityId{std::move(*predecessor)});
@@ -2584,18 +2571,32 @@ private:
                     function.blocks.push_back(std::move(block));
                 }
             }
-            if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
+            if (*has_signature == "1") {
+                static constexpr std::array<std::string_view, 11> signature_fields{
+                    "signature.comment", "signature.return_type", "signature.calling_convention",
+                    "signature.compiler_spec_id", "signature.variadic", "signature.no_return",
+                    "signature.inline", "signature.this_call", "signature.source", "signature.parameter_count",
+                    "signature.return_storage_count"};
+                for (const auto field : signature_fields) {
+                    if (!fields.contains(std::string{field}))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "Function signature metadata is incomplete"));
+                }
                 core::FunctionSignature signature;
-                if (fields.contains("signature.comment"))
-                    signature.comment = fields.at("signature.comment");
+                signature.comment = fields.at("signature.comment");
                 signature.return_type = core::DataTypeId{fields.at("signature.return_type")};
                 signature.calling_convention.name = fields.at("signature.calling_convention");
-                if (fields.contains("signature.compiler_spec_id"))
-                    signature.calling_convention.compiler_spec_id = fields.at("signature.compiler_spec_id");
+                signature.calling_convention.compiler_spec_id = fields.at("signature.compiler_spec_id");
+                if ((fields.at("signature.variadic") != "0" && fields.at("signature.variadic") != "1") ||
+                    (fields.at("signature.no_return") != "0" && fields.at("signature.no_return") != "1") ||
+                    (fields.at("signature.inline") != "0" && fields.at("signature.inline") != "1") ||
+                    (fields.at("signature.this_call") != "0" && fields.at("signature.this_call") != "1"))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Function signature flags are invalid"));
                 signature.variadic = fields.at("signature.variadic") == "1";
                 signature.no_return = fields.at("signature.no_return") == "1";
-                signature.inline_hint = fields.contains("signature.inline") && fields.at("signature.inline") == "1";
-                signature.this_call = fields.contains("signature.this_call") && fields.at("signature.this_call") == "1";
+                signature.inline_hint = fields.at("signature.inline") == "1";
+                signature.this_call = fields.at("signature.this_call") == "1";
                 signature.source = fields.at("signature.source");
                 const auto parse_storage = [&](const std::string& prefix) -> std::optional<core::StorageLocation> {
                     const auto space = fields.find(prefix + "space");
@@ -2614,115 +2615,115 @@ private:
                         return std::nullopt;
                     }
                 };
-                if (fields.contains("signature.return_storage_count")) {
-                    const auto count = std::stoull(fields.at("signature.return_storage_count"));
-                    for (std::uint64_t index = 0; index < count; ++index) {
-                        const auto storage = parse_storage("signature.return_storage." + std::to_string(index) + ".");
+                auto return_storage_count = bounded_count("signature.return_storage_count");
+                if (!return_storage_count)
+                    return std::unexpected(return_storage_count.error());
+                for (std::uint64_t index = 0; index < *return_storage_count; ++index) {
+                    const auto prefix = "signature.return_storage." + std::to_string(index) + ".";
+                    const auto storage = parse_storage(prefix);
+                    if (!storage)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                 "Function return storage is invalid"));
+                    signature.return_storage.push_back(*storage);
+                }
+                auto parameter_count = bounded_count("signature.parameter_count");
+                if (!parameter_count)
+                    return std::unexpected(parameter_count.error());
+                signature.parameters.reserve(static_cast<std::size_t>(*parameter_count));
+                for (std::size_t index = 0; index < *parameter_count; ++index) {
+                    const auto prefix = "signature.parameter." + std::to_string(index) + ".";
+                    static constexpr std::array<std::string_view, 7> parameter_fields{
+                        "name", "type", "id", "ordinal", "indirect", "comment", "storage_count"};
+                    for (const auto field : parameter_fields) {
+                        if (!fields.contains(prefix + std::string{field}))
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt, "Function parameter metadata is incomplete"));
+                    }
+                    auto ordinal = number(prefix + "ordinal");
+                    auto storage_count = bounded_count(prefix + "storage_count");
+                    if (!ordinal || !storage_count || *ordinal > std::numeric_limits<std::uint32_t>::max() ||
+                        (fields.at(prefix + "indirect") != "0" && fields.at(prefix + "indirect") != "1"))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "Function parameter metadata is invalid"));
+                    core::FunctionParameter parameter;
+                    parameter.name = fields.at(prefix + "name");
+                    parameter.type = core::DataTypeId{fields.at(prefix + "type")};
+                    parameter.id = fields.at(prefix + "id");
+                    parameter.ordinal = static_cast<std::uint32_t>(*ordinal);
+                    parameter.indirect = fields.at(prefix + "indirect") == "1";
+                    parameter.comment = fields.at(prefix + "comment");
+                    for (std::uint64_t piece = 0; piece < *storage_count; ++piece) {
+                        const auto storage_prefix = prefix + "storage." + std::to_string(piece) + ".";
+                        const auto storage = parse_storage(storage_prefix);
                         if (!storage)
                             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                     "Function return storage is invalid"));
-                        signature.return_storage.push_back(*storage);
-                    }
-                }
-                const auto parameter_count =
-                    static_cast<std::size_t>(std::stoull(fields.at("signature.parameter_count")));
-                for (std::size_t index = 0; index < parameter_count; ++index) {
-                    const auto prefix = "signature.parameter." + std::to_string(index) + ".";
-                    core::FunctionParameter parameter{
-                        fields.at(prefix + "name"),
-                        core::DataTypeId{fields.at(prefix + "type")},
-                        {},
-                        static_cast<std::uint32_t>(std::stoul(fields.at(prefix + "ordinal"))),
-                        fields.contains(prefix + "indirect") && fields.at(prefix + "indirect") == "1",
-                        fields.contains(prefix + "comment") ? fields.at(prefix + "comment") : std::string{}};
-                    parameter.id = fields.contains(prefix + "id") ? fields.at(prefix + "id") : std::string{};
-                    if (fields.contains(prefix + "storage_count")) {
-                        const auto count = std::stoull(fields.at(prefix + "storage_count"));
-                        for (std::uint64_t piece = 0; piece < count; ++piece) {
-                            const auto storage = parse_storage(prefix + "storage." + std::to_string(piece) + ".");
-                            if (!storage)
-                                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                                         "Function parameter storage is invalid"));
-                            parameter.storage.push_back(*storage);
-                        }
+                                                                     "Function parameter storage is invalid"));
+                        parameter.storage.push_back(*storage);
                     }
                     signature.parameters.push_back(std::move(parameter));
                 }
                 function.signature = std::move(signature);
             }
-            const auto function_entry = function.key.entry;
-            replace_row(functions_, function_entry, std::move(function), journal);
+            const auto function_id = function.key.entity;
+            replace_row(functions_, function_id, std::move(function), journal);
         } else if (event.event_type == "SymbolStateChanged") {
-            if (event.schema_version != 1U && event.schema_version != 2U && event.schema_version != core::events::symbol_event_schema_version)
+            if (event.schema_version != core::events::symbol_event_schema_version ||
+                !core::events::has_supported_symbol_event_fields_v3(fields))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported"));
             auto id = require("id");
             auto name = require("name");
-            if (!id || !name)
+            auto serialized_address = require("address");
+            auto serialized_space = require("address_space");
+            auto serialized_external_identity = require("external_identity");
+            auto serialized_kind = require("kind");
+            auto serialized_primary = require("primary");
+            auto serialized_source = require("source");
+            auto serialized_priority = require("priority");
+            auto serialized_data_type = require("data_type");
+            auto serialized_supersedes = require("supersedes");
+            if (!id || !name || !serialized_address || !serialized_space || !serialized_external_identity ||
+                !serialized_kind || !serialized_primary || !serialized_source || !serialized_priority ||
+                !serialized_data_type || !serialized_supersedes)
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid symbol state event"));
             core::Symbol symbol;
             symbol.id = core::EntityId{std::move(*id)};
             symbol.name = std::move(*name);
-            symbol.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
-            if (const auto address = fields.find("address"); address != fields.end() && !address->second.empty()) {
+            symbol.namespace_name = fields.at("namespace");
+            if (!serialized_address->empty()) {
                 const auto offset = number("address");
                 if (!offset)
                     return std::unexpected(offset.error());
-                std::string address_space{"ram"};
-                if (event.schema_version >= 2U) {
-                    const auto serialized_space = require("address_space");
-                    if (!serialized_space || serialized_space->empty())
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt, "Addressed symbol event has no address space"));
-                    address_space = *serialized_space;
-                }
-                symbol.address = core::Address{core::AddressSpaceId{std::move(address_space)}, *offset};
-            }
-            if (const auto priority = fields.find("priority"); priority != fields.end())
-                symbol.source_priority = std::stoi(priority->second);
-            if (event.schema_version == 1U) {
-                // Historical symbol rows omitted classification; stable PE/PDB identity prefixes recover the two
-                // imported categories whose consumers require trusted origin metadata during legacy replay.
-                if (symbol.id.value().starts_with("import-")) {
-                    symbol.kind = core::SymbolKind::external;
-                    symbol.primary = true;
-                    symbol.source = core::SymbolSource::import;
-                } else if (symbol.id.value().starts_with("pdb-")) {
-                    symbol.kind = core::SymbolKind::data;
-                    symbol.primary = true;
-                    symbol.source = core::SymbolSource::pdb;
-                }
-            } else {
-                const auto serialized_external_identity = require("external_identity");
-                const auto serialized_kind = require("kind");
-                const auto serialized_primary = require("primary");
-                const auto serialized_source = require("source");
-                const auto serialized_supersedes = require("supersedes");
-                if (!serialized_external_identity || !serialized_kind || !serialized_primary || !serialized_source ||
-                    !serialized_supersedes)
+                if (serialized_space->empty())
                     return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "Symbol event metadata is incomplete"));
-                const auto kind = core::events::parse_symbol_kind_key(*serialized_kind);
-                const auto source = core::events::parse_symbol_source_key(*serialized_source);
-                if (!kind || !source || (*serialized_primary != "0" && *serialized_primary != "1"))
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event metadata is invalid"));
-                symbol.external_identity = *serialized_external_identity;
-                symbol.kind = *kind;
-                symbol.primary = *serialized_primary == "1";
-                symbol.source = *source;
-                if (!serialized_supersedes->empty())
-                    symbol.supersedes_symbol_id = core::EntityId{*serialized_supersedes};
+                        core::DiagnosticCode::event_corrupt, "Addressed symbol event has no valid address space"));
+                symbol.address = core::Address{core::AddressSpaceId{std::move(*serialized_space)}, *offset};
+            } else if (!serialized_space->empty()) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Unaddressed symbol event has an address space"));
             }
-            // Only v3 symbol events carry type identity; older durable rows replay as untyped symbols.
-            if (event.schema_version >= 3U) {
-                const auto serialized_data_type = require("data_type");
-                if (!serialized_data_type)
-                    return std::unexpected(serialized_data_type.error());
-                if (!serialized_data_type->empty())
-                    symbol.data_type = core::DataTypeId{*serialized_data_type};
-            }
+            const auto kind = core::events::parse_symbol_kind_key(*serialized_kind);
+            const auto source = core::events::parse_symbol_source_key(*serialized_source);
+            if (!kind || !source || (*serialized_primary != "0" && *serialized_primary != "1"))
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event metadata is invalid"));
+            std::int32_t priority{};
+            const auto [priority_end, priority_error] = std::from_chars(
+                serialized_priority->data(), serialized_priority->data() + serialized_priority->size(), priority);
+            if (priority_error != std::errc{} ||
+                priority_end != serialized_priority->data() + serialized_priority->size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol event priority is invalid"));
+            symbol.external_identity = std::move(*serialized_external_identity);
+            symbol.kind = *kind;
+            symbol.primary = *serialized_primary == "1";
+            symbol.source = *source;
+            symbol.source_priority = priority;
+            if (!serialized_data_type->empty())
+                symbol.data_type = core::DataTypeId{*serialized_data_type};
+            if (!serialized_supersedes->empty())
+                symbol.supersedes_symbol_id = core::EntityId{*serialized_supersedes};
             const auto symbol_id = symbol.id;
             replace_row(symbols_, symbol_id, std::move(symbol), journal);
         }
@@ -2748,8 +2749,8 @@ private:
     std::map<std::string, core::Address> instruction_override_addresses_;
     /// Current chunk publications indexed by exact producer/candidate owner and aligned scope.
     std::map<listing::ListingChunkScopeOwner, std::set<std::uint64_t>> listing_chunk_scopes_;
-    /// Projected function records owned or indexed by this value.
-    std::map<core::Address, core::FunctionSnapshot> functions_;
+    /// Projected function records keyed by stable identity so candidates may share an entry address.
+    std::map<core::EntityId, core::FunctionSnapshot> functions_;
     /// Current memory regions indexed by their stable project entity identities.
     std::map<core::EntityId, core::MemoryRegion> regions_;
     /// Current symbol snapshots indexed by their stable project entity identities.
@@ -2768,8 +2769,8 @@ private:
     std::optional<core::Error> reference_query_error_;
     /// Snapshot creation failure retained so listing reads do not report mixed active publications.
     std::optional<core::Error> listing_query_error_;
-    /// Current data-type descriptors indexed by stable type identity.
-    std::map<std::string, core::DataTypeDescriptor> types_;
+    /// Immutable data-type descriptors shared by projection snapshots and indexed by stable type identity.
+    std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> types_;
     /// Generated data-type file bindings indexed by file identity.
     std::map<std::string, core::DataTypeFileBinding> type_files_;
     /// Revision at which each data type was last modified.

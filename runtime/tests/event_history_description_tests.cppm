@@ -121,47 +121,6 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     EXPECT_NE((*replayed_initial)->summary.description.find("Recorded data type"), std::string::npos);
     EXPECT_EQ((*replayed_initial)->summary.description.find("Renamed field"), std::string::npos);
 
-    core::DataTypeDescriptor legacy_type;
-    legacy_type.id = "type-legacy-structure";
-    legacy_type.path = "/legacy/LegacyStructure";
-    legacy_type.name = "LegacyStructure";
-    legacy_type.kind = core::DataTypeKind::structure;
-    legacy_type.size = 4U;
-    legacy_type.alignment = 4U;
-    const std::map<std::string, std::string> legacy_fields{
-        {"id", legacy_type.id}, {"name", legacy_type.name}, {"kind", "structure"}, {"size", "4"},
-        {"alignment", "4"}};
-    core::events::EventDraft legacy_draft{project,
-                                          "type",
-                                          legacy_type.id,
-                                          "TypeStateChanged",
-                                          1U,
-                                          correlation,
-                                          std::nullopt,
-                                          "type",
-                                          "legacy-type-state-v1",
-                                          core::events::encode_fields(legacy_fields)};
-    const auto legacy_event = append_event_history_event(**opened_log, projection_store, legacy_draft);
-    ASSERT_TRUE(legacy_event);
-    legacy_type.revision = 1U;
-    core::DataTypeField legacy_member;
-    legacy_member.id = "legacy-field-stable-id";
-    legacy_member.name = "payload";
-    legacy_member.type_id = "type-u32";
-    legacy_member.offset = 0U;
-    legacy_member.length = 4U;
-    legacy_type.fields.push_back(legacy_member);
-    const auto legacy_update = append_event_history_event(
-        **opened_log, projection_store, core::events::type_state_changed(project, legacy_type, correlation));
-    ASSERT_TRUE(legacy_update);
-    const auto legacy_page = projection_store.event_history_page(core::events::EventHistoryFilter{
-        .target_kind = "type", .target_id = legacy_type.id, .page_size = 10U});
-    ASSERT_TRUE(legacy_page);
-    ASSERT_EQ(legacy_page->items.size(), 2U);
-    SCOPED_TRACE(legacy_page->items.front().description);
-    EXPECT_NE(legacy_page->items.front().description.find("prior event schema did not retain"), std::string::npos);
-    EXPECT_EQ(legacy_page->items.front().description.find("Added field"), std::string::npos);
-
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }

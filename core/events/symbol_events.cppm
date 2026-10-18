@@ -12,6 +12,19 @@ export namespace recode::core::events {
 /// Current durable schema for SymbolStateChanged payloads.
 inline constexpr std::uint32_t symbol_event_schema_version{3};
 
+/// Validates the exact field set owned by the active SymbolStateChanged format.
+/// @param fields Decoded key-value payload fields from one symbol event.
+/// @return True only when every active field is present and no unsupported field was added.
+[[nodiscard]] inline bool has_supported_symbol_event_fields_v3(const std::map<std::string, std::string>& fields) {
+    static constexpr std::array<std::string_view, 12> required_fields{
+        "id", "address", "address_space", "external_identity", "name", "namespace",
+        "kind", "primary", "source", "priority", "data_type", "supersedes"};
+    return fields.size() == required_fields.size() &&
+           std::ranges::all_of(required_fields, [&](std::string_view field) {
+               return fields.contains(std::string{field});
+           });
+}
+
 /// Converts a symbol kind to its stable descriptive event token.
 /// @param kind Semantic category assigned to the symbol by its producer.
 /// @return Stable token stored in event history, independent of enum ordinals.

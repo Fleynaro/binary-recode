@@ -108,6 +108,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
     function.key = FunctionKey{EntityId{"function-cfg"}, Address{ram, 0x1400}};
     function.name = "conditional_flow";
     function.instruction_starts = {0x1400, 0x1402, 0x1404};
+    function.body.add(AddressRange{Address{ram, 0x1400}, Address{ram, 0x1404}});
 
     BasicBlock entry;
     entry.id = EntityId{"function-cfg.block.0"};
@@ -127,25 +128,39 @@ TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
     const auto event =
         events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
     const auto fields = events::decode_fields(event.payload);
-    EXPECT_EQ(fields.at("instruction_start_count"), "3");
-    EXPECT_EQ(fields.at("instruction_start.2"), "5124");
+    EXPECT_EQ(event.schema_version, events::function_event_schema_version);
+    EXPECT_TRUE(events::has_supported_function_event_fields_v2(fields));
+    EXPECT_FALSE(fields.contains("instruction_start_count"));
+    EXPECT_FALSE(fields.contains("block.0.instruction_count"));
     EXPECT_EQ(fields.at("block_count"), "2");
     EXPECT_EQ(fields.at("block.0.id"), "function-cfg.block.0");
     EXPECT_EQ(fields.at("block.0.kind"), std::to_string(static_cast<unsigned>(BasicBlockKind::entry)));
     EXPECT_EQ(fields.at("block.0.range_count"), "1");
     EXPECT_EQ(fields.at("block.0.range.0.start"), "5120");
     EXPECT_EQ(fields.at("block.0.range.0.end"), "5123");
-    EXPECT_EQ(fields.at("block.0.instruction_count"), "2");
-    EXPECT_EQ(fields.at("block.0.instruction.1"), "5122");
     EXPECT_EQ(fields.at("block.0.successor_count"), "1");
     EXPECT_EQ(fields.at("block.0.successor.0"), "function-cfg.block.1");
     EXPECT_EQ(fields.at("block.1.predecessor.0"), "function-cfg.block.0");
+
+    // Listing-derived address vectors must not create different durable revisions when the ranges and CFG are unchanged.
+    auto derived_membership_only = function;
+    derived_membership_only.instruction_starts.clear();
+    derived_membership_only.blocks[0].instruction_starts = {0x1401, 0x1403};
+    derived_membership_only.blocks[1].instruction_starts.clear();
+    const auto derived_membership_event = events::function_state_changed(
+        ProjectId{"codec-project"}, derived_membership_only, CorrelationId{"codec-correlation"});
+    EXPECT_EQ(derived_membership_event.payload, event.payload);
+    EXPECT_EQ(derived_membership_event.idempotency_key, event.idempotency_key);
 
     auto changed = function;
     changed.blocks[0].successors.clear();
     const auto changed_event =
         events::function_state_changed(ProjectId{"codec-project"}, changed, CorrelationId{"codec-correlation"});
     EXPECT_NE(event.idempotency_key, changed_event.idempotency_key);
+
+    auto unsupported = fields;
+    unsupported.emplace("function.extra", "1");
+    EXPECT_FALSE(events::has_supported_function_event_fields_v2(unsupported));
 }
 
 } // namespace

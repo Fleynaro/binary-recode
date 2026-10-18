@@ -132,13 +132,12 @@ public:
         drafts.push_back(core::events::project_inputs_changed(config.id, config.primary_artifact, correlation));
         for (const auto& region : image_output->regions())
             drafts.push_back(core::events::memory_state_changed(config.id, region, correlation));
-        for (const auto& symbol : loaded->exported_symbols)
-            drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
-        for (const auto& symbol : loaded->imported_symbols)
-            drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
         telemetry::Span initial_commit_span{"project.load.initial_commit", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "project"};
         initial_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
+        initial_commit_span.attribute(
+            "recode.pe.symbol_count",
+            static_cast<std::int64_t>(loaded->exported_symbols.size() + loaded->imported_symbols.size()));
         if (const auto committed = commit(drafts, std::nullopt); !committed) {
             state.status = ProjectStatus::failed;
             initial_commit_span.fail(committed.error(), "initial_fact_commit");
@@ -146,6 +145,55 @@ public:
             return std::unexpected(committed.error());
         }
         initial_commit_span.result("committed");
+        constexpr std::size_t maximum_symbols_per_commit{128U};
+        std::vector<core::events::EventDraft> symbol_batch;
+        symbol_batch.reserve(maximum_symbols_per_commit);
+        std::size_t committed_symbol_count{};
+        std::size_t symbol_batch_count{};
+        telemetry::Span symbol_commit_span{"project.load.symbol_commit", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "project"};
+        symbol_commit_span.attribute(
+            "recode.pe.symbol_count",
+            static_cast<std::int64_t>(loaded->exported_symbols.size() + loaded->imported_symbols.size()));
+        // PE discovery can produce large symbol sets; bound staged event drafts while preserving one event per symbol.
+        const auto commit_symbol_batch = [&]() -> core::Result<void> {
+            if (symbol_batch.empty())
+                return {};
+            const auto committed = commit(symbol_batch, std::nullopt);
+            if (!committed)
+                return std::unexpected(committed.error());
+            committed_symbol_count += symbol_batch.size();
+            ++symbol_batch_count;
+            symbol_batch.clear();
+            return {};
+        };
+        const auto append_symbols = [&](const auto& symbols) -> core::Result<void> {
+            for (const auto& symbol : symbols) {
+                symbol_batch.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
+                if (symbol_batch.size() == maximum_symbols_per_commit)
+                    if (const auto committed = commit_symbol_batch(); !committed)
+                        return std::unexpected(committed.error());
+            }
+            return {};
+        };
+        core::Result<void> symbol_publication;
+        if (const auto exported = append_symbols(loaded->exported_symbols); !exported)
+            symbol_publication = std::unexpected(exported.error());
+        if (symbol_publication)
+            if (const auto imported = append_symbols(loaded->imported_symbols); !imported)
+                symbol_publication = std::unexpected(imported.error());
+        if (symbol_publication)
+            symbol_publication = commit_symbol_batch();
+        symbol_commit_span.attribute("recode.event.committed_count",
+                                     static_cast<std::int64_t>(committed_symbol_count));
+        symbol_commit_span.attribute("recode.event.batch_count", static_cast<std::int64_t>(symbol_batch_count));
+        if (!symbol_publication) {
+            state.status = ProjectStatus::failed;
+            symbol_commit_span.fail(symbol_publication.error(), "symbol_publication");
+            span.fail(symbol_publication.error(), "symbol_publication");
+            return std::unexpected(symbol_publication.error());
+        }
+        symbol_commit_span.result("committed");
         if (config.sleigh_specification.empty())
             config.sleigh_specification = std::filesystem::path(SLEIGH_RUNTIME_SPECIFICATION_DIR) / "x86-64.sla";
         telemetry::Span decoder_open_span{"project.load.decoder_open", telemetry::current_operation_id(),
