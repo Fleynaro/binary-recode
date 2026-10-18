@@ -7,16 +7,16 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v20-a1a60ef58e69f680d73a70216cae39b5f56d016e0b2433f16e2df5725c2aaf88` |
+| Model identity | `psm-model-sha256-v20-5b167ffe216fe93cd0c4abe93b51006c7c952e805d115f58fb1a6221d13b5072` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 5 / 72 / 103 |
-| Memory accesses / transparent queries | 15 / 1 |
+| Memory accesses / transparent queries | 15 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 171 / 17 / 148 / 2 |
+| Relations / fields / type uses / frontiers | 172 / 18 / 148 / 3 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -411,6 +411,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G7 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G7 | 24 | 4 bytes | whole access | O166 * 16 | read | unknown (no typed use) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
 | G7 | 28 | 4 bytes | whole access | O166 * 16 | read | integer (32 bits, must) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
+| G7 | 28 | 4 bytes | [1,32) | O166 * 16 | read | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
 | G7 | 28 | 4 bytes | whole access | O166 * 16 | write | integer (32 bits, must) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
 | G7 | 28 | 4 bytes | [0,1) | O166 * 16 | write | integer (1 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
 | G7 | 28 | 4 bytes | [1,32) | O166 * 16 | write | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
@@ -426,7 +427,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S2 | G4 | 1 | no | +0x8/4B / R | F7 |
 | S3 | G5 | 1 | yes | +0x4/4B strides{16,128} / R | F8 |
 | S4 | G6 | 2 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{20} / R | F9, F10 |
-| S5 | G7 | 5 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{16} / R<br>+0x1c/4B strides{16} / RW / integer<br>+0x1c/4B bits[0,1) strides{16} / W / integer<br>+0x1c/4B bits[1,32) strides{16} / W / integer | F11, F12, F13, F14, F15, F16 |
+| S5 | G7 | 5 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{16} / R<br>+0x1c/4B strides{16} / RW / integer<br>+0x1c/4B bits[0,1) strides{16} / W / integer<br>+0x1c/4B bits[1,32) strides{16} / RW / integer | F11, F12, F13, F14, F15, F16, F17 |
 
 ## Object origin evidence
 
@@ -748,6 +749,7 @@ flowchart LR
   O128["F3 / V18"]
   O129["F3 / V19"]
   O130["F3 / V20"]
+  O148["F4 / op18"]
   O150["F4 / V1"]
   O151["F4 / V2"]
   O152["F4 / V3"]
@@ -788,6 +790,7 @@ flowchart LR
   O163 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c7 / boundary O148| O156
   O157 -->|address expression / delta +12 bytes / address calculation / unspecified to unspecified / c7 / boundary O148| O160
   O161 -->|exact bits / mask / 1..32 to 1..32 / c- / boundary O147| O162
+  O162 -->|exact bits / exact identity / 1..32 to 1..32 / c- / boundary O148| O148
   O35 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O19
   O36 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O19
   O37 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O1| O20
@@ -963,6 +966,7 @@ flowchart LR
 | address expression / delta +16 bytes | address calculation | O163 | unspecified | O156 | unspecified | 7 | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | 148 |
 | address expression / delta +12 bytes | address calculation | O157 | unspecified | O160 | unspecified | 7 | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | 148 |
 | exact bits | mask | O161 | [1,32) | O162 | [1,32) | - | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | 147 |
+| exact bits | exact identity | O162 | [1,32) | O148 | [1,32) | - | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | 148 |
 | computed dependency | address calculation | O35 | unspecified | O19 | unspecified | - | `true` | may | 0 |
 | computed dependency | address calculation | O36 | unspecified | O19 | unspecified | - | `true` | may | 0 |
 | computed dependency | memory load | O37 | unspecified | O20 | unspecified | - | `true` | may | 1 |
@@ -1150,4 +1154,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **opaque_address_root** at `wrapped_shift_reader/O6` / G4 / context C2: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
+- **unmodeled_dependency_relation** at `particle_batch_reader/V12` / context C7 / bits [1,32): Transparent value flow stopped before every packed-field route was resolved.
 - **unclassified_local_discriminator_guard** at `struct_of_arrays_reader/V17` / G0: Same-object discriminator and caller-context analysis returned an open frontier.

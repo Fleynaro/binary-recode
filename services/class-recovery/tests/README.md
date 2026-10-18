@@ -170,6 +170,12 @@ documentation-only oracles and are never passed to the analyzer.
   regular type-shape graph and snapshot codec retain this affine coordinate; see its paired
   [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
+- [class_recovery_packed_demand_integration_tests.cppm](class_recovery_packed_demand_integration_tests.cppm)
+  verifies that packed-value demand is propagated backward through width-preserving copies before Class Recovery
+  selects memory reads for transparent range-flow queries. Its single eight-byte read feeds independent floating and
+  integer SUBPIECE lanes, with paired semantic and raw value-flow reports at
+  [PackedDemandAcrossExactCopyBeforeSubpiece](reports/semantic_model/PackedDemandAcrossExactCopyBeforeSubpiece.md)
+  and [the bitfield Global DFG report](reports/global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

@@ -14,6 +14,7 @@ import recode.core.hypothesis;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.packed_value_flow;
 import recode.service.class_recovery.regular_type_graph;
 import recode.service.class_recovery.type_constraints;
 import recode.service.class_recovery.snapshot_codec;
@@ -8069,6 +8070,19 @@ public:
             }
         };
 
+        telemetry::Span packed_flow_span{"class_recovery.packed_value_projection",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "class_recovery"};
+        const auto packed_flow_query_start = model->statistics.value_flow_queries;
+        const auto packed_flow_transition_start = model->statistics.value_flow_transitions;
+        const auto packed_flow_field_start = model->fields.size();
+        const auto packed_flow_frontier_start = model->frontiers.size();
+        std::uint64_t packed_demand_seed_count{};
+        std::uint64_t packed_demand_transfer_edge_count{};
+        std::uint64_t packed_demand_value_count{};
+        std::uint64_t packed_read_candidate_count{};
+        std::uint64_t packed_read_query_count{};
+
         for (auto& item : work) {
             const auto& graph = *item.graph;
             std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
@@ -8079,18 +8093,25 @@ public:
                 values.emplace(value.id, &value);
             for (const auto& operation : graph.operations)
                 operations.emplace(operation.id, &operation);
+
+            // Demand is discovered across the whole graph before querying any LOAD so multiple lanes share one
+            // bounded reverse closure. Only range-sensitive consumers and exact-width/pass-through extensions are
+            // followed; computed arithmetic remains the transparent-flow engine's semantic boundary.
+            const auto packed_demand = discover_packed_value_flow_demand(
+                graph, static_cast<std::size_t>(policy.maximum_work_items));
+            packed_demand_seed_count += packed_demand.consumer_input_seed_count;
+            packed_demand_transfer_edge_count += packed_demand.transparent_transfer_edge_count;
+            packed_demand_value_count += packed_demand.value_ids.size();
+            if (!packed_demand.complete) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "packed_demand_work_budget", std::nullopt, std::nullopt,
+                    "Packed consumer demand closure exceeded its state budget or referenced a missing local value; "
+                    "some candidate memory reads may not have received transparent-flow queries."});
+            }
             for (const auto& access : graph.memory_accesses) {
                 if (access.is_write || !access.content_value)
                     continue;
-                if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
-                    model->complete = false;
-                    model->frontiers.push_back(SemanticFrontier{
-                        "value_flow_query_budget", item.operation_occurrences.contains(access.operation)
-                            ? std::optional<std::uint32_t>{item.operation_occurrences.at(access.operation)}
-                            : std::nullopt,
-                        std::nullopt, "The configured transparent-flow budget omitted a packed read query."});
-                    continue;
-                }
                 const auto load_value = values.find(*access.content_value);
                 const auto load_occurrence = item.value_occurrences.find(*access.content_value);
                 const auto memory_operation = operations.find(access.operation);
@@ -8098,22 +8119,18 @@ public:
                     memory_operation == operations.end() ||
                     memory_operation->second->low_pcode.opcode != PcodeOpcode::load)
                     continue;
-                bool promising = false;
-                for (const auto& use : load_value->second->uses) {
-                    const auto consumer = operations.find(use.consumer);
-                    if (consumer == operations.end())
-                        continue;
-                    const auto opcode = consumer->second->low_pcode.opcode;
-                    if (opcode == PcodeOpcode::subpiece || opcode == PcodeOpcode::piece ||
-                        opcode == PcodeOpcode::insert || opcode == PcodeOpcode::int_and ||
-                        opcode == PcodeOpcode::int_left || opcode == PcodeOpcode::int_right ||
-                        opcode == PcodeOpcode::int_sright) {
-                        promising = true;
-                        break;
-                    }
-                }
-                if (!promising)
+                ++packed_read_candidate_count;
+                if (!packed_demand.value_ids.contains(*access.content_value))
                     continue;
+                if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "value_flow_query_budget", item.operation_occurrences.contains(access.operation)
+                            ? std::optional<std::uint32_t>{item.operation_occurrences.at(access.operation)}
+                            : std::nullopt,
+                        std::nullopt, "The configured transparent-flow budget omitted a demanded packed read query."});
+                    continue;
+                }
                 GlobalDfgValueFlowPolicy flow_policy;
                 flow_policy.query = policy.query;
                 flow_policy.query.expected_graph_version = graph.graph_version;
@@ -8124,6 +8141,7 @@ public:
                 const auto flow = global_dfg.forward_value_flow(
                     GlobalDfgValueFlowOrigin{graph.function, *access.content_value, graph.graph_version, {}},
                     flow_policy);
+                ++packed_read_query_count;
                 ++model->statistics.value_flow_queries;
                 model->statistics.value_flow_transitions += flow.transitions.size();
                 const auto container_bits = load_value->second->storage
@@ -8295,6 +8313,51 @@ public:
                 }
             }
         }
+
+        const auto packed_flow_frontier_count = model->frontiers.size() - packed_flow_frontier_start;
+        packed_flow_span.attribute("class_recovery.function_count", static_cast<std::int64_t>(work.size()));
+        packed_flow_span.attribute("class_recovery.demand_consumer_input_seed_count",
+                                   static_cast<std::int64_t>(packed_demand_seed_count));
+        packed_flow_span.attribute("class_recovery.demand_transfer_edge_count",
+                                   static_cast<std::int64_t>(packed_demand_transfer_edge_count));
+        packed_flow_span.attribute("class_recovery.demanded_value_count",
+                                   static_cast<std::int64_t>(packed_demand_value_count));
+        packed_flow_span.attribute("class_recovery.read_candidate_count",
+                                   static_cast<std::int64_t>(packed_read_candidate_count));
+        packed_flow_span.attribute("class_recovery.read_query_count",
+                                   static_cast<std::int64_t>(packed_read_query_count));
+        packed_flow_span.attribute("class_recovery.query_count_delta",
+                                   static_cast<std::int64_t>(
+                                       model->statistics.value_flow_queries - packed_flow_query_start));
+        packed_flow_span.attribute("class_recovery.transition_count_delta",
+                                   static_cast<std::int64_t>(
+                                       model->statistics.value_flow_transitions - packed_flow_transition_start));
+        packed_flow_span.attribute("class_recovery.logical_field_count",
+                                   static_cast<std::int64_t>(model->fields.size() - packed_flow_field_start));
+        packed_flow_span.attribute("class_recovery.frontier_count",
+                                   static_cast<std::int64_t>(packed_flow_frontier_count));
+        packed_flow_span.result(packed_flow_frontier_count == 0U ? "complete" : "partial");
+        telemetry::log_required(
+            packed_flow_frontier_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", packed_flow_frontier_count == 0U
+                                   ? "Packed value-flow projection completed"
+                                   : "Packed value-flow projection retained unresolved frontiers",
+            std::array{telemetry::Field{"demand_consumer_input_seed_count",
+                                        static_cast<std::int64_t>(packed_demand_seed_count)},
+                       telemetry::Field{"demand_transfer_edge_count",
+                                        static_cast<std::int64_t>(packed_demand_transfer_edge_count)},
+                       telemetry::Field{"demanded_value_count",
+                                        static_cast<std::int64_t>(packed_demand_value_count)},
+                       telemetry::Field{"read_candidate_count",
+                                        static_cast<std::int64_t>(packed_read_candidate_count)},
+                       telemetry::Field{"read_query_count", static_cast<std::int64_t>(packed_read_query_count)},
+                       telemetry::Field{"query_count_delta", static_cast<std::int64_t>(
+                                                                model->statistics.value_flow_queries -
+                                                                packed_flow_query_start)},
+                       telemetry::Field{"logical_field_count",
+                                        static_cast<std::int64_t>(model->fields.size() - packed_flow_field_start)},
+                       telemetry::Field{"frontier_count",
+                                        static_cast<std::int64_t>(packed_flow_frontier_count)}});
 
         const auto full_bit_range = [](const std::optional<StorageLocation>& storage)
             -> std::optional<SemanticBitRange> {

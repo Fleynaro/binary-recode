@@ -45,9 +45,16 @@ semantic model.
   views across multiple call boundaries while every row retains its immediate parent, callsite, actual argument,
   invocation context, and weakest certainty; following the provenance chain reaches the original machine access and
   its function-local guard. Iterative call-graph SCC analysis allows local evidence to cross one recursive-component
-  edge and prevents projected rows from circulating within that component. Computed, affine-indexed, cyclic-address,
-  and ambiguous receiver routes remain unprojected and visible as local evidence. Projection work and row counts are
-  bounded and reported through aggregate span attributes and explicit frontiers.
+  edge and prevents projected rows from circulating within that component. Complete normalized affine-indexed
+  receivers can additionally project field coordinates while preserving their index occurrence and stride; such
+  coordinates never imply value or object identity. Opaque, cyclic-address, and ambiguous receiver routes remain
+  unprojected and visible as local evidence. Projection work and row counts are bounded and reported through aggregate
+  span attributes and explicit frontiers.
+- [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
+  sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
+  It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a
+  physical LOAD reaches SUBPIECE or bit operations through an intermediate exact copy. Arithmetic remains a boundary;
+  the module selects which transparent Global DFG queries to issue and never creates value-flow or exact-copy facts.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
   matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed

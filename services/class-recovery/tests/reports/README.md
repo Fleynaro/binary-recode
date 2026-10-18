@@ -54,6 +54,10 @@ Markdown golden snapshot comparison.
   view. The report preserves the RDX occurrence and stride in both the field formula and recursive type-shape graph,
   while leaving the computed address distinct from exact-copy and same-object identity; the paired raw Low-P-code/DFG
   report is [here](global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
+- [Packed demand through a copy](semantic_model/PackedDemandAcrossExactCopyBeforeSubpiece.md) shows one physical
+  eight-byte LOAD whose low and high lanes are only consumed after a same-width COPY. The semantic report keeps the
+  physical word separate from its two logical four-byte ranges; the paired raw value-flow report is under
+  [global_dfg/bitfields/](global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
 - [Tagged-pointer report](semantic_model/TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate.md) preserves the
   `[3,64)` exact range map from `INT_AND`, rejects full pointer identity, and keeps the pointee view behind an explicit
   opaque-address frontier. [Signed-relative-pointer report](semantic_model/RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate.md)

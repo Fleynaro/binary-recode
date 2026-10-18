@@ -1552,6 +1552,18 @@ remain open.
 
 **Gate:** full observable packed layouts recovered; no computed exact-copy claim, artificial sink requirement, erased overlap or unrelated-lane tag propagation.
 
+2026-10-18 continuation: packed-read selection now discovers range-sensitive consumer demand across a whole local graph,
+then propagates it backward through only width-preserving COPY/CAST and source-preserving zero/sign extensions before
+issuing transparent Global DFG queries. This closes a concrete false negative for `LOAD -> COPY -> SUBPIECE` while
+leaving arithmetic as a computed-dependency boundary. The new paired report
+[`PackedDemandAcrossExactCopyBeforeSubpiece`](../../services/class-recovery/tests/reports/semantic_model/PackedDemandAcrossExactCopyBeforeSubpiece.md)
+shows one physical eight-byte LOAD, an exact full-width COPY, independent low/high lane maps, and floating/integer
+consumer evidence; the raw report is under
+[`global_dfg/bitfields/`](../../services/class-recovery/tests/reports/global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
+The focused fixture also checks shared multi-consumer demand, demand-state budget exhaustion, stage telemetry, and
+transparent traversal. This is an incremental demand-discovery fix, not completion of P6: wide STORE coverage,
+endian/overlap variants, arithmetic update composition, and the no-artificial-sink acceptance gate remain open.
+
 ### P7 — Dispatch feedback and hierarchy evidence
 
 - [ ] Implement table/slot target discovery, context-qualified target proofs and productive overlay rounds.
