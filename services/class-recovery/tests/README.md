@@ -8,9 +8,12 @@ documentation-only oracles and are never passed to the analyzer.
 
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
-  exact Low P-code operations, ABI pointer width, field ranges, relations, and explicit unresolved frontiers. Its raw
-  validation returns an assertion result that each fixture must check before semantic construction, and can constrain
-  both the exact Low P-code opcode and memory address space. It never supplies fixture type names as analyzer inputs.
+  exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
+  unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic
+  construction, requires at least one independent machine access or call, and can constrain the exact opcode, memory
+  address space, call kind, and direct target. The oracle consumes only function keys and immutable graphs, so main
+  integration tests can use it without importing report-only source sketches. It never supplies fixture type names as
+  analyzer inputs.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written

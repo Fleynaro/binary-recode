@@ -35,6 +35,7 @@ using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
+using namespace recode::services::class_recovery::tests::fixture_oracle;
 using recode::services::global_dfg::tests::function_input;
 using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::memory_space;
@@ -529,9 +530,124 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
         report_functions.push_back({input, *graph, std::move(source_oracle)});
     }
 
+    /// Selects a report graph by its machine function name without consulting its explanatory source sketch.
+    /// @param name Exact function label carried by the fixture's raw Low P-code input.
+    /// @return Iterator to the graph record or the end iterator when the named machine input is absent.
+    const auto report_function_named = [&](std::string_view name) {
+        return std::ranges::find_if(report_functions, [&](const SemanticReportFunction& function) {
+            return function.input.function.name == name;
+        });
+    };
+    const auto reader_report = report_function_named("psm_shared_object_reader");
+    const auto vehicle_report = report_function_named("psm_vehicle_guarded_caller");
+    const auto ped_report = report_function_named("psm_ped_guarded_caller");
+    const auto unknown_report = report_function_named("psm_unknown_guard_caller");
+    ASSERT_NE(reader_report, report_functions.end());
+    ASSERT_NE(vehicle_report, report_functions.end());
+    ASSERT_NE(ped_report, report_functions.end());
+    ASSERT_NE(unknown_report, report_functions.end());
+
+    FixtureOracleManifest shared_guard_manifest;
+    shared_guard_manifest.case_id = "s1-5-shared-reader-distinct-discriminator-contexts";
+    shared_guard_manifest.abi_profile_id = abi_profile.id;
+    shared_guard_manifest.pointer_width_bits = 64U;
+    shared_guard_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{reader_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, reader_entry}, 1U},
+            8U, false, 0x18, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{vehicle_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, vehicle_caller_entry}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{vehicle_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, vehicle_caller_entry + 2U}, 2U},
+            8U, false, 0x50, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{ped_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, ped_caller_entry}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{ped_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, ped_caller_entry + 2U}, 2U},
+            4U, false, 0x58, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    shared_guard_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{reader_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, reader_entry}, 1U},
+            0x18, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{vehicle_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, vehicle_caller_entry + 2U}, 2U},
+            0x50, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{ped_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, ped_caller_entry + 2U}, 2U},
+            0x58, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    shared_guard_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{vehicle_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, vehicle_caller_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{ped_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, ped_caller_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{unknown_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, unknown_caller_entry}, 1U},
+            GlobalDfgCallKind::direct, reader_entry},
+    };
+    const auto shared_guard_graphs = oracle_function_graphs(report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(shared_guard_manifest, shared_guard_graphs));
+
+    // The guard and CALL must share one machine-entry receiver value; this rejects coincident numeric tags from
+    // unrelated values as evidence for a common discriminator subject.
+    const auto require_shared_receiver_route = [&](const SemanticReportFunction& caller) {
+        const auto receiver = std::ranges::find_if(caller.graph->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+        });
+        ASSERT_NE(receiver, caller.graph->values.end());
+        const auto tag_address = std::ranges::find_if(caller.graph->operations, [&](const GlobalDfgOperation& op) {
+            return op.instruction_address == caller.input.function.key.entry && op.pcode_ordinal == 0U &&
+                   op.low_pcode.opcode == PcodeOpcode::int_add;
+        });
+        ASSERT_NE(tag_address, caller.graph->operations.end());
+        ASSERT_EQ(tag_address->inputs.size(), 2U);
+        EXPECT_EQ(tag_address->inputs.front(), receiver->id);
+        const auto call = std::ranges::find_if(caller.graph->call_boundaries, [&](const GlobalDfgCallBoundary& b) {
+            return b.direct_target == reader_entry;
+        });
+        ASSERT_NE(call, caller.graph->call_boundaries.end());
+        const auto actual_receiver = global_dfg->resolve_call_input(
+            call->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+        ASSERT_TRUE(actual_receiver);
+        EXPECT_FALSE(actual_receiver->has_unresolved_remainder) << actual_receiver->incomplete_reason;
+        ASSERT_EQ(actual_receiver->alternatives.size(), 1U);
+        const auto& resolved_receiver = actual_receiver->alternatives.front().value;
+        EXPECT_EQ(resolved_receiver.function, std::optional<recode::core::FunctionKey>{caller.input.function.key});
+        EXPECT_EQ(resolved_receiver.kind, GlobalDfgValueKind::local_entry);
+        EXPECT_EQ(resolved_receiver.storage, receiver->storage)
+            << "The resolver must retain the exact incoming RCX storage slice even if its symbolic result omits a local ID.";
+        EXPECT_FALSE(resolved_receiver.constant_value);
+        // Some call-input answers intentionally symbolize the unique local-entry value by owner and storage only;
+        // when a concrete local ID is available, additionally require it to be the same SSA node used by the guard.
+        if (resolved_receiver.value_id)
+            EXPECT_EQ(resolved_receiver.value_id, std::optional<GlobalDfgId>{receiver->id});
+    };
+    require_shared_receiver_route(*vehicle_report);
+    require_shared_receiver_route(*ped_report);
+
     const auto model_result = service->build(*global_dfg, "program-semantic-model-mega-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    // Recheck semantic field rows against exact source-operation anchors so correct-looking report offsets cannot
+    // conceal a misplaced field observation or an access attributed to a different caller graph.
+    verify_fixture_semantic_manifest(shared_guard_manifest, model, shared_guard_graphs);
     EXPECT_GT(model.statistics.pointer_propagation_depth, 0U)
         << "An interprocedural pointer relay must report productive transfer propagation beyond seed facts.";
     EXPECT_LT(model.statistics.pointer_propagation_depth, 64U)
@@ -907,21 +1023,95 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     EXPECT_GE(common_reader_contexts.size(), 3U)
         << "One shared callee must retain Vehicle, Ped, and unrefined caller alternatives.";
     std::set<std::uint32_t> typed_guard_caller_indexes;
+    std::set<std::uint32_t> verified_guard_discriminators;
     std::size_t unrefined_context_count{};
     for (const auto context_id : common_reader_contexts) {
         ASSERT_LT(context_id, model.contexts.size());
         const auto& context = model.contexts[context_id];
+        ASSERT_LT(context.function_index, model.functions.size());
+        const auto& caller_key = model.functions[context.function_index].function;
+        const auto caller = std::ranges::find_if(report_functions, [&](const SemanticReportFunction& candidate) {
+            return candidate.input.function.key == caller_key;
+        });
+        ASSERT_NE(caller, report_functions.end());
+        const auto caller_receiver = std::ranges::find_if(caller->graph->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+        });
+        ASSERT_NE(caller_receiver, caller->graph->values.end());
+        const auto reader_receiver = std::ranges::find_if(reader_report->graph->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+        });
+        ASSERT_NE(reader_receiver, reader_report->graph->values.end());
+        const auto caller_receiver_occurrence = fixture_occurrence(
+            model, FixtureNodeAnchor{caller_key, SemanticNodeKind::value, caller_receiver->id});
+        const auto reader_receiver_occurrence = fixture_occurrence(
+            model, FixtureNodeAnchor{reader_report->input.function.key, SemanticNodeKind::value,
+                                     reader_receiver->id});
+        ASSERT_TRUE(caller_receiver_occurrence);
+        ASSERT_TRUE(reader_receiver_occurrence);
+        EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument && relation.context_id == context_id &&
+                   relation.source_occurrence == *caller_receiver_occurrence &&
+                   relation.destination_occurrence == *reader_receiver_occurrence;
+        })) << "The invocation context must bind the exact caller RCX entry to the reader's RCX formal.";
+
         if (context.typed_predicates.empty()) {
+            EXPECT_EQ(caller->input.function.name, "psm_unknown_guard_caller")
+                << "Only the intentionally unguarded caller may create the unconstrained view.";
             ++unrefined_context_count;
             continue;
         }
-        const auto& predicate = context.typed_predicates.front();
-        EXPECT_EQ(predicate.predicate, GlobalDfgPredicateOperator::equal);
-        ASSERT_TRUE(predicate.right_occurrence);
-        EXPECT_EQ(predicate.left_width_bits, 32U);
-        EXPECT_EQ(predicate.right_width_bits, 32U);
+        const auto expected_discriminator = caller->input.function.name == "psm_vehicle_guarded_caller"
+            ? std::optional<std::uint32_t>{1U}
+            : caller->input.function.name == "psm_ped_guarded_caller" ? std::optional<std::uint32_t>{2U}
+                                                                       : std::nullopt;
+        ASSERT_TRUE(expected_discriminator)
+            << "Only the Vehicle and Ped callsites in this reader fixture are expected to carry guards.";
+        const auto predicate = std::ranges::find_if(context.typed_predicates, [](const SemanticGuardPredicate& item) {
+            return item.predicate == GlobalDfgPredicateOperator::equal && item.right_occurrence.has_value() &&
+                   item.left_width_bits == 32U && item.right_width_bits == 32U;
+        });
+        ASSERT_NE(predicate, context.typed_predicates.end());
+        ASSERT_LT(*predicate->right_occurrence, model.occurrences.size());
+        const auto& right = model.occurrences[*predicate->right_occurrence];
+        ASSERT_EQ(right.function_index, context.function_index);
+        ASSERT_EQ(right.kind, SemanticNodeKind::value);
+        const auto raw_discriminator = std::ranges::find_if(caller->graph->values, [&](const GlobalDfgValue& value) {
+            return value.id == right.local_id && value.constant_value.has_value();
+        });
+        ASSERT_NE(raw_discriminator, caller->graph->values.end());
+        EXPECT_EQ(raw_discriminator->constant_value, *expected_discriminator)
+            << "The contextual guard must preserve the exact fixture discriminator value.";
+
+        const auto raw_tag_load = std::ranges::find_if(caller->graph->operations, [&](const GlobalDfgOperation& op) {
+            return op.instruction_address == caller->input.function.key.entry && op.pcode_ordinal == 1U &&
+                   op.low_pcode.opcode == PcodeOpcode::load;
+        });
+        ASSERT_NE(raw_tag_load, caller->graph->operations.end());
+        ASSERT_TRUE(raw_tag_load->output);
+        const auto raw_tag_occurrence = fixture_occurrence(
+            model, FixtureNodeAnchor{caller_key, SemanticNodeKind::value, *raw_tag_load->output});
+        ASSERT_TRUE(raw_tag_occurrence);
+        EXPECT_EQ(predicate->left_occurrence, *raw_tag_occurrence)
+            << "The guard's compared subject must be the value loaded from the object's +0x08 discriminator field.";
+        ASSERT_TRUE(predicate->comparison_operation_occurrence);
+        ASSERT_LT(*predicate->comparison_operation_occurrence, model.occurrences.size());
+        const auto& compare_occurrence = model.occurrences[*predicate->comparison_operation_occurrence];
+        const auto raw_compare = std::ranges::find_if(caller->graph->operations, [&](const GlobalDfgOperation& op) {
+            return op.instruction_address == caller->input.function.key.entry && op.pcode_ordinal == 2U &&
+                   op.low_pcode.opcode == PcodeOpcode::int_equal;
+        });
+        ASSERT_NE(raw_compare, caller->graph->operations.end());
+        EXPECT_EQ(compare_occurrence.function_index, context.function_index);
+        EXPECT_EQ(compare_occurrence.local_id, raw_compare->id)
+            << "The retained type guard must originate from this caller's exact equality operation.";
         typed_guard_caller_indexes.insert(context.function_index);
+        verified_guard_discriminators.insert(*expected_discriminator);
     }
+    EXPECT_EQ(verified_guard_discriminators, (std::set<std::uint32_t>{1U, 2U}))
+        << "The same shared read must be reachable under two distinct, precisely recovered type guards.";
     EXPECT_EQ(typed_guard_caller_indexes.size(), 2U)
         << "The shared callee's static memory use must retain each guarded caller's typed context.";
     EXPECT_EQ(unrefined_context_count, 1U)

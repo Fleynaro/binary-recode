@@ -8,11 +8,14 @@ module;
 
 export module recode.service.class_recovery.tests;
 
+export import recode.service.class_recovery.fixture_oracle;
+
 import std;
 import recode.core.bytes;
 import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
 import recode.core.address;
+import recode.core.address_space;
 import recode.core.contracts.global_dfg;
 import recode.core.flow;
 import recode.core.instruction;
@@ -28,6 +31,9 @@ import global_dfg.test_support;
 namespace recode::services::class_recovery::tests {
 
 using namespace recode::core::contracts;
+using namespace recode::services::class_recovery::tests::fixture_oracle;
+using recode::core::AddressSpaceId;
+using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 namespace telemetry = recode::runtime::telemetry;
 
@@ -260,6 +266,18 @@ export struct SemanticReportFunction final {
     /// Relocation formulas installed alongside the image regions, when present.
     std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations;
 };
+
+/// Extracts the exact immutable graphs used by report fixtures without passing explanatory source text to an oracle.
+/// @param report_functions Machine inputs and graphs whose source sketches are report-only documentation.
+/// @return Function-keyed graph views suitable for independent raw and semantic manifest checks.
+export [[nodiscard]] std::vector<fixture_oracle::FixtureOracleFunctionGraph> oracle_function_graphs(
+    std::span<const SemanticReportFunction> report_functions) {
+    std::vector<fixture_oracle::FixtureOracleFunctionGraph> graphs;
+    graphs.reserve(report_functions.size());
+    for (const auto& report_function : report_functions)
+        graphs.push_back({report_function.input.function.key, report_function.graph});
+    return graphs;
+}
 
 /// Formats one model occurrence with both its report-local handle and its stable local graph node identity.
 /// @param model Immutable model owning the occurrence and function manifest.
@@ -7304,6 +7322,22 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedScalarCallsiteInputsA
     ASSERT_EQ(first_call.direct_target, std::optional<std::uint64_t>{callee_entry});
     ASSERT_EQ(second_call.direct_target, std::optional<std::uint64_t>{callee_entry});
 
+    FixtureOracleManifest scalar_call_manifest;
+    scalar_call_manifest.case_id = "s1-2-scalar-repeated-callsite-matching";
+    scalar_call_manifest.abi_profile_id = profile.id;
+    scalar_call_manifest.pointer_width_bits = 64U;
+    scalar_call_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, 0x832000U}, 1U},
+            GlobalDfgCallKind::direct, callee_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, 0x832000U}, 4U},
+            GlobalDfgCallKind::direct, callee_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> scalar_call_graphs{
+        {callee.function.key, *callee_graph}, {caller.function.key, *caller_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(scalar_call_manifest, scalar_call_graphs));
+
     const auto model_result = service->build(*global_dfg, "two-scalar-callsite-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
@@ -7372,6 +7406,47 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedScalarCallsiteInputsA
     ASSERT_NE(second_effect, (*caller_graph)->values.end());
     EXPECT_NE(first_effect->id, second_effect->id)
         << "Each CALL owns a different caller-side RAX effect even though both resolve to the same static body.";
+
+    const auto* callee_formal = find_graph_value(**callee_graph, GlobalDfgValueKind::local_entry, rcx);
+    ASSERT_NE(callee_formal, nullptr);
+    ASSERT_TRUE(first_input->alternatives.front().value.value_id);
+    ASSERT_TRUE(second_input->alternatives.front().value.value_id);
+    ASSERT_TRUE(first_output->alternatives.front().value.value_id);
+    ASSERT_TRUE(second_output->alternatives.front().value.value_id);
+    scalar_call_manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value,
+                              first_input->alternatives.front().value.value_id.value()},
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, callee_formal->id},
+            SemanticRelationKind::call_argument, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_argument},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value,
+                              second_input->alternatives.front().value.value_id.value()},
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, callee_formal->id},
+            SemanticRelationKind::call_argument, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_argument},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value,
+                              first_output->alternatives.front().value.value_id.value()},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, first_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value,
+                              second_output->alternatives.front().value.value_id.value()},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, second_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value,
+                              first_input->alternatives.front().value.value_id.value()},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value,
+                              second_input->alternatives.front().value.value_id.value()},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+    };
+    verify_fixture_semantic_manifest(scalar_call_manifest, model, scalar_call_graphs);
 
     // Starting from each actual independently checks that interprocedural traversal preserves callsite matching.
     const auto first_flow = global_dfg->forward_value_flow(
@@ -7462,10 +7537,103 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
     ASSERT_TRUE(callee_graph) << callee_graph.error().message;
     const auto caller_graph = global_dfg->build_function(caller);
     ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 2U);
+    const auto first_raw_call = (*caller_graph)->call_boundaries[0];
+    const auto second_raw_call = (*caller_graph)->call_boundaries[1];
+    ASSERT_EQ(first_raw_call.direct_target, std::optional<std::uint64_t>{0x840100U});
+    ASSERT_EQ(second_raw_call.direct_target, std::optional<std::uint64_t>{0x840100U});
+
+    FixtureOracleManifest contextual_pointer_manifest;
+    contextual_pointer_manifest.case_id = "s1-2-pointer-repeated-callsite-contexts";
+    contextual_pointer_manifest.abi_profile_id = profile.id;
+    contextual_pointer_manifest.pointer_width_bits = 64U;
+    contextual_pointer_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, 0x840100U}, 1U},
+            4U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    contextual_pointer_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, 0x840000U}, 1U},
+            GlobalDfgCallKind::direct, 0x840100U},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, 0x840000U}, 4U},
+            GlobalDfgCallKind::direct, 0x840100U},
+    };
+    const std::vector<FixtureOracleFunctionGraph> contextual_pointer_graphs{
+        {callee.function.key, *callee_graph}, {caller.function.key, *caller_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(contextual_pointer_manifest, contextual_pointer_graphs));
+
+    const auto operation_at = [](const GlobalDfgLocalGraph& graph, std::uint64_t address, std::uint32_t ordinal) {
+        return std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
+            return operation.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+                   operation.pcode_ordinal == ordinal;
+        });
+    };
+    const auto first_argument_copy = operation_at(**caller_graph, 0x840000U, 0U);
+    const auto second_argument_copy = operation_at(**caller_graph, 0x840000U, 3U);
+    const auto callee_return_copy = operation_at(**callee_graph, 0x840100U, 2U);
+    ASSERT_NE(first_argument_copy, (*caller_graph)->operations.end());
+    ASSERT_NE(second_argument_copy, (*caller_graph)->operations.end());
+    ASSERT_NE(callee_return_copy, (*callee_graph)->operations.end());
+    ASSERT_EQ(first_argument_copy->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_EQ(second_argument_copy->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_EQ(callee_return_copy->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_TRUE(first_argument_copy->output);
+    ASSERT_TRUE(second_argument_copy->output);
+    ASSERT_TRUE(callee_return_copy->output);
+    const StorageLocation rax_location = recode::services::global_dfg::tests::storage("register", 0U, 8U);
+    const auto call_return_effect = [&](const GlobalDfgCallBoundary& call) {
+        return std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax_location &&
+                   value.call_site == call.id;
+        });
+    };
+    const auto first_return_effect = call_return_effect(first_raw_call);
+    const auto second_return_effect = call_return_effect(second_raw_call);
+    ASSERT_NE(first_return_effect, (*caller_graph)->values.end());
+    ASSERT_NE(second_return_effect, (*caller_graph)->values.end());
 
     const auto model_result = service->build(*global_dfg, "contextual-pointer-call-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    const auto* callee_receiver = find_graph_value(
+        **callee_graph, GlobalDfgValueKind::local_entry,
+        recode::services::global_dfg::tests::storage("register", 0x08U, 8U));
+    ASSERT_NE(callee_receiver, nullptr);
+    contextual_pointer_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, 0x840100U}, 1U},
+            0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    contextual_pointer_manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, *first_argument_copy->output},
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, callee_receiver->id},
+            SemanticRelationKind::call_argument, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_argument},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, *second_argument_copy->output},
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, callee_receiver->id},
+            SemanticRelationKind::call_argument, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_argument},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, *callee_return_copy->output},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, first_return_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, *callee_return_copy->output},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, second_return_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, *first_argument_copy->output},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, *second_argument_copy->output},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+    };
+    verify_fixture_semantic_manifest(contextual_pointer_manifest, model, contextual_pointer_graphs);
     EXPECT_FALSE(model.complete)
         << "The graph deliberately retains Global DFG's residual target/clobber uncertainty instead of hiding it.";
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
@@ -7677,6 +7845,37 @@ TEST(ClassRecoveryInterproceduralIntegration, RelaysOneObjectAcrossThreeNestedCa
     EXPECT_EQ((*top_graph)->operations.size(), 4U)
         << "The second relay must use the call-produced RAX directly for its field store.";
 
+    FixtureOracleManifest relay_manifest;
+    relay_manifest.case_id = "s1-1-nested-pointer-return-relay";
+    relay_manifest.abi_profile_id = profile.id;
+    relay_manifest.pointer_width_bits = 64U;
+    relay_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{leaf.function.key, Address{AddressSpaceId{"ram"}, leaf_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{top.function.key, Address{AddressSpaceId{"ram"}, top_entry + 2U}, 0U},
+            8U, true, 0x18, 0U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{user.function.key, Address{AddressSpaceId{"ram"}, user_entry + 2U}, 0U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    relay_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{middle.function.key, Address{AddressSpaceId{"ram"}, middle_entry}, 0U},
+            GlobalDfgCallKind::direct, leaf_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{top.function.key, Address{AddressSpaceId{"ram"}, top_entry}, 0U},
+            GlobalDfgCallKind::direct, middle_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{user.function.key, Address{AddressSpaceId{"ram"}, user_entry}, 0U},
+            GlobalDfgCallKind::direct, top_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> relay_machine_graphs{
+        {leaf.function.key, *leaf_graph}, {middle.function.key, *middle_graph},
+        {top.function.key, *top_graph}, {user.function.key, *user_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(relay_manifest, relay_machine_graphs));
+
     const auto model_result = service->build(*global_dfg, "stress-s1-1-return-relay-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
@@ -7794,6 +7993,25 @@ TEST(ClassRecoveryInterproceduralIntegration, RelaysOneObjectAcrossThreeNestedCa
     ASSERT_NE(user_return_effect, nullptr) << "The traversal starts at the user call's real RAX effect.";
     const auto* leaf_rcx_entry = find_graph_value(**leaf_graph, GlobalDfgValueKind::local_entry, rcx);
     ASSERT_NE(leaf_rcx_entry, nullptr) << "The leaf's pointer input is the RCX function-entry value.";
+    relay_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{leaf.function.key, Address{AddressSpaceId{"ram"}, leaf_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{top.function.key, Address{AddressSpaceId{"ram"}, top_entry + 2U}, 0U},
+            0x18, 8U, std::nullopt, true, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{user.function.key, Address{AddressSpaceId{"ram"}, user_entry + 2U}, 0U},
+            0x08, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    relay_manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{leaf.function.key, SemanticNodeKind::value, leaf_return_value->id},
+            FixtureNodeAnchor{user.function.key, SemanticNodeKind::value, user_return_effect->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+    };
+    verify_fixture_semantic_manifest(relay_manifest, model, relay_machine_graphs);
     const GlobalDfgNodeRef leaf_rax_ref{leaf.function.key, (*leaf_graph)->graph_version,
                                         leaf_return_value->id, false};
     const GlobalDfgNodeRef leaf_rcx_ref{leaf.function.key, (*leaf_graph)->graph_version,

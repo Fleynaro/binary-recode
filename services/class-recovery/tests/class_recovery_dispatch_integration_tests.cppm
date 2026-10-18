@@ -698,8 +698,8 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
                                    Address{AddressSpaceId{"ram"}, virtual_base_method_entry}, 1U},
             4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
     };
-    const std::vector<SemanticReportFunction> raw_machine_functions{
-        {input, *graph, {}}, {virtual_base_method_input, *virtual_base_method_graph, {}}};
+    const std::vector<FixtureOracleFunctionGraph> raw_machine_functions{
+        {input.function.key, *graph}, {virtual_base_method_input.function.key, *virtual_base_method_graph}};
     ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_machine_functions));
 
     // Find the SSA definition for one fixture location so assertions address the canonical DFG value, not a label.
@@ -2460,8 +2460,8 @@ TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
                                    Address{AddressSpaceId{"ram"}, reader_entry + 1U}, 0U},
             4U, false, 0x20, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
     };
-    const std::vector<SemanticReportFunction> raw_machine_functions{
-        {driver, *driver_graph, {}}, {writer, *writer_graph, {}}, {reader, *reader_graph, {}}};
+    const std::vector<FixtureOracleFunctionGraph> raw_machine_functions{
+        {driver.function.key, *driver_graph}, {writer.function.key, *writer_graph}, {reader.function.key, *reader_graph}};
     ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_machine_functions));
 
     const auto model_result = service->build(*global_dfg, "vtable-feedback-two-step-v1");

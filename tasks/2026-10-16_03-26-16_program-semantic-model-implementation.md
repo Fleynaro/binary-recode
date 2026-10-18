@@ -3572,3 +3572,89 @@ Continue the active PSM goal from savepoint `2eced168`. Complete the P0 harness 
 #### Final Outcome
 - Preserved a P0 raw-oracle savepoint in this worktree: baseline and packed goldens remain unchanged, the typed oracle now fails before semantic analysis when raw prerequisites are missing, and independent raw tests prove PHI edge occurrences, virtual dispatch data/operands, and signed vbtable extension/address flow. The full 87-case Class Recovery suite, all-report Mermaid validation, and both unchanged simple-class baseline tests pass.
 - P0 remains open because the mandatory S1/S2/S3/M/L matrix does not yet have a typed access/relation/frontier record for every required case. Continue by building that explicit coverage catalog and adding missing per-case oracle expectations; subsequent solver, persistence, stress-completion, and scale gates remain outstanding in the PSM plan.
+
+### Continuation after P0 raw-oracle savepoint
+
+- 2026-10-17 23:49 UTC: Reviewed the seven-file diff, confirmed `git diff --check`, and committed the independent raw-oracle milestone as `33c0837b`. The worktree was clean after the commit.
+- 2026-10-17 23:50 UTC: Resumed the active PSM goal by enumerating the mandatory S1/S2/S3, M0-M21, and L1-L11 rows and comparing them with checked-in stress, dispatch, mutation, mega-integration, and scale tests. The scale suite currently contains the 10,000-function L1 workload only; all other listed scale workloads still need implementation or an explicit release-lane status.
+- Next: convert the existing loop-carried and parallel-edge PHI examples into typed raw-machine and semantic-oracle cases, then continue the scenario-by-scenario coverage inventory. Do not mark P0 complete until each required row has an explicit fixture/test mapping and the required machine, semantic, uncertainty, and report expectations.
+
+- 2026-10-17 23:50-23:54 UTC: Added exact Low P-code access manifests and independent semantic manifests to the loop-carried pointer PHI and parallel-edge PHI tests. The loop oracle requires both PHI alternatives, the uncertain +0x08 field, the unresolved guard frontier, and no SameObject claim between the PHI pointer and stride-advanced pointer. The parallel-edge oracle requires the +0x08 MUST field and a MAY PHI-alternative relation while the existing test verifies two distinct CFG edge identities and contexts.
+- Validation for the PHI continuation: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryStress.LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates:ClassRecoveryStress.ParallelPhiEdgesRemainDistinctWithoutInventingObjectAlternatives` passed both selected GoogleTests and Mermaid validation (CTest total 11.12 seconds; wrapper wall-clock 103.4 seconds including CMake reconfiguration and the affected C++ module rebuild). No golden reports were rewritten.
+- The focused PHI test-target rebuild recompiled the service test modules because CMake regenerated their dependency graph; this accounted for most elapsed time. No source or oracle failure occurred. The next milestone is to decouple the reusable fixture-oracle contract from the report-test module so interprocedural and guard tests can use the same raw/typed manifests without creating a C++ module import cycle, then keep extending the explicit matrix.
+
+### Typed interprocedural-oracle continuation
+
+#### Execution Timeline
+- 2026-10-17 23:49 UTC: Created savepoint commit `33c0837b` and continued the active PSM goal.
+- 2026-10-17 23:50-23:54 UTC: Added independent raw/typed manifests to loop-carried and parallel-edge PHI tests; both selected tests and report Mermaid validation passed.
+- 2026-10-17 23:54-23:58 UTC: Decoupled the oracle's input from report-only fixture records. It now accepts a function key plus immutable local DFG; the report-test module exports an adapter. Refreshed stress/dispatch callsites and verified six targeted tests.
+- 2026-10-17 23:58-2026-10-18 00:08 UTC: Added direct-call target/kind expectations to S1.1 nested return relay, S1.2 scalar repeated-call, and pointer repeated-call fixtures. Added independent MUST field / MAY route / MUST_NOT object expectations and enforced at least one raw access or call in each machine manifest. Updated test navigation docs and the active plan progress notes.
+
+#### Implementation Details
+- Refactored [the fixture oracle module](../services/class-recovery/tests/class_recovery_fixture_oracle.cppm) to use `FixtureOracleFunctionGraph`, eliminating its dependency on the report fixture module and allowing the main integration test module to import and re-export the reusable typed oracle. `oracle_function_graphs` adapts report fixtures without forwarding their source sketches.
+- Added `FixtureExpectedMachineCall`. The fail-fast raw validator now verifies the anchored Low P-code CALL/CALLIND operation, retained call-boundary kind and optional direct target, explicit ABI profile, pointer-width argument slot, and raw accesses. An empty raw machine manifest fails instead of appearing validated.
+- The loop-carried PHI case requires the exact +0x08/4 LOAD, both ordered MAY PHI relations, an unknown field result/frontier, and no `SameObject` relation from the PHI to its stride-advanced pointer. The parallel-edge case requires the +0x08 MUST field and MAY PHI relation while preserving separate edge IDs and contexts.
+- S1.1 now checks the exact leaf read, top write and user read; all three direct call target addresses; the three corresponding MUST field rows; and the MAY `SameObject` route from the leaf's RAX result to the user's call effect.
+- S1.2 scalar coverage validates both raw direct call targets, requires both call-argument and call-return semantic relations, and forbids unguarded `SameObject` between the distinct actual values. The pointer-valued S1.2 case additionally checks the raw +0x10/4 LOAD and two callsite-specific argument/return routes through one shared callee formal.
+- Updated [test documentation](../services/class-recovery/tests/README.md) and [fixture documentation](../services/class-recovery/tests/fixtures/README.md) to describe the graph-only oracle and call-boundary expectations.
+
+#### Problems and Resolutions
+- The first S1.1 compile used a nonexistent `call_return_transfer` transformation name; the contract enumerator is `call_return`. Corrected after a compile-only failure (9.7 seconds).
+- The first S1.1 typed relation used the leaf's RCX entry as the return-route source. The existing report and model showed the call-return relation starts at the returned RAX value. Re-anchoring it to that exact output fixed the test; the failed GoogleTest run took about 77 seconds including dependency rebuild and Mermaid validation.
+- Adding raw call manifests to the main test module exposed missing direct `AddressSpaceId` and `PcodeOpcode` names. Added the explicit imports/using declarations after two short compile failures (11.6 and 9.0 seconds) and one later 7.8-second compile failure.
+- The pointer-call raw manifest initially anchored the LOAD at `callee_entry+1`; the fixture emits its INT_ADD/LOAD/COPY as one instruction with ordinals 0/1/2. The raw oracle caught the wrong instruction address before semantic assertions. Corrected the anchor to `callee_entry`, ordinal 1; the test passed afterward.
+- These failures exposed test-oracle mistakes only; no production service change was made. No report golden was rewritten.
+
+#### Validation
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryStress.LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates:ClassRecoveryStress.ParallelPhiEdgesRemainDistinctWithoutInventingObjectAlternatives`: both GoogleTests and Mermaid validation passed (CTest 11.12 seconds; wrapper 103.4 seconds).
+- Passed the oracle-module refactor filter covering PHI, dispatch and malformed-manifest tests: selected GoogleTests and Mermaid validation passed (CTest 11.64 seconds; wrapper about 85.7 seconds).
+- Passed focused S1.1 relay after correcting the RAX route anchor (CTest 12.08 seconds; wrapper about 77 seconds).
+- Passed the four-case combination covering S1.1, scalar S1.2, and both PHI cases (CTest 8.25 seconds; wrapper about 65.6 seconds).
+- Passed the pointer-valued S1.2 test after correcting its raw instruction address (CTest 9.01 seconds; wrapper about 65 seconds).
+- Passed the final combined filter with 9 GoogleTests spanning malformed oracle handling, PHI variants, S1.1/S1.2, signed vbtable and two-stage vtable feedback. Mermaid validation passed; CTest 8.35 seconds, wrapper about 63.8 seconds. Snapshot mode stayed VERIFY and no golden was rewritten.
+- In total, 12 focused wrapper invocations were used in this continuation: six passed on first execution, six exposed compile or oracle-anchor issues recorded above and then corrected. No full suite was repeated because the previous full 87-test VERIFY suite had already passed before this test-only expansion; a broader Class Recovery VERIFY is planned after the next scenario batch.
+- `git diff --check` will be rerun before the next savepoint. No formatter or static analyzer was used, consistent with repository instructions.
+
+#### Performance and Process Reflection
+- Wall-clock was about 19 minutes from the 23:49 UTC savepoint to the 00:08 UTC update. Estimated work split: 7 minutes investigating test/module dependencies and report anchors, 7 minutes editing oracle/test/docs, 4 minutes building/running/waiting, and 1 minute reporting/review. Focused C++ builds repeatedly recompiled several module interfaces after module graph changes; this is the dominant cost.
+- Twelve focused wrapper invocations included six failures: one wrong transformation enum, one mistaken semantic endpoint, three compile/name-resolution errors, and one wrong raw instruction address. The errors were localized and the final focused combined run passed. Using source report ledgers and fixture instruction constructors before writing each anchor would have avoided the two endpoint/address retries.
+- Each wrapper also ran the Mermaid validator across the Class Recovery report corpus. This added roughly 8-12 seconds per CTest invocation but verified the generated reports remained parseable; no snapshot rewrites were necessary. No subagents, concurrent worktrees, merges, rebases or file conflicts occurred.
+
+#### Final Outcome
+- Added a new validated typed-oracle slice covering S1.1, pointer/scalar S1.2, and the S1.3 loop/parallel PHI cases, and preserved the previously validated P0 dispatch/PHI raw gates. The final 9-test focused VERIFY and Mermaid scan passed; no goldens changed.
+- The mandatory S1/S2/S3/M/L catalog is still incomplete, and the overall PSM goal remains active. Continue with S1.4-S1.16 and map every remaining mandatory case to raw inputs, typed outcomes, uncertainty/frontier expectations, and reports before advancing the checklist.
+
+### S1.5 guarded shared-reader continuation (2026-10-18)
+
+#### Execution Timeline
+- 00:08-00:15 UTC (estimated): inspected the S1.5 fixture construction, semantic context contract, and operation/value occurrence mappings; strengthened the big integration test's raw and semantic assertions.
+- 00:16 UTC: the first focused wrapper run compiled successfully but failed two assertions because the resolver's RCX answer had no persistent local `value_id`.
+- 00:17 UTC: changed the call-input assertion to validate the resolver's documented symbolic identity (caller function, `local_entry` kind, RCX storage and non-constant result), while the independently inspected raw DFG still proves that the exact RCX SSA value feeds both the discriminator address and the call.
+- 00:18 UTC: the focused mega test and Mermaid validation passed.
+- 00:19 UTC: the complete Class Recovery CTest target and report validator passed in snapshot VERIFY mode; the test log reports 87 GoogleTests passed.
+- 00:20 UTC: `git diff --check` passed; updated the design progress notes and this execution report. No report baselines were rewritten.
+
+#### Implementation Details
+- Extended `shared_guard_manifest` in [the mega integration fixture](../services/class-recovery/tests/class_recovery_mega_integration_tests.cppm) with exact machine accesses for the shared reader's +0x18 read, each caller's +0x08 discriminator read and the guarded +0x50/+0x58 subtype read, plus exact direct call targets for Vehicle, Ped and the intentionally unguarded caller.
+- Added semantic field-manifest checks against the anchored Low P-code operations. For each shared-reader invocation context, the test now requires the call-argument relation to bind the exact caller RCX entry to the reader's RCX formal. Guarded contexts must resolve to the caller's exact discriminator LOAD, `INT_EQUAL` operation and constant 1 or 2; only the third context may remain unrefined.
+- Kept the machine test independent of the semantic model: all raw prerequisites are checked before `service->build`, then the same manifest's semantic field rows are verified after model construction.
+- Updated [the design plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) with the S1.5 evidence and the continuing open status of P0 and the full matrix.
+
+#### Problems and Resolutions
+- The initial S1.5 run made an incorrect test assumption: `resolve_call_input` returned one exact caller-owned `local_entry` value with RCX storage but did not promise to materialize its local `value_id`. The raw graph independently identifies that local SSA value, so the query assertion now checks the resolver's public symbolic identity fields and only compares `value_id` if the resolver supplies one. No production behavior was changed.
+- The first focused run lasted 22.15 seconds and failed only those two over-specific assertions. The corrected focused run passed in 20.36 seconds. No golden mismatch or Mermaid parse failure occurred.
+
+#### Validation
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ProgramSemanticModelMegaIntegration.RecoversComposedObjectEvidenceAcrossWholeProgramRoutes`: the mega GoogleTest and Mermaid validator passed (wrapper 20.36 seconds; CTest 8.42 seconds).
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify`: all 87 GoogleTests and the full class-recovery Mermaid report scan passed (wrapper 17.76 seconds; CTest 15.72 seconds). Existing golden reports remained in VERIFY mode and were not rewritten.
+- `git diff --check` passed. The failed focused run, its 22.15-second duration, and its assertion-only cause are recorded above rather than omitted.
+
+#### Performance and Process Reflection
+- Estimated wall-clock from the prior 00:08 UTC checkpoint through this 00:20 UTC update: about 12 minutes. Estimated split: 7 minutes investigating the existing S1.5 context model and raw nodes, 3 minutes editing and reviewing, under 1 minute in the three build/test commands, and about 1 minute documenting; the remainder was analysis and tool turnaround. Exact wrapper durations were 22.15 seconds (failed focused run), 20.36 seconds (passing focused run) and 17.76 seconds (full Class Recovery validation).
+- Three build/test wrapper invocations were used, with one failed test assumption and two successful validations. The full owning service test executable was run once at this checkpoint because the shared fixture oracle and several integration modules had changed; a full repository suite remains intentionally unrun.
+- No parallel agents, additional worktrees, rebase, conflict, blocked file or duplicated work occurred. Inspecting `GlobalDfgSymbolicValue` before writing the initial receiver-ID assertion would have avoided the retry; future checks should distinguish stable graph identity from the deliberately optional symbolic `value_id`.
+
+#### Final Outcome
+- S1.5 now has raw-input, exact-context, call-binding, positive-field and unguarded-alternative checks, and the complete owning Class Recovery suite passes.
+- This is a progress checkpoint only. P0 still lacks the complete mandatory coverage catalog, and implementation gates P1-P11 plus remaining S1/S2/S3/M/L cases are not complete; continue with S1.6 and the remaining matrix without marking the overall goal complete.

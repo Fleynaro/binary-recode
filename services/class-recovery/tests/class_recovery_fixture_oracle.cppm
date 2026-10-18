@@ -15,14 +15,22 @@ import recode.core.contracts.class_recovery;
 import recode.core.contracts.global_dfg;
 import recode.core.function;
 import recode.core.pcode_opcode;
-import recode.service.class_recovery.tests;
 
 export namespace recode::services::class_recovery::tests::fixture_oracle {
 
 using namespace recode::core::contracts;
 using recode::core::Address;
 using recode::core::FunctionKey;
-using recode::services::class_recovery::tests::SemanticReportFunction;
+
+/// Supplies only the immutable machine graph and its owning function identity to a fixture oracle.
+/// Keeping report-renderer types out of this value prevents a module cycle and ensures the oracle can be used by
+/// integration tests before any explanatory source sketch or report construction exists.
+struct FixtureOracleFunctionGraph final {
+    /// Function whose local graph is being validated.
+    FunctionKey function;
+    /// Immutable Low P-code graph built from the fixture's raw machine input.
+    std::shared_ptr<const GlobalDfgLocalGraph> graph;
+};
 
 /// Names how strongly the independent fixture oracle constrains one semantic result.
 enum class FixtureOracleCertainty : std::uint8_t {
@@ -72,6 +80,18 @@ struct FixtureExpectedMachineAccess final {
     std::optional<recode::core::PcodeOpcode> opcode;
     /// Optional memory-space requirement when address-space identity is part of the machine precondition.
     std::optional<recode::core::AddressSpaceId> memory_space;
+    /// False only when this raw address is intentionally checked through explicit operand identities instead.
+    bool verify_normalized_offset{true};
+};
+
+/// States one exact raw call boundary whose direct target or transfer kind must be present before analysis.
+struct FixtureExpectedMachineCall final {
+    /// Exact source-operation anchor in the fixture's Low P-code graph.
+    FixtureOperationAnchor operation;
+    /// Expected direct, indirect, tail, or unresolved call-boundary classification.
+    GlobalDfgCallKind kind{GlobalDfgCallKind::direct};
+    /// Exact constant target address when the fixture encodes a direct call.
+    std::optional<std::uint64_t> direct_target;
 };
 
 /// States one required semantic field observation independently of the generated report.
@@ -132,6 +152,8 @@ struct FixtureOracleManifest final {
     std::uint32_t pointer_width_bits{};
     /// Raw memory operations that must be present before semantic facts are checked.
     std::vector<FixtureExpectedMachineAccess> machine_accesses;
+    /// Raw call boundaries that must be present before contextual semantic relations are checked.
+    std::vector<FixtureExpectedMachineCall> machine_calls;
     /// Field observations required from the whole-program semantic model.
     std::vector<FixtureExpectedField> fields;
     /// Positive, uncertain, and negative relation expectations.
@@ -159,22 +181,24 @@ struct FixtureOracleManifest final {
     return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
 }
 
-/// Validates the fixture's ABI and exact raw memory accesses before semantic expectations are interpreted.
+/// Validates the fixture's ABI, exact raw memory accesses, and call boundaries before semantic expectations are interpreted.
 /// @param manifest Independent typed expectations for this scenario.
 /// @param functions Machine graphs built solely from Low P-code, CFG facts, and declared ABI profiles.
 /// @return GoogleTest success only when every raw prerequisite is present; callers must assert this result before
 ///         constructing or checking the semantic model so a failed machine oracle cannot be silently bypassed.
 [[nodiscard]] ::testing::AssertionResult verify_fixture_machine_manifest(
-    const FixtureOracleManifest& manifest, std::span<const SemanticReportFunction> functions) {
+    const FixtureOracleManifest& manifest, std::span<const FixtureOracleFunctionGraph> functions) {
     if (manifest.case_id.empty())
         return ::testing::AssertionFailure() << "Fixture machine manifest needs a stable case identifier.";
     if (manifest.abi_profile_id.empty())
         return ::testing::AssertionFailure() << "Fixture machine manifest needs an explicit ABI profile ID.";
     if (manifest.pointer_width_bits == 0U)
         return ::testing::AssertionFailure() << "Fixture machine manifest needs a nonzero pointer width.";
+    if (manifest.machine_accesses.empty() && manifest.machine_calls.empty())
+        return ::testing::AssertionFailure() << "Fixture machine manifest needs at least one independent raw access or call.";
     for (const auto& expected : manifest.machine_accesses) {
-        const auto function = std::ranges::find_if(functions, [&](const SemanticReportFunction& candidate) {
-            return candidate.input.function.key == expected.operation.function;
+        const auto function = std::ranges::find_if(functions, [&](const FixtureOracleFunctionGraph& candidate) {
+            return candidate.function == expected.operation.function;
         });
         if (function == functions.end())
             return ::testing::AssertionFailure() << "Machine manifest names an absent function graph.";
@@ -228,13 +252,53 @@ struct FixtureOracleManifest final {
             return ::testing::AssertionFailure() << "Raw access write flag does not match the machine oracle.";
         if (expected.memory_space && access->memory_space != expected.memory_space)
             return ::testing::AssertionFailure() << "Raw access memory space does not match the machine oracle.";
-        if (access->normalized_offset != expected.normalized_offset)
+        if (expected.verify_normalized_offset && access->normalized_offset != expected.normalized_offset)
             return ::testing::AssertionFailure()
                    << "Raw receiver-relative offset does not match the machine oracle (expected "
                    << (expected.normalized_offset ? std::to_string(*expected.normalized_offset) : "unresolved")
                    << ", observed "
                    << (access->normalized_offset ? std::to_string(*access->normalized_offset) : "unresolved")
                    << ").";
+    }
+    for (const auto& expected : manifest.machine_calls) {
+        const auto function = std::ranges::find_if(functions, [&](const FixtureOracleFunctionGraph& candidate) {
+            return candidate.function == expected.operation.function;
+        });
+        if (function == functions.end())
+            return ::testing::AssertionFailure() << "Call manifest names an absent function graph.";
+        if (function->graph == nullptr)
+            return ::testing::AssertionFailure() << "Call manifest function has no raw Global DFG graph.";
+        if (!function->graph->calling_convention_profile)
+            return ::testing::AssertionFailure() << "The raw call precondition requires an explicit ABI profile.";
+        if (function->graph->calling_convention_profile->id != manifest.abi_profile_id)
+            return ::testing::AssertionFailure() << "Raw call graph ABI profile differs from the fixture manifest.";
+        const auto pointer_slot = std::ranges::find_if(
+            function->graph->calling_convention_profile->argument_register_slots,
+            [&](const recode::core::AbiRegisterSlot& slot) {
+                return slot.ordinal == manifest.pointer_argument_ordinal &&
+                       slot.value_class == recode::core::AbiValueClass::integer_or_pointer;
+            });
+        if (pointer_slot == function->graph->calling_convention_profile->argument_register_slots.end())
+            return ::testing::AssertionFailure() << "The raw call ABI profile lacks the expected pointer argument.";
+        if (pointer_slot->storage.size * 8U != manifest.pointer_width_bits)
+            return ::testing::AssertionFailure() << "The raw call ABI pointer width differs from the fixture manifest.";
+        const auto operation = std::ranges::find_if(function->graph->operations, [&](const auto& candidate) {
+            return candidate.instruction_address == expected.operation.instruction_address &&
+                   candidate.pcode_ordinal == expected.operation.pcode_ordinal;
+        });
+        if (operation == function->graph->operations.end())
+            return ::testing::AssertionFailure() << "The expected Low P-code call operation is absent.";
+        if (operation->low_pcode.opcode != recode::core::PcodeOpcode::call &&
+            operation->low_pcode.opcode != recode::core::PcodeOpcode::call_ind)
+            return ::testing::AssertionFailure() << "The expected source operation is not a Low P-code call.";
+        const auto boundary = std::ranges::find(function->graph->call_boundaries, operation->id,
+                                                 &GlobalDfgCallBoundary::operation);
+        if (boundary == function->graph->call_boundaries.end())
+            return ::testing::AssertionFailure() << "The raw Low P-code call has no retained call boundary.";
+        if (boundary->kind != expected.kind)
+            return ::testing::AssertionFailure() << "Raw call-boundary kind differs from the fixture manifest.";
+        if (expected.direct_target && boundary->direct_target != expected.direct_target)
+            return ::testing::AssertionFailure() << "Raw direct-call target differs from the fixture manifest.";
     }
     return ::testing::AssertionSuccess();
 }
@@ -246,10 +310,10 @@ struct FixtureOracleManifest final {
 /// @return No value; GoogleTest assertions report missing facts without rewriting the oracle.
 void verify_fixture_semantic_manifest(
     const FixtureOracleManifest& manifest, const ProgramSemanticModel& model,
-    std::span<const SemanticReportFunction> functions) {
+    std::span<const FixtureOracleFunctionGraph> functions) {
     for (const auto& expected : manifest.fields) {
-        const auto fixture_function = std::ranges::find_if(functions, [&](const SemanticReportFunction& candidate) {
-            return candidate.input.function.key == expected.operation.function;
+        const auto fixture_function = std::ranges::find_if(functions, [&](const FixtureOracleFunctionGraph& candidate) {
+            return candidate.function == expected.operation.function;
         });
         ASSERT_NE(fixture_function, functions.end());
         const auto source_operation = std::ranges::find_if(
