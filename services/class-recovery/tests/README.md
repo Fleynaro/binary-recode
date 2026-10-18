@@ -113,6 +113,9 @@ documentation-only oracles and are never passed to the analyzer.
   read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
   semantic-model report and a paired raw Global DFG report with backward and forward traversals. The same raw stage
   also checks the vptr and method-slot relocations and the final LOAD-to-CALLIND operand path. The
+  The same phase fixture now dispatches through the Entity table before the derived Vehicle vptr store and through the
+  Vehicle table after it, pinning base-to-derived chronology without carrying both candidates into one call. This
+  covers S2.2 while retaining a residual unknown alternative at every dispatch. The
   `VtableDiscoveryUnlocksMoreDiscovery` scenario separately proves the initial image relocation, initially empty
   writable slot, raw CALLIND operands, and reader field access before accepting later semantic feedback rounds. The
   PHI-owner stress case validates each raw SSA input against its exact CFG edge occurrence before asserting prohibited

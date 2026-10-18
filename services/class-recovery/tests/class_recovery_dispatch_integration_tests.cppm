@@ -1166,9 +1166,9 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
     })) << "The build log should count accepted virtual-base relations without recording image bytes.";
 }
 
-/// Exercises ordered base/derived vptr stores, derived/base destruction dispatch, and reuse of the same address.
-/// Reaching-store routes must select the current table target, while a direct-call wrapper chain with an unresolved
-/// external effect prevents later field observations from being merged into the earlier object view.
+/// Exercises base-phase and derived-phase virtual dispatch across ordered vptr stores, destruction, and address reuse.
+/// Reaching-store routes must select each phase's current table target, while an unresolved deallocator wrapper chain
+/// prevents later field observations from being merged into the earlier object view.
 TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAddressReuse) {
     recode::runtime::telemetry::SpanCaptureScope spans;
     recode::runtime::telemetry::DiagnosticCaptureScope logs;
@@ -1191,6 +1191,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     constexpr std::uint64_t ped_query_entry = 0xd51400U;
     constexpr std::uint64_t release_adapter_entry = 0xd51500U;
     constexpr std::uint64_t release_wrapper_entry = 0xd51600U;
+    constexpr std::uint64_t entity_query_entry = 0xd51700U;
     constexpr std::uint64_t external_deallocator_entry = 0xf00000U;
     const std::string driver_name{"construct_destroy_reuse_image"};
 
@@ -1253,17 +1254,18 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     };
 
     const auto entity_construction_store = append_vptr_store(entity_vtable);
+    append_dispatch(0U, 0x08U, entity_construction_store, entity_vtable, entity_query_entry);
     const auto vehicle_construction_store = append_vptr_store(vehicle_vtable);
     const auto object_pointer = storage("unique", entry + 0x2f0U, 8U);
     append_driver_operation(operation(PcodeOpcode::copy, object_pointer,
                                       {storage("const", object_address, 8U)}));
     const auto pre_reuse_field_address = storage("unique", entry + 0x300U, 8U);
     const auto pre_reuse_field_value = storage("unique", entry + 0x308U, 4U);
-    append_dispatch(0U, 0x08U, vehicle_construction_store, vehicle_vtable, vehicle_query_entry);
+    append_dispatch(1U, 0x08U, vehicle_construction_store, vehicle_vtable, vehicle_query_entry);
     const auto vehicle_destruction_store = append_vptr_store(vehicle_vtable);
-    append_dispatch(1U, 0U, vehicle_destruction_store, vehicle_vtable, vehicle_destructor_entry);
+    append_dispatch(2U, 0U, vehicle_destruction_store, vehicle_vtable, vehicle_destructor_entry);
     const auto entity_destruction_store = append_vptr_store(entity_vtable);
-    append_dispatch(2U, 0U, entity_destruction_store, entity_vtable, entity_destructor_entry);
+    append_dispatch(3U, 0U, entity_destruction_store, entity_vtable, entity_destructor_entry);
     // Keep the pre-boundary field observation adjacent to the wrapper call so only its transitive opaque effect can
     // justify a new lifetime view for this same pointer root.
     append_driver_operation(operation(PcodeOpcode::int_add, pre_reuse_field_address,
@@ -1281,7 +1283,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
                                       {object_pointer, storage("const", 0x20U, 8U)}));
     append_driver_operation(operation(PcodeOpcode::load, post_reuse_field_value,
                                       {storage("const", 1U, 8U), post_reuse_field_address}, memory_space("ram")));
-    append_dispatch(3U, 0x08U, reuse_store, ped_vtable, ped_query_entry);
+    append_dispatch(4U, 0x08U, reuse_store, ped_vtable, ped_query_entry);
     append_driver_operation(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
                              return_flow());
     auto driver_input = function_input(driver_name, "ram", entry, std::move(driver_instructions));
@@ -1316,6 +1318,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     const auto stale_method = make_receiver_body("stale_image_virtual_method", stale_image_method_entry, 0x18U);
     const auto entity_destructor = make_receiver_body(
         "entity_virtual_destructor", entity_destructor_entry, 0x10U);
+    const auto entity_query = make_receiver_body("entity_virtual_query", entity_query_entry, 0x10U);
     const auto vehicle_destructor = make_receiver_body(
         "vehicle_virtual_destructor", vehicle_destructor_entry, 0x28U);
     const auto vehicle_query = make_receiver_body("vehicle_virtual_query", vehicle_query_entry, 0x20U);
@@ -1339,7 +1342,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     const auto driver_graph = global_dfg->build_function(driver_input);
     ASSERT_TRUE(driver_graph) << driver_graph.error().message;
     const std::vector<GlobalDfgFunctionInput> receiver_inputs{
-        stale_method, entity_destructor, vehicle_destructor, vehicle_query, ped_query,
+        stale_method, entity_destructor, entity_query, vehicle_destructor, vehicle_query, ped_query,
         release_adapter, release_wrapper};
     const auto receiver_graphs = global_dfg->build_functions(receiver_inputs);
     ASSERT_TRUE(receiver_graphs) << receiver_graphs.error().message;
@@ -1367,7 +1370,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
         {Address{AddressSpaceId{"ram"}, entity_vtable}, 8U,
          Address{AddressSpaceId{"ram"}, entity_destructor_entry}, 0, GlobalDfgRelocationKind::absolute},
         {Address{AddressSpaceId{"ram"}, entity_vtable + 0x08U}, 8U,
-         Address{AddressSpaceId{"ram"}, stale_image_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+         Address{AddressSpaceId{"ram"}, entity_query_entry}, 0, GlobalDfgRelocationKind::absolute},
         {Address{AddressSpaceId{"ram"}, vehicle_vtable}, 8U,
          Address{AddressSpaceId{"ram"}, vehicle_destructor_entry}, 0, GlobalDfgRelocationKind::absolute},
         {Address{AddressSpaceId{"ram"}, vehicle_vtable + 0x08U}, 8U,
@@ -1466,8 +1469,15 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     traversal_origins.push_back(GlobalDfgSliceOrigin{
         driver_input.function.key, post_reuse_value->id, false, (*driver_graph)->graph_version});
 
-    const std::array<std::uint64_t, 4U> expected_dispatch_targets{
-        vehicle_query_entry, vehicle_destructor_entry, entity_destructor_entry, ped_query_entry};
+    const std::array<std::uint64_t, 5U> expected_dispatch_targets{
+        entity_query_entry, vehicle_query_entry, vehicle_destructor_entry, entity_destructor_entry, ped_query_entry};
+    ASSERT_EQ(dispatch_sites.size(), expected_dispatch_targets.size())
+        << "The fixture must cover base construction, derived operation, both destructor phases, and address reuse.";
+    EXPECT_LT(entity_construction_store, dispatch_sites[0U][3U]);
+    EXPECT_LT(dispatch_sites[0U][3U], vehicle_construction_store)
+        << "The Entity virtual query must execute while the base-construction table is current.";
+    EXPECT_LT(vehicle_construction_store, dispatch_sites[1U][3U])
+        << "The Vehicle query must execute only after the derived vptr store supersedes the base vptr.";
     for (std::size_t index = 0U; index < dispatch_sites.size(); ++index) {
         const auto& site = dispatch_sites[index];
         const auto call_operation = std::ranges::find_if(
@@ -1563,13 +1573,19 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     };
     const std::vector<SemanticReportFunction> report_functions{
         {driver_input, *driver_graph,
-         "struct EntityImage { void *vptr; unsigned long long id; unsigned int value; };\n"
-         "struct VehicleImage : EntityImage { unsigned int vehicle_value; };\n"
-         "struct PedImage : EntityImage { unsigned int ped_value; };\n"
+         "struct EntityImage { void **vptr; unsigned long long id; unsigned int value; }; // value +0x10\n"
+         "struct VehicleImage : EntityImage {\n"
+         "    unsigned long long reserved_18;\n"
+         "    unsigned int vehicle_value; // +0x20\n"
+         "    unsigned int reserved_24;\n"
+         "    unsigned int destructor_marker; // +0x28\n"
+         "};\n"
+         "struct PedImage : EntityImage { unsigned int ped_value; }; // +0x18\n"
          "void release_object_adapter(void *p) { external_deallocate(p); }\n"
          "void release_object_wrapper(void *p) { release_object_adapter(p); }\n"
          "void construct_destroy_reuse(EntityImage *p) {\n"
          "    p->vptr = VT_Entity;             // Base construction phase.\n"
+         "    p->vptr[1](p);                   // Entity-phase query before derived construction.\n"
          "    p->vptr = VT_Vehicle;            // Derived construction completes.\n"
          "    p->vptr[1](p);                   // Vehicle virtual query.\n"
          "    p->vptr = VT_Vehicle;            // Derived destructor phase.\n"
@@ -1582,29 +1598,31 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
          "}\n",
          machine_data_regions, machine_data_relocations},
         {stale_method, graph_for(0U),
-         "unsigned stale_image_virtual_method(EntityImage *p) { return p->value; }"},
+         "unsigned stale_image_virtual_method(void *raw) { return *(unsigned int *)((char *)raw + 0x18); }"},
         {entity_destructor, graph_for(1U),
          "void entity_virtual_destructor(EntityImage *p) { (void)p->value; }"},
-        {vehicle_destructor, graph_for(2U),
-         "void vehicle_virtual_destructor(VehicleImage *p) { (void)p->vehicle_value; }"},
-        {vehicle_query, graph_for(3U),
+        {entity_query, graph_for(2U),
+         "unsigned entity_virtual_query(EntityImage *p) { return p->value; }"},
+        {vehicle_destructor, graph_for(3U),
+         "void vehicle_virtual_destructor(VehicleImage *p) { (void)p->destructor_marker; }"},
+        {vehicle_query, graph_for(4U),
          "unsigned vehicle_virtual_query(VehicleImage *p) { return p->vehicle_value; }"},
-        {ped_query, graph_for(4U),
+        {ped_query, graph_for(5U),
          "unsigned ped_virtual_query(PedImage *p) { return p->ped_value; }"},
-         {release_adapter, graph_for(5U),
+         {release_adapter, graph_for(6U),
           "void release_object_adapter(void *p) { external_deallocate(p); }"},
-         {release_wrapper, graph_for(6U),
+         {release_wrapper, graph_for(7U),
           "void release_object_wrapper(void *p) { release_object_adapter(p); }"},
     };
     verify_semantic_reports(
         *global_dfg, "VptrTransitionsFollowConstructionAndDestructionPhases",
-        "The same object address receives base and derived vptr stores, dispatches the derived and base destructor "
-         "slots in order, crosses a two-function wrapper around an unresolved external deallocator, and is then "
-         "reused with a Ped vptr. The report shows each call's current reaching STORE and the new lifetime's separate "
-         "field view.",
+        "One object address receives a base-construction vptr and dispatches an Entity query before the derived "
+         "constructor replaces it with a Vehicle vptr and dispatches a Vehicle query. Later calls follow the derived "
+         "and base destructor phases, an unresolved deallocation wrapper chain, and a Ped vptr installed for address "
+         "reuse. Each virtual call retains its current reaching STORE and residual target uncertainty.",
         report_functions, model,
-        {"The four CALLIND sites resolve respectively to Vehicle query, Vehicle destructor, Entity destructor, and "
-         "Ped query using the current vptr STORE and its table relocation.",
+        {"The five CALLIND sites resolve respectively to Entity query, Vehicle query, Vehicle destructor, Entity "
+         "destructor, and Ped query using each phase's current vptr STORE and table relocation.",
          "The Vehicle and Ped field reads at the same numeric address remain in distinct object groups after the "
          "unresolved deallocation boundary.",
          "Each target fact retains the exact reaching vptr STORE, vptr LOAD, and immutable function-slot relocation."},
@@ -1612,10 +1630,12 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
           "a possible lifetime boundary to the caller while retaining residual unknown dispatch alternatives.",
          "Slot zero is a destructor candidate because it resolves to the supplied destructor bodies; the model does "
          "not prove a universal ABI rule or a closed-world target set."},
-        {"The initial mutable-image vptr target is never retained after the first explicit STORE.",
+        {"The initial mutable-image vptr target is never retained after the first explicit STORE, and the earlier "
+          "Entity-phase target does not remain concurrent with the later Vehicle target.",
          "The pre-deallocation and reused-object field observations are not asserted to describe one live object."},
         {}, std::move(traversal_origins),
-         {"The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor "
+         {"The Low P-code operation order records Entity vptr installation and dispatch before Vehicle installation, "
+          "then Vehicle query and derived destructor "
           "dispatch, base destructor dispatch, a direct wrapper and adapter chain ending in an unresolved external "
           "deallocator, then Ped installation at the same address.",
          "The installed object bytes begin with a different vptr relocation; phase-specific target facts must follow "

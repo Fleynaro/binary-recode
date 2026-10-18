@@ -37,6 +37,9 @@ intended to support later type and semantic-tag consumers as well.
   nominal type or object identity. Paired reports retain the matched call routes and source provenance.
   The S2.1 virtual-family fixture separately defines a canonical Entity/Vehicle/Ped object and three-slot table image,
   resolves update calls from relocations, and keeps source class names confined to report-only oracle sketches.
+  The vptr lifecycle case also dispatches once while the Entity construction table is current and again after the
+  Vehicle vptr STORE, then preserves phase-specific destructor dispatch, residual unknown targets, and Ped address
+  reuse in its paired reports.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

@@ -1010,6 +1010,16 @@ images, both vptr relocations, and separate `+0x08` update-slot CALLIND routes. 
 inputs contain only generic machine labels and image/relocation facts. This closes the S2.1 fixture gate; all remaining
 S2 and S3 rows remain required.
 
+S2.2 is covered by the extended
+[vptr phase integration case](../../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm):
+an Entity-table query dispatches after the base vptr STORE and before the Vehicle vptr STORE, then a Vehicle-table
+query dispatches after the derived STORE. Exact reaching-STORE and table-slot provenance is checked at both sites;
+each site retains a residual unknown target, and its single listed candidate is phase-specific rather than a claim
+that base and derived targets are simultaneously live or that the target set is exhaustive. The paired
+[semantic report](../../services/class-recovery/tests/reports/semantic_model/VptrTransitionsFollowConstructionAndDestructionPhases.md)
+and [Global DFG report](../../services/class-recovery/tests/reports/global_dfg/interprocedural/VptrTransitionsFollowConstructionAndDestructionPhases.md)
+show this chronology alongside destruction and address reuse. This closes the S2.2 fixture gate.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
