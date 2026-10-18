@@ -39,8 +39,14 @@ instructions itself.
 - A target with an existing decoded instruction is eligible even when its PE region is not executable. This mirrors
   `FunctionAnalyzer.added()` and `CreateFunctionCmd`, which rely on the Listing code unit; whether direct flow can
   decode initialized non-executable memory is controlled by the separate Disassembler option, false by default.
-- Unconditional simple jump thunks create a target function first and record the
-  thunk destination in `Function::thunk_target`.
+- An unconditional simple jump can be recognized as a thunk. An exact existing
+  target function is used directly; a missing target function is recursively
+  created only when Listing already contains its instruction. Ghidra does not
+  disassemble an undecoded destination for thunk resolution. If the early
+  attempt fails, `CreateFunctionCmd` keeps the wrapper ordinary, and later
+  target discovery does not reclassify a non-placeholder body. The native
+  implementation preserves this fallback and covers it in
+  [`KeepsUndecodedThunkTargetAsOrdinaryWrapper`](tests/subroutine_references_tests.cppm).
 - Overlapping bodies are carved using the entry-order rule from
   `subtractBodyFromExisting()`, with original function snapshots restored when
   creation cannot retain a valid entry.
@@ -51,6 +57,14 @@ instructions itself.
   schedule this pass. Cancellation is checked while scanning and creating
   targets.
 - `create_only_thunks` implements the original optional thunk-only target filter.
+- Local thunk resolution follows `CreateThunkFunctionCmd.getReferencedFunction()`: an exact existing target function
+  can be used directly, and an absent target function is recursively created only from an instruction already present
+  in Listing. Ghidra does not disassemble an undecoded jump destination for this command. If the early thunk attempt
+  cannot resolve that destination, `CreateFunctionCmd` retains an ordinary wrapper; later creation of the destination
+  does not reclassify a materialized non-placeholder wrapper. Native `AnalysisContext::create_function()` preserves
+  this fallback instead of decoding the jump target solely to promote the wrapper. The
+  [`KeepsUndecodedThunkTargetAsOrdinaryWrapper`](tests/subroutine_references_tests.cppm) regression verifies that the
+  wrapper remains ordinary when a later call discovers its target.
 
 ## Architecture Decision
 

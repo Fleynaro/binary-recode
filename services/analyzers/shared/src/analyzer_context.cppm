@@ -2851,15 +2851,20 @@ public:
         return true;
     }
 
-    /// Creates a legacy selected function while retaining its complete proposal before duplicate or overlap loss.
-    /// @param entry Entry address being claimed by this function interpretation.
-    /// @param name Name observed by the producer; downstream identity treats it as separate from body identity.
-    /// @param producer Optional explicit discovery producer; empty uses the active analyzer or direct-call label.
-    /// @param work_item_index Optional one-based outer candidate position propagated into long body checkpoints.
-    /// @param work_item_total Optional outer candidate count propagated into long body checkpoints.
-    /// @param referring_thunk_addresses Wrapper entries that a recursively created thunk destination must not absorb.
-    /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
-    /// false.
+    /// Creates a local function using the current Listing-like instruction, flow, and body-ownership state.
+    /// @param entry Proposed function entry, which must be an instruction boundary or a decodable executable address.
+    /// @param name Optional preferred function name; an empty value uses the current default naming policy.
+    /// @param producer Optional analyzer name recorded for the candidate decision; an empty value uses the active
+    /// analyzer name or the direct-call fallback.
+    /// @param work_item_index Zero-based flow-work position forwarded to bounded progress reporting.
+    /// @param work_item_total Total flow-work items forwarded to bounded progress reporting; zero means unavailable.
+    /// @param referring_thunk_addresses Wrapper entries already traversed during recursive thunk resolution; the
+    /// collection prevents cycles and prevents a target body from reclaiming its referring wrapper.
+    /// @return True when the function is accepted and committed; false when the candidate is duplicate, undecodable,
+    /// cyclic, or rejected by body ownership.
+    /// @remarks May decode the proposed entry, create a target from an already-decoded local instruction, carve an
+    /// overlapping function body, and synchronously emit mutation/candidate callbacks. Observer exceptions propagate
+    /// to the analyzer that invoked this operation.
     [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
                                        std::size_t work_item_index = 0U, std::size_t work_item_total = 0U,
                                        std::vector<Address> referring_thunk_addresses = {}) {
@@ -2913,17 +2918,14 @@ public:
         // keeps IAT jump wrappers as ordinary local functions, so their creation must not recurse into the slot.
         const bool thunk_target_is_import = thunk_target && is_external_iat_address(*thunk_target);
         if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
-            if (!instructions_.contains(*thunk_target)) {
-                static_cast<void>(disassemble_flow(*thunk_target));
-            }
-            if (!instructions_.contains(*thunk_target)) {
-                report_function_candidate_decision(entry, decision_producer, "rejected",
-                                                   "thunk_target_disassembly_failed", *thunk_target);
-                return false;
-            }
+            // CreateThunkFunctionCmd.getReferencedFunction() only recursively creates a local target when its
+            // instruction is already present in Listing; it does not disassemble an undecoded jump destination.
+            // Preserve that decision boundary so the ordinary wrapper fallback is not promoted into a thunk merely
+            // because the native context can decode more code on demand.
+            const bool target_instruction_was_decoded = instructions_.contains(*thunk_target);
             const Function* target_owner = function_containing(*thunk_target);
             bool candidate_releases_owned_target = target_owner == nullptr;
-            if (target_owner != nullptr) {
+            if (target_owner != nullptr && target_instruction_was_decoded) {
                 // New-function creation in Ghidra computes its full body and subtracts overlapping owners before
                 // CreateThunkFunctionCmd resolves this target. Reproduce that order only when the wrapper's body
                 // reaches the target and Ghidra's directional carve interval would remove the target from its owner.
@@ -2944,7 +2946,8 @@ public:
                                                        *thunk_target <= *carve_end;
                 }
             }
-            if (!functions_.contains(*thunk_target) && candidate_releases_owned_target) {
+            if (!functions_.contains(*thunk_target) && target_instruction_was_decoded &&
+                candidate_releases_owned_target) {
                 // Only the existing-function fix-up path supplies this chain in Ghidra; ordinary function creation
                 // keeps its historical recursive behavior without imposing a new body exclusion.
                 if (!referring_thunk_addresses.empty() &&
@@ -2959,8 +2962,11 @@ public:
                 }
             } else if (!functions_.contains(*thunk_target)) {
                 report_function_candidate_decision(entry, decision_producer, "deferred",
-                                                   target_owner == nullptr ? "thunk_target_creation_not_attempted"
-                                                                           : "thunk_target_owned_outside_candidate_carve_interval",
+                                                   !target_instruction_was_decoded
+                                                       ? "thunk_target_instruction_not_decoded_at_creation"
+                                                       : target_owner == nullptr
+                                                             ? "thunk_target_creation_not_attempted"
+                                                             : "thunk_target_owned_outside_candidate_carve_interval",
                                                    target_owner == nullptr
                                                        ? std::nullopt
                                                        : std::optional<Address>{target_owner->entry});

@@ -118,6 +118,7 @@ New-Item -ItemType Directory -Force "$result\ghidra" | Out-Null
 .\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py `
   --input $exe `
   --analyzers 'Disassemble Entry Points,Subroutine References,Function Start Search' `
+  --no-create-thunks-early `
   --output-dir "$result\ghidra" --max-functions 0 --functions-json --skip-function-reports `
   --differential-trace "$result\ghidra\ghidra-trace.jsonl" `
   --differential-address-filter $oldOracle
@@ -145,6 +146,53 @@ classes from the Ghidra source checkout. A trace without `--ghidra-trace` still 
 explicitly marks Java events as unavailable. Differential reports are written after the pass so every function
 discrepancy can be listed; live oracle checking remains enabled during analysis.
 
+## Incremental analyzer differential
+
+[`differential_create_address_tables.json`](differential_create_address_tables.json) preserves the exact matched
+three-analyzer baseline and adds only **Create Address Tables**. Its address-table options are written explicitly and
+match the default profile; the shared bookmark gate also remains enabled so Ghidra's `Create Analysis Bookmarks=true`
+setting is preserved. This stage therefore measures one analyzer's incremental effect under the default options. Start
+with the dedicated small PE fixture, generate a fresh Ghidra inventory using the same four analyzers, then compare the
+native run against it:
+
+~~~powershell
+$stage = 'build\analyzer_cli_results\create_address_tables_fixture'
+$exe = 'services\analyzers\create_address_tables\tests\data\test_create_address_tables.exe'
+New-Item -ItemType Directory -Force "$stage\ghidra" | Out-Null
+$effectiveConfig = Get-Content services\analyzers\tests\cli\differential_create_address_tables.json -Raw | ConvertFrom-Json
+$effectiveConfig.options.pattern_root = Join-Path $env:GHIDRA_INSTALL_DIR 'Ghidra\Processors\x86\data\patterns'
+$runConfig = Join-Path $stage 'differential_create_address_tables.json'
+$ghidraArguments = Join-Path $stage 'ghidra-arguments.txt'
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($runConfig, ($effectiveConfig | ConvertTo-Json -Depth 30), $utf8NoBom)
+[System.IO.File]::WriteAllLines($ghidraArguments, [string[]]@(
+  '--input', $exe,
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Create Address Tables',
+  '--no-create-thunks-early',
+  '--output-dir', "$stage\ghidra",
+  '--max-functions', '0',
+  '--functions-json',
+  '--skip-function-reports'
+), $utf8NoBom)
+# The PyGhidra wrapper forwards at most nine command-line slots; the response file keeps this full invocation intact.
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$ghidraArguments"
+.\build.bat analyzer_cli --start `
+  --exe $exe `
+  --config $runConfig `
+  --oracle "$stage\ghidra\functions.json" `
+  --differential-report "$stage\differential" `
+  --progress-json "$stage\native-progress.json" `
+  --summary-json "$stage\native-summary.json" --no-dashboard
+~~~
+
+Only after the fixture comparison is exact should the same profile be applied to GTA5. Keep each stage's Ghidra oracle,
+native summary, progress record, and differential report in a separate directory so the incremental function changes
+remain attributable to the newly enabled analyzer.
+
+The `--no-create-thunks-early` override is part of the matched comparison contract: the native Subroutine References
+pass has no separate early-thunk companion pass, so leaving Ghidra's default `Create Thunks Early=true` enabled would
+compare different analyzer schedules.
+
 ## Shipped profiles
 
 The profile files and [JSON Schema](analyzer_config.schema.json) live beside this README and are copied beside the built
@@ -157,6 +205,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | default | Uses the Ghidra comparison set, including Create Address Tables, Aggressive Instruction Finder, and Decompiler Switch Analysis. Decompiler Parameter ID and the optional after-code/after-data function searches remain disabled. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
 | differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
+| differential_create_address_tables | Incremental baseline that adds only Create Address Tables to the exact three-analyzer differential set. |
 
 ### Bounded GTA5 smoke pass
 

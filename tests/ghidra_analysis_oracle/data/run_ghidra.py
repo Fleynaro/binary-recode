@@ -93,6 +93,87 @@ def address_text(address: object) -> str:
     return f"0x{address_value(address):X}"
 
 
+def inspect_function(program: object, value: str) -> dict[str, object]:
+    """Return the current Ghidra listing and function state for one hexadecimal entry.
+
+    @param program Analyzed Ghidra program whose function database is queried.
+    @param value Address string accepted by Python's base-aware integer parser; an optional `0x` prefix is allowed.
+    @return A compact JSON-ready record that explicitly states whether an exact function entry exists.
+    @raises ValueError when the address is malformed or falls outside Ghidra's default address space.
+    """
+    from ghidra.app.cmd.function import CreateThunkFunctionCmd
+
+    offset = int(value, 0) if value.lower().startswith("0x") else int(value, 16)
+    address_space = program.getAddressFactory().getDefaultAddressSpace()
+    try:
+        address = address_space.getAddress(offset)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"Function probe address is outside the default address space: {value}") from error
+
+    # Ghidra's command resolver is the direct reference for whether its own
+    # thunk heuristic accepts this flow, even when the final Function is ordinary.
+    thunk_candidate = CreateThunkFunctionCmd.getThunkedAddr(program, address, True)
+    thunk_candidate_function = (
+        program.getFunctionManager().getFunctionAt(thunk_candidate) if thunk_candidate is not None else None
+    )
+    thunk_candidate_owner = (
+        program.getFunctionManager().getFunctionContaining(thunk_candidate) if thunk_candidate is not None else None
+    )
+    thunk_candidate_instruction_decoded = (
+        thunk_candidate is not None and program.getListing().getInstructionAt(thunk_candidate) is not None
+    )
+    is_program_entry_point = bool(program.getSymbolTable().isExternalEntryPoint(address))
+    function = program.getFunctionManager().getFunctionAt(address)
+    if function is None:
+        containing_function = program.getFunctionManager().getFunctionContaining(address)
+        # Absence is a valid differential result and must remain distinguishable from a malformed address.
+        return {
+            "entry_address": f"0x{offset:X}",
+            "present": False,
+            "program_entry_point": is_program_entry_point,
+            "containing_function_entry": address_text(containing_function.getEntryPoint())
+            if containing_function is not None
+            else None,
+            "thunk_candidate_target": address_text(thunk_candidate) if thunk_candidate is not None else None,
+            "thunk_candidate_instruction_decoded": thunk_candidate_instruction_decoded,
+            "thunk_candidate_function_entry": address_text(thunk_candidate_function.getEntryPoint())
+            if thunk_candidate_function is not None
+            else None,
+            "thunk_candidate_owner_entry": address_text(thunk_candidate_owner.getEntryPoint())
+            if thunk_candidate_owner is not None
+            else None,
+        }
+
+    body_ranges = [
+        {
+            "start": address_text(address_range.getMinAddress()),
+            "end": address_text(address_range.getMaxAddress()),
+        }
+        for address_range in function.getBody().getAddressRanges()
+    ]
+    return {
+        "entry_address": address_text(function.getEntryPoint()),
+        "present": True,
+        "program_entry_point": is_program_entry_point,
+        "containing_function_entry": address_text(function.getEntryPoint()),
+        "is_thunk": bool(function.isThunk()),
+        "function_kind": "thunk" if function.isThunk() else "ordinary",
+        "body_ranges": body_ranges,
+        "body_address_count": int(function.getBody().getNumAddresses()),
+        "thunk_candidate_target": address_text(thunk_candidate) if thunk_candidate is not None else None,
+        "thunk_candidate_instruction_decoded": thunk_candidate_instruction_decoded,
+        "thunk_candidate_function_entry": address_text(thunk_candidate_function.getEntryPoint())
+        if thunk_candidate_function is not None
+        else None,
+        "thunk_candidate_owner_entry": address_text(thunk_candidate_owner.getEntryPoint())
+        if thunk_candidate_owner is not None
+        else None,
+        "thunk_target": address_text(function.getThunkedFunction(True).getEntryPoint())
+        if function.isThunk() and function.getThunkedFunction(True) is not None
+        else None,
+    }
+
+
 def markdown_cell(value: object) -> str:
     """Escape arbitrary metadata for a single Markdown table cell.
 
@@ -1004,6 +1085,14 @@ def parse_arguments() -> argparse.Namespace:
         help="Import and analyze the executable, then exit without creating reports or JSON.",
     )
     parser.add_argument(
+        "--inspect-function-address",
+        help="Print the final exact-entry, thunk, and body state for one address after analysis; useful with --analysis-only.",
+    )
+    parser.add_argument(
+        "--inspect-imported-function-address",
+        help="Inspect one exact function entry immediately after import and exit before configuring or running analyzers.",
+    )
+    parser.add_argument(
         "--skip-function-reports",
         action="store_true",
         help="Skip per-function Markdown and decompilation while still writing the complete functions.json inventory.",
@@ -1035,6 +1124,19 @@ def main() -> int:
     if arguments.max_functions < 0:
         print("--max-functions must be zero (all functions) or a positive count", file=sys.stderr)
         return 2
+    if arguments.inspect_function_address is not None or arguments.inspect_imported_function_address is not None:
+        try:
+            for probe_value in (arguments.inspect_function_address, arguments.inspect_imported_function_address):
+                if probe_value is None:
+                    continue
+                probe_offset = (
+                    int(probe_value, 0) if probe_value.lower().startswith("0x") else int(probe_value, 16)
+                )
+                if probe_offset < 0:
+                    raise ValueError("address must be nonnegative")
+        except ValueError:
+            print("function inspection addresses must be nonnegative hexadecimal values", file=sys.stderr)
+            return 2
     # The report name contributes exactly one directory component; reject path
     # syntax and Windows-reserved names before constructing the generated path.
     invalid_report_chars = '<>:"/\\|?*'
@@ -1098,7 +1200,7 @@ def main() -> int:
     program = None
     decompiler = None
     script_host_acquired = False
-    if not arguments.analysis_only:
+    if not arguments.analysis_only and arguments.inspect_imported_function_address is None:
         output_dir.mkdir(parents=True, exist_ok=True)
     try:
         # The resource analyzer can invoke GhidraScript modules. The bundle host
@@ -1116,6 +1218,17 @@ def main() -> int:
         if program is None:
             raise RuntimeError("Ghidra failed to reopen the imported analyzer integration executable")
         program_setup_seconds = time.perf_counter() - program_setup_started
+
+        if arguments.inspect_imported_function_address is not None:
+            try:
+                probe = inspect_function(program, arguments.inspect_imported_function_address)
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+            print("[+] Imported function probe: " + json.dumps(probe, sort_keys=True))
+            print(f"[+] Import and program setup: {program_setup_seconds:.2f} seconds")
+            print("[+] Imported-program inspection only; analyzers were not configured or run")
+            return 0
 
         analyzer_configuration_started = time.perf_counter()
         before_count = len(function_rows(program))
@@ -1137,6 +1250,14 @@ def main() -> int:
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        if arguments.inspect_function_address is not None:
+            try:
+                probe = inspect_function(program, arguments.inspect_function_address)
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+            print("[+] Function probe: " + json.dumps(probe, sort_keys=True))
 
         if arguments.analysis_only:
             # This mode exercises the same import, analyzer configuration, and

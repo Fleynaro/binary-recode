@@ -242,6 +242,15 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers default --exclude-analyzers "Decompiler Parameter ID" --max-functions 0 --analysis-only
 ```
 
+For one-address thunk and seed diagnostics, `--inspect-function-address`
+prints the final exact-entry, containing-function, program-entry-point, thunk
+candidate, thunk target, and body-range state after analysis. Pair it with
+`--analysis-only` to avoid report generation. The
+`--inspect-imported-function-address` variant prints the same probe immediately
+after import and exits before analyzer configuration or automatic analysis;
+this distinguishes loader-created functions and entry points from analyzer
+results.
+
 ## Generated artifacts
 
 - `SUMMARY.md` records the input hash and format, Ghidra build, architecture,

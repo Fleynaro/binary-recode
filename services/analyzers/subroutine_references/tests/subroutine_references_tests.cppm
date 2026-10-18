@@ -1,3 +1,6 @@
+// Module purpose: This test module validates the Subroutine References analyzer against small Ghidra-derived PE
+// function and call fixtures, plus synthetic Listing states that isolate scheduling, thunk, and overlap contracts.
+// Tests intentionally keep each instruction/call graph small so Ghidra/native differences are reproducible.
 module;
 
 #include <gtest/gtest.h>
@@ -414,6 +417,52 @@ TEST(SubroutineReferencesIntegrationTest, CreatesSimpleThunkAndReferencedFunctio
     EXPECT_EQ(thunk_function->body_ranges, (std::vector<AddressRange>{{thunk, thunk}}));
     EXPECT_TRUE(context.function_at(target));
     EXPECT_FALSE(context.function_at(target)->thunk);
+}
+
+/// Verifies Ghidra's early thunk fallback when a local jump destination has
+/// not been disassembled yet. CreateThunkFunctionCmd cannot recursively create
+/// an undecoded destination, so the wrapper remains an ordinary function even
+/// after a later call discovers the target.
+TEST(SubroutineReferencesIntegrationTest, KeepsUndecodedThunkTargetAsOrdinaryWrapper) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address caller = region->start + 0x100U;
+    const Address wrapper = caller + 0x10U;
+    const Address target = caller + 0x30U;
+    const Address later_caller = caller + 0x50U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller, sleigh_runtime::FlowKind::call, wrapper, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(wrapper, sleigh_runtime::FlowKind::branch, target, false, true)));
+    ASSERT_FALSE(context.instructions().contains(target));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    ASSERT_TRUE(manager.analyze().completed);
+
+    const auto initial_wrapper = context.function_at(wrapper);
+    ASSERT_NE(initial_wrapper, nullptr);
+    EXPECT_FALSE(initial_wrapper->thunk);
+    EXPECT_EQ(initial_wrapper->body_ranges, (std::vector<AddressRange>{{wrapper, wrapper}}));
+    EXPECT_FALSE(context.function_at(target));
+    EXPECT_FALSE(context.instructions().contains(target));
+
+    // A later decoded call can create the destination, but Ghidra does not revisit this already-materialized wrapper
+    // as a thunk candidate; only the new target function should appear after the second analysis pass.
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(later_caller, sleigh_runtime::FlowKind::call, target, true, false)));
+    ASSERT_TRUE(manager.re_analyze_all().completed);
+
+    ASSERT_NE(context.function_at(target), nullptr);
+    ASSERT_NE(context.function_at(wrapper), nullptr);
+    EXPECT_FALSE(context.function_at(wrapper)->thunk);
 }
 
 /// Verifies FollowFlow does not turn undefined bytes between two reachable

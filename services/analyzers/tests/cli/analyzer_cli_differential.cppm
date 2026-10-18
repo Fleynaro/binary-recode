@@ -568,7 +568,7 @@ export [[nodiscard]] std::size_t write_differential_report(
     if (!index) {
         throw std::runtime_error("Could not create differential report index in '" + report_directory.string() + "'.");
     }
-    index << "# Three-analyzer differential report\n\n";
+    index << "# Analyzer function differential report\n\n";
     index << "## Analyzers used\n\n";
     for (const auto& analyzer : analyzer_names) index << "- `" << markdown_cell(analyzer) << "`\n";
     index << "\n## Native run parameters\n\n";

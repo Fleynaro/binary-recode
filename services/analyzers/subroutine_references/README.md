@@ -22,6 +22,14 @@ materialized the call flow. Ghidra's Function Analyzer does not apply a second e
 instruction: under the default Disassembler setting, this includes direct-call targets decoded from initialized
 non-executable memory.
 
+Thunk resolution follows Ghidra's Listing boundary too. A direct jump can be
+recognized as a thunk candidate, but an undecoded local destination is not
+decoded just to create the thunk. Ghidra falls back to an ordinary wrapper;
+finding the target later does not retroactively change a materialized
+non-placeholder function. The
+[`KeepsUndecodedThunkTargetAsOrdinaryWrapper`](tests/subroutine_references_tests.cppm)
+fixture test covers that order.
+
 ## FunctionBodyAnalyzer investigation
 
 Original Ghidra has no `FunctionBodyAnalyzer` class. Body construction happens

@@ -1,3 +1,6 @@
+/// Module purpose: This module owns call-reference-driven function discovery and its Ghidra-compatible scheduling
+/// contract. It consumes already-decoded code-added events, rejects fall-through calls and non-call references, and
+/// delegates body ownership and thunk resolution to AnalysisContext. It does not scan PE bytes or decode instructions.
 export module analyzer_subroutine_references;
 
 import analyzer;
@@ -5,13 +8,21 @@ import recode.observability.telemetry;
 import std;
 
 /// Owns the direct-call function discovery analyzer declaration and implementation.
+/// Implements direct-call target discovery from Ghidra's FunctionAnalyzer while keeping mutation policy in the shared
+/// AnalysisContext. Instances are registered only when Subroutine References is selected and process code-added work.
 export namespace recode::analyzer {
 class SubroutineReferencesAnalyzer final : public Analyzer {
 public:
-    /// Returns the FunctionAnalyzer-compatible priority contract.
+    /// Returns the priority and event contract that matches Ghidra's FunctionAnalyzer.
+    /// @return Descriptor subscribing to newly added code at priority 399.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Creates missing direct-call targets without scanning raw bytes.
+    /// @param context Mutable program analysis state containing decoded instructions and references.
+    /// @param events Added-code events that bound which call sources this pass inspects; an empty set means a full pass.
+    /// @param cancellation Token checked before each reference scan and target creation.
+    /// @return No value; committed changes and diagnostic counts are reported through context and telemetry.
+    /// @remarks May add functions and emit structured telemetry; observer exceptions propagate to the manager.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 } // namespace recode::analyzer
@@ -20,11 +31,17 @@ namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 
 /// Returns the Subroutine References priority and FunctionAnalyzer-compatible code-added subscription.
+/// @return Descriptor with the stable analyzer name, priority 399, and code-added trigger.
 AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {
     return {"Subroutine References", 399, {EventKind::code_added}, {}};
 }
 
 /// Creates functions only from already materialized call references.
+/// @param context Mutable program analysis state; function creation and output mutations are delegated to this object.
+/// @param events Scheduler notifications whose added-code addresses select eligible reference sources.
+/// @param cancellation Token polled while collecting references and processing target entries.
+/// @remarks Records aggregate span/log counters and may synchronously create functions or repair placeholders. It does
+/// not return a value; the manager observes mutations and cancellation through the shared context and token.
 void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                            CancellationToken& cancellation) {
     // Ported from Ghidra:
@@ -46,6 +63,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
     std::size_t placeholder_repairs{};
     std::size_t thunk_only_exclusions{};
     std::size_t undecoded_target_exclusions{};
+    std::size_t thunk_target_instruction_unavailable_count{};
+    std::size_t ordinary_thunk_candidate_count{};
     std::size_t functions_created{};
     bool cancelled = false;
     if (!context.options().subroutine_references) {
@@ -143,7 +162,21 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         // flow may therefore materialize a function in initialized non-executable memory under Ghidra's default
         // Disassembler policy. An undecoded target still cannot be guessed into a function here.
         if (context.instructions().contains(target)) {
-            functions_created += context.create_function(target) ? 1U : 0U;
+            const auto thunk_target = context.thunk_target(target);
+            const bool thunk_destination_is_unavailable =
+                thunk_target && *thunk_target != target && !context.is_external_iat_address(*thunk_target) &&
+                !context.function_at(*thunk_target) && !context.instructions().contains(*thunk_target);
+            // Ghidra can only recurse through a thunk destination when Listing already contains its instruction;
+            // count this state at the analyzer boundary to explain ordinary wrapper fallbacks without per-item logs.
+            thunk_target_instruction_unavailable_count += thunk_destination_is_unavailable ? 1U : 0U;
+            if (context.create_function(target)) {
+                ++functions_created;
+                const auto* created_function = context.function_at(target);
+                if (thunk_target && !context.is_external_iat_address(*thunk_target) && created_function != nullptr &&
+                    !created_function->thunk) {
+                    ++ordinary_thunk_candidate_count;
+                }
+            }
         } else {
             ++undecoded_target_exclusions;
             context.report_function_candidate_decision(
@@ -160,6 +193,10 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
     span.attribute("recode.analyzer.placeholder_repairs", static_cast<std::int64_t>(placeholder_repairs));
     span.attribute("recode.analyzer.thunk_only_exclusions", static_cast<std::int64_t>(thunk_only_exclusions));
     span.attribute("recode.analyzer.undecoded_target_exclusions", static_cast<std::int64_t>(undecoded_target_exclusions));
+    span.attribute("recode.analyzer.thunk_target_instruction_unavailable_count",
+                   static_cast<std::int64_t>(thunk_target_instruction_unavailable_count));
+    span.attribute("recode.analyzer.ordinary_thunk_candidate_count",
+                   static_cast<std::int64_t>(ordinary_thunk_candidate_count));
     span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
     span.attribute("recode.analyzer.cancelled", cancelled);
     const auto outcome = cancelled ? "cancelled" : functions_created != 0U || placeholder_repairs != 0U
@@ -176,7 +213,11 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
                               telemetry::Field{"recode.analyzer.functions_created",
                                                static_cast<std::int64_t>(functions_created)},
                               telemetry::Field{"recode.analyzer.placeholder_repairs",
-                                               static_cast<std::int64_t>(placeholder_repairs)}});
+                                               static_cast<std::int64_t>(placeholder_repairs)},
+                              telemetry::Field{"recode.analyzer.thunk_target_instruction_unavailable_count",
+                                               static_cast<std::int64_t>(thunk_target_instruction_unavailable_count)},
+                              telemetry::Field{"recode.analyzer.ordinary_thunk_candidate_count",
+                                               static_cast<std::int64_t>(ordinary_thunk_candidate_count)}});
 }
 
 } // namespace recode::analyzer
