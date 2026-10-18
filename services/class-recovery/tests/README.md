@@ -78,6 +78,14 @@ documentation-only oracles and are never passed to the analyzer.
   physical field spans, and exact lane mappings in both traversal directions. See the
   [semantic report](reports/semantic_model/S1_13NumericTypeUsesRequireUseEvidence.md) and
   [raw graph report](reports/global_dfg/control_flow/S1_13NumericTypeUsesRequireUseEvidence.md).
+- [class_recovery_abi_integration_tests.cppm](class_recovery_abi_integration_tests.cppm) verifies the S1.14 ABI
+  boundaries: AL preservation and EAX zero-extension require explicit machine write rules; a truncated and widened
+  pointer remains an opaque object view; a custom machine profile is required to bind a full XMM vector argument;
+  Win64 caller entry `RSP+0x20` maps to callee entry `RSP+0x28`; hidden sret RCX stays separate from the RDX receiver;
+  and an unassigned R12 read is not promoted to a formal argument. Its paired reports are
+  [PartialEaxAndTruncatedPointerKeepMachineRanges](reports/semantic_model/S1_14PartialEaxAndTruncatedPointerKeepMachineRanges.md)
+  and [VectorArgumentFifthStackAndHiddenSretPorts](reports/semantic_model/S1_14VectorArgumentFifthStackAndHiddenSretPorts.md),
+  with raw Global DFG diagrams in [reports/global_dfg/abi/](reports/global_dfg/abi/).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

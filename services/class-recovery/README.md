@@ -25,7 +25,10 @@ intended to support later type and semantic-tag consumers as well.
   The S1.12 packed-memory case preserves unaligned/overlapping byte spans, transparent bit extraction, and
   branch-specific float-versus-integer views without choosing a source union layout. The S1.13 scalar-use case
   keeps signedness unresolved across signed/unsigned comparisons, requires a downstream dereference for pointer
-  evidence, and recognizes vector use only at an exact XMM0 return binding while preserving independent scalar lanes.
+  evidence, and recognizes vector use at an exact XMM0 return binding or a direct call-argument binding only when
+  the applicable machine profile declares that complete vector-class slot. The S1.14 ABI fixture checks partial
+  register write rules, opaque truncated-pointer views, explicit vector argument profiles, fifth stack-argument
+  rebasing, hidden sret versus receiver storage, and rejection of an unassigned register as a formal input.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

@@ -12,6 +12,7 @@ target_sources(class_recovery_tests
             class_recovery_fixture_oracle.cppm
             class_recovery_mega_integration_tests.cppm
             class_recovery_packed_integration_tests.cppm
+            class_recovery_abi_integration_tests.cppm
             class_recovery_dispatch_integration_tests.cppm
             class_recovery_stress_tests.cppm
             ../../global_dfg/tests/global_dfg_test_support.cppm

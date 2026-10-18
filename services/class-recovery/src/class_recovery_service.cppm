@@ -4497,6 +4497,7 @@ public:
         std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
         std::uint64_t pointer_call_input_query_count{};
         std::uint64_t pointer_call_address_root_count{};
+        std::uint64_t vector_argument_binding_count{};
         std::uint64_t vector_return_binding_count{};
         std::uint64_t interprocedural_field_projection_count{};
         std::uint64_t preserved_call_effect_rebase_count{};
@@ -7207,6 +7208,31 @@ public:
                                 "An ABI argument location has no indexed callee value occurrence."});
                             continue;
                         }
+                        // A vector-shaped register is not sufficient to infer a vector argument. Both endpoint
+                        // profiles must declare the same direct vector-class slot, and the eventual caller source
+                        // must cover that whole register range exactly.
+                        const recode::core::AbiRegisterSlot* vector_argument_slot{};
+                        if (callee->graph->calling_convention_profile && caller.graph->calling_convention_profile) {
+                            const auto& callee_slots =
+                                callee->graph->calling_convention_profile->argument_register_slots;
+                            const auto candidate = std::ranges::find_if(
+                                callee_slots, [&](const recode::core::AbiRegisterSlot& slot) {
+                                    return slot.value_class == recode::core::AbiValueClass::vector &&
+                                           slot.storage == formal_storage;
+                                });
+                            if (candidate != callee_slots.end()) {
+                                const auto& caller_slots =
+                                    caller.graph->calling_convention_profile->argument_register_slots;
+                                const auto matching_caller_slot = std::ranges::find_if(
+                                    caller_slots, [&](const recode::core::AbiRegisterSlot& slot) {
+                                        return slot.ordinal == candidate->ordinal &&
+                                               slot.value_class == recode::core::AbiValueClass::vector &&
+                                               slot.storage == candidate->storage;
+                                    });
+                                if (matching_caller_slot != caller_slots.end())
+                                    vector_argument_slot = &*candidate;
+                            }
+                        }
                         std::optional<GlobalDfgResolutionResult> resolved_storage;
                         const CallInputCacheKey cache_key{caller.function_anchor + ":" + call.id,
                                                           formal_storage.space.name(), formal_storage.offset,
@@ -7294,6 +7320,24 @@ public:
                                     formal_occurrence->second, source_bits, destination_bits,
                                     call_operation->second, context, {call_operation->second}, strength,
                                     alternative.guard, SemanticTransformationKind::call_argument});
+                            if (vector_argument_slot && source_value != source_work->graph->values.end() &&
+                                source_value->storage == std::optional<StorageLocation>{vector_argument_slot->storage} &&
+                                formal_value->storage == std::optional<StorageLocation>{vector_argument_slot->storage} &&
+                                source_bits && destination_bits && source_bits->begin_bit == 0U &&
+                                destination_bits->begin_bit == 0U &&
+                                vector_argument_slot->storage.size <= std::numeric_limits<std::uint32_t>::max() / 8U &&
+                                source_bits->end_bit == destination_bits->end_bit &&
+                                source_bits->end_bit == vector_argument_slot->storage.size * 8U) {
+                                model->type_evidence.push_back(SemanticTypeEvidence{
+                                    source_occurrence->second, SemanticTypeKind::vector_value,
+                                    static_cast<std::uint32_t>(source_bits->end_bit), call_operation->second,
+                                    strength, context});
+                                model->type_evidence.push_back(SemanticTypeEvidence{
+                                    formal_occurrence->second, SemanticTypeKind::vector_value,
+                                    static_cast<std::uint32_t>(destination_bits->end_bit), call_operation->second,
+                                    strength, context});
+                                ++vector_argument_binding_count;
+                            }
                             if (source_work == &caller) {
                                 // The call binding alone identifies the actual receiver value. Preserve its exact
                                 // local adjustment steps under this invocation context so downstream clients can
@@ -8268,6 +8312,8 @@ public:
                        static_cast<std::int64_t>(pointer_call_input_query_count));
         span.attribute("class_recovery.pointer_call_address_root_count",
                        static_cast<std::int64_t>(pointer_call_address_root_count));
+        span.attribute("class_recovery.vector_argument_binding_count",
+                       static_cast<std::int64_t>(vector_argument_binding_count));
         span.attribute("class_recovery.vector_return_binding_count",
                        static_cast<std::int64_t>(vector_return_binding_count));
         span.attribute("class_recovery.preserved_call_effect_rebase_count",
@@ -8282,7 +8328,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 38>{
+            std::array<telemetry::Field, 39>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -8328,6 +8374,8 @@ public:
                                  static_cast<std::int64_t>(pointer_call_input_query_count)},
                 telemetry::Field{"pointer_call_address_root_count",
                                  static_cast<std::int64_t>(pointer_call_address_root_count)},
+                telemetry::Field{"vector_argument_binding_count",
+                                 static_cast<std::int64_t>(vector_argument_binding_count)},
                 telemetry::Field{"preserved_call_effect_rebase_count",
                                  static_cast<std::int64_t>(preserved_call_effect_rebase_count)},
                 telemetry::Field{"interprocedural_field_projection_count",
