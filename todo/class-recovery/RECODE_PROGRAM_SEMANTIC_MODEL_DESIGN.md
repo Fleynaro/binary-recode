@@ -1454,6 +1454,8 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 2026-10-19 continuation: inventory snapshots/pages now expose their process-local service identity, and `GlobalDfgQueryTargetEnvironment` binds that identity to target/call and machine-data revisions plus immutable target/memory overlays. Global DFG rejects foreign, stale, or compatibility-field-diverged environments. Class Recovery creates a content-addressed environment per CALLIND feedback epoch and binds every whole-build value, slice, call, and discriminator query to it. Cancellation coverage now re-enters a one-row inventory query from the caller-provided cancellation callback. The graph-residency item is still open: `FunctionWork` retains shared graph handles throughout the build, and swapping those for leases alone would retain the same bodies while exceeding the bounded active-lease budget at scale. A compact stage handoff is still required before claiming bounded whole-build residency.
 
+2026-10-19 continuation: the durable node-identity scan now polls caller cancellation every 256 operation/value records in addition to its function-boundary checks. A large single-function regression cancels during that scan and re-enters the metadata inventory from the callback, while the existing between-function cancellation case still verifies typed failure and immutable prior-model behavior. This improves responsiveness but does not close graph residency: a source-revision-pinned compact handoff and repository body-release contract are still required.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.

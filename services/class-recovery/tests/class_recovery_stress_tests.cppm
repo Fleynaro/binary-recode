@@ -2575,6 +2575,55 @@ TEST(ClassRecoveryMutationTest, MidBuildCancellationPreservesPreviousGeneration)
         {"A cancelled staging build mutates the previous model or its durable snapshot."});
 }
 
+/// Cancels one unusually large function during its durable-identity scan instead of waiting for the next function.
+/// The callback re-enters the Global DFG inventory API to prove it is invoked without a source-service lock held.
+TEST(ClassRecoveryMutationTest, LargeFunctionCancellationIsPolledInsideNodeScan) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x92b800U;
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(130U);
+    // Each offset contributes two operations, so this fixture crosses the 256-record cancellation polling boundary.
+    for (std::uint64_t index = 0U; index < 130U; ++index)
+        offsets.push_back(index * 4U);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto graph = global_dfg->build_function(mutation_replay_reader("large_cancel_scan", entry, offsets));
+    ASSERT_TRUE(graph) << graph.error().message;
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+
+    // Discovery and the function-boundary scan account for three polls; the fourth occurs after 256 node records.
+    std::uint32_t cancellation_checks{};
+    bool cancellation_callback_reentered_global_dfg{};
+    ClassRecoveryBuildPolicy policy;
+    policy.is_cancelled = [&] {
+        ++cancellation_checks;
+        if (cancellation_checks == 4U) {
+            GlobalDfgFunctionInventoryPageRequest request;
+            request.limit = 1U;
+            cancellation_callback_reentered_global_dfg =
+                static_cast<bool>(global_dfg->get_function_inventory_page(request));
+        }
+        return cancellation_checks == 4U;
+    };
+
+    const auto cancelled_build = semantic_service->build(*global_dfg, "large-function-cancel-v1", policy);
+    ASSERT_FALSE(cancelled_build);
+    EXPECT_EQ(cancelled_build.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_EQ(cancellation_checks, 4U)
+        << "The analyzer should poll cancellation during a large node scan rather than after the whole graph.";
+    EXPECT_TRUE(cancellation_callback_reentered_global_dfg)
+        << "Caller-owned cancellation may safely query the source inventory while staging a model.";
+
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& candidate) {
+        return candidate.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.error.stage" && std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "cancelled_during_node_scan";
+    })) << "The public build span should identify the exact stage that observed the cancellation.";
+}
+
 /// Reloads both source graphs and semantic facts, then proves content anchors survive exact reconstruction only.
 /// The snapshot round trip creates new process-local graph revisions; a later body change deliberately reuses the
 /// same function address and local ID shape so the old content-qualified reference must stop resolving.

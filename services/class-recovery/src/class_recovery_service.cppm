@@ -6119,16 +6119,35 @@ public:
         }
 
         std::uint64_t consumed_work{};
+        // Cancellation is polled inside dense node scans as well as at function boundaries; a single large body
+        // must not turn the coarse whole-function checkpoint into an unbounded cancellation delay.
+        constexpr std::uint64_t identity_scan_cancellation_interval = 256U;
+        std::uint64_t identity_scan_work_items{};
         std::map<std::string, std::string, std::less<>> canonical_identity_by_node_anchor;
         telemetry::Span identity_span{"class_recovery.build_durable_identity_index",
                                       telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                       "class_recovery"};
         identity_span.attribute("class_recovery.identity_function_count",
                                 static_cast<std::int64_t>(work.size()));
+        /// Converts a caller cancellation request into the typed failure shared by this scan and its parent build.
+        /// @return Cancellation diagnostic when requested; otherwise no value.
+        /// @sideeffects Marks both active spans failed and emits one bounded cancellation log when requested.
+        const auto identity_scan_cancelled = [&]() -> std::optional<Error> {
+            if (!policy.is_cancelled || !policy.is_cancelled())
+                return std::nullopt;
+            const auto error = Error::make(DiagnosticCode::cancelled,
+                                           "Class recovery was cancelled while indexing graph nodes");
+            identity_span.fail(error, "cancelled_during_node_scan");
+            span.fail(error, "cancelled_during_node_scan");
+            telemetry::log_diagnostic(telemetry::Severity::info, "class_recovery",
+                                      "cancel_during_node_scan", error);
+            return error;
+        };
         for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
             if (policy.is_cancelled && policy.is_cancelled()) {
                 const auto error = Error::make(DiagnosticCode::cancelled,
                                                "Class recovery was cancelled while indexing graph nodes");
+                identity_span.fail(error, "cancelled_during_node_scan");
                 span.fail(error, "cancelled_during_node_scan");
                 return std::unexpected(error);
             }
@@ -6162,6 +6181,11 @@ public:
             // Operation anchors are derived first because output values, call effects, and CFG edges refer to them.
             const auto& unique_slots = item.unique_storage_slots;
             for (const auto& operation : graph.operations) {
+                ++identity_scan_work_items;
+                if (identity_scan_work_items % identity_scan_cancellation_interval == 0U) {
+                    if (const auto error = identity_scan_cancelled())
+                        return std::unexpected(*error);
+                }
                 auto [identity, stability] = make_operation_identity(
                     item.function_anchor, graph, operation, canonical_source_manifest, unique_slots);
                 const auto [existing, inserted] = canonical_identity_by_node_anchor.emplace(
@@ -6182,6 +6206,11 @@ public:
                 item.operation_identity_stability.emplace(operation.id, stability);
             }
             for (const auto& operation : graph.operations) {
+                ++identity_scan_work_items;
+                if (identity_scan_work_items % identity_scan_cancellation_interval == 0U) {
+                    if (const auto error = identity_scan_cancelled())
+                        return std::unexpected(*error);
+                }
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 item.operation_occurrences.emplace(operation.id, occurrence);
                 model->occurrences.push_back(SemanticOccurrence{
@@ -6195,6 +6224,11 @@ public:
                 ++consumed_work;
             }
             for (const auto& value : graph.values) {
+                ++identity_scan_work_items;
+                if (identity_scan_work_items % identity_scan_cancellation_interval == 0U) {
+                    if (const auto error = identity_scan_cancelled())
+                        return std::unexpected(*error);
+                }
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 item.value_occurrences.emplace(value.id, occurrence);
                 model->occurrences.push_back(SemanticOccurrence{
