@@ -1504,6 +1504,120 @@ TEST(GlobalDfgReturnRelaySummaries, ResolvesTenThousandRelaysAndKeepsRepeatedCal
     }));
 }
 
+/// Verifies harmless full-width COPY aliases between a nested call and RETURN remain eligible for iterative summaries.
+/// The accelerated result must match the recursive reference and preserve the leaf definition and caller continuation.
+TEST(GlobalDfgReturnRelaySummaries, SummarizesFullWidthCopyAliasesAroundNestedReturn) {
+    constexpr std::uint64_t caller_entry = 0x2f1000U;
+    constexpr std::uint64_t relay_entry = 0x2f1100U;
+    constexpr std::uint64_t leaf_entry = 0x2f1200U;
+    constexpr std::uint64_t returned_constant = 0x6b2dU;
+    const auto rax = storage("register", 0U, 8U);
+    const auto relay_temporary = storage("unique", relay_entry + 0x20U, 8U);
+    const auto caller_result = storage("unique", caller_entry + 0x20U, 8U);
+
+    LowPcodeFixture leaf{"copy_relay_leaf", leaf_entry};
+    leaf.emit(operation(PcodeOpcode::copy, rax, {storage("const", returned_constant, 8U)}));
+    leaf.return_from_function();
+    LowPcodeFixture relay{"copy_relay_wrapper", relay_entry};
+    relay.call(leaf_entry);
+    // A full-width read-only COPY captures RAX in a unique temporary without changing the returned register.
+    relay.emit(operation(PcodeOpcode::copy, relay_temporary, {rax}));
+    relay.return_from_function();
+    LowPcodeFixture caller{"copy_relay_caller", caller_entry};
+    caller.call(relay_entry);
+    caller.emit(operation(PcodeOpcode::copy, caller_result, {rax}));
+    caller.return_from_function();
+
+    const auto leaf_input = leaf.finish();
+    const auto relay_input = relay.finish();
+    const auto caller_input = caller.finish();
+    GlobalDataFlowService service;
+    const std::array inputs{leaf_input, relay_input, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(published->size(), inputs.size());
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    const auto relay_graph = service.get_local_graph(relay_input.function.key);
+    const auto leaf_graph = service.get_local_graph(leaf_input.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(relay_graph);
+    ASSERT_TRUE(leaf_graph);
+    const auto* caller_call = find_direct_call(**caller_graph, relay_entry);
+    ASSERT_NE(caller_call, nullptr);
+    const auto relay_call = std::ranges::find_if((*relay_graph)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == leaf_entry;
+    });
+    ASSERT_NE(relay_call, (*relay_graph)->call_boundaries.end());
+    const auto leaf_output = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(leaf_output, (*leaf_graph)->values.end());
+    const auto caller_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == caller_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(caller_effect, (*caller_graph)->values.end());
+
+    telemetry::SpanCaptureScope span_capture;
+    const auto accelerated = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(accelerated);
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(reference);
+    ASSERT_FALSE(accelerated->has_unresolved_remainder) << accelerated->incomplete_reason;
+    ASSERT_FALSE(reference->has_unresolved_remainder) << reference->incomplete_reason;
+    ASSERT_EQ(accelerated->alternatives.size(), 1U);
+    ASSERT_EQ(reference->alternatives.size(), 1U);
+    const auto& actual = accelerated->alternatives.front();
+    const auto& expected = reference->alternatives.front();
+    EXPECT_EQ(actual.value.function, std::optional<FunctionKey>{leaf_input.function.key});
+    EXPECT_EQ(actual.value.value_id, leaf_output->id);
+    EXPECT_EQ(actual.value.function, expected.value.function);
+    EXPECT_EQ(actual.value.graph_version, expected.value.graph_version);
+    EXPECT_EQ(actual.value.value_id, expected.value.value_id);
+    EXPECT_EQ(actual.guard, expected.guard);
+    EXPECT_EQ(actual.certainty, expected.certainty);
+    EXPECT_EQ(actual.provenance, expected.provenance);
+
+    const auto relay_span = std::ranges::find_if(span_capture.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain";
+    });
+    ASSERT_NE(relay_span, span_capture.spans().end())
+        << "One proven full-width COPY into a unique temporary must not disable the iterative relay summary.";
+    EXPECT_EQ(relay_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(relay_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.return_relay.frame_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 1;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(relay_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.return_relay.transparent_unique_copy_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 1;
+    })) << "The iterative span must explain that it admitted one harmless full-width temporary copy.";
+
+    report::verify_function_report(
+        service, "ReturnRelaySummaryAcceptsFullWidthCopyAliases",
+        "The caller invokes a transit wrapper whose Low P-code copies the call result into an eight-byte unique "
+        "temporary without writing RAX. The exact full-width read preserves the leaf result and must remain eligible "
+        "for the iterative matched-continuation summary.",
+        {{caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t copy_relay_caller(void) {\n    return copy_relay_wrapper();\n}"},
+         {relay_input, *relay_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t copy_relay_wrapper(void) {\n    // Low P-code copies RAX to a unique temporary without changing it.\n    return copy_relay_leaf();\n}"},
+         {leaf_input, *leaf_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t copy_relay_leaf(void) {\n    return 0x6b2d;\n}"}},
+        {"The wrapper's full-width COPY reads RAX into unique space and does not write the returned register.",
+         "The accelerated query and recursive reference resolve to the same leaf RAX definition and provenance.",
+         "The matched caller-to-wrapper continuation remains present in the returned route."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{caller_input.function.key, caller_effect->id, false,
+                              (*caller_graph)->graph_version}},
+        true);
+}
+
 /// Ensures an exact call/return cycle without any grounded producer remains Unknown instead of supporting itself.
 TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicSelfSupport) {
     constexpr std::uint64_t function_a_entry = 0x2f0000U;

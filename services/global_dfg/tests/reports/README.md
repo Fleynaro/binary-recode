@@ -11,6 +11,10 @@ for build-tree outputs, so a failed snapshot comparison maps directly to its rev
 - [`performance/`](performance/) contains the non-golden million-node timing artifact when produced by the test run.
 - [`simd/`](simd/) contains vector-lane and wide-to-narrow memory projection cases.
 
+The [full-width temporary-copy return relay](interprocedural/ReturnRelaySummaryAcceptsFullWidthCopyAliases.md)
+shows a transit function reading RAX into unique space while preserving the call result. Its query section compares the
+iterative summary with the recursive reference and documents the accepted-copy count emitted by summary telemetry.
+
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a
 separate report set under [`../simple_class_recovery/reports/class_recovery/`](../simple_class_recovery/reports/class_recovery/).

@@ -138,13 +138,15 @@ over the complete reachable callee closure. A recursive component with complete 
 effects in the queried P-code memory space can return the caller's pre-call bytes without unrolling its cycle. A local
 STORE, volatile access, unresolved target, non-returning function, incomplete CFG, or opaque effect prevents that
 shortcut; the ordinary memory resolver keeps its prior conservative behavior.
-For register returns, an exact direct-call chain whose callee bodies each contain only one unconditional `CALL` and
-one `RETURN` is summarized iteratively. Each frame retains its exact call-site and target identity, so repeated
-invocations of a shared relay do not share continuations; the configured call-depth and state budgets still bound the
-walk. A `recursive_reference` query mode keeps the established resolver available for differential checks. Branches,
-indirect targets, tail transfers, ABI mismatches, incomplete control flow, and effectful bodies stay on the general
-conservative resolver. A 10,000-relay fixture checks stack-safe traversal, and a pure relay cycle without a producer
-returns `Unknown` rather than supporting itself.
+For register returns, an exact direct-call chain whose callee bodies each contain one unconditional `CALL`, one
+`RETURN`, and optionally unguarded full-width `COPY` reads into unique temporaries is summarized iteratively. Those
+copies cannot overlap the requested return register or feed the RETURN target; the aggregate span and log report how
+many were accepted. Each frame retains its exact call-site and target identity, so repeated invocations of a shared
+relay do not share continuations; the configured call-depth and state budgets still bound the walk. A
+`recursive_reference` query mode keeps the established resolver available for differential checks. Branches, open or
+ambiguous indirect target sets, tail transfers, ABI mismatches, incomplete control flow, register-writing copies,
+memory effects, and other effectful bodies stay on the general conservative resolver. A 10,000-relay fixture checks
+stack-safe traversal, and a pure relay cycle without a producer returns `Unknown` rather than supporting itself.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods

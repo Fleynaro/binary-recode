@@ -38,7 +38,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   complete recursive SCC with no local writes or unknown effects can preserve caller memory without recursive exit
   expansion. Any store in the queried space, volatile access, unresolved target, incomplete CFG, non-returning
   target, or opaque effect keeps the conservative resolver path. Value-specific output and other MemorySSA queries
-  still use bounded recursive resolution. Global slices preserve storage/call/guard context and return typed
+  still use bounded recursive resolution, except exact CALL/RETURN register relays with optional unguarded
+  full-width COPY reads into unique temporaries; those temporary reads cannot write the queried return slice or
+  determine the RETURN target and their accepted count is recorded in the summary span/log. Global slices preserve
+  storage/call/guard context and return typed
   dependency edges. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.

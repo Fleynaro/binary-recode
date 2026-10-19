@@ -1632,6 +1632,17 @@ Relevant test anchors include `VtableDiscoveryUnlocksMoreDiscovery`, `NewMayTarg
 - [x] Derive alias-safe no-return CFG routes for direct `CALL` and exact constant-target `CALLIND`; computed indirect targets and open target sets remain conservative.
 - [ ] Add explicit exceptional/noreturn capability G10 and conservative unsupported transfers.
 
+2026-10-19 P8 progress: the existing exact relay accelerator now also recognizes unguarded, full-width `COPY` reads into
+unique temporaries after the sole nested call. It admits only two-block CALL/RETURN bodies with no additional blocks,
+and rejects copies whose destination overlaps any RETURN operand, whose guard is not proven true, or whose output is
+not unique space. This keeps register state, return-target selection, and control flow unchanged. A new three-function
+fixture compares the accelerated route and provenance against `recursive_reference`, asserts the accepted-copy count
+on the summary span, and generates a paired graph/traversal report. Focused Global DFG REWRITE and VERIFY passed the
+relay-summary suite plus loop-memory and tail-adjustor regressions; the standalone Mermaid parser accepted all 428
+diagrams in 47 Global DFG reports. This narrows one common relay-shape exclusion but does not implement the shared
+recursive value/memory SCC lattice, general recursive-value fixed point, widening, or certification invalidation;
+P8 and its gate remain open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

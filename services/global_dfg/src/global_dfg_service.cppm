@@ -9092,27 +9092,35 @@ private:
         return result;
     }
 
+    /// Carries the call boundary and safe no-op copy count for one proven return relay body.
+    struct ProvenReturnRelay final {
+        /// Nested call boundary whose exact result reaches the function's requested return register.
+        const GlobalDfgCallBoundary* boundary{};
+        /// Number of exact-width unique temporaries that read but do not modify the returned register.
+        std::uint64_t transparent_unique_copy_count{};
+    };
+
     /// Finds the only call that can supply a function's return register when the local body is a proven relay.
     /// @param graph Immutable candidate callee whose post-call state may be returned unchanged.
     /// @param location Register slice requested by the caller; memory results are intentionally excluded.
-    /// @return The local CALL boundary only when every local operation and CFG fact proves a single relay path.
+    /// @return The local CALL boundary and safe unique-copy count only when graph facts prove one relay path.
     /// @post Rejection leaves the general resolver responsible for all branches, effects, tails, and unknown routes.
-    [[nodiscard]] const GlobalDfgCallBoundary* proven_return_relay_locked(
+    [[nodiscard]] std::optional<ProvenReturnRelay> proven_return_relay_locked(
         const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location) const {
         if (location.memory_contents || location.storage.space.name() != "register" || graph.cfg_incomplete ||
             graph.has_unmodeled_control_flow || !graph.dominance_complete || !graph.post_dominance_complete ||
-            graph.blocks.size() != 2U || graph.operations.size() != 2U || graph.call_boundaries.size() != 1U)
-            return nullptr;
+            graph.blocks.size() != 2U || graph.operations.size() < 2U || graph.call_boundaries.size() != 1U)
+            return std::nullopt;
 
         if (graph.calling_convention_profile &&
             !convention_register_effect(*graph.calling_convention_profile, location.storage).first)
-            return nullptr;
+            return std::nullopt;
 
         // Exceptional and non-returning edges carry control facts that a value-only relay cannot discharge.
         if (std::ranges::any_of(graph.cfg_edges, [](const GlobalDfgCfgEdge& edge) {
                 return edge.transfer_kind != GlobalDfgControlTransferKind::normal;
             }))
-            return nullptr;
+            return std::nullopt;
 
         // Machine-level preservation is stronger than a same-named local register write: this relay cannot
         // manufacture an output for a storage slice that its own established ABI says is preserved.
@@ -9120,34 +9128,62 @@ private:
             std::ranges::any_of(graph.effect_profile->preserved_storage, [&](const StorageLocation& preserved_slice) {
                 return storage_covers(preserved_slice, location.storage);
             }))
-            return nullptr;
+            return std::nullopt;
 
         const auto source = source_inputs_.find(function_key(graph.function));
         if ((source != source_inputs_.end() && source->second.function.no_return) ||
             known_no_return_entry_keys_.contains(function_entry_key(graph.function.entry.space.name(),
                                                                     graph.function.entry.offset)))
-            return nullptr;
+            return std::nullopt;
 
-        const auto& call_operation = graph.operations.front();
-        const auto& return_operation = graph.operations.back();
         const auto& boundary = graph.call_boundaries.front();
+        const auto call_operation = std::ranges::find(graph.operations, boundary.operation,
+                                                      &GlobalDfgOperation::id);
+        const auto& return_operation = graph.operations.back();
         const auto call_block = std::ranges::find(graph.blocks, boundary.block, &GlobalDfgBlock::id);
         const auto return_block = std::ranges::find_if(graph.blocks, [&](const auto& candidate) {
             return std::ranges::find(candidate.operations, return_operation.id) != candidate.operations.end();
         });
         // An indirect boundary is a valid relay shape; its pinned query-time target set is checked before traversal.
-        const bool is_supported_call_boundary =
-            (boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target.has_value() &&
-             call_operation.low_pcode.opcode == PcodeOpcode::call) ||
-            (boundary.kind == GlobalDfgCallKind::indirect &&
-             call_operation.low_pcode.opcode == PcodeOpcode::call_ind);
-        if (call_block == graph.blocks.end() || return_block == graph.blocks.end() || call_block == return_block ||
-            call_block->operations.size() != 1U || call_block->operations.front() != call_operation.id ||
-            call_block->successors.size() != 1U || return_block->operations.size() != 1U ||
-            return_block->operations.front() != return_operation.id || !return_block->successors.empty() ||
+        // The optional local reads below are accepted only when they are pure unique-space copies, so ignoring them
+        // cannot hide a machine-state clobber, memory effect, branch, or changed return target.
+        const bool is_supported_call_boundary = call_operation != graph.operations.end() &&
+            ((boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target.has_value() &&
+              call_operation->low_pcode.opcode == PcodeOpcode::call) ||
+             (boundary.kind == GlobalDfgCallKind::indirect &&
+              call_operation->low_pcode.opcode == PcodeOpcode::call_ind));
+        if (call_operation == graph.operations.end() || call_block == graph.blocks.end() ||
+            return_block == graph.blocks.end() || call_block == return_block || call_block->operations.size() != 1U ||
+            call_block->operations.front() != boundary.operation || call_block->successors.size() != 1U ||
+            return_block->operations.empty() || return_block->operations.back() != return_operation.id ||
+            call_block->operations.size() + return_block->operations.size() != graph.operations.size() ||
+            !return_block->successors.empty() ||
             return_operation.low_pcode.opcode != PcodeOpcode::return_op ||
-            boundary.operation != call_operation.id || !is_supported_call_boundary)
-            return nullptr;
+            boundary.operation != call_operation->id || !is_supported_call_boundary)
+            return std::nullopt;
+
+        // Read-only copies into unique space preserve the queried machine register and cannot alter the
+        // continuation. Restricting these operations to pure temporary writes keeps side effects and return-target
+        // dependencies on the general resolver path.
+        std::uint64_t transparent_unique_copy_count{};
+        for (std::size_t operation_index = 0U; operation_index + 1U < return_block->operations.size();
+             ++operation_index) {
+            const auto copy = std::ranges::find(graph.operations, return_block->operations[operation_index],
+                                                &GlobalDfgOperation::id);
+            if (copy == graph.operations.end() || copy->low_pcode.opcode != PcodeOpcode::copy ||
+                !copy->low_pcode.output || copy->low_pcode.output->space.name() != "unique" ||
+                copy->low_pcode.inputs.size() != 1U ||
+                copy->low_pcode.inputs.front().size != copy->low_pcode.output->size ||
+                std::ranges::any_of(return_operation.low_pcode.inputs, [&](const StorageLocation& input) {
+                    return storage_overlaps(input, *copy->low_pcode.output);
+                }))
+                return std::nullopt;
+            const auto copy_guard = graph.operation_guards.find(copy->id);
+            if (copy_guard == graph.operation_guards.end() || !copy_guard->second.complete ||
+                copy_guard->second.expression != "true")
+                return std::nullopt;
+            ++transparent_unique_copy_count;
+        }
 
         const auto normal_return_edge = std::ranges::find_if(graph.cfg_edges, [&](const auto& edge) {
             return edge.source == call_block->id && edge.destination == return_block->id &&
@@ -9155,15 +9191,15 @@ private:
                    edge.transfer_kind == GlobalDfgControlTransferKind::normal;
         });
         if (normal_return_edge == graph.cfg_edges.end())
-            return nullptr;
+            return std::nullopt;
 
-        const auto call_guard = graph.operation_guards.find(call_operation.id);
+        const auto call_guard = graph.operation_guards.find(call_operation->id);
         const auto return_guard = graph.operation_guards.find(return_operation.id);
         if (call_guard == graph.operation_guards.end() || return_guard == graph.operation_guards.end() ||
             !call_guard->second.complete || !return_guard->second.complete ||
             call_guard->second.expression != "true" || return_guard->second.expression != "true")
-            return nullptr;
-        return &boundary;
+            return std::nullopt;
+        return ProvenReturnRelay{&boundary, transparent_unique_copy_count};
     }
 
     /// Resolves a complete chain of exact call/return relays without recursive host-stack growth.
@@ -9173,7 +9209,8 @@ private:
     /// @param active_calls Ancestor call sites that must still participate in cycle detection.
     /// @param call_depth Explicit route depth already consumed by an enclosing query.
     /// @return A resolved result when at least one exact relay was summarized; no value asks the raw resolver to run.
-    /// @post Every summarized continuation is tied to its exact caller boundary, target, guard, and provenance.
+    /// @post Every summarized continuation is tied to its exact caller boundary, target, guard, and provenance; safe
+    ///       unguarded unique-space COPY reads are counted in the aggregate summary telemetry.
     [[nodiscard]] std::optional<GlobalDfgResolutionResult> resolve_return_relay_chain_locked(
         const LocatedCall& call, const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
         const std::set<std::string>& active_calls, std::size_t call_depth) const {
@@ -9190,7 +9227,7 @@ private:
         auto target = functions_.find(initial_targets.front());
         if (target == functions_.end())
             return std::nullopt;
-        const auto* first_relay = proven_return_relay_locked(*target->second, location);
+        const auto first_relay = proven_return_relay_locked(*target->second, location);
         if (!first_relay)
             return std::nullopt;
 
@@ -9203,8 +9240,9 @@ private:
         };
         std::vector<ReturnRelayFrame> frames;
         frames.push_back(ReturnRelayFrame{call, initial_targets.front()});
+        std::uint64_t transparent_unique_copy_count = first_relay->transparent_unique_copy_count;
         std::set<std::string> visited_call_sites{call.boundary->id};
-        LocatedCall current = locate_call_locked(first_relay->id);
+        LocatedCall current = locate_call_locked(first_relay->boundary->id);
         std::size_t work_states = 1U;
         bool guard_route_compacted{};
 
@@ -9294,6 +9332,8 @@ private:
             -> std::optional<GlobalDfgResolutionResult> {
             span.attribute("recode.global_dfg.return_relay.frame_count",
                            static_cast<std::int64_t>(frames.size()));
+            span.attribute("recode.global_dfg.return_relay.transparent_unique_copy_count",
+                           static_cast<std::int64_t>(transparent_unique_copy_count));
             span.attribute("recode.global_dfg.return_relay.work_states", static_cast<std::int64_t>(work_states));
             span.attribute("recode.global_dfg.return_relay.guard_route_compacted", guard_route_compacted);
             span.attribute("recode.global_dfg.return_relay.outcome", outcome);
@@ -9304,6 +9344,8 @@ private:
                            "global_dfg", "Iterative matched return-relay summary completed",
                            std::array{telemetry::Field{"recode.global_dfg.return_relay.frame_count",
                                                        static_cast<std::int64_t>(frames.size())},
+                                      telemetry::Field{"recode.global_dfg.return_relay.transparent_unique_copy_count",
+                                                       static_cast<std::int64_t>(transparent_unique_copy_count)},
                                       telemetry::Field{"recode.global_dfg.return_relay.work_states",
                                                        static_cast<std::int64_t>(work_states)},
                                       telemetry::Field{"recode.global_dfg.return_relay.outcome",
@@ -9347,11 +9389,12 @@ private:
             if (targets.size() == 1U && !residual) {
                 const auto candidate = functions_.find(targets.front());
                 if (candidate != functions_.end()) {
-                    if (const auto* nested_relay = proven_return_relay_locked(*candidate->second, location)) {
+                    if (const auto nested_relay = proven_return_relay_locked(*candidate->second, location)) {
                         visited_call_sites.insert(current.boundary->id);
                         frames.push_back(ReturnRelayFrame{current, targets.front()});
+                        transparent_unique_copy_count += nested_relay->transparent_unique_copy_count;
                         ++work_states;
-                        current = locate_call_locked(nested_relay->id);
+                        current = locate_call_locked(nested_relay->boundary->id);
                         continue;
                     }
                 }

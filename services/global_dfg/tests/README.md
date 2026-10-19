@@ -117,7 +117,10 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   follow a 10,000-function direct CALL/RETURN chain without host-stack growth, query it from two distinct root
   call-sites, and prove that an ungrounded pure relay cycle produces only an explicit Unknown. The iterative shortcut
   accepts a structurally exact CALLIND/RETURN relay while resolving its target set against the pinned query snapshot;
-  target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
+  it also accepts a full-width COPY read into a unique temporary when the return register and RETURN target are
+  unchanged, with an explicit copy count on the summary span/log and a recursive-reference differential check. See
+  [the focused report](reports/interprocedural/ReturnRelaySummaryAcceptsFullWidthCopyAliases.md).
+  Target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
   compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
   CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for
   explicit exceptional edges and a tail-adjustor case that stays on the tail-aware resolver. A known no-return call
