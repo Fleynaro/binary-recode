@@ -1485,6 +1485,16 @@ merging. The arithmetic result remains outside that component and has computed-d
 and Mermaid validator pass. Full VERIFY then passed all 127 Class Recovery GoogleTests across 30 suites and parsed all
 3,825 Mermaid diagrams in the 528 checked-in reports; no report baselines changed for this correction.
 
+2026-10-19 continuation: Abstract pointer propagation now uses a deterministic in-build delta queue for contextual
+source-fact/relation pairs. Each queued record carries its source and destination, demanded bit range, semantic use
+role, call context, memory-access provenance occurrence, and pinned Global DFG query-session identity. New points-to
+facts enqueue their outgoing relations once; queue retention is bounded by the configured work limit, and omitted or
+unprocessed dependencies produce a partial frontier, warning log, and span counters. The mega integration fixture
+asserts the session marker, scheduled work, and fixed-point drain under its normal budget. Focused VERIFY passed for
+the mega composed-object and pointer-lifetime cases, including Mermaid validation. P3 remains open: the queue is
+scoped to one build and cannot be serialized/resumed after budget exhaustion, it covers pointer inclusion rather than
+all semantic dependency families, and the stored memory-access occurrence is not a whole-program memory-state epoch.
+
 ### P4 — Context and symbolic memory
 
 - [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.

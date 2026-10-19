@@ -648,6 +648,26 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     const auto model_result = service->build(*global_dfg, "program-semantic-model-mega-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    const auto dependency_span = std::ranges::find_if(
+        spans.spans(), [](const recode::runtime::telemetry::CapturedSpanRecord& candidate) {
+            return candidate.name == "class_recovery.abstract_memory_facts";
+        });
+    ASSERT_NE(dependency_span, spans.spans().end());
+    // The query-session identity is the environment label retained by each dependency queued during this build.
+    EXPECT_TRUE(std::ranges::any_of(dependency_span->attributes, [](const recode::runtime::telemetry::Field& field) {
+        const auto value = std::get_if<bool>(&field.value);
+        return field.key == "class_recovery.dependency_worklist.session_identity_present" && value && *value;
+    })) << "The pointer dependency delta queue should use this build's immutable target/data query session.";
+    // The composed object fixture includes interprocedural pointer transfers, so at least one delta must be scheduled.
+    EXPECT_TRUE(std::ranges::any_of(dependency_span->attributes, [](const recode::runtime::telemetry::Field& field) {
+        const auto value = std::get_if<std::int64_t>(&field.value);
+        return field.key == "class_recovery.dependency_worklist.scheduled_count" && value && *value > 0;
+    })) << "The composed pointer routes should schedule contextual delta work rather than stop at their seed facts.";
+    // All dependencies in this ample-budget fixture should be drained before the immutable model is published.
+    EXPECT_TRUE(std::ranges::any_of(dependency_span->attributes, [](const recode::runtime::telemetry::Field& field) {
+        const auto value = std::get_if<std::int64_t>(&field.value);
+        return field.key == "class_recovery.dependency_worklist.pending_count" && value && *value == 0;
+    })) << "The composed integration graph should reach a fixed point without a pending-dependency frontier.";
     // Recheck semantic field rows against exact source-operation anchors so correct-looking report offsets cannot
     // conceal a misplaced field observation or an access attributed to a different caller graph.
     verify_fixture_semantic_manifest(shared_guard_manifest, model, shared_guard_graphs);
