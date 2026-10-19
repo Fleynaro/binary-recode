@@ -12735,11 +12735,12 @@ public:
         return result;
     }
 
-    /// Builds a bounded Global DFG memory view from unambiguous static-object field observations.
+    /// Builds a bounded Global DFG memory view from exact process-global and explicit TLS-template fields.
     /// @param model Immutable semantic generation that supplies stable abstract-region and field coordinates.
     /// @param global_dfg Current graph service whose exact body revisions will own access references.
     /// @param session_identity Nonempty caller-provided analysis-session identity for cache isolation.
-    /// @return Immutable overlay containing only must-strength absolute-storage ranges.
+    /// @return Immutable overlay containing only must-strength process-global or TLS-template ranges. TLS rows name
+    ///         the per-thread template and do not identify one concrete runtime thread instance.
     /// @errors Returns invalid_argument for malformed model/session inputs, conflict for stale graph snapshots or
     ///         content revisions, and any graph-lease error returned by Global DFG.
     [[nodiscard]] Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>
@@ -12777,13 +12778,24 @@ public:
                 field.array_stride_bytes || field.projection_source_field || field.projection_call_occurrence)
                 continue;
             const auto& group = model.object_groups[field.owner_group];
-            if (!group.origin || group.origin->kind != SemanticObjectOriginKind::absolute_storage ||
+            if (!group.origin ||
+                (group.origin->kind != SemanticObjectOriginKind::absolute_storage &&
+                 group.origin->kind != SemanticObjectOriginKind::thread_local_storage) ||
                 group.origin->strength != SemanticEvidenceStrength::must || !group.origin->address || group.incomplete ||
                 !group.abstract_region || *group.abstract_region >= model.abstract_regions.size())
                 continue;
             const auto& region = model.abstract_regions[*group.abstract_region];
-            if (region.kind != SemanticAbstractRegionKind::absolute_storage || !region.address ||
-                *region.address != *group.origin->address)
+            const bool is_exact_process_global =
+                group.origin->kind == SemanticObjectOriginKind::absolute_storage &&
+                region.kind == SemanticAbstractRegionKind::absolute_storage && region.address &&
+                *region.address == *group.origin->address;
+            const bool is_exact_tls_template =
+                group.origin->kind == SemanticObjectOriginKind::thread_local_storage &&
+                region.kind == SemanticAbstractRegionKind::thread_local_template && region.address &&
+                *region.address == *group.origin->address;
+            // TLS coordinates are useful across synchronous calls in one thread, but their stable template identity
+            // is not a process-wide object identity and must never be confused with the equal numeric RAM address.
+            if (!is_exact_process_global && !is_exact_tls_template)
                 continue;
             const auto& operation = model.occurrences[field.operation_occurrence];
             if (operation.kind != SemanticNodeKind::operation || operation.function_index >= model.functions.size())

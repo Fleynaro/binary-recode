@@ -4433,6 +4433,7 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     constexpr std::uint64_t stack_writer_entry = 0xA20400U;
     constexpr std::uint64_t stack_reader_entry = 0xA20500U;
     constexpr std::uint64_t realigned_stack_entry = 0xA20600U;
+    constexpr std::uint64_t tls_call_reader_entry = 0xA20700U;
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     ASSERT_TRUE(profile_result->has_value());
@@ -4455,6 +4456,16 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                                        profile, stack_effects));
     inputs.push_back(dynamically_realigned_stack_field("dynamically_realigned_stack_reader",
                                                        realigned_stack_entry, profile, stack_effects));
+    auto tls_call_reader = function_input("tls_template_call_reader", "ram", tls_call_reader_entry, {
+        instruction("tls_template_call_reader", Address{AddressSpaceId{"ram"}, tls_call_reader_entry}, {
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", tls_writer_entry, 8U)}),
+            operation(PcodeOpcode::load, storage("unique", tls_call_reader_entry + 0x100U, 8U),
+                      {storage("const", 1U, 8U), storage("const", tls_base, 8U)}, memory_space("tls")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    tls_call_reader.calling_convention_profile = profile;
+    inputs.push_back(std::move(tls_call_reader));
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
@@ -4470,8 +4481,8 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
         ASSERT_EQ(graph.memory_accesses.size(), 1U);
         const auto& access = graph.memory_accesses.front();
         const bool expected_write = index == 1U || index == 3U || index == 4U;
-        const auto expected_width = index == 0U || index == 2U ? 8U : 4U;
-        const std::string_view expected_space = index == 2U || index == 3U ? "tls" : "ram";
+        const auto expected_width = index == 0U || index == 2U || index == 7U ? 8U : 4U;
+        const std::string_view expected_space = index == 2U || index == 3U || index == 7U ? "tls" : "ram";
         EXPECT_EQ(access.is_write, expected_write);
         EXPECT_EQ(access.size_bytes, expected_width);
         ASSERT_TRUE(access.memory_space);
@@ -4506,6 +4517,7 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     const auto* stack_write = field_for_function(inputs[4].function.key);
     const auto* stack_read = field_for_function(inputs[5].function.key);
     const auto* realigned_stack_read = field_for_function(inputs[6].function.key);
+    const auto* tls_call_read = field_for_function(inputs[7].function.key);
     ASSERT_NE(global_read, nullptr);
     ASSERT_NE(global_write, nullptr);
     ASSERT_NE(tls_read, nullptr);
@@ -4513,22 +4525,35 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     ASSERT_NE(stack_write, nullptr);
     ASSERT_NE(stack_read, nullptr);
     ASSERT_NE(realigned_stack_read, nullptr);
+    ASSERT_NE(tls_call_read, nullptr);
 
     const auto memory_overlay = semantic_service->create_memory_region_overlay(
         model, *global_dfg, "static-tls-stack-origin-session");
     ASSERT_TRUE(memory_overlay) << (memory_overlay ? std::string{} : memory_overlay.error().message);
     EXPECT_EQ((*memory_overlay)->source_target_snapshot_version, model.target_snapshot_version);
-    ASSERT_EQ((*memory_overlay)->ranges_by_access.size(), 2U)
-        << "Only the two must-strength absolute global accesses have one closed static coordinate.";
+    ASSERT_EQ((*memory_overlay)->ranges_by_access.size(), 5U)
+        << "The two exact RAM fields and three explicit TLS-template fields receive coordinates; stack stays local.";
     ASSERT_TRUE(model.object_groups[global_read->owner_group].abstract_region);
     const auto& global_region = model.abstract_regions[
         *model.object_groups[global_read->owner_group].abstract_region];
+    ASSERT_TRUE(model.object_groups[tls_read->owner_group].abstract_region);
+    const auto& tls_region = model.abstract_regions[
+        *model.object_groups[tls_read->owner_group].abstract_region];
     const auto global_read_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
         inputs[0].function.key, (*graph_batch)[0]->graph_version, (*graph_batch)[0]->memory_accesses.front().id});
     const auto global_write_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
         inputs[1].function.key, (*graph_batch)[1]->graph_version, (*graph_batch)[1]->memory_accesses.front().id});
+    const auto tls_read_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
+        inputs[2].function.key, (*graph_batch)[2]->graph_version, (*graph_batch)[2]->memory_accesses.front().id});
+    const auto tls_write_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
+        inputs[3].function.key, (*graph_batch)[3]->graph_version, (*graph_batch)[3]->memory_accesses.front().id});
+    const auto tls_call_read_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
+        inputs[7].function.key, (*graph_batch)[7]->graph_version, (*graph_batch)[7]->memory_accesses.front().id});
     ASSERT_NE(global_read_binding, (*memory_overlay)->ranges_by_access.end());
     ASSERT_NE(global_write_binding, (*memory_overlay)->ranges_by_access.end());
+    ASSERT_NE(tls_read_binding, (*memory_overlay)->ranges_by_access.end());
+    ASSERT_NE(tls_write_binding, (*memory_overlay)->ranges_by_access.end());
+    ASSERT_NE(tls_call_read_binding, (*memory_overlay)->ranges_by_access.end());
     EXPECT_EQ(global_read_binding->second.region_identity, global_region.stable_identity);
     EXPECT_EQ(global_write_binding->second.region_identity, global_region.stable_identity);
     EXPECT_EQ(global_read_binding->second.byte_offset, std::optional<std::int64_t>{0});
@@ -4539,10 +4564,27 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     EXPECT_EQ(global_write_binding->second.certainty, GlobalDfgProofState::must);
     EXPECT_EQ(global_read_binding->second.size_bytes, 8U);
     EXPECT_EQ(global_write_binding->second.size_bytes, 4U);
+    EXPECT_EQ(tls_read_binding->second.region_identity, tls_region.stable_identity);
+    EXPECT_EQ(tls_write_binding->second.region_identity, tls_region.stable_identity);
+    EXPECT_EQ(tls_call_read_binding->second.region_identity, tls_region.stable_identity);
+    EXPECT_NE(tls_read_binding->second.region_identity, global_read_binding->second.region_identity)
+        << "Equal numeric offsets in RAM and TLS must retain separate abstract-region identities.";
+    EXPECT_EQ(tls_read_binding->second.byte_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(tls_write_binding->second.byte_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(tls_call_read_binding->second.byte_offset, std::optional<std::int64_t>{0});
+    EXPECT_TRUE(tls_read_binding->second.complete_single_target);
+    EXPECT_TRUE(tls_write_binding->second.complete_single_target);
+    EXPECT_TRUE(tls_call_read_binding->second.complete_single_target);
+    EXPECT_EQ(tls_read_binding->second.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(tls_write_binding->second.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(tls_call_read_binding->second.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(tls_read_binding->second.size_bytes, 8U);
+    EXPECT_EQ(tls_write_binding->second.size_bytes, 4U);
+    EXPECT_EQ(tls_call_read_binding->second.size_bytes, 8U);
     EXPECT_FALSE(std::ranges::any_of((*memory_overlay)->ranges_by_access, [&](const auto& item) {
-        return item.first.function == inputs[2].function.key || item.first.function == inputs[3].function.key ||
-               item.first.function == inputs[4].function.key || item.first.function == inputs[5].function.key;
-    })) << "TLS instances and activation-local stack frames need distinct lifetime/context handling.";
+        return item.first.function == inputs[4].function.key || item.first.function == inputs[5].function.key ||
+               item.first.function == inputs[6].function.key;
+    })) << "Entry-stack frames and the dynamically aligned frame base remain outside this static/TLS overlay.";
 
     // Exercise the exported row through Global DFG using a synthetic query storage that has no native address.
     const auto writer_return = std::ranges::find_if((*graph_batch)[1]->operations, [](const auto& operation) {
@@ -4574,6 +4616,36 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                                    [&](const GlobalDfgNodeRef& node) {
         return node.function == inputs[1].function.key && node.id == exported_store_access->operation;
     })) << "The resolved route should retain the exact source STORE identity.";
+
+    const auto& tls_caller_graph = *(*graph_batch)[7];
+    ASSERT_EQ(tls_caller_graph.call_boundaries.size(), 1U);
+    EXPECT_EQ(tls_caller_graph.call_boundaries.front().direct_target,
+              std::optional<std::uint64_t>{tls_writer_entry});
+    const auto tls_caller_load = std::ranges::find_if(tls_caller_graph.memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) { return !access.is_write; });
+    ASSERT_NE(tls_caller_load, tls_caller_graph.memory_accesses.end());
+    GlobalDfgLocation exported_tls_query{storage("unique", 0x904U, 4U), true, AddressSpaceId{"tls"}};
+    exported_tls_query.semantic_memory_range = tls_write_binding->second;
+    GlobalDfgQueryPolicy exported_tls_policy;
+    exported_tls_policy.expected_graph_version = tls_caller_graph.graph_version;
+    exported_tls_policy.expected_target_snapshot_version = model.target_snapshot_version;
+    exported_tls_policy.memory_region_overlay = *memory_overlay;
+    const auto exported_tls_value = global_dfg->resolve_value_at(
+        inputs[7].function.key,
+        GlobalDfgProgramPoint{tls_caller_load->operation, GlobalDfgPointPosition::before,
+                              tls_caller_graph.graph_version},
+        exported_tls_query, exported_tls_policy);
+    ASSERT_TRUE(exported_tls_value)
+        << (exported_tls_value ? std::string{} : exported_tls_value.error().message);
+    EXPECT_FALSE(exported_tls_value->has_unresolved_remainder) << exported_tls_value->incomplete_reason;
+    ASSERT_EQ(exported_tls_value->alternatives.size(), 1U);
+    EXPECT_EQ(exported_tls_value->alternatives.front().value.constant_value, 0x2aU)
+        << "A same-thread direct call must carry its exact TLS-template STORE into a synthetic region query.";
+    EXPECT_TRUE(std::ranges::any_of(exported_tls_value->alternatives.front().provenance,
+                                   [&](const GlobalDfgNodeRef& node) {
+        return node.function == inputs[3].function.key &&
+               node.id == (*graph_batch)[3]->memory_accesses.front().operation;
+    })) << "The cross-call TLS value must retain the callee STORE as source provenance.";
 
     EXPECT_EQ(global_read->byte_offset, 0);
     EXPECT_EQ(global_write->byte_offset, 0);
@@ -4766,25 +4838,34 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
         "void write_tls_slot(void) { tls_slot.bits = 0x2a; }",
         "void write_stack_local(void) { unsigned int local_flags = 0x2a; }",
         "unsigned int read_another_stack_activation(void) { unsigned int local_flags = 0; return local_flags; }",
-        "unsigned int read_realigned_stack_field(void) { uintptr_t aligned = align_down(current_rsp - 0x38, 16); return *(unsigned int *)(aligned + 0x20); }"};
+        "unsigned int read_realigned_stack_field(void) { uintptr_t aligned = align_down(current_rsp - 0x38, 16); return *(unsigned int *)(aligned + 0x20); }",
+        "struct ThreadSlot { unsigned int bits; };\n"
+        "void tls_slot_writer(void) { tls_slot.bits = 0x2a; }\n"
+        "unsigned int tls_template_call_reader(void) {\n"
+        "    tls_slot_writer();\n"
+        "    return tls_slot.bits;\n"
+        "}"};
     for (std::size_t index = 0U; index < report_functions.size(); ++index)
         report_functions[index].source_oracle = std::move(source_sketches[index]);
     verify_semantic_reports(
         *global_dfg, "SeparatesGlobalTlsAndStackStorageOrigins",
         "The same numeric absolute address is accessed through process-wide memory and an explicit TLS address "
         "space; matching frame-relative slots are accessed by two independent stack activations, and another stack "
-        "access follows a dynamically aligned temporary base. Storage-space and frame evidence control aggregation; "
+        "access follows a dynamically aligned temporary base. A direct call writes the TLS template before its caller "
+        "reads a four-byte subrange through an exported synthetic region coordinate. Storage-space and frame evidence control aggregation; "
         "source sketches are explanatory oracles only.",
         report_functions, model,
         {"A process-global slot read and write share one static storage owner across functions.",
          "A TLS slot read and write share one per-thread storage view, separate from process-global RAM.",
+         "Three exact TLS access rows share the template region; the direct call's synthetic four-byte query resolves "
+         "the callee STORE value and retains its source operation provenance.",
          "Stack accesses retain entry-SP-relative provenance and remain separated across function activations.",
          "A dynamically realigned stack read retains its +0x20 local view and an explicit opaque-origin frontier."},
         {"The global and TLS views have compatible field offsets, but no source-level SameType or class relation is "
          "proved from matching shapes."},
         {"Equal numeric global/TLS addresses are not the same storage origin.",
          "A frame-relative stack slot is not a heap object or the process-global configuration.",
-         "TLS layout aggregation does not prove one concrete object across threads.",
+         "TLS layout aggregation and template-region bindings do not prove one concrete object across threads.",
          "Dynamic stack alignment is not an exact entry-SP-relative address and cannot be merged with other frames."});
 
     const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
@@ -4796,6 +4877,21 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                std::holds_alternative<std::int64_t>(field.value) &&
                std::get<std::int64_t>(field.value) == 0;
     }));
+    const auto overlay_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.create_memory_region_overlay" && span.outcome == "ok";
+    });
+    ASSERT_NE(overlay_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(overlay_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_overlay.binding_count" &&
+               std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) == 5;
+    })) << "The overlay span reports five exact RAM/TLS bindings without tagging individual storage identities.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_value_at" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.query.memory_contents" &&
+                          std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+               });
+    })) << "Both services must record the semantic-region memory query at their existing aggregate boundaries.";
 }
 
 /// Verifies branch-history and current-state predicates name separate memory-read occurrences around a STORE.

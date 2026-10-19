@@ -114,13 +114,16 @@ The regular type graph additionally attaches context-compatible type-use evidenc
 including scalar interpretations and pointee read/write requirements. Its independent annotation budget can make the
 query partial without dropping structural routes, and these annotations remain machine evidence rather than nominal
 source type declarations.
-`create_memory_region_overlay` exports a separate immutable Global DFG query view for exact absolute-storage field
-observations. It pins each binding to the source function body revision and target snapshot, uses stable abstract-region
-identity plus signed byte coordinates, and drops access rows whose contextual owners disagree. The initial exporter
-deliberately omits stack/TLS, affine-array, dynamic, open-target, and otherwise ambiguous mappings; it does not yet
-implement general strong/weak updates, CFG-wide byte reaching definitions, or opaque-call memory summaries.
-The stress fixture passes an exported global-field row back into Global DFG with a synthetic query storage and
-resolves the original STORE value, checking that the two service contracts work together rather than only in isolation.
+`create_memory_region_overlay` exports a separate immutable Global DFG query view for exact absolute process-storage
+and explicitly addressed TLS-template fields. It pins each binding to the source function body revision and target
+snapshot, uses stable abstract-region identity plus signed byte coordinates, and drops access rows whose contextual
+owners disagree. A TLS coordinate names a per-thread storage template; it can carry a same-thread synchronous call's
+memory effect but does not identify one concrete thread instance or establish cross-thread object identity. The
+exporter still omits activation-local stack, affine-array, dynamic, open-target, and otherwise ambiguous mappings; it
+does not yet implement general strong/weak updates, CFG-wide byte reaching definitions, or opaque-call memory
+summaries. The stress fixture passes both global and TLS rows through synthetic query storages into Global DFG; the TLS
+case checks a direct writer call and the original callee STORE provenance, while separate assertions keep equal
+numeric RAM/TLS coordinates distinct and stack frames unexported.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future

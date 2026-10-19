@@ -1,23 +1,23 @@
 # SeparatesGlobalTlsAndStackStorageOrigins
 
-The same numeric absolute address is accessed through process-wide memory and an explicit TLS address space; matching frame-relative slots are accessed by two independent stack activations, and another stack access follows a dynamically aligned temporary base. Storage-space and frame evidence control aggregation; source sketches are explanatory oracles only.
+The same numeric absolute address is accessed through process-wide memory and an explicit TLS address space; matching frame-relative slots are accessed by two independent stack activations, and another stack access follows a dynamically aligned temporary base. A direct call writes the TLS template before its caller reads a four-byte subrange through an exported synthetic region coordinate. Storage-space and frame evidence control aggregation; source sketches are explanatory oracles only.
 
 ## Analysis manifest
 
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v20-bd47e10bd94faa7f3f402a369c3be8f773b3784c5b85af738e130e17f3d39401` |
+| Model identity | `psm-model-sha256-v20-0bb4f5a169f93ae8fa4c20e1681f4a9768428c3462613efa1ef16b3ae12d31c8` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
-| Functions / operations / values | 7 / 25 / 46 |
-| Memory accesses / transparent queries | 7 / 5 |
+| Functions / operations / values | 8 / 28 / 51 |
+| Memory accesses / transparent queries | 8 / 5 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 55 / 7 / 28 / 3 |
-| Source instructions / exact encodings / observed bytes | 25 / 0 / 0 B |
+| Relations / fields / type uses / frontiers | 57 / 8 / 29 / 3 |
+| Source instructions / exact encodings / observed bytes | 26 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
 ## Source-body provenance
@@ -28,6 +28,7 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 |---|---:|---:|---|---|---:|
 | `absolute_global_slot_writer` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 | `stack_frame_flags_writer` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `tls_template_call_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `tls_slot_reader` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 | `stack_frame_flags_reader` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 | `absolute_global_slot_reader` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
@@ -42,6 +43,7 @@ These are the exact ABI, call-effect, and byte-order facts retained from each so
 |---|---|---|---|
 | `absolute_global_slot_writer` at `ram:0xa20100` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `stack_frame_flags_writer` at `ram:0xa20400` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | class-recovery-stack-origin-fixture; established: yes; return address: 8 B; stack pointer: register:0x20:8; preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16; volatile: none; register writes: none |
+| `tls_template_call_reader` at `ram:0xa20700` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `tls_slot_reader` at `ram:0xa20200` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `stack_frame_flags_reader` at `ram:0xa20500` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | class-recovery-stack-origin-fixture; established: yes; return address: 8 B; stack pointer: register:0x20:8; preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16; volatile: none; register writes: none |
 | `absolute_global_slot_reader` at `ram:0xa20000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
@@ -317,19 +319,61 @@ flowchart TD
 |---:|---:|---:|---|---:|---|
 | 1 | 5 | 4 bytes | read | 32 | no |
 
+## Function tls_template_call_reader
+
+Entry: `ram:0xa20700`; graph revision: 8; operations: 3; values: 5.
+
+### Independent source-model oracle
+
+```c
+struct ThreadSlot { unsigned int bits; };
+void tls_slot_writer(void) { tls_slot.bits = 0x2a; }
+unsigned int tls_template_call_reader(void) {
+    tls_slot_writer();
+    return tls_slot.bits;
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa20700 | 0 | CALL | - | const:0xa20300:8 |
+| ram:0xa20700 | 1 | LOAD | unique:0xa20800:8 | const:0x1:8, const:0xb00000:8 |
+| ram:0xa20700 | 2 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F7([function entry])
+  B_F7_1["block 1"]
+  ENTRY_F7 -->|entry e1| B_F7_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 8 bytes | read | 0 | yes |
+
 ## Exact value groups
 
 Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
 
 | Group | Members |
 |---:|---|
-| 0 | O53 (F5/V1), O58 (F5/V6), O59 (F5/V7) |
+| 0 | O61 (F6/V1), O66 (F6/V6), O67 (F6/V7) |
 
 ## Semantic quantity domains
 
 | Domain | Members | Rules |
 |---:|---|---|
-| 0 | O53, O58, O59 | `copy.same-width.bits.v1` |
+| 0 | O61, O66, O67 | `copy.same-width.bits.v1` |
 
 ## Recovered field observations
 
@@ -341,6 +385,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | -32 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G3 | -32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
@@ -351,10 +396,10 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G2 | 2 | yes | +0x0/4B / W<br>+0x0/8B / R | F0, F2, F4, F6 |
+| S0 | G0, G2 | 2 | yes | +0x0/4B / W<br>+0x0/8B / R | F0, F2, F3, F5, F7 |
 | S1 | G1 | 1 | yes | -0x20/4B / W | F1 |
-| S2 | G3 | 1 | yes | -0x20/4B / R | F3 |
-| S3 | G4 | 1 | no | +0x20/4B / R | F5 |
+| S2 | G3 | 1 | yes | -0x20/4B / R | F4 |
+| S3 | G4 | 1 | no | +0x20/4B / R | F6 |
 
 ## Object origin evidence
 
@@ -365,7 +410,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G0 | absolute addressed storage | ram:0xb00000 | - | must |
 | G1 | stack frame activation | - | F1 / stack_frame_flags_writer | must |
 | G2 | TLS storage template | tls:0xb00000 | - | must |
-| G3 | stack frame activation | - | F3 / stack_frame_flags_reader | must |
+| G3 | stack frame activation | - | F4 / stack_frame_flags_reader | must |
 | G4 | unknown origin | - | - | unknown |
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
@@ -393,30 +438,31 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
 | `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
 | `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
-| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
-| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
-| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O43 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O43 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O40 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O40 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O63 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
+| `O63 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
+| `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
+| `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | lower alternative | none | must | - | `O9 (stack_frame_flags_writer / op4)` |
 | `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O34 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O29 (stack_frame_flags_reader / op4)` |
-| `O32 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O56 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O24 (tls_template_call_reader / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O20 (tls_template_call_reader / op1)` |
+| `O42 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_frame_flags_reader / op4)` |
+| `O40 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
 | `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O39 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O39 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
 | `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O31 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
-| `O55 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O50 (dynamically_realigned_stack_reader / op5)` |
+| `O39 (stack_frame_flags_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
+| `O63 (dynamically_realigned_stack_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O14 (stack_frame_flags_writer / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
-| `O35 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O28 (stack_frame_flags_reader / op3)` |
+| `O43 (stack_frame_flags_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
 | `O13 (stack_frame_flags_writer / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O9 (stack_frame_flags_writer / op4)` |
-| `O34 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O29 (stack_frame_flags_reader / op4)` |
+| `O42 (stack_frame_flags_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O37 (stack_frame_flags_reader / op4)` |
 
 ## Typed guard atoms
 
@@ -440,146 +486,153 @@ flowchart LR
   O14["F1 / V4"]
   O15["F1 / V5"]
   O16["F1 / V6"]
-  O22["F2 / V1"]
-  O23["F2 / V2"]
-  O24["F2 / V3"]
-  O31["F3 / V1"]
-  O32["F3 / V2"]
-  O33["F3 / V3"]
-  O34["F3 / V4"]
-  O35["F3 / V5"]
-  O36["F3 / V6"]
-  O37["F3 / V7"]
-  O38["F3 / V8"]
-  O42["F4 / V1"]
-  O43["F4 / V2"]
-  O44["F4 / V3"]
-  O53["F5 / V1"]
-  O54["F5 / V2"]
-  O55["F5 / V3"]
-  O56["F5 / V4"]
-  O57["F5 / V5"]
-  O58["F5 / V6"]
-  O59["F5 / V7"]
-  O60["F5 / V8"]
-  O61["F5 / V9"]
-  O62["F5 / V10"]
-  O63["F5 / V11"]
-  O69["F6 / V3"]
+  O23["F2 / V1"]
+  O25["F2 / V3"]
+  O26["F2 / V4"]
+  O30["F3 / V1"]
+  O31["F3 / V2"]
+  O32["F3 / V3"]
+  O39["F4 / V1"]
+  O40["F4 / V2"]
+  O41["F4 / V3"]
+  O42["F4 / V4"]
+  O43["F4 / V5"]
+  O44["F4 / V6"]
+  O45["F4 / V7"]
+  O46["F4 / V8"]
+  O50["F5 / V1"]
+  O51["F5 / V2"]
+  O52["F5 / V3"]
+  O61["F6 / V1"]
+  O62["F6 / V2"]
+  O63["F6 / V3"]
+  O64["F6 / V4"]
+  O65["F6 / V5"]
+  O66["F6 / V6"]
+  O67["F6 / V7"]
+  O68["F6 / V8"]
+  O69["F6 / V9"]
+  O70["F6 / V10"]
+  O71["F6 / V11"]
+  O77["F7 / V3"]
   O14 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O11
   O11 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O12
-  O35 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c3 / boundary O28| O31
-  O31 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c3 / boundary O28| O32
-  O3 -.->|same object / unspecified / unspecified to unspecified / c- / boundary none| O44
-  O55 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O50| O56
-  O4 -.->|exact bits / memory load / 0..32 to 0..32 / c- / boundary O40| O42
-  O69 -.->|exact bits / memory load / 0..32 to 0..32 / c- / boundary O20| O22
+  O43 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c4 / boundary O36| O39
+  O39 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O36| O40
+  O3 -.->|same object / unspecified / unspecified to unspecified / c- / boundary none| O52
+  O63 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c6 / boundary O58| O64
+  O4 -.->|exact bits / memory load / 0..32 to 0..32 / c- / boundary O48| O50
+  O77 -.->|exact bits / memory load / 0..32 to 0..32 / c- / boundary O28| O30
   O14 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O6| O11
   O15 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O6| O11
   O11 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O12
   O16 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O12
   O11 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O9| O13
   O15 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O9| O13
-  O23 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O20| O22
-  O24 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O20| O22
-  O35 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O26| O31
-  O36 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O26| O31
-  O31 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O32
-  O37 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O32
-  O38 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O28| O33
-  O32 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O28| O33
-  O31 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O29| O34
-  O36 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O29| O34
-  O43 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O40| O42
-  O44 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O40| O42
-  O59 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O46| O53
-  O53 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O47| O54
-  O60 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O47| O54
-  O54 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O48| O55
-  O61 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O48| O55
-  O55 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O49| O56
-  O62 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O49| O56
-  O63 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O50| O57
-  O56 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O50| O57
-  O53 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O51| O58
+  O25 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O21| O23
+  O26 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O21| O23
+  O31 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O28| O30
+  O32 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O28| O30
+  O43 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O39
+  O44 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O39
+  O39 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O35| O40
+  O45 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O35| O40
+  O46 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O36| O41
+  O40 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O36| O41
+  O39 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O37| O42
+  O44 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O37| O42
+  O51 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O48| O50
+  O52 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O48| O50
+  O67 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O54| O61
+  O61 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O55| O62
+  O68 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O55| O62
+  O62 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O56| O63
+  O69 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O56| O63
+  O63 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O57| O64
+  O70 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O57| O64
+  O71 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O58| O65
+  O64 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O58| O65
+  O61 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O59| O66
   O11 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O14
   O11 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O12
-  O31 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c3 / boundary O28| O35
-  O31 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c3 / boundary O28| O32
-  O55 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O50| O56
+  O39 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O36| O43
+  O39 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O36| O40
+  O63 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c6 / boundary O58| O64
   O14 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c1 / boundary O6| O11
   O11 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O7| O12
   O11 -->|address expression / delta +56 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O13
-  O35 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c3 / boundary O26| O31
-  O31 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c3 / boundary O27| O32
-  O31 -->|address expression / delta +56 bytes / address calculation / unspecified to unspecified / c3 / boundary O29| O34
-  O55 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O49| O56
+  O43 -->|address expression / delta -56 bytes / address calculation / unspecified to unspecified / c4 / boundary O34| O39
+  O39 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O35| O40
+  O39 -->|address expression / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O37| O42
+  O63 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c6 / boundary O57| O64
   O11 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c1 / boundary O6| O14
   O11 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c1 / boundary O7| O12
   O11 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c1 / boundary O9| O13
-  O31 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c3 / boundary O26| O35
-  O31 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c3 / boundary O27| O32
-  O31 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c3 / boundary O29| O34
-  O55 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O49| O56
+  O39 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O34| O43
+  O39 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O35| O40
+  O39 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O37| O42
+  O63 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c6 / boundary O57| O64
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta -56 bytes | address calculation | O14 | unspecified | O11 | unspecified | 1 | `true` | must | 8 |
 | address expression / delta +24 bytes | address calculation | O11 | unspecified | O12 | unspecified | 1 | `true` | must | 8 |
-| address expression / delta -56 bytes | address calculation | O35 | unspecified | O31 | unspecified | 3 | `true` | must | 28 |
-| address expression / delta +24 bytes | address calculation | O31 | unspecified | O32 | unspecified | 3 | `true` | must | 28 |
-| same object | unspecified | O3 | unspecified | O44 | unspecified | - | `true` | must | - |
-| address expression / delta +32 bytes | address calculation | O55 | unspecified | O56 | unspecified | 5 | `true` | must | 50 |
-| exact bits | memory load | O4 | [0,32) | O42 | [0,32) | - | `unknown(global_memory_execution_context)` | may | 40 |
-| exact bits | memory load | O69 | [0,32) | O22 | [0,32) | - | `unknown(global_memory_execution_context)` | may | 20 |
+| address expression / delta -56 bytes | address calculation | O43 | unspecified | O39 | unspecified | 4 | `true` | must | 36 |
+| address expression / delta +24 bytes | address calculation | O39 | unspecified | O40 | unspecified | 4 | `true` | must | 36 |
+| same object | unspecified | O3 | unspecified | O52 | unspecified | - | `true` | must | - |
+| address expression / delta +32 bytes | address calculation | O63 | unspecified | O64 | unspecified | 6 | `true` | must | 58 |
+| exact bits | memory load | O4 | [0,32) | O50 | [0,32) | - | `unknown(global_memory_execution_context)` | may | 48 |
+| exact bits | memory load | O77 | [0,32) | O30 | [0,32) | - | `unknown(global_memory_execution_context)` | may | 28 |
 | computed dependency | address calculation | O14 | unspecified | O11 | unspecified | - | `true` | may | 6 |
 | computed dependency | address calculation | O15 | unspecified | O11 | unspecified | - | `true` | may | 6 |
 | computed dependency | address calculation | O11 | unspecified | O12 | unspecified | - | `true` | may | 7 |
 | computed dependency | address calculation | O16 | unspecified | O12 | unspecified | - | `true` | may | 7 |
 | computed dependency | computed | O11 | unspecified | O13 | unspecified | - | `true` | may | 9 |
 | computed dependency | computed | O15 | unspecified | O13 | unspecified | - | `true` | may | 9 |
-| computed dependency | memory load | O23 | unspecified | O22 | unspecified | - | `true` | may | 20 |
-| computed dependency | memory load | O24 | unspecified | O22 | unspecified | - | `true` | may | 20 |
-| computed dependency | address calculation | O35 | unspecified | O31 | unspecified | - | `true` | may | 26 |
-| computed dependency | address calculation | O36 | unspecified | O31 | unspecified | - | `true` | may | 26 |
-| computed dependency | address calculation | O31 | unspecified | O32 | unspecified | - | `true` | may | 27 |
-| computed dependency | address calculation | O37 | unspecified | O32 | unspecified | - | `true` | may | 27 |
-| computed dependency | memory load | O38 | unspecified | O33 | unspecified | - | `true` | may | 28 |
-| computed dependency | memory load | O32 | unspecified | O33 | unspecified | - | `true` | may | 28 |
-| computed dependency | computed | O31 | unspecified | O34 | unspecified | - | `true` | may | 29 |
-| computed dependency | computed | O36 | unspecified | O34 | unspecified | - | `true` | may | 29 |
-| computed dependency | memory load | O43 | unspecified | O42 | unspecified | - | `true` | may | 40 |
-| computed dependency | memory load | O44 | unspecified | O42 | unspecified | - | `true` | may | 40 |
-| exact bits | exact identity | O59 | [0,64) | O53 | [0,64) | - | `true` | must | 46 |
-| computed dependency | address calculation | O53 | unspecified | O54 | unspecified | - | `true` | may | 47 |
-| computed dependency | address calculation | O60 | unspecified | O54 | unspecified | - | `true` | may | 47 |
-| computed dependency | address calculation | O54 | unspecified | O55 | unspecified | - | `true` | may | 48 |
-| computed dependency | address calculation | O61 | unspecified | O55 | unspecified | - | `true` | may | 48 |
-| computed dependency | address calculation | O55 | unspecified | O56 | unspecified | - | `true` | may | 49 |
-| computed dependency | address calculation | O62 | unspecified | O56 | unspecified | - | `true` | may | 49 |
-| computed dependency | memory load | O63 | unspecified | O57 | unspecified | - | `true` | may | 50 |
-| computed dependency | memory load | O56 | unspecified | O57 | unspecified | - | `true` | may | 50 |
-| exact bits | exact identity | O53 | [0,64) | O58 | [0,64) | - | `true` | must | 51 |
+| computed dependency | memory load | O25 | unspecified | O23 | unspecified | - | `true` | may | 21 |
+| computed dependency | memory load | O26 | unspecified | O23 | unspecified | - | `true` | may | 21 |
+| computed dependency | memory load | O31 | unspecified | O30 | unspecified | - | `true` | may | 28 |
+| computed dependency | memory load | O32 | unspecified | O30 | unspecified | - | `true` | may | 28 |
+| computed dependency | address calculation | O43 | unspecified | O39 | unspecified | - | `true` | may | 34 |
+| computed dependency | address calculation | O44 | unspecified | O39 | unspecified | - | `true` | may | 34 |
+| computed dependency | address calculation | O39 | unspecified | O40 | unspecified | - | `true` | may | 35 |
+| computed dependency | address calculation | O45 | unspecified | O40 | unspecified | - | `true` | may | 35 |
+| computed dependency | memory load | O46 | unspecified | O41 | unspecified | - | `true` | may | 36 |
+| computed dependency | memory load | O40 | unspecified | O41 | unspecified | - | `true` | may | 36 |
+| computed dependency | computed | O39 | unspecified | O42 | unspecified | - | `true` | may | 37 |
+| computed dependency | computed | O44 | unspecified | O42 | unspecified | - | `true` | may | 37 |
+| computed dependency | memory load | O51 | unspecified | O50 | unspecified | - | `true` | may | 48 |
+| computed dependency | memory load | O52 | unspecified | O50 | unspecified | - | `true` | may | 48 |
+| exact bits | exact identity | O67 | [0,64) | O61 | [0,64) | - | `true` | must | 54 |
+| computed dependency | address calculation | O61 | unspecified | O62 | unspecified | - | `true` | may | 55 |
+| computed dependency | address calculation | O68 | unspecified | O62 | unspecified | - | `true` | may | 55 |
+| computed dependency | address calculation | O62 | unspecified | O63 | unspecified | - | `true` | may | 56 |
+| computed dependency | address calculation | O69 | unspecified | O63 | unspecified | - | `true` | may | 56 |
+| computed dependency | address calculation | O63 | unspecified | O64 | unspecified | - | `true` | may | 57 |
+| computed dependency | address calculation | O70 | unspecified | O64 | unspecified | - | `true` | may | 57 |
+| computed dependency | memory load | O71 | unspecified | O65 | unspecified | - | `true` | may | 58 |
+| computed dependency | memory load | O64 | unspecified | O65 | unspecified | - | `true` | may | 58 |
+| exact bits | exact identity | O61 | [0,64) | O66 | [0,64) | - | `true` | must | 59 |
 | subobject / delta +56 bytes | address calculation | O11 | unspecified | O14 | unspecified | 1 | `true` | must | 8 |
 | subobject / delta +24 bytes | address calculation | O11 | unspecified | O12 | unspecified | 1 | `true` | must | 8 |
-| subobject / delta +56 bytes | address calculation | O31 | unspecified | O35 | unspecified | 3 | `true` | must | 28 |
-| subobject / delta +24 bytes | address calculation | O31 | unspecified | O32 | unspecified | 3 | `true` | must | 28 |
-| subobject / delta +32 bytes | address calculation | O55 | unspecified | O56 | unspecified | 5 | `true` | must | 50 |
+| subobject / delta +56 bytes | address calculation | O39 | unspecified | O43 | unspecified | 4 | `true` | must | 36 |
+| subobject / delta +24 bytes | address calculation | O39 | unspecified | O40 | unspecified | 4 | `true` | must | 36 |
+| subobject / delta +32 bytes | address calculation | O63 | unspecified | O64 | unspecified | 6 | `true` | must | 58 |
 | address expression / delta -56 bytes | address calculation | O14 | unspecified | O11 | unspecified | 1 | `true` | must | 6 |
 | address expression / delta +24 bytes | address calculation | O11 | unspecified | O12 | unspecified | 1 | `true` | must | 7 |
 | address expression / delta +56 bytes | address calculation | O11 | unspecified | O13 | unspecified | 1 | `true` | must | 9 |
-| address expression / delta -56 bytes | address calculation | O35 | unspecified | O31 | unspecified | 3 | `true` | must | 26 |
-| address expression / delta +24 bytes | address calculation | O31 | unspecified | O32 | unspecified | 3 | `true` | must | 27 |
-| address expression / delta +56 bytes | address calculation | O31 | unspecified | O34 | unspecified | 3 | `true` | must | 29 |
-| address expression / delta +32 bytes | address calculation | O55 | unspecified | O56 | unspecified | 5 | `true` | must | 49 |
+| address expression / delta -56 bytes | address calculation | O43 | unspecified | O39 | unspecified | 4 | `true` | must | 34 |
+| address expression / delta +24 bytes | address calculation | O39 | unspecified | O40 | unspecified | 4 | `true` | must | 35 |
+| address expression / delta +56 bytes | address calculation | O39 | unspecified | O42 | unspecified | 4 | `true` | must | 37 |
+| address expression / delta +32 bytes | address calculation | O63 | unspecified | O64 | unspecified | 6 | `true` | must | 57 |
 | subobject / delta +56 bytes | address calculation | O11 | unspecified | O14 | unspecified | 1 | `true` | must | 6 |
 | subobject / delta +24 bytes | address calculation | O11 | unspecified | O12 | unspecified | 1 | `true` | must | 7 |
 | subobject / delta +56 bytes | address calculation | O11 | unspecified | O13 | unspecified | 1 | `true` | must | 9 |
-| subobject / delta +56 bytes | address calculation | O31 | unspecified | O35 | unspecified | 3 | `true` | must | 26 |
-| subobject / delta +24 bytes | address calculation | O31 | unspecified | O32 | unspecified | 3 | `true` | must | 27 |
-| subobject / delta +56 bytes | address calculation | O31 | unspecified | O34 | unspecified | 3 | `true` | must | 29 |
-| subobject / delta +32 bytes | address calculation | O55 | unspecified | O56 | unspecified | 5 | `true` | must | 49 |
+| subobject / delta +56 bytes | address calculation | O39 | unspecified | O43 | unspecified | 4 | `true` | must | 34 |
+| subobject / delta +24 bytes | address calculation | O39 | unspecified | O40 | unspecified | 4 | `true` | must | 35 |
+| subobject / delta +56 bytes | address calculation | O39 | unspecified | O42 | unspecified | 4 | `true` | must | 37 |
+| subobject / delta +32 bytes | address calculation | O63 | unspecified | O64 | unspecified | 6 | `true` | must | 57 |
 
 ## Independent machine oracle
 
@@ -587,6 +640,7 @@ flowchart LR
 
 - A process-global slot read and write share one static storage owner across functions.
 - A TLS slot read and write share one per-thread storage view, separate from process-global RAM.
+- Three exact TLS access rows share the template region; the direct call's synthetic four-byte query resolves the callee STORE value and retains its source operation provenance.
 - Stack accesses retain entry-SP-relative provenance and remain separated across function activations.
 - A dynamically realigned stack read retains its +0x20 local view and an explicit opaque-origin frontier.
 
@@ -598,11 +652,11 @@ flowchart LR
 
 - Equal numeric global/TLS addresses are not the same storage origin.
 - A frame-relative stack slot is not a heap object or the process-global configuration.
-- TLS layout aggregation does not prove one concrete object across threads.
+- TLS layout aggregation and template-region bindings do not prove one concrete object across threads.
 - Dynamic stack alignment is not an exact entry-SP-relative address and cannot be merged with other frames.
 
 ## Unresolved frontiers
 
-- **opaque_address_root** at `dynamically_realigned_stack_reader/O5` / G4 / context C5: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
+- **opaque_address_root** at `dynamically_realigned_stack_reader/O5` / G4 / context C6: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **global_memory_order_unknown** at `absolute_global_slot_writer/O1` / context C0: Shared absolute-memory routes were retained, but their execution order or alias set is open.
-- **global_memory_order_unknown** at `tls_slot_writer/O1` / context C6: Shared absolute-memory routes were retained, but their execution order or alias set is open.
+- **global_memory_order_unknown** at `tls_slot_writer/O1` / context C7: Shared absolute-memory routes were retained, but their execution order or alias set is open.

@@ -1569,6 +1569,19 @@ typed context-to-binding projection directly queryable; it does not automaticall
 callee body facts, and does not close
 general memory epochs, alias-driven strong/weak updates, lifetime, or opaque-call clobbers. P4/G07 remains open.
 
+2026-10-19 continuation: `create_memory_region_overlay` now exports must-strength exact coordinates for explicit
+TLS-template fields as well as process-global fields. TLS bindings retain the address-space-qualified template region
+identity and remain distinct from RAM at an equal numeric address; activation-local and dynamically aligned stack
+bindings are still excluded. `SeparatesStaticTlsAndStackStorageOrigins` adds a direct same-thread call that writes
+the TLS template before the caller reads it. Its synthetic TLS-region query resolves the callee STORE value through
+Global DFG and retains the exact STORE operation as provenance; the paired raw-DFG and semantic-model snapshots show
+the additional function and call route. The test also checks exact/must coordinates, RAM/TLS identity separation,
+stack exclusion, aggregate overlay/query telemetry, and rendered reports. This is an explicit template-coordinate
+contract, not a concrete per-thread identity guarantee or a general TLS lifetime model. Existing S1.6 tests already
+cover direct opaque-call invalidation, residual indirect-target invalidation, and a body-proven no-write call, so this
+slice did not duplicate those cases. P4/G07 remains open for general memory epochs, alias-driven strong/weak updates,
+guarded alternatives, stack-region export, and concurrency semantics.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.
