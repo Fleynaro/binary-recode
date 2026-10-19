@@ -351,7 +351,7 @@ classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,colo
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **1156**; nodes: **1**; edges: **0**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **1228**; nodes: **1**; edges: **0**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

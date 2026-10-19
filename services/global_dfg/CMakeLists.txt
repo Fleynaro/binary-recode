@@ -12,6 +12,10 @@ target_sources(recode_global_dfg
             src/global_dfg_service.cppm
 )
 target_compile_features(recode_global_dfg PUBLIC cxx_std_23)
+if(MSVC)
+    # The global solver's graph, call-component, and traversal interfaces exceed the default COFF section ceiling.
+    target_compile_options(recode_global_dfg PRIVATE /bigobj)
+endif()
 target_link_libraries(recode_global_dfg PUBLIC ReCode::Core ReCode::RuntimeTelemetry ReCode::Std
                                               nlohmann_json::nlohmann_json)
 

@@ -186,8 +186,16 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   renders the component and both traversal directions. `UngroundedMutualRecursiveReturnComponentRemainsUnknown`
   stages constants before calls that overwrite RAX and verifies a two-function cycle still yields only Unknown; its
   [report](reports/interprocedural/UngroundedMutualRecursiveReturnComponentRemainsUnknown.md) keeps the open cycle
-  frontier visible. Computed post-call transforms, indirect/open component edges, and more complex recursive SCCs
-  remain on the bounded reference path.
+  frontier visible. `GroundedBranchingMutualRecursiveReturnComponentUsesEveryBaseValue` checks a branching A -> B/C -> A
+  SCC, verifies its four exact recursive call edges and every finite base producer against `recursive_reference`,
+  checks the fixed-point span counters, and traverses backward from the caller's RAX effect to all three sources. Its
+  [report](reports/interprocedural/GroundedBranchingMutualRecursiveReturnComponentUsesEveryBaseValue.md) renders the
+  branch-specific call graph, local CFGs, and both traversal directions. `BranchingMutualRecursiveReturnMergeRemainsConservative`
+  pairs it with recursive call routes that join at one RETURN; the solver must report an unproven member shape and the
+  ordinary resolver must retain A's grounded base beside Unknown. Its
+  [report](reports/interprocedural/BranchingMutualRecursiveReturnMergeRemainsConservative.md) exposes the merge and
+  conservative traversal frontier. Shared post-call merges, computed transforms, indirect/open component edges,
+  and more complex recursive SCCs remain on the bounded reference path.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

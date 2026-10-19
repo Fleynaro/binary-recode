@@ -1777,9 +1777,22 @@ COPY-from-constant terminal producer. The resulting finite union carries May cer
 guards, and records only the finite call path from each producer to the requested member. A three-member A -> B -> C
 -> A report verifies all three producers against `recursive_reference` and shows backward traversal from the caller's
 RAX effect to every member plus forward traversal to a local consumer. A two-member ungrounded cycle confirms the
-solver returns only Unknown. The component proof is capped at 256 aggregate member rows; transformed calls,
+solver returns only Unknown. The component proof is capped at 256 aggregate proof-work items; transformed calls,
 multi-call SCC members, open/indirect targets, and the shared recursive value/MemorySSA lattice remain unsupported,
 so this does not close G06 or P8.
+
+2026-10-19 P8 continuation: the grounded identity-return solver now supports multi-function SCCs with branching
+recursive-call topology. Each member's reachable direct call sites must target exactly one member of the same pinned
+SCC, and every call must have an exclusive acyclic post-call continuation consisting only of branch routing and
+RETURN. A deterministic bounded BFS finds one root-to-terminal-member witness path for provenance; all internal
+recursive call edges are cut simultaneously during exit enumeration and checked as possible cycle frontiers. The
+positive A -> B/C -> A fixture verifies four exact recursive edges and all three independently grounded base
+producers against `recursive_reference`; its graph report traverses from the caller RAX effect to every terminal.
+The paired merged-continuation fixture confirms that joining sibling call results at one RETURN still declines the
+summary and keeps A's grounded base beside Unknown. MSVC `/bigobj` is enabled for the Global DFG library and its
+aggregate tests after this growth crossed the default COFF section limit. This remains a constant-base identity
+equation, not the shared recursive value/MemorySSA lattice, computed recursive equations, widening, or certification
+invalidation; G06 and P8 remain open.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 

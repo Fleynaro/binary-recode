@@ -1,6 +1,10 @@
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(global_dfg_tests)
+if(MSVC)
+    # The aggregated Global DFG integration module can exceed MSVC's default COFF section-count limit.
+    target_compile_options(global_dfg_tests PRIVATE /bigobj)
+endif()
 target_sources(global_dfg_tests
     PUBLIC
         FILE_SET cxx_modules TYPE CXX_MODULES
