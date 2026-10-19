@@ -575,7 +575,8 @@ F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78
 F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F2_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: recursive_C / O1 CALL<br/>ram:0x13200<br/>inputs 0x13000:8<br/>guard: unknown<br/>call chain: recursive_A@ram:77824/g:3/call:77828:0<br/>certainty: unknown"}}
+F2_O1 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

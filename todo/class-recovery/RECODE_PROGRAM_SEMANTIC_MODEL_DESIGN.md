@@ -1686,6 +1686,11 @@ local CFGs, the dynamic call cycle, the parameter route, and both RAX traversal 
 cross-function indirect-recursion boundary but does not add a general recursive value/memory SCC solver; P8 remains
 open. The follow-up report review also renamed the relay-cycle frontier to `return_relay_cycle`: a cyclic relay
 subroute can be incomplete while another branch of the same enclosing query still contributes a grounded value.
+The follow-up frontier refinement preserves the recursive Unknown's stopping CALLIND operation in provenance and
+renders a revision-qualified `return_relay_cycle` frontier at `mutual_indirect_A / O5` in the backward RAX traversal.
+The guarded constant base return remains a separate grounded path in the same report. The forward query still has a
+generic `call_depth_or_cycle` result frontier without an exact public stop node; this diagnostic improvement does
+not implement the shared recursive value/memory SCC solver or close P8.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 

@@ -3827,6 +3827,21 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
     EXPECT_TRUE(return_forward.incomplete) << return_forward.incomplete_reason;
     EXPECT_TRUE(std::ranges::find(return_backward.nodes, base_ref) != return_backward.nodes.end());
     EXPECT_TRUE(std::ranges::find(return_forward.nodes, observer_ref) != return_forward.nodes.end());
+    EXPECT_TRUE(std::ranges::any_of(return_backward.frontiers, [&](const auto& frontier) {
+        if (frontier.reason != "return_relay_cycle" || !frontier.node || !frontier.node->is_operation)
+            return false;
+        if (frontier.node->function == function_a.function.key &&
+            frontier.node->graph_version == (*graph_a)->graph_version)
+            return std::ranges::any_of((*graph_a)->call_boundaries, [&](const auto& boundary) {
+                return boundary.operation == frontier.node->id;
+            });
+        if (frontier.node->function == function_b.function.key &&
+            frontier.node->graph_version == (*graph_b)->graph_version)
+            return std::ranges::any_of((*graph_b)->call_boundaries, [&](const auto& boundary) {
+                return boundary.operation == frontier.node->id;
+            });
+        return false;
+    })) << "The bounded return query should anchor its recursive frontier to a CALLIND site even though A's base return remains visible.";
     EXPECT_TRUE(std::ranges::any_of(return_forward.edges, [&](const auto& edge) {
         return edge.dependency == call_effect_ref && edge.dependent == observer_ref &&
                edge.kind == GlobalDfgEdgeKind::value_def_use;

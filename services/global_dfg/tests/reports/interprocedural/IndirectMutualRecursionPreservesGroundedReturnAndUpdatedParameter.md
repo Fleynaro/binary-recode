@@ -469,7 +469,8 @@ F0_V6 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#
 F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F1_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: return_relay_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: return_relay_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: target&#40;mutual_indirect_B@ram:79360&#41;<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

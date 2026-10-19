@@ -7046,8 +7046,13 @@ private:
                         active_calls.contains(call->id)) {
                         result.has_unresolved_remainder = true;
                         result.incomplete_reason = "call_depth_or_cycle";
-                        append_alternative(result, unknown_alternative(graph.function, location.storage,
-                                                                       "call summary budget or recursion cycle"));
+                        auto unresolved = unknown_alternative(
+                            graph.function, location.storage, "call summary budget or recursion cycle");
+                        // Keep the stopping boundary on the Unknown itself so an enclosing slice can render the
+                        // exact recursive edge instead of an anonymous result-wide budget frontier.
+                        unresolved.provenance.push_back(
+                            GlobalDfgNodeRef{graph.function, graph.graph_version, call->operation, true});
+                        append_alternative(result, std::move(unresolved));
                         // A call boundary replaces the reaching state on this path even when its summary budget
                         // is exhausted; older definitions are not valid post-call alternatives.
                         goto value_found_on_path;
@@ -9325,6 +9330,9 @@ private:
             result.incomplete_reason = std::move(reason);
             auto alternative = unknown_alternative(call.graph->function, location.storage, std::move(detail));
             alternative.guard = "true";
+            if (current.graph && current.boundary)
+                alternative.provenance.push_back(GlobalDfgNodeRef{
+                    current.graph->function, current.graph->graph_version, current.boundary->operation, true});
             append_alternative(result, std::move(alternative));
             return unwind_frames(std::move(result));
         };
@@ -12876,6 +12884,41 @@ private:
                                         append_frontier(result.frontiers, result.frontiers_truncated,
                                                         std::move(frontier));
                                     }
+                                }
+                                // Recursive Unknown alternatives retain their exact stop call in provenance. Keep
+                                // that boundary separate from sibling grounded returns when rendering a partial exit.
+                                for (const auto& alternative : exit_state->alternatives) {
+                                    if (alternative.value.kind != GlobalDfgValueKind::unknown)
+                                        continue;
+                                    const auto relay_references = call_boundary_relays(alternative.provenance);
+                                    if (relay_references.empty())
+                                        continue;
+                                    const auto frontier_guard = combine_guard(
+                                        current.guard,
+                                        combine_guard("target(" + target_key + ")", alternative.guard));
+                                    GlobalDfgTraversalFrontier frontier{
+                                        relay_references.front(), {},
+                                        exit_state->incomplete_reason.empty()
+                                            ? "recursive_call_frontier"
+                                            : exit_state->incomplete_reason,
+                                        frontier_guard, {}, GlobalDfgProofState::unknown};
+                                    assign_public_call_context(frontier, context);
+                                    append_frontier(result.frontiers, result.frontiers_truncated,
+                                                    std::move(frontier));
+                                }
+                                if (exit_state->incomplete_reason == "return_relay_cycle") {
+                                    // The root call effect is always a truthful, revision-qualified location for a
+                                    // nested relay-cycle frontier, even when alternative deduplication removed the
+                                    // deeper cutpoint's optional provenance.
+                                    GlobalDfgTraversalFrontier frontier{
+                                        GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                         call.boundary->operation, true},
+                                        {}, "return_relay_cycle",
+                                        combine_guard(current.guard, "target(" + target_key + ")"), {},
+                                        GlobalDfgProofState::unknown};
+                                    assign_public_call_context(frontier, context);
+                                    append_frontier(result.frontiers, result.frontiers_truncated,
+                                                    std::move(frontier));
                                 }
                             }
                             for (const auto& alternative : exit_state->alternatives) {
