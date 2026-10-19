@@ -155,9 +155,19 @@ copies cannot overlap the requested return register or feed the RETURN target; t
 many were accepted. Each frame retains its exact call-site and target identity, so repeated invocations of a shared
 relay do not share continuations; the configured call-depth and state budgets still bound the walk. A
 `recursive_reference` query mode keeps the established resolver available for differential checks. Branches, open or
-ambiguous indirect target sets, tail transfers, ABI mismatches, incomplete control flow, register-writing copies,
+ambiguous indirect target sets, unproven tail transfers, ABI mismatches, incomplete control flow, register-writing copies,
 memory effects, and other effectful bodies stay on the general conservative resolver. A 10,000-relay fixture checks
 stack-safe traversal, and a pure relay cycle without a producer returns `Unknown` rather than supporting itself.
+For a distinct bounded case, a self-recursive function with one exact direct self-call, at least one independent
+literal or exact full-width `COPY`-from-constant return, and an acyclic local CFG can solve the least fixed point
+`R = base_values union R`. The recursive
+route must return the call's requested register unchanged; post-call arithmetic, merged call/base continuations,
+open targets, unsupported exits, and local loops decline the summary. The query retains only terminal values, widens
+activation-local guards to `true` with `May` certainty, and records the recursive call edge once in provenance.
+Non-returning recursive executions contribute no post-call value; a cycle with no grounded return remains explicit
+`Unknown`. The `global_dfg.solve_grounded_recursive_return_fixed_point` span and structured log report bounded proof
+work, grounded alternatives, recursive frontiers, outcome, and fallback category. This is a narrow value fixed point,
+not the general register-value/MemorySSA SCC lattice.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods
@@ -217,7 +227,8 @@ remain `Unknown`. Register-preservation summaries use a finite descending workli
 recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
 effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice,
-except for the proven register-return relay route described above and the iterative no-write memory closure. Relay
+except for the proven register-return relay route, the grounded self-recursive return shape, and the iterative
+no-write memory closure. Relay
 proofs accept small acyclic branch routing before and after one nested call when every entry-to-return route executes
 that call, all local effects are full-width copies into unique space, and each post-call edge guard is exactly known.
 Pre-call branch conditions can be discharged because they cannot select whether the child call executes; post-call
@@ -310,8 +321,10 @@ This service implements the scoped acceptance gates below; broader binary-liftin
 - Effective input-use and register-preservation summaries have finite worklists and revision-keyed caches. A shared
   SCC domain for general value-specific register outputs and MemorySSA is still absent, so unsupported recursive
   value/effect queries return explicit Unknown at their depth/cycle boundary. Exact direct CALL/RETURN register relays
-  use the iterative matched-continuation summary and are tested at 10,000 functions; all other recursive call-summary
-  expansion retains its stack-safe ceiling of 256. Explicit slices can follow deeper parent-linked routes. Backward
+  use the iterative matched-continuation summary and are tested at 10,000 functions. One narrow grounded self-recursive
+  return form solves `R = terminal_values union R`; transforms, merged continuations, open targets, and general
+  multi-function output SCCs remain on bounded fallback. Other recursive call-summary expansion retains its
+  stack-safe ceiling of 256. Explicit slices can follow deeper parent-linked routes. Backward
   and forward slices pair call frames, but this is not yet a universal matched-return engine for every query family.
 - Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
   general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.

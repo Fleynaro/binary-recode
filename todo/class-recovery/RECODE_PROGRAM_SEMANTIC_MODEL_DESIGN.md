@@ -1749,6 +1749,22 @@ post-call-diamond boundary: independent post-call predicates are now summarized 
 the requested returned register remains on the general resolver path. The multi-return fixture snapshots RCX to a
 unique temporary before CALL so its two terminal guards are demonstrably independent of the child result.
 
+2026-10-19 P8 continuation: Global DFG now recognizes one narrow grounded self-recursive return equation. The
+candidate must have exactly one closed direct self-call, at least one independent literal or exact full-width
+COPY-from-constant RETURN, a complete
+acyclic local CFG, and a recursive route that returns the requested register unchanged. The iterative query resolves
+terminal exits with that self-edge cut, verifies every removed Unknown belongs to the exact recursive boundary, and
+rejects any terminal value whose SSA dependency closure reaches the recursive call effect. It then computes the least
+fixed point of terminal values, widens activation-local base guards to `true` with May certainty, and records the
+recursive edge once in provenance. `GroundedRecursiveReturnFixedPointUsesTerminalValue` compares the sole retained
+producer with `recursive_reference`; the latter intentionally retains an Unknown frontier for non-returning recursion.
+The paired `RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint` report proves a post-call `INT_ADD` stays
+on the ordinary symbolic path, while the existing pure-cycle test still returns only Unknown. The focused proof scan
+is capped at 256 local rows, and span/log attributes report proof and query work, grounded alternatives, recursive
+frontiers, and fallback outcomes. This only solves `R = terminal_values union R` for a direct self-recursive
+identity-return shape; multi-function output SCCs, transformed recurrence equations, widening/certification
+invalidation, and a shared recursive value/memory lattice remain open, so the P8 gate is not complete.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

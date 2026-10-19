@@ -167,6 +167,19 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   and summary-span attributes; its [memory report](reports/memory/RecursiveMemorySummaryPreservesExactDisjointConstantRange.md)
   shows both address-specific traversals and their explicit `global_memory_order_unknown` frontiers. This is exact
   constant-address preservation only; symbolic aliases and may-overlap writes remain conservative.
+  `GroundedRecursiveReturnFixedPointUsesTerminalValue` solves a self-recursive `RAX = base_value union RAX` shape
+  only when a separate literal or exact full-width COPY-from-constant RETURN exists and every recursive edge is an
+  exact direct self-call relay. It
+  requires a single base producer, removes only the self-edge frontier, widens activation-local guards to a caller-safe
+  May relation, checks the raw-reference result still contains that same producer beside its Unknown cycle frontier,
+  and verifies the dedicated summary span. Its
+  [interprocedural report](reports/interprocedural/GroundedRecursiveReturnFixedPointUsesTerminalValue.md) renders the
+  local CFG/DFGs and both traversal directions. `RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint`
+  pairs it with an `INT_ADD` after the recursive call; the ordinary computed RAX output remains symbolic and the
+  fixed-point span is absent. Its
+  [fallback report](reports/interprocedural/RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint.md) shows
+  that computed route. Pure ungrounded cycles, indirect recursion, multi-function output SCCs, and other post-call
+  transforms retain the bounded reference behavior.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the
