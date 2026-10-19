@@ -1677,6 +1677,15 @@ bounded frontiers did not poison reusable complete summaries. Its paired
 report visualizes the complete call chain and the two-way traversal route. This closes one return-relay budget
 regression only; general recursive value/memory SCC solving, widening, and the P8 gate remain open.
 
+2026-10-19 P8 continuation: `IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter` now installs two
+distinct functions before adding exact closed target overlays for A -> B and B -> A CALLIND sites. A decrements its
+single RCX parameter and has a guarded constant RAX base return; B remains a transit-only indirect return relay. The
+fixture checks both target sets, the exact A-to-B parameter value and B's implicit RCX entry, the grounded base return
+beside the conservative recursive frontier, and agreement with recursive-reference mode. Its report renders both
+local CFGs, the dynamic call cycle, the parameter route, and both RAX traversal directions. This exercises the
+cross-function indirect-recursion boundary but does not add a general recursive value/memory SCC solver; P8 remains
+open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

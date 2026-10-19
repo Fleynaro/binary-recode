@@ -3658,6 +3658,220 @@ TEST(GlobalDfgLowPcodeReports, IndirectSelfRecursionKeepsGroundedReturnAndUpdate
         false, {}, {}, {traversal_origin}, true);
 }
 
+/// Verifies a closed CALLIND cycle across two distinct function entries preserves its argument relay and base return.
+/// The fixture distinguishes dynamic cross-function recursion from a same-function indirect back edge.
+TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter) {
+    constexpr std::uint64_t a_entry = 0x13500U;
+    constexpr std::uint64_t b_entry = 0x13600U;
+    constexpr std::uint64_t base_constant = 0x55U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto condition = storage("unique", 0x30U, 1U);
+    const auto decremented = storage("unique", 0x38U, 8U);
+    const auto observed = storage("unique", 0x40U, 8U);
+
+    // A owns the guarded base case and decrements its sole parameter before entering B indirectly.
+    LowPcodeFixture a{"mutual_indirect_A", a_entry};
+    a.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+    a.cbranch("base_case", condition);
+    a.emit(operation(PcodeOpcode::int_sub, decremented, {rcx, storage("const", 1U, 8U)}));
+    a.emit(operation(PcodeOpcode::copy, rcx, {decremented}));
+    a.indirect_call(storage("const", b_entry));
+    a.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    a.branch("exit");
+    a.label("base_case");
+    a.emit(operation(PcodeOpcode::copy, rax, {storage("const", base_constant, 8U)}));
+    a.label("exit");
+    a.return_from_function();
+    const auto function_a = a.finish();
+
+    // B is a transit-only function; its indirect call returns to A without a synthetic register copy.
+    LowPcodeFixture b{"mutual_indirect_B", b_entry};
+    b.indirect_call(storage("const", a_entry));
+    b.return_from_function();
+    const auto function_b = b.finish();
+
+    GlobalDataFlowService service;
+    const std::array inputs{function_a, function_b};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto graph_a = service.get_local_graph(function_a.function.key);
+    const auto graph_b = service.get_local_graph(function_b.function.key);
+    ASSERT_TRUE(graph_a);
+    ASSERT_TRUE(graph_b);
+
+    const auto indirect_call_in = [](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::find(graph.call_boundaries, GlobalDfgCallKind::indirect,
+                                 &GlobalDfgCallBoundary::kind);
+    };
+    const auto call_a_b = indirect_call_in(**graph_a);
+    const auto call_b_a = indirect_call_in(**graph_b);
+    ASSERT_NE(call_a_b, (*graph_a)->call_boundaries.end());
+    ASSERT_NE(call_b_a, (*graph_b)->call_boundaries.end());
+    ASSERT_TRUE(service.update_call_targets(call_a_b->id, {function_b.function.key}, false));
+    ASSERT_TRUE(service.update_call_targets(call_b_a->id, {function_a.function.key}, false));
+    const auto targets_a_b = service.get_call_targets(call_a_b->id);
+    const auto targets_b_a = service.get_call_targets(call_b_a->id);
+    ASSERT_TRUE(targets_a_b);
+    ASSERT_TRUE(targets_b_a);
+    EXPECT_FALSE(targets_a_b->residual_unknown);
+    EXPECT_FALSE(targets_b_a->residual_unknown);
+    EXPECT_EQ(targets_a_b->functions, (std::vector<FunctionKey>{function_b.function.key}));
+    EXPECT_EQ(targets_b_a->functions, (std::vector<FunctionKey>{function_a.function.key}));
+
+    const auto recursive_parameter = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rcx || !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*graph_a)->operations, *value.defining_operation,
+                                                  &GlobalDfgOperation::id);
+        return definition != (*graph_a)->operations.end() && definition->low_pcode.opcode == PcodeOpcode::copy &&
+               !definition->low_pcode.inputs.empty() && definition->low_pcode.inputs.front().space.name() == "unique" &&
+               definition->low_pcode.inputs.front().offset == decremented.offset;
+    });
+    const auto base_return = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rax || !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*graph_a)->operations, *value.defining_operation,
+                                                  &GlobalDfgOperation::id);
+        return definition != (*graph_a)->operations.end() && definition->low_pcode.opcode == PcodeOpcode::copy &&
+               !definition->low_pcode.inputs.empty() && definition->low_pcode.inputs.front().space.name() == "const" &&
+               definition->low_pcode.inputs.front().offset == base_constant;
+    });
+    const auto call_effect = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == call_a_b->id;
+    });
+    const auto observer_value = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == observed;
+    });
+    ASSERT_NE(recursive_parameter, (*graph_a)->values.end());
+    ASSERT_NE(base_return, (*graph_a)->values.end());
+    ASSERT_NE(call_effect, (*graph_a)->values.end());
+    ASSERT_NE(observer_value, (*graph_a)->values.end());
+
+    // Entry queries must bind A's decrement exactly and keep B's incoming parameter as a separate function value.
+    const auto input_a_b = service.resolve_call_input(call_a_b->id, GlobalDfgLocation{rcx, false, {}});
+    const auto input_b_a = service.resolve_call_input(call_b_a->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(input_a_b);
+    ASSERT_TRUE(input_b_a);
+    ASSERT_FALSE(input_a_b->has_unresolved_remainder) << input_a_b->incomplete_reason;
+    ASSERT_EQ(input_a_b->alternatives.size(), 1U);
+    EXPECT_EQ(input_a_b->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(input_a_b->alternatives.front().value.value_id, recursive_parameter->id);
+    EXPECT_FALSE(input_b_a->has_unresolved_remainder) << input_b_a->incomplete_reason;
+    ASSERT_EQ(input_b_a->alternatives.size(), 1U);
+    EXPECT_EQ(input_b_a->alternatives.front().value.kind, GlobalDfgValueKind::local_entry);
+    EXPECT_EQ(input_b_a->alternatives.front().value.function, std::optional<FunctionKey>{function_b.function.key});
+    EXPECT_FALSE(input_b_a->alternatives.front().value.value_id)
+        << "B's incoming machine state is an implicit entry value, not a synthetic instruction output.";
+
+    // Query the return through B's exact relay and retain A's concrete base case beside the recursive frontier.
+    telemetry::SpanCaptureScope summary_spans;
+    const auto returned = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(returned);
+    EXPECT_TRUE(returned->has_unresolved_remainder) << returned->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(returned->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
+               alternative.value.graph_version == (*graph_a)->graph_version &&
+               alternative.value.value_id == base_return->id &&
+               (alternative.guard.find("register:8:8 == 0x0:8") != std::string::npos ||
+                alternative.guard.find("register:8:8 == const:0:8") != std::string::npos);
+    })) << "The grounded base value must survive the A -> B -> A target-overlay cycle.";
+    EXPECT_TRUE(std::ranges::any_of(returned->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The recursive continuation must remain conservative instead of self-supporting.";
+
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        call_a_b->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_EQ(returned->has_unresolved_remainder, reference->has_unresolved_remainder);
+    EXPECT_EQ(returned->alternatives.size(), reference->alternatives.size());
+    for (const auto& actual : returned->alternatives) {
+        EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [&](const auto& expected) {
+            // Raw recursion and iterative unwinding may cut the same cycle at different callsites; Unknown identity
+            // is therefore compared by requested storage, while every grounded value keeps exact graph identity.
+            if (actual.value.kind == GlobalDfgValueKind::unknown)
+                return expected.value.kind == GlobalDfgValueKind::unknown &&
+                       expected.value.storage == actual.value.storage;
+            return actual.value.kind == expected.value.kind && actual.value.function == expected.value.function &&
+                   actual.value.graph_version == expected.value.graph_version &&
+                   actual.value.value_id == expected.value.value_id && actual.value.storage == expected.value.storage &&
+                   actual.value.constant_value == expected.value.constant_value;
+        })) << "Every interprocedural recursive return alternative must match the raw reference mode.";
+    }
+    EXPECT_TRUE(std::ranges::any_of(summary_spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.solve_return_relay_chain" && span.outcome == "partial" &&
+               std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                    return attribute.key == "recode.global_dfg.return_relay.outcome" &&
+                           std::get<std::string>(attribute.value) == "resolved_leaf";
+               });
+    })) << "B's exact relay may be summarized, but A's guarded recursive body must remain the general leaf query.";
+
+    ASSERT_TRUE(observer_value->defining_operation);
+    const auto observer = std::ranges::find((*graph_a)->operations, *observer_value->defining_operation,
+                                            &GlobalDfgOperation::id);
+    ASSERT_NE(observer, (*graph_a)->operations.end());
+    const GlobalDfgNodeRef base_ref{function_a.function.key, (*graph_a)->graph_version, base_return->id, false};
+    const GlobalDfgNodeRef call_effect_ref{function_a.function.key, (*graph_a)->graph_version, call_effect->id, false};
+    const GlobalDfgNodeRef observer_ref{function_a.function.key, (*graph_a)->graph_version, observer->id, true};
+    const GlobalDfgSliceOrigin parameter_origin{
+        function_a.function.key, recursive_parameter->id, false, (*graph_a)->graph_version};
+    const GlobalDfgSliceOrigin return_origin{
+        function_a.function.key, call_effect->id, false, (*graph_a)->graph_version};
+    const auto return_backward = service.backward_slice(return_origin);
+    const auto return_forward = service.forward_slice(return_origin);
+    EXPECT_TRUE(return_backward.incomplete) << return_backward.incomplete_reason;
+    EXPECT_TRUE(return_forward.incomplete) << return_forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(return_backward.nodes, base_ref) != return_backward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(return_forward.nodes, observer_ref) != return_forward.nodes.end());
+    EXPECT_TRUE(std::ranges::any_of(return_forward.edges, [&](const auto& edge) {
+        return edge.dependency == call_effect_ref && edge.dependent == observer_ref &&
+               edge.kind == GlobalDfgEdgeKind::value_def_use;
+    }));
+    const auto parameter_forward = service.forward_slice(parameter_origin);
+    EXPECT_TRUE(std::ranges::any_of(parameter_forward.nodes, [&](const auto& node) {
+        return node.function == function_b.function.key;
+    })) << "The parameter route must cross A's argument binding and enter B's function context.";
+    EXPECT_TRUE(std::ranges::any_of(parameter_forward.edges, [](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "Forward traversal must expose the interprocedural parameter-binding relation.";
+
+    const std::vector<report::GlobalDfgReportFunction> report_functions{
+        {function_a, *graph_a,
+         {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+         R"c(uint64_t mutual_indirect_A(uint64_t value);
+uint64_t mutual_indirect_B(uint64_t value);
+
+uint64_t mutual_indirect_A(uint64_t value) {
+    if (value == 0U) {
+        return UINT64_C(0x55);
+    }
+    --value;
+    return mutual_indirect_B(value); // closed CALLIND overlay
+})c"},
+        {function_b, *graph_b,
+         {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+         R"c(uint64_t mutual_indirect_B(uint64_t value) {
+    return mutual_indirect_A(value); // closes the dynamic CALLIND cycle
+})c"}};
+    report::verify_function_report(
+        service, "IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter",
+        "Two distinct functions form a closed query-time indirect-call SCC. A decrements its single RCX parameter, "
+        "calls B through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay "
+        "back to A. The report shows both function CFGs and the argument/return traversals through the cycle.",
+        report_functions,
+        {"A's indirect target overlay contains exactly B, and B's contains exactly A, with no residual target.",
+         "A passes the exact decrement COPY to B; B's recursive call reads B's own RCX local-entry value.",
+         "Return resolution through B preserves A's exact guarded 0x55 base return and an Unknown recursive frontier.",
+         "The differential recursive-reference query returns the same value identities and unresolved status.",
+         "B's exact transit body may use the relay summary, while A's guarded branch remains on the general resolver.",
+         "The return traversal reaches A's base producer backward and A's RAX consumer forward; the parameter traversal crosses into B's entry."},
+        false, {}, {}, {parameter_origin, return_origin}, true);
+}
+
 /// Verifies a recursive memory writer keeps a terminating entry-state route beside its concrete post-call write.
 /// The unchanged recursive predicate can cycle indefinitely, so the resolver must retain an unresolved remainder.
 TEST(GlobalDfgLowPcodeReports, RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle) {
