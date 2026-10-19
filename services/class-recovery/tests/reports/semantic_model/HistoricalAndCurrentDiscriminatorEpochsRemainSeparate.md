@@ -7,7 +7,7 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-acb755a5c0a859f8a702b39c4849bab0ddd70d10692cf1a9a5082f327ff8fcf7` |
+| Model identity | `psm-model-sha256-v20-5c77cd72f4e84ac7c8d550b5bf2e5be6526ef724ae4556f390a0195e96eaee78` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -152,9 +152,9 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x0 / 4 bytes | `O7 (memory_epoch_guard / op8)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / may / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
-| G0 | +0x0 / 4 bytes | `O8 (memory_epoch_guard / op9)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / may / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
-| G0 | +0x0 / 4 bytes | `O13 (memory_epoch_guard / op14)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / may / guard `(value:v6[unique:slot5:4] == const:2:4 && (true && value:v2[unique:slot1:4] == const:1:4))` | C13 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O7 (memory_epoch_guard / op8)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O8 (memory_epoch_guard / op9)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O13 (memory_epoch_guard / op14)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(value:v6[unique:slot5:4] == const:2:4 && (true && value:v2[unique:slot1:4] == const:1:4))` | C13 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | yes |
 
 ## Type-use evidence
 

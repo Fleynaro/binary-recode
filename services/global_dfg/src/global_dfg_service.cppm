@@ -3616,6 +3616,21 @@ public:
         span.attribute("recode.global_dfg.query_cache_hit", cache_hit);
         span.attribute("recode.global_dfg.alternative_count",
                        static_cast<std::int64_t>(result->alternatives.size()));
+        if (location.memory_contents) {
+            const auto must_alternatives = std::ranges::count_if(
+                result->alternatives, [](const GlobalDfgResolutionAlternative& alternative) {
+                    return alternative.certainty == GlobalDfgProofState::must;
+                });
+            const auto may_alternatives = std::ranges::count_if(
+                result->alternatives, [](const GlobalDfgResolutionAlternative& alternative) {
+                    return alternative.certainty == GlobalDfgProofState::may;
+                });
+            // These bounded counts expose whether a memory query proved one strong value or retained alternatives.
+            span.attribute("recode.global_dfg.memory.must_alternative_count",
+                           static_cast<std::int64_t>(must_alternatives));
+            span.attribute("recode.global_dfg.memory.may_alternative_count",
+                           static_cast<std::int64_t>(may_alternatives));
+        }
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result->visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result->summary_cache_hits));
@@ -8173,6 +8188,11 @@ private:
                                          std::ranges::any_of(result.alternatives, [](const auto& alternative) {
                                              return alternative.value.kind == GlobalDfgValueKind::unknown;
                                          });
+        // A single concrete alternative is a strong current-state fact only after the complete path walk closes.
+        // Multiple guarded stores and any unknown remainder remain weak, even when one candidate looks exact alone.
+        if (!result.has_unresolved_remainder && result.alternatives.size() == 1U &&
+            result.alternatives.front().value.kind != GlobalDfgValueKind::unknown)
+            result.alternatives.front().certainty = GlobalDfgProofState::must;
         if (hit_state_budget)
             result.incomplete_reason = "visited_state_budget";
         else if (hit_alias_budget)

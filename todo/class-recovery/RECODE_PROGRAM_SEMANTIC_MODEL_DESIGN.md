@@ -1537,6 +1537,15 @@ ped target and residual unknown alternative to the exact second CALLIND. This ad
 it does not yet project guards through interprocedural call bindings, implement general byte/bit epoch and lifetime
 state, prove strong updates, or cover opaque-call clobbers. G07 and the P4 gate remain open.
 
+2026-10-19 continuation: A complete local memory walk with exactly one concrete reaching alternative now marks that
+alternative `must`; joins with distinct branch stores retain `may` on each route, and any unresolved remainder blocks
+promotion. `ExactDominatingStoreResolvesLoadContents` and `DiamondJoinRetainsBothGuardedStores` check both sides, while
+`KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate` verifies that Class Recovery keeps the singleton STORE
+certainty in its durable state row. `resolve_value_at` spans now report bounded must/may memory-alternative counts.
+The two affected memory-epoch report snapshots were reviewed and refreshed. This closes only the singleton
+strong-update certainty case; it does not establish general byte/bit memory epochs, interprocedural guard
+substitution, loop/join proof completeness, or unknown-call clobber coverage. P4/G07 remains open.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.

@@ -4478,9 +4478,10 @@ TEST(GlobalDfgCallBoundary, MultipleTargetsJoinPreservedAndExactWriteEffects) {
     }));
 }
 
-/// Verifies a same-block full-width exact store resolves a following memory read to its stored SSA constant.
-/// The query is evaluated before the LOAD and therefore cannot use the load result as its own memory source.
+/// Verifies a same-block full-width exact store strongly resolves a following memory read to its stored constant.
+/// The query precedes the LOAD, and its telemetry must distinguish this singleton proof from a weak path alternative.
 TEST(GlobalDfgMemory, ExactDominatingStoreResolvesLoadContents) {
+    telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x4a00U;
     const auto load_output = storage("unique", 0x20U, 4U);
     auto input = function_input(
@@ -4513,6 +4514,22 @@ TEST(GlobalDfgMemory, ExactDominatingStoreResolvesLoadContents) {
     ASSERT_EQ(contents->alternatives.size(), 1U);
     EXPECT_EQ(contents->alternatives.front().value.kind, GlobalDfgValueKind::constant);
     EXPECT_EQ(contents->alternatives.front().value.constant_value, 0x42U);
+    EXPECT_EQ(contents->alternatives.front().certainty, GlobalDfgProofState::must)
+        << "A complete memory walk with one concrete reaching STORE is a strong update.";
+    const auto query_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_value_at";
+    });
+    ASSERT_NE(query_span, spans.spans().end());
+    const auto must_count = std::ranges::find(query_span->attributes,
+                                              "recode.global_dfg.memory.must_alternative_count",
+                                              &telemetry::Field::key);
+    const auto may_count = std::ranges::find(query_span->attributes,
+                                             "recode.global_dfg.memory.may_alternative_count",
+                                             &telemetry::Field::key);
+    ASSERT_NE(must_count, query_span->attributes.end());
+    ASSERT_NE(may_count, query_span->attributes.end());
+    EXPECT_EQ(std::get<std::int64_t>(must_count->value), 1);
+    EXPECT_EQ(std::get<std::int64_t>(may_count->value), 0);
 }
 
 /// Verifies overlapping unconditional STOREs compose an exact byte interval without inventing scalar endianness.
@@ -5639,6 +5656,9 @@ TEST(GlobalDfgMemory, DiamondJoinRetainsBothGuardedStores) {
     EXPECT_FALSE(contents->has_unresolved_remainder)
         << "reason=" << contents->incomplete_reason << ", alternatives=" << contents->alternatives.size();
     ASSERT_EQ(contents->alternatives.size(), 2U);
+    EXPECT_TRUE(std::ranges::all_of(contents->alternatives, [](const auto& alternative) {
+        return alternative.certainty == GlobalDfgProofState::may;
+    })) << "Each branch-specific STORE is only one member of a complete alternative set.";
     EXPECT_TRUE(std::ranges::any_of(contents->alternatives, [](const auto& alternative) {
         return alternative.value.constant_value == 0x11U && alternative.guard.find("register:144:1") != std::string::npos;
     })) << "guards/values: " << contents->alternatives[0].guard << ", " << contents->alternatives[1].guard;

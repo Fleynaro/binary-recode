@@ -4799,8 +4799,8 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
 }
 
 /// Verifies branch-history and current-state predicates name separate memory-read occurrences around a STORE.
-/// The two reads use the same object offset, so assertions on their exact SSA identities prevent one field epoch
-/// from being mistaken for an impossible `kind == 1 && kind == 2` constraint on one unchanged value.
+/// The two reads use the same object offset, so exact SSA identities prevent contradictory epoch predicates, while
+/// the sole complete reaching STORE must remain a must-strength current-state alternative.
 TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) {
     constexpr std::uint64_t entry = 0xA20700U;
     telemetry::SpanCaptureScope spans;
@@ -4923,7 +4923,8 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
         EXPECT_EQ(state->strength, SemanticEvidenceStrength::must);
         ASSERT_FALSE(state->alternatives.empty());
         EXPECT_TRUE(std::ranges::all_of(state->alternatives, [](const SemanticMemoryStateAlternative& alternative) {
-            return alternative.constant_value == std::optional<std::uint64_t>{2U};
+            return alternative.constant_value == std::optional<std::uint64_t>{2U} &&
+                   alternative.strength == SemanticEvidenceStrength::must;
         }));
     }
     EXPECT_TRUE(std::ranges::none_of(model.frontiers, [](const SemanticFrontier& frontier) {
