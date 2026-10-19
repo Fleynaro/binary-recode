@@ -120,8 +120,8 @@ The active versions are centralized in [`format_versions.cppm`](format_versions.
 [`schema_registry.cppm`](../../core/events/schema_registry.cppm). `events.log` accepts physical frame version 2 only;
 retained payload references use the `EVT2` descriptor. Immutable object packs use `REOBJPK1`, major version 1, minor
 version 0, and codec revision 1. The recognized namespace payload schemas are `instruction-chunk` version 1 and
-`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=9` for
-the active table/index layout and checkpoint resolver version 9. An unversioned, unsupported, corrupt, or incomplete
+`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=10` for
+the active table/index layout and checkpoint resolver version 10. An unversioned, unsupported, corrupt, or incomplete
 SQLite projection is disposable and rebuilt from the active event log. Unsupported event, object, or manifest formats
 fail clearly and require recreating the project from its primary inputs; no old storage-format decoder, upcaster, or SQL
 row migration is provided.
@@ -156,7 +156,7 @@ SQLite upserts instructions by entity_id and indexes current events by address. 
 
 `DefineData` records one stable candidate identity and an inclusive address range. Different identities may overlap, so data interpretations and code/data conflicts remain available together. The command selects the submitted interpretation without deleting alternatives. The payload stores type and value `FactState`, display/value text, display flags, provenance, and candidate/selected state. Unknown, unavailable, explicitly empty, present, and deleted facts therefore have separate representations.
 
-SQLite stores typed range keys and all current fields in `data_objects`; `current_entity_events` points to the authoritative snapshot used by `IProjectQuery::data_objects()` and bounded enumeration pages. `RemoveDataObject` appends a one-ID tombstone and deletes only that candidate's current rows. Event history retains the removal, and replay applies the same deletion.
+SQLite stores typed range keys and all current fields in `data_objects`; `current_entity_events` points to the authoritative snapshot used by `IProjectQuery::data_objects()` and bounded enumeration pages. String-valued rows maintain an external-content FTS5 trigram index over `display` and `value` in the same event transaction. The FTS index stores postings while the existing `data_objects` row remains the source for result text, avoiding a second full copy of string contents. `RemoveDataObject` appends a one-ID tombstone and deletes both the candidate row and its string-search postings. Event history retains the removal, and replay applies the same index update or deletion.
 
 ### 5.6. InstructionOverrideChanged
 
@@ -190,11 +190,13 @@ Each SQL row records stable entity_id, owner, scope, publication ID, producer ve
 
 TypeStateChanged (schema 2) carries a complete DataTypeDescriptor: ID/path/name/namespace/kind/size/alignment/signedness, element type/count, source archive, declaration/comment/file ID, source priority, and DTO revision. Structure fields, enum values, and function-signature parameters are encoded under indexed keys with stable child IDs. Replay therefore does not need to call a PDB/archive service again.
 
-SQLite upserts data_types(entity_id, name, kind, size, payload, revision). name/kind/size are indexed summary fields; payload is deliberately empty because revision-pinned entity queries hydrate the authoritative event by ID, avoiding a second nested descriptor copy. The in-memory projection stores each descriptor as an immutable shared value, so detached snapshots copy its pointer rather than every nested field and parameter. Type edits still publish self-contained snapshots; the current query contract has no compact delta chain, and no measured workload justifies adding its replay and checkpoint rules. The revision column here stores global event sequence, not necessarily the DTO revision inside the payload. Child fields/enums/parameters are not normalized into child tables yet.
+SQLite upserts data_types(entity_id, name, kind, size, payload, revision). name/kind/size are indexed summary fields; payload is deliberately empty because revision-pinned entity queries hydrate the authoritative event by ID, avoiding a second nested descriptor copy. The in-memory projection stores each descriptor as an immutable shared value, so detached snapshots copy its pointer rather than every nested field and parameter. Type edits still publish self-contained snapshots; the current query contract has no compact delta chain, and no measured workload justifies adding its replay and checkpoint rules. The revision column here stores global event sequence, not necessarily the DTO revision inside the payload. Child fields remain inside authoritative type events; a separate disposable search document index records only bounded searchable text and row identities for each current type and field.
 
 TypeFileStateChanged records ID, relative_path, readonly, DTO revision, type count, and type.0...type.N. SQLite stores entity_id, relative_path, an empty payload placeholder, and event sequence in data_type_files; ordered membership is normalized into current_type_file_members. Sources include ProjectSession commands and PDB type-file binding promotion by the legacy adapter.
 
 TypeRemoved and TypeFileRemoved are tombstone events: the history retains the deletion fact while the current row is removed. SQLite TypeRemoved deletes from data_types; TypeFileRemoved deletes from data_type_files. SQLite TypeRemoved deletes matching current_type_file_members rows; SoftwareModelProjection applies the matching in-memory binding update.
+
+Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and each field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. The SQLite query returns exact grouped totals and only bounded matching identities. It hydrates unique parent type events for those result pages, so search never materializes the entire type catalog or all fields in process memory. Type and file removal events update the derived index in the same projection transaction.
 
 ### 5.11. AnalysisRunStateChanged
 
@@ -223,17 +225,20 @@ applied_events records application, not payload. event_history stores searchable
 | memory_regions | entity_id, space, range, name, readable/writable/executable, initialized/header/file mapping facts, artifact range state/value, provenance | MemoryStateChanged upsert |
 | instructions | entity_id, address/space, length, text/bytes, mask, flow summary, p-code count, source | ListingStateChanged upsert; chunk publications do not add per-instruction rows |
 | functions | entity_id, space, entry/end, name/status/source | FunctionStateChanged upsert |
-| symbols | entity_id, address space/address, name, namespace, priority | SymbolStateChanged upsert |
+| symbols | entity_id, address space/address, name, namespace, priority, kind/source, bounded global-search text | SymbolStateChanged upsert |
+| symbol_search_fts | FTS row identity, symbol name, and global identity/address text | Trigram-accelerated import/export/global substring search; updated atomically with the current symbol row |
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, empty payload placeholder, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
 | data_type_files | entity_id, relative_path, empty payload placeholder, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
-| current_entity_events | project, aggregate family, entity identity, selected event ID and stable sequence keys | Latest full-snapshot event pointer for functions, symbols, memory regions, typed-data candidates, types, and type files |
+| current_entity_events | project, aggregate family, entity identity, selected event ID and stable sequence keys | Latest full-snapshot event pointer for functions, symbols, memory regions, typed-data candidates, types, and type files; point reads resolve one type-file binding, while a partial recent-order index serves current symbol pages |
 | function_current_by_entry | project, space, exact entry, body end, entity identity, event ID and sequence | Function entry/body lookup and deterministic candidate pages; multiple entity IDs at one entry remain distinct |
 | function_current_by_range | project, space, exact start/end keys, range ordinal, entity identity, event ID and sequence | Exact containment candidates across disjoint ranges, overlapping candidates, and shared tails |
 | function_current_by_name | project, entity identity, exact name/namespace, event ID and sequence | Case-sensitive exact-name and namespace search; composite index orders by stable entity identity |
 | function_current_prototypes | project, entity identity, signature ID, event ID and sequence | Compact lookup of the current function prototype identity without duplicating signature payloads |
 | instruction_current_by_address | project, space, exact address, entity identity, event ID and sequence | Direct `ListingStateChanged` lookup and range pages; chunk-backed listing rows remain owned by the object manifest |
 | current_type_file_members | project, file identity, ordinal, member type identity | Indexed current type-file membership, including type/file removal effects |
+| data_type_search_documents | project, parent type, result identity, current event, category, and bounded searchable text | Current type/field search counts, SQL substring filtering, result grouping, and page hydration |
+| data_type_search_fts | FTS row identity and bounded type/field searchable text | Trigram-accelerated substring filtering for Global Search type and field results |
 | references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
 | listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; object references and scope versions are validated by the active listing format |
 | listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
@@ -241,6 +246,7 @@ applied_events records application, not payload. event_history stores searchable
 | listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
 | listing_chunk_scopes | Producer/candidate scope-to-object ownership and publication identity | Publication reducers replace the indexed object reference with the active scope contents |
 | data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
+| data_object_string_search_fts | External-content trigram postings for the display and value columns of current string-valued data objects | DataObjectStateChanged maintains postings atomically with the row; DataObjectRemoved removes them |
 
 Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
 
@@ -264,6 +270,8 @@ event_history has one card per (project_id,event_id). Its columns are project_id
 The event_history_recent, event_history_kind_recent, event_history_source_recent, event_history_target_recent, and event_history_operation_recent B-tree indexes support newest-first pages and exact filters. sequence_key and created_key are zero-padded decimal text, preserving exact unsigned 64-bit ordering without relying on signed SQLite INTEGER range.
 
 event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
+
+data_type_search_fts is a separate FTS5 trigram index because event-history search text intentionally omits nested type-field names and should not dictate current-catalog search semantics. Its rowids match data_type_search_documents rowids. Both the document rows and FTS entries are replaceable projections rebuilt from authoritative current type events.
 
 List pages do not load payload. event_history_detail reads the selected card from event_history, resolves its event ID through the authoritative event store, verifies the recovered frame and checks its envelope metadata against the card, then returns the complete payload on demand. For registered active schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. Unknown event types and superseded versions fail projection replay, so they cannot appear as completed opaque history cards. The SQLite projection does not keep another payload copy.
 

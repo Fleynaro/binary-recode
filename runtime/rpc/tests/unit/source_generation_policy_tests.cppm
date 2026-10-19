@@ -20,16 +20,15 @@ namespace rpc_service = recode::runtime::rpc::service;
 
 namespace {
 
-/// Verifies that an unset backend override keeps the 500-function default and the boundary remains inclusive.
-TEST(SourceTreeGenerationPolicy, DefaultsTo500FunctionsAndDefersTheNextFunction) {
+/// Verifies automatic project-wide generation is disabled by default while explicit generation remains available.
+TEST(SourceTreeGenerationPolicy, DefaultsToOnDemandGeneration) {
     const auto configuration = source::resolve_function_generation_configuration(std::nullopt, std::nullopt,
                                                                                   std::nullopt);
-    EXPECT_EQ(configuration.automatic_full_generation_limit, 500U);
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 0U);
     EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::default_value);
     EXPECT_FALSE(configuration.invalid_override);
-    EXPECT_TRUE(source::should_generate_all_functions(500U, false, configuration.automatic_full_generation_limit));
-    EXPECT_FALSE(source::should_generate_all_functions(501U, false, configuration.automatic_full_generation_limit));
-    EXPECT_TRUE(source::should_generate_all_functions(501U, true, configuration.automatic_full_generation_limit));
+    EXPECT_FALSE(source::should_generate_all_functions(1U, false, configuration.automatic_full_generation_limit));
+    EXPECT_TRUE(source::should_generate_all_functions(1U, true, configuration.automatic_full_generation_limit));
 }
 
 /// Verifies an executable-adjacent dotenv setting takes precedence over the working-directory dotenv fallback.
@@ -72,7 +71,7 @@ TEST(SourceTreeGenerationPolicy, InvalidOverrideUsesDefaultAndRetainsItsSource) 
     const auto configuration = source::resolve_function_generation_configuration(
         std::nullopt, "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=-1\n", std::nullopt);
 
-    EXPECT_EQ(configuration.automatic_full_generation_limit, 500U);
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 0U);
     EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::executable_dotenv);
     EXPECT_TRUE(configuration.invalid_override);
 }

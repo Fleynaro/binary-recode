@@ -50,6 +50,11 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
         return span.name == "storage.sqlite_entity_query.function_text_search";
     });
     EXPECT_EQ(function_search_count, 1U);
+    const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.symbol_text_search";
+    });
+    // Imports and exports share the function result group, but SQLite still selects them without enumerating symbols.
+    EXPECT_EQ(symbol_search_count, 1U);
     const auto function_search = std::ranges::find(captured_spans.spans(),
                                                    "storage.sqlite_entity_query.function_text_search",
                                                    &telemetry::CapturedSpanRecord::name);
@@ -59,6 +64,83 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     });
     EXPECT_LE(internal_page_size, 5U);
     EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+}
+
+/// Verifies empty and exact-ID type searches page through SQLite and hydrate only the returned parent descriptors.
+TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescriptors) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    telemetry::SpanCaptureScope captured_spans;
+    const auto response = service().handle(
+        "search/global", object({{"query", ""}, {"filter", "types"}, {"requestId", "rpc-type-snapshot"}}));
+
+    ASSERT_FALSE(response.at("results").array().empty());
+    ASSERT_TRUE(response.at("categoryCounts").find("field") != nullptr);
+    EXPECT_GT(response.at("categoryCounts").at("field").integer(), 0);
+    const auto first_type = std::ranges::find_if(response.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "types";
+    });
+    ASSERT_NE(first_type, response.at("results").array().end());
+    EXPECT_EQ(first_type->at("navigation").at("entityId").string(), first_type->at("id").string());
+    EXPECT_EQ(first_type->at("navigation").at("entityType").string(), "type");
+    EXPECT_FALSE(first_type->at("navigation").at("typeFileRelativePath").string().empty());
+    const auto first_field = std::ranges::find_if(response.at("results").array(), [](const auto& result) {
+        return result.at("category").string() == "field";
+    });
+    ASSERT_NE(first_field, response.at("results").array().end());
+    const auto field_id = first_field->at("id").string();
+    const auto& field_navigation = first_field->at("navigation");
+    EXPECT_EQ(field_navigation.at("kind").string(), "source");
+    EXPECT_EQ(field_navigation.at("line").integer(), 0);
+    EXPECT_EQ(field_navigation.at("entityId").string(), field_id);
+    EXPECT_EQ(field_navigation.at("entityType").string(), "field");
+    EXPECT_FALSE(field_navigation.at("typeFileRelativePath").string().empty());
+    const auto exact_field_search = service().handle(
+        "search/global", object({{"query", field_id}, {"filter", "types"}, {"categoryFilter", "field"},
+                                  {"limit", std::int64_t{30}}, {"requestId", "rpc-exact-type-field"}}));
+    EXPECT_TRUE(std::ranges::any_of(exact_field_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == field_id && result.at("category").string() == "field";
+    }));
+    const auto indexed_type_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.type_text_search";
+    });
+    EXPECT_EQ(indexed_type_search_count, 2U);
+    const auto type_file_dependency_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.type_file_paths_for_types";
+    });
+    const auto eager_source_map_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "rpc.source.map";
+    });
+    // Search rows already carry their selected path and identity, so unopened results must not render source files.
+    EXPECT_EQ(type_file_dependency_count, 0U);
+    EXPECT_EQ(eager_source_map_count, 0U);
+    EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+}
+
+/// Confirms the Strings filter uses the SQLite string-search page and exposes only the selected result rows.
+TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlitePage) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    telemetry::SpanCaptureScope captured_spans;
+    const auto response = service().handle(
+        "search/global", object({{"query", "rpc-string-probe-42"}, {"filter", "strings"},
+                                  {"requestId", "rpc-string-search"}}));
+
+    EXPECT_EQ(response.at("requestId").string(), "rpc-string-search");
+    ASSERT_TRUE(response.at("categoryCounts").find("strings") != nullptr);
+    EXPECT_EQ(response.at("totalCount").integer(), response.at("categoryCounts").at("strings").integer());
+    EXPECT_LE(response.at("results").array().size(), 5U);
+    EXPECT_TRUE(std::ranges::all_of(response.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "strings" && result.at("entityKind").string() == "strings";
+    }));
+    const auto indexed_string_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.string_text_search";
+    });
+    EXPECT_EQ(indexed_string_search_count, 1U);
+    const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_projection.query_snapshot";
+    });
+    EXPECT_EQ(snapshot_count, 1U);
 }
 
 /// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.
@@ -74,6 +156,23 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_EQ(import_search.at("results").array().front().at("category").string(), "import");
     EXPECT_EQ(import_search.at("results").array().front().at("navigation").at("kind").string(), "listing");
 
+    telemetry::SpanCaptureScope captured_global_search;
+    const auto global_search = service().handle(
+        "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "rpc-global"}}));
+    ASSERT_FALSE(global_search.at("results").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(global_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "globals" && result.at("name").string().find("engine_state") !=
+                                                               std::string::npos;
+    }));
+    const auto global_sql_search_count = std::ranges::count_if(captured_global_search.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.symbol_text_search";
+    });
+    EXPECT_EQ(global_sql_search_count, 1U);
+    const auto global_snapshot_count = std::ranges::count_if(captured_global_search.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_projection.query_snapshot";
+    });
+    EXPECT_EQ(global_snapshot_count, 1U);
+
     // Search a middle fragment from a fixture function so the test proves indexed substring matching.
     const auto internal_function_id = function_id_for_pdb_name("recursive_score");
     const auto internal_function =
@@ -82,7 +181,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     ASSERT_FALSE(internal_function_name.empty());
     const auto internal_query_offset = std::min<std::size_t>(2U, internal_function_name.size());
     const auto internal_query = internal_function_name.substr(
-        internal_query_offset, std::min<std::size_t>(8U, internal_function_name.size() - internal_query_offset));
+        internal_query_offset, std::min<std::size_t>(10U, internal_function_name.size() - internal_query_offset));
     const auto internal_search = service().handle(
         "search/global", object({{"query", internal_query}, {"filter", "functions"}, {"limit", std::int64_t{30}},
                                   {"requestId", "rpc-internal-substring"}}));
@@ -102,7 +201,25 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     const auto& player_result = *std::ranges::find_if(type_search.at("results").array(), [](const auto& result) {
         return result.at("kind").string() == "types" && result.at("name").string() == "Player";
     });
-    EXPECT_GT(player_result.at("navigation").at("line").integer(), 0);
+    const auto detail_separator = player_result.at("detail").string().find(" | ");
+    ASSERT_NE(detail_separator, std::string::npos);
+    const auto& player_navigation = player_result.at("navigation");
+    EXPECT_EQ(player_navigation.at("line").integer(), 0);
+    EXPECT_EQ(player_navigation.at("entityId").string(), player_result.at("id").string());
+    EXPECT_EQ(player_navigation.at("entityType").string(), "type");
+    const auto type_file_path = player_navigation.at("typeFileRelativePath").string();
+    // Resolve only the selected header after search and verify its precise entity range remains available on demand.
+    const auto player_source_map = service().handle(
+        "source/map", object({{"documentPath", player_navigation.at("file").string()},
+                               {"typeFileRelativePath", type_file_path}}));
+    EXPECT_FALSE(player_source_map.at("entries").array().empty());
+    const auto player_mapping = std::ranges::find_if(
+        player_source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityId").string() == player_result.at("id").string() &&
+                   entry.at("entityType").string() == "type";
+        });
+    ASSERT_NE(player_mapping, player_source_map.at("entries").array().end());
+    EXPECT_GT(player_mapping->at("range").at("startLine").integer(), 0);
 
     const auto field_search = service().handle(
         "search/global", object({{"query", "health"}, {"filter", "fields"}, {"requestId", "rpc-field"}}));
@@ -110,8 +227,22 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_EQ(field_search.at("results").array().front().at("category").string(), "field");
     // The latest analyzer-promoted `health` field belongs to EnginePlayer, so category ordering must retain its owner.
     EXPECT_EQ(field_search.at("results").array().front().at("parentName").string(), "EnginePlayer");
-    EXPECT_EQ(field_search.at("results").array().front().at("navigation").at("kind").string(), "source");
-    EXPECT_GT(field_search.at("results").array().front().at("navigation").at("line").integer(), 0);
+    const auto& health_field = field_search.at("results").array().front();
+    const auto& field_navigation = health_field.at("navigation");
+    EXPECT_EQ(field_navigation.at("kind").string(), "source");
+    EXPECT_EQ(field_navigation.at("line").integer(), 0);
+    EXPECT_EQ(field_navigation.at("entityId").string(), health_field.at("id").string());
+    EXPECT_EQ(field_navigation.at("entityType").string(), "field");
+    const auto field_source_map = service().handle(
+        "source/map", object({{"documentPath", field_navigation.at("file").string()},
+                               {"typeFileRelativePath", field_navigation.at("typeFileRelativePath").string()}}));
+    const auto field_mapping = std::ranges::find_if(
+        field_source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityId").string() == health_field.at("id").string() &&
+                   entry.at("entityType").string() == "field";
+        });
+    ASSERT_NE(field_mapping, field_source_map.at("entries").array().end());
+    EXPECT_GT(field_mapping->at("range").at("startLine").integer(), 0);
 
     const auto bookmark = service().handle("listing/bookmark/create", object({{"entryId", listing_entry_id},
                                                                               {"address", listing_address},

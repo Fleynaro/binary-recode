@@ -18,6 +18,9 @@ import recode.core.data_type;
 
 export namespace recode::core::contracts {
 
+/// Maximum number of distinct type identities accepted by one generated-file dependency lookup.
+inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4096U};
+
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
 enum class ProjectModelPartitionKind : std::uint8_t {
     /// One deterministic function selection returned by `IProjectQuery::function_at` for its exact entry address.
@@ -136,6 +139,307 @@ struct ProjectModelFunctionTextSearchPage final {
     /// Ordered function rows after the supplied cursor, with at most the requested limit.
     std::vector<ProjectModelFunctionTextSearchRow> rows;
 };
+
+/// Requests a bounded substring search over durable function-import/export and global-symbol rows.
+struct ProjectModelSymbolTextSearchRequest final {
+    /// Literal text matched in symbol names, stable identities, or global addresses.
+    std::string query;
+    /// Search family: all symbols, imports/exports, or address-backed globals.
+    std::string filter;
+    /// Optional visible function category; `internal` selects no symbol rows but keeps their totals available.
+    std::string category_filter;
+    /// Optional result group whose continuation page is requested.
+    std::string page_category;
+    /// Last-modified event timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum selected row count for each result group.
+    std::size_t limit{};
+};
+
+/// Carries the bounded projected symbol fields needed to render one Global Search result.
+struct ProjectModelSymbolTextSearchMatch final {
+    /// Stable identity of the selected symbol.
+    std::string entity_id;
+    /// Current display name stored in the SQLite symbol projection.
+    std::string name;
+    /// Optional address used by global results and symbol navigation.
+    std::optional<Address> address;
+    /// Result category: `global`, `import`, or `export`.
+    std::string category;
+    /// Result group used to limit and continue this search page.
+    std::string page_category;
+    /// Latest persisted event timestamp used for stable ordering and cursors.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds exact symbol category totals and bounded rows selected from one pinned SQLite revision.
+struct ProjectModelSymbolTextSearchPage final {
+    /// Exact matching counts by the visible Global Search group.
+    std::map<std::string, std::size_t> category_counts;
+    /// Bounded symbol rows selected after group, category, and keyset paging.
+    std::vector<ProjectModelSymbolTextSearchMatch> rows;
+};
+
+/// Validates result groups, category totals, cursor order, and per-group limits for symbol search.
+/// @param request Query, filter, cursor, and page size issued by Global Search.
+/// @param page SQL-selected category counts and symbol rows for the same pinned revision.
+/// @return Success for a complete bounded page; otherwise an argument or projection-integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_symbol_text_search_page(
+    const ProjectModelSymbolTextSearchRequest& request, const ProjectModelSymbolTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.filter != "all" && request.filter != "functions" && request.filter != "globals") ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+        (request.cursor_last_modified_at && request.page_category.empty()) ||
+        (request.filter == "functions"
+             ? request.category_filter != "all" && request.category_filter != "internal" &&
+                   request.category_filter != "import" && request.category_filter != "export"
+             : request.category_filter != "all"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model symbol text search is outside its supported bounds"));
+
+    const auto valid_group = [&](std::string_view group) {
+        if (request.filter == "all")
+            return group == "functions" || group == "globals";
+        if (request.filter == "functions")
+            return group == "internal" || group == "import" || group == "export";
+        return group == "globals";
+    };
+    if (!request.page_category.empty() && !valid_group(request.page_category))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model symbol search page group is unsupported"));
+
+    for (const auto& [category, count] : page.category_counts) {
+        static_cast<void>(count);
+        const bool valid = request.filter == "all"
+                               ? category == "functions" || category == "globals"
+                               : request.filter == "functions" ? category == "import" || category == "export"
+                                                                 : category == "globals";
+        if (!valid)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search returned an unknown category total"));
+    }
+
+    std::set<std::pair<std::string_view, std::string_view>> seen;
+    std::map<std::string, std::size_t> rows_per_group;
+    for (const auto& row : page.rows) {
+        const bool valid_category = row.category == "global" || row.category == "import" || row.category == "export";
+        const auto expected_group = row.category == "global"
+                                        ? std::string_view{"globals"}
+                                    : request.filter == "all" ? std::string_view{"functions"}
+                                                               : std::string_view{row.category};
+        if (row.entity_id.empty() || !valid_category || row.page_category != expected_group ||
+            !valid_group(row.page_category) ||
+            (request.filter == "globals" && row.category != "global") ||
+            (request.filter == "functions" && row.category == "global") ||
+            (request.category_filter != "all" && request.category_filter != "internal" &&
+             row.category != request.category_filter) ||
+            (!request.page_category.empty() && row.page_category != request.page_category) ||
+            !seen.emplace(row.page_category, row.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search contains an invalid result row"));
+        if (request.cursor_last_modified_at &&
+            (row.last_modified_at > *request.cursor_last_modified_at ||
+             (row.last_modified_at == *request.cursor_last_modified_at &&
+              row.entity_id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search violated its keyset cursor"));
+        ++rows_per_group[row.page_category];
+    }
+    for (const auto& [group, count] : rows_per_group) {
+        static_cast<void>(group);
+        if (count > request.limit)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search exceeded its per-group row limit"));
+    }
+    return {};
+}
+
+/// Requests an indexed substring search over current data types and their child fields.
+struct ProjectModelTypeTextSearchRequest final {
+    /// Literal text to find across a type or field's searchable values.
+    std::string query;
+    /// Search family: all entities, only types, or only fields.
+    std::string filter;
+    /// Optional type category used to narrow returned rows while retaining all category counts.
+    std::string category_filter;
+    /// Optional result group used for one continuation page.
+    std::string page_category;
+    /// Last-modified timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching rows to return per result group.
+    std::size_t limit{};
+};
+
+/// Identifies one matched type or field row and the owning descriptor needed for bounded hydration.
+struct ProjectModelTypeTextSearchMatch final {
+    /// Stable identity of the selected type or field result.
+    std::string entity_id;
+    /// Stable identity of the type descriptor containing this result.
+    std::string type_id;
+    /// Result category used by Global Search grouping and pagination.
+    std::string category;
+    /// Resolved generated header path for source navigation and text matching.
+    std::string relative_path;
+    /// Latest persisted event timestamp for the owning type descriptor.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds exact category totals, a bounded set of matching rows, and unique descriptors for those rows.
+struct ProjectModelTypeTextSearchPage final {
+    /// Exact counts for every matching category before page or category selection.
+    std::map<std::string, std::size_t> category_counts;
+    /// Matching type or field rows after category and keyset paging.
+    std::vector<ProjectModelTypeTextSearchMatch> matches;
+    /// Unique parent descriptors required to render the returned matches.
+    std::vector<DataTypeDescriptor> types;
+};
+
+/// Requests a bounded substring search over current string-valued typed-data objects.
+struct ProjectModelStringTextSearchRequest final {
+    /// Literal text to find in a string data object's display or stored value.
+    std::string query;
+    /// Last-modified event timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable data-object identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching rows to return.
+    std::size_t limit{};
+};
+
+/// Carries the bounded string fields needed to render one Global Search result.
+struct ProjectModelStringTextSearchMatch final {
+    /// Stable identity of the typed-data string object.
+    std::string entity_id;
+    /// Bounded user-facing display text, falling back to the stored string value.
+    std::string name;
+    /// Address-space name containing the string object.
+    std::string address_space;
+    /// Start address of the string object in its address space.
+    std::uint64_t address{};
+    /// Latest persisted event timestamp used for stable ordering and cursors.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds an exact total and one bounded page selected from a pinned SQLite revision.
+struct ProjectModelStringTextSearchPage final {
+    /// Exact number of current string-valued data objects matching the query.
+    std::size_t total_count{};
+    /// Newest-first selected rows after the optional keyset cursor.
+    std::vector<ProjectModelStringTextSearchMatch> matches;
+};
+
+/// Validates the cursor, address, identity, and page-size contract for string search.
+/// @param request Query text, optional continuation cursor, and result limit.
+/// @param page Exact match count and SQL-selected rows for the same project revision.
+/// @return Success for a complete bounded page; otherwise an argument or projection-integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_string_text_search_page(
+    const ProjectModelStringTextSearchRequest& request, const ProjectModelStringTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model string text search is outside its supported bounds"));
+    if (page.matches.size() > request.limit)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model string text-search page exceeds its row limit"));
+
+    std::set<std::string_view> seen;
+    for (const auto& match : page.matches) {
+        if (match.entity_id.empty() || match.name.empty() || match.address_space.empty() ||
+            !seen.emplace(match.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model string search contains an invalid result row"));
+        if (request.cursor_last_modified_at &&
+            (match.last_modified_at > *request.cursor_last_modified_at ||
+             (match.last_modified_at == *request.cursor_last_modified_at &&
+              match.entity_id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model string search violated its keyset cursor"));
+    }
+    if (page.total_count < page.matches.size())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model string search page exceeds its exact match count"));
+    return {};
+}
+
+/// Maps one current type identity to a generated header that contains it.
+struct ProjectModelTypeFilePath final {
+    /// Stable identity of the type included by a generated source file.
+    std::string type_id;
+    /// Canonical project-relative header path bound to the type.
+    std::string relative_path;
+};
+
+/// Validates the bounded row, category, and descriptor-reference contract for a type text-search page.
+/// @param request Search text, group selection, cursor, and per-group page limit.
+/// @param page Provider result whose exact counts and hydrated rows are checked.
+/// @return Success for a bounded, unique, fully hydrated page; otherwise an argument or integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_type_text_search_page(
+    const ProjectModelTypeTextSearchRequest& request, const ProjectModelTypeTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+        (request.cursor_last_modified_at && request.page_category.empty()) ||
+        (request.filter != "types" && request.category_filter != "all"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model type text search is outside its supported bounds"));
+    if (page.matches.size() > request.limit * std::max<std::size_t>(1U, page.category_counts.size()))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Type text-search page exceeds its per-category row bound"));
+
+    static constexpr std::array<std::string_view, 9> known_categories{
+        "primitive", "struct", "union", "enum", "typedef", "pointer", "array", "function-signature", "field"};
+    for (const auto& [category, count] : page.category_counts) {
+        static_cast<void>(count);
+        const bool known = request.filter == "types"
+                               ? std::ranges::find(known_categories, category) != known_categories.end()
+                               : request.filter == "fields" ? category == "fields"
+                                                             : category == "types" || category == "fields";
+        if (!known)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains an unknown result category"));
+    }
+    std::unordered_map<std::string_view, const DataTypeDescriptor*> types_by_id;
+    types_by_id.reserve(page.types.size());
+    for (const auto& type : page.types)
+        if (type.id.empty() || !types_by_id.emplace(type.id, &type).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains a duplicate or empty type identity"));
+
+    std::set<std::pair<std::string_view, std::string_view>> seen;
+    std::map<std::string, std::size_t> rows_per_category;
+    for (const auto& match : page.matches) {
+        const auto type = types_by_id.find(match.type_id);
+        if (match.entity_id.empty() || match.type_id.empty() || match.relative_path.empty() ||
+            type == types_by_id.end() ||
+            std::ranges::find(known_categories, match.category) == known_categories.end() ||
+            !seen.emplace(match.category, match.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains an invalid or duplicate result row"));
+        if (match.category == "field" &&
+            std::ranges::none_of(type->second->fields,
+                                 [&](const auto& field) { return field.id == match.entity_id; }))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search field row is missing from its hydrated parent"));
+        if (match.category != "field" && match.entity_id != match.type_id)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search descriptor row does not match its stable identity"));
+        ++rows_per_category[match.category];
+    }
+    for (const auto& [category, count] : rows_per_category) {
+        static_cast<void>(category);
+        if (count > request.limit)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search category exceeds its requested page limit"));
+    }
+    return {};
+}
 
 /// Validates the keyset and row-order contract for a function substring-search page.
 /// @param request Search query, cursor, and row limit issued by the caller.
@@ -811,6 +1115,61 @@ public:
             "This project query provider cannot search current function names with bounded text pages"));
     }
 
+    /// Returns exact category totals and bounded current-symbol rows from an indexed text search.
+    /// @param request Search text, symbol family/category, optional page cursor, and per-group row limit.
+    /// @return Stable counts and bounded address/name rows from this query revision, or an unsupported/storage error.
+    [[nodiscard]] virtual Result<ProjectModelSymbolTextSearchPage>
+    project_model_symbol_text_search_page(const ProjectModelSymbolTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current symbols with bounded text pages"));
+    }
+
+    /// Returns a bounded SQLite-backed page of current type and field text matches.
+    /// @param request Literal search text, category/group selection, continuation cursor, and per-group limit.
+    /// @return Exact group counts and selected matches with only their unique parent descriptors hydrated.
+    [[nodiscard]] virtual Result<ProjectModelTypeTextSearchPage>
+    project_model_type_text_search_page(const ProjectModelTypeTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current type and field names with bounded text pages"));
+    }
+
+    /// Returns an exact count and a bounded page of current string-valued typed-data objects.
+    /// @param request Literal search text, optional continuation cursor, and page size.
+    /// @return Exact match count and bounded rows, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelStringTextSearchPage>
+    project_model_string_text_search_page(const ProjectModelStringTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current string data with bounded text pages"));
+    }
+
+    /// Resolves one generated type-file binding by its exact relative path without enumerating the project catalog.
+    /// @param relative_path Canonical project-relative header path selected by an indexed type or field result.
+    /// @return The matching binding, no value when the path is not generated, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>>
+    data_type_file_by_path(std::string_view relative_path) const {
+        static_cast<void>(relative_path);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve one generated type file by indexed path"));
+    }
+
+    /// Resolves generated header paths for a bounded set of type identities through the membership index.
+    /// @param type_ids Distinct or repeated canonical type identities whose header dependencies are needed.
+    /// @return Existing type-to-header memberships in stable order, or an argument, storage, or unsupported error.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelTypeFilePath>>
+    data_type_file_paths_for_types(std::span<const std::string> type_ids) const {
+        static_cast<void>(type_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve generated type headers by indexed membership"));
+    }
+
     /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] virtual std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const = 0;
@@ -1019,6 +1378,16 @@ public:
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;
+
+    /// Returns one generated type-file binding by its stable identity without enumerating the project catalog.
+    /// @param id Stable identity of the generated header binding stored on the selected type.
+    /// @return The matching binding, no value when it is absent, or a storage/unsupported diagnostic.
+    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>> data_type_file(std::string_view id) const {
+        static_cast<void>(id);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve one generated type file by stable identity"));
+    }
 };
 
 } // namespace recode::core::contracts

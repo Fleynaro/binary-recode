@@ -231,16 +231,24 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
         "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
     ASSERT_EQ(analysis.at("status").string(), "completed");
     ASSERT_EQ(isolated_service.handle("project/status", object({})).at("analysisStatus").string(), "ready");
-    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{45};
     auto generation = isolated_service.handle("source/tree/status", object({}));
+    // Analysis no longer launches project-wide decompilation implicitly; users opt in after analysis when needed.
+    EXPECT_EQ(generation.at("state").string(), "idle") << generation.stringify();
+    EXPECT_EQ(generation.at("totalFunctions").integer(), 0);
+    const auto requested_tree = isolated_service.handle(
+        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    EXPECT_TRUE(requested_tree.at("generationPending").boolean());
+    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{45};
+    generation = isolated_service.handle("source/tree/status", object({}));
     while ((generation.at("state").string() == "queued" || generation.at("state").string() == "running") &&
            std::chrono::steady_clock::now() < generation_deadline) {
-        // Function decompilation runs on its worker so analysis/start does not wait for every generated file.
+        // Explicit full generation remains asynchronous, preserving the nonblocking analysis completion contract.
         std::this_thread::sleep_for(std::chrono::milliseconds{25});
         generation = isolated_service.handle("source/tree/status", object({}));
     }
     ASSERT_EQ(generation.at("state").string(), "complete") << generation.stringify();
-    const auto analyzed_tree = isolated_service.handle("source/tree", object({}));
+    const auto analyzed_tree = isolated_service.handle(
+        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     EXPECT_FALSE(std::filesystem::is_empty(generated_functions_root));
     EXPECT_TRUE(std::ranges::any_of(analyzed_tree.at("files").array(), [](const auto& file) {
         return file.at("kind").string() == "function-source";

@@ -112,7 +112,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(current.at("prototype").at("parameters").array()[1].at("id").string(), "second");
     EXPECT_EQ(current.at("prototype").at("parameters").array()[2].at("id").string(), "third");
 
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
     });
@@ -269,7 +269,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     });
     ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
     const auto function_name = function->at("name").string();
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -652,7 +652,7 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
                                                                          {"parameters", JsonValue{parameters}}})}}));
     EXPECT_EQ(assigned.at("entityId").string(), function_id);
 
-    const auto updated_tree = service().handle("source/tree", object({}));
+    const auto updated_tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto function_header = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
     });

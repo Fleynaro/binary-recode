@@ -39,6 +39,9 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     const auto struct_detail = service().handle("type/get", object({{"typeId", "type.rpc.struct"}}));
     EXPECT_EQ(struct_detail.at("fields").array().size(), 2U);
     EXPECT_EQ(struct_detail.at("fields").array().front().at("typeName").string(), "uint32_t");
+    // Opening one type must preserve its exact editor file binding without loading every project header binding.
+    EXPECT_EQ(struct_detail.at("fileBinding").at("fileId").string(), "type-file.rpc.struct");
+    EXPECT_EQ(struct_detail.at("fileBinding").at("relativePath").string(), "types/rpc-struct.h");
 
     const auto enum_create = service().handle(
         "type/create", object({{"type", enum_descriptor("type.rpc.enum", "RpcMode", "type-file.rpc.enum")},

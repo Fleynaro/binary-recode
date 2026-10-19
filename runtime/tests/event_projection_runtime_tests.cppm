@@ -18,6 +18,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.format_versions;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.listing.instruction_chunk;
@@ -313,8 +314,10 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
     unknown_value.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2000U},
                                              core::Address{core::AddressSpaceId{"ram"}, 0x2003U}};
     unknown_value.type_state = core::FactState::unknown;
-    unknown_value.value_state = core::FactState::empty;
-    unknown_value.display = "untyped bytes";
+    unknown_value.value_state = core::FactState::present;
+    unknown_value.value = "removed_runtime_marker";
+    unknown_value.display = "removed marker";
+    unknown_value.string_value = true;
     unknown_value.selection = core::CandidateSelectionState::candidate;
     core::DataObject selected_value;
     selected_value.id = core::EntityId{"typed-data-candidate-b"};
@@ -362,10 +365,37 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
     EXPECT_EQ((*rows)[0].range.start.offset, 0x2000U);
     EXPECT_EQ((*rows)[1].range.start.offset, 0x2002U);
     EXPECT_EQ((*rows)[0].type_state, core::FactState::unknown);
-    EXPECT_EQ((*rows)[0].value_state, core::FactState::empty);
+    EXPECT_EQ((*rows)[0].value_state, core::FactState::present);
     EXPECT_EQ((*rows)[1].type, core::DataTypeId{"u32"});
     EXPECT_EQ((*rows)[1].value_state, core::FactState::unavailable);
     EXPECT_EQ((*rows)[1].selection, core::CandidateSelectionState::selected);
+
+    // Query stored content and display text separately to prove both external-content FTS columns stay searchable.
+    const auto string_connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(string_connection) << (string_connection ? "" : string_connection.error().message);
+    storage::SqliteEntityQuery string_query{*string_connection, *event_log, project, projection->current_revision()};
+    core::contracts::ProjectModelStringTextSearchRequest string_search_request{
+        .query = "removed_runtime_marker", .limit = 5U};
+    telemetry::SpanCaptureScope string_search_spans;
+    const auto string_search = string_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(string_search) << (string_search ? "" : string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request, *string_search));
+    ASSERT_EQ(string_search->total_count, 1U);
+    ASSERT_EQ(string_search->matches.size(), 1U);
+    EXPECT_EQ(string_search->matches.front().entity_id, unknown_value.id.value());
+    EXPECT_EQ(string_search->matches.front().name, unknown_value.display);
+    EXPECT_EQ(string_search->matches.front().address, unknown_value.range.start.offset);
+    auto display_search_request = string_search_request;
+    display_search_request.query = "removed marker";
+    const auto display_search = string_query.string_text_search_page(display_search_request);
+    ASSERT_TRUE(display_search) << (display_search ? "" : display_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(display_search_request, *display_search));
+    ASSERT_EQ(display_search->total_count, 1U);
+    EXPECT_EQ(display_search->matches.front().entity_id, unknown_value.id.value());
+    const auto string_search_span_count = std::ranges::count_if(string_search_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.string_text_search";
+    });
+    EXPECT_EQ(string_search_span_count, 2U);
     const auto memory_regions = projection->memory_regions();
     ASSERT_EQ(memory_regions.size(), 1U);
     EXPECT_TRUE(memory_regions.front().initialized);
@@ -389,13 +419,29 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
     ASSERT_NE(remaining_page_rows, nullptr);
     ASSERT_EQ(remaining_page_rows->size(), 1U);
     EXPECT_EQ(remaining_page_rows->front().id, selected_value.id);
+    storage::SqliteEntityQuery after_remove_query{*string_connection, *event_log, project,
+                                                  projection->current_revision()};
+    const auto removed_string_search = after_remove_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(removed_string_search) << (removed_string_search ? "" : removed_string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request,
+                                                                                 *removed_string_search));
+    EXPECT_EQ(removed_string_search->total_count, 0U);
+    EXPECT_TRUE(removed_string_search->matches.empty());
     const auto after_removal = projection->data_objects();
     ASSERT_EQ(after_removal.size(), 1U);
     EXPECT_EQ(after_removal.front().id, selected_value.id);
-    ASSERT_TRUE(coordinator.rebuild(project));
+    const auto rebuilt = coordinator.rebuild(project);
+    ASSERT_TRUE(rebuilt) << (rebuilt ? "" : rebuilt.error().message);
     const auto after_replay = projection->data_objects();
     ASSERT_EQ(after_replay.size(), 1U);
     EXPECT_EQ(after_replay.front().id, selected_value.id);
+    storage::SqliteEntityQuery replayed_query{*string_connection, *event_log, project, projection->current_revision()};
+    const auto replayed_string_search = replayed_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(replayed_string_search) << (replayed_string_search ? "" : replayed_string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request,
+                                                                                 *replayed_string_search));
+    EXPECT_EQ(replayed_string_search->total_count, 0U);
+    EXPECT_TRUE(replayed_string_search->matches.empty());
     const auto replayed_regions = projection->memory_regions();
     ASSERT_EQ(replayed_regions.size(), 1U);
     EXPECT_EQ(replayed_regions.front().artifact_range, region.artifact_range);

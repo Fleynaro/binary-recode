@@ -240,7 +240,8 @@ protected:
     /// @return A refreshed generated-source tree whose function artifacts have been materialized.
     /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
-        const auto initial_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+        const auto initial_tree = service().handle(
+            "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
         // A completed or unanalyzed project has no queued worker to wait for, so preserve its current manifest.
         if (!initial_tree.at("generationPending").boolean())
             return initial_tree;
@@ -255,7 +256,7 @@ protected:
         }
         if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
             throw std::runtime_error("Generated source worker did not complete successfully: " + status.stringify());
-        return service().handle("source/tree", object({{"backgroundGeneration", true}}));
+        return service().handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     }
 
     /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.

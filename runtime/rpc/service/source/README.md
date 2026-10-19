@@ -69,7 +69,9 @@ source worker. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
 After analysis, automatic full-project function generation is retained for
-projects at or below `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` (default `500`).
+projects at or below `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` (default `0`, which disables automatic project-wide
+generation). A selected function is still materialized on demand; the explicit Generate All command opts into the
+background pass.
 The backend reads this nonnegative decimal setting from the process environment,
 then the executable-adjacent `.env`, then the working-directory `.env`; invalid
 values use the default. Restart the backend after changing the setting. Larger

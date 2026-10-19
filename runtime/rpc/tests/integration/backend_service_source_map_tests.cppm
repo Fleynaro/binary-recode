@@ -120,7 +120,8 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto start = std::chrono::steady_clock::now();
-    const auto initial_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto initial_tree = service().handle(
+        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     const auto initial_response_time = std::chrono::steady_clock::now() - start;
     EXPECT_LT(initial_response_time, std::chrono::seconds{2})
         << "Project-open source metadata must not wait for the native decompiler batch";

@@ -787,6 +787,129 @@ public:
             "Project-model function text search requires an indexed SQLite entity query"));
     }
 
+    /// Returns exact import/export/global totals and copies only the bounded SQLite-selected symbol rows.
+    /// @param request Literal text, symbol family/category, optional continuation cursor, and page size.
+    /// @return Validated symbol-search rows from this pinned revision, or an index/storage diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelSymbolTextSearchPage>
+    project_model_symbol_text_search_page(
+        const core::contracts::ProjectModelSymbolTextSearchRequest& request) const override {
+        using Page = core::contracts::ProjectModelSymbolTextSearchPage;
+        using core::contracts::validate_project_model_symbol_text_search_page;
+        if (request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model symbol text search is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->symbol_text_search_page(request);
+            if (!selected) {
+                log_entity_query_failure("symbol_text_search_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            Page page{std::move(selected->category_counts), std::move(selected->rows)};
+            if (const auto valid = validate_project_model_symbol_text_search_page(request, page); !valid) {
+                log_entity_query_failure("symbol_text_search_page_validate", valid.error());
+                return std::unexpected(valid.error());
+            }
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite symbol search query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Project-model symbol text search requires an indexed SQLite entity query"));
+    }
+
+    /// Selects type and field text matches in SQLite before hydrating only the result pages' parent types.
+    /// @param request Search text, category/group selection, continuation cursor, and per-group result limit.
+    /// @return Exact result-group counts and bounded matches with unique parent descriptors.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelTypeTextSearchPage>
+    project_model_type_text_search_page(
+        const core::contracts::ProjectModelTypeTextSearchRequest& request) const override {
+        using Page = core::contracts::ProjectModelTypeTextSearchPage;
+        using core::contracts::validate_project_model_type_text_search_page;
+        if (request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model type text search is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->type_text_search_page(request);
+            if (!selected) {
+                log_entity_query_failure("type_text_search_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            Page page;
+            page.category_counts = std::move(selected->category_counts);
+            page.matches.reserve(selected->matches.size());
+            for (auto& match : selected->matches)
+                page.matches.push_back({std::move(match.entity_id), std::move(match.type_id),
+                                        std::move(match.category), std::move(match.relative_path),
+                                        match.last_modified_at});
+            page.types.reserve(selected->type_events.size());
+            for (const auto& event : selected->type_events) {
+                auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                    event, [](const auto& model) { return model.data_types(); });
+                if (!decoded) {
+                    log_entity_query_failure("type_text_search_page_decode", decoded.error());
+                    return std::unexpected(decoded.error());
+                }
+                page.types.push_back(std::move(*decoded));
+            }
+            if (const auto valid = validate_project_model_type_text_search_page(request, page); !valid) {
+                log_entity_query_failure("type_text_search_page_validate", valid.error());
+                return std::unexpected(valid.error());
+            }
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite type-search query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Project-model type text search requires an indexed SQLite entity query"));
+    }
+
+    /// Selects a bounded typed-data string page from this revision's SQLite trigram index.
+    /// @param request Literal search text, optional continuation cursor, and result limit.
+    /// @return Exact match total and validated bounded rows, or a provider/storage diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelStringTextSearchPage>
+    project_model_string_text_search_page(
+        const core::contracts::ProjectModelStringTextSearchRequest& request) const override {
+        using Page = core::contracts::ProjectModelStringTextSearchPage;
+        using core::contracts::validate_project_model_string_text_search_page;
+        if (request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model string text search is outside its supported bounds"));
+
+        // The durable provider owns both the exact count and bounded page; the in-memory model is not a search fallback.
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->string_text_search_page(request);
+            if (!selected) {
+                log_entity_query_failure("string_text_search_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            if (const auto valid = validate_project_model_string_text_search_page(request, *selected); !valid) {
+                log_entity_query_failure("string_text_search_page_validate", valid.error());
+                return std::unexpected(valid.error());
+            }
+            return Page{selected->total_count, std::move(selected->matches)};
+        }
+        // A pinned snapshot cannot safely switch to a live or whole-model read when its SQLite reader is missing.
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite string search query is unavailable"));
+        // Search remains unavailable until a provider can satisfy it with bounded indexed pages.
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Project-model string text search requires an indexed SQLite entity query"));
+    }
+
     /// Returns the most recent durable event timestamp for one aggregate identity.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
@@ -1494,6 +1617,88 @@ public:
     [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
         return read_all_enumeration_rows<core::DataTypeFileBinding>(
             core::contracts::ProjectModelEnumerationKind::data_type_files, "data_type_files");
+    }
+
+    /// Resolves one generated type-file binding by stable identity through the current entity index.
+    /// @param id Stable identity of the generated header binding selected by a type descriptor.
+    /// @return The verified current binding, no value when absent, or an index/history/decode diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::DataTypeFileBinding>>
+    data_type_file(std::string_view id) const override {
+        if (id.empty() || id.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model type-file identity is outside its supported bounds"));
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::data_type_files, id);
+        if (!event) {
+            log_entity_query_failure("data_type_file", event.error());
+            return std::unexpected(event.error());
+        }
+        if (!*event)
+            return std::optional<core::DataTypeFileBinding>{};
+        auto decoded = decode_entity_row<core::DataTypeFileBinding>(
+            **event, [](const auto& model) { return model.data_type_files(); });
+        if (!decoded) {
+            log_entity_query_failure("data_type_file_decode", decoded.error());
+            return std::unexpected(decoded.error());
+        }
+        if (decoded->id != id)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Type-file identity index returned a binding outside the requested identity"));
+        return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
+    }
+
+    /// Resolves one generated type-file binding through the indexed SQLite path lookup.
+    /// @param relative_path Canonical project-relative header path selected by Global Search.
+    /// @return The current binding, no value for an unbound path, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::DataTypeFileBinding>>
+    data_type_file_by_path(std::string_view relative_path) const override {
+        if (relative_path.empty() || relative_path.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model type-file path is outside its supported bounds"));
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto event = (*entity_query)->type_file_by_path(relative_path);
+        if (!event) {
+            log_entity_query_failure("data_type_file_by_path", event.error());
+            return std::unexpected(event.error());
+        }
+        if (!*event)
+            return std::optional<core::DataTypeFileBinding>{};
+        auto decoded = decode_entity_row<core::DataTypeFileBinding>(
+            **event, [](const auto& model) { return model.data_type_files(); });
+        if (!decoded) {
+            log_entity_query_failure("data_type_file_by_path_decode", decoded.error());
+            return std::unexpected(decoded.error());
+        }
+        if (decoded->relative_path != relative_path)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Type-file path index returned a binding outside the requested canonical path"));
+        return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
+    }
+
+    /// Resolves only the generated-header memberships required by selected source descriptors.
+    /// @param type_ids Type identities whose generated include paths are needed by the renderer.
+    /// @return Indexed current type-to-header mappings, or an argument, storage, or integrity diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelTypeFilePath>>
+    data_type_file_paths_for_types(std::span<const std::string> type_ids) const override {
+        if (type_ids.size() > core::contracts::maximum_project_model_type_file_path_lookup_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model generated-header lookup exceeds its supported type-identity bound"));
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto paths = (*entity_query)->type_file_paths_for_types(type_ids);
+        if (!paths) {
+            log_entity_query_failure("data_type_file_paths_for_types", paths.error());
+            return std::unexpected(paths.error());
+        }
+        return paths;
     }
 
     /// Returns the currently replayed chunk scopes owned by one producer/candidate for rerun invalidation.

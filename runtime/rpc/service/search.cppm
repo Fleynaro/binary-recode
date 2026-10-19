@@ -40,12 +40,13 @@ struct SearchRpcContext final {
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
-    /// Callback that resolves a data-type identity to its source-language name.
-    std::function<std::string(std::string_view)> type_name;
     /// Callback that pins cached generated globals without scheduling additional decompilation.
     std::function<GeneratedGlobalSymbolsHandle()> generated_global_symbols;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
+    /// Callback that maps source using an already pinned project revision.
+    std::function<JsonValue(std::string_view, std::string_view, std::string_view,
+                            std::shared_ptr<const core::contracts::IProjectQuery>)> source_map_with_query;
     /// Callback that retrieves generated source and mappings for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that builds a source map for the generated function text.
@@ -239,8 +240,16 @@ public:
         // complete search so ranking and type enumeration share a single transaction and do not serialize thousands
         // of tiny connection/snapshot setups through the RPC dispatcher.
         const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
-        const auto entity_last_modified = [&query_view](std::string_view id) {
-            return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
+        std::unordered_map<std::string, std::uint64_t> modified_at_by_entity;
+        const auto entity_last_modified = [&query_view, &modified_at_by_entity](std::string_view id) {
+            if (!query_view)
+                return std::uint64_t{};
+            // Fields share their owning type's timestamp; memoizing it keeps empty-query counts from issuing one SQL
+            // history lookup per field while preserving the same stable ordering value for every field result.
+            const auto [timestamp, inserted] = modified_at_by_entity.try_emplace(std::string{id}, 0U);
+            if (inserted)
+                timestamp->second = query_view->last_modified_at(id).value_or(0);
+            return timestamp->second;
         };
         const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
                                     bool record_category_count = true) {
@@ -284,13 +293,29 @@ public:
                            {"line", line},
                            {"column", column}});
         };
+        std::unordered_map<std::string, JsonValue> source_maps_by_path;
         const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
                                            std::string_view entity_type) {
             const auto absolute_path =
                 (std::filesystem::path(context_.project_root) / "recode" / relative_path).generic_string();
             auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
-            const auto mapping = context_.source_map(absolute_path);
-            for (const auto& entry : mapping.at("entries").array()) {
+            if (entity_type == "type" || entity_type == "field") {
+                // A search page can contain hundreds of type rows across many headers, so defer full-file mapping
+                // until the user opens one result and keep only its stable identity and indexed relative path here.
+                navigation.object()["entityId"] = std::string{entity_id};
+                navigation.object()["entityType"] = std::string{entity_type};
+                navigation.object()["typeFileRelativePath"] = std::string{relative_path};
+                return navigation;
+            }
+            // Several search results can point into one generated type file. Reuse its mapping and the search's
+            // pinned query so navigation cannot reopen a project snapshot for every result and type token.
+            auto mapping = source_maps_by_path.find(absolute_path);
+            if (mapping == source_maps_by_path.end())
+                mapping = source_maps_by_path
+                              .emplace(absolute_path,
+                                       context_.source_map_with_query(absolute_path, relative_path, request_id, query_view))
+                              .first;
+            for (const auto& entry : mapping->second.at("entries").array()) {
                 if (entry.at("entityId").string() != entity_id || entry.at("entityType").string() != entity_type)
                     continue;
                 navigation.object()["line"] = entry.at("range").at("startLine");
@@ -299,7 +324,6 @@ public:
             }
             return navigation;
         };
-        bool function_results_indexed = false;
         if (query_view && (filter == "all" || filter == "functions")) {
             core::contracts::ProjectModelFunctionTextSearchRequest request;
             request.query = query;
@@ -313,7 +337,6 @@ public:
             }
             auto selected = query_view->project_model_function_text_search_page(request);
             if (selected) {
-                function_results_indexed = true;
                 const auto total = static_cast<std::int64_t>(selected->total_count);
                 category_counts[std::string{function_bucket}] += total;
                 for (const auto& match : selected->rows) {
@@ -333,33 +356,11 @@ public:
                                                            {"address", context_.address_string(function.key.entry)}})}}),
                                {}, {}, false);
                 }
-            } else if (selected.error().code == core::DiagnosticCode::unsupported) {
-                // Detached legacy providers have no SQL index; retain their established in-memory behavior.
             } else {
                 throw RpcError{-32001, "Global function search failed: " + selected.error().message};
             }
-        }
-        if (!function_results_indexed) {
-            for (const auto& function : context_.functions) {
-                const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                const auto qualified_name = function.namespace_name.empty()
-                                                ? name
-                                                : function.namespace_name + "::" + name;
-                // Keep the returned basename canonical while allowing source-level searches to include its PDB namespace.
-                if ((filter == "all" || filter == "functions") &&
-                    (query_matches(name) || query_matches(qualified_name)))
-                    add_result(object(
-                        {{"id", function.key.entity.value()},
-                         {"kind", "functions"},
-                         {"entityKind", "functions"},
-                         {"category", "internal"},
-                         {"name", name},
-                         {"detail", "native function"},
-                         {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
-                         {"navigation", object({{"kind", "listing"},
-                                                {"imageId", context_.image_id},
-                                                {"address", context_.address_string(function.key.entry)}})}}));
-            }
+        } else if (filter == "all" || filter == "functions") {
+            throw RpcError{-32001, "Global function search requires a pinned SQLite project query"};
         }
         if (filter == "all" || filter == "globals") {
             const auto generated_globals = context_.generated_global_symbols();
@@ -381,55 +382,66 @@ public:
                                        {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", context_.image_id},
-                                                              {"address", address_text}})}}));
+                                                              {"address", address_text}})}}), {}, {}, false);
                 }
             }
         }
-        if (query_view) {
-            for (const auto& symbol : query_view->symbols()) {
-                // PDB data rows can retain a weak kind discriminator, so their source is also part of global identity.
-                const bool is_global_symbol =
-                    symbol.kind == core::SymbolKind::data || symbol.source == core::SymbolSource::pdb ||
-                    symbol.id.value().starts_with("pdb-");
-                // The legacy index can contain non-data import names without a precise function discriminator.
-                if (!is_global_symbol && (filter == "all" || filter == "functions") &&
-                    query_matches(symbol.name)) {
-                    const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
-                    const auto imported = symbol.kind == core::SymbolKind::external ||
-                                          symbol.id.value().starts_with("import-");
-                    add_result(object({{"id", symbol.id.value()},
-                                       {"kind", "functions"},
-                                       {"entityKind", "functions"},
-                                       {"category", imported ? "import" : "export"},
-                                       {"name", symbol.name},
-                                       {"detail", imported ? "external symbol" : "exported symbol"},
-                                       {"lastModified", static_cast<std::int64_t>(
-                                                            entity_last_modified(symbol.id.value()))},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", context_.image_id},
-                                                              {"address", context_.address_string(address)}})}}));
-                } else if (is_global_symbol && symbol.address && (filter == "all" || filter == "globals")) {
-                    const auto address_text = context_.address_string(*symbol.address);
-                    const auto key = global_location_key(symbol.address->space.name(), symbol.address->offset);
-                    if (!query_matches(symbol.name + " " + symbol.id.value() + " " + address_text))
-                        continue;
+        if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
+            core::contracts::ProjectModelSymbolTextSearchRequest request;
+            request.query = query;
+            request.filter = std::string{filter};
+            request.category_filter = category_filter;
+            request.page_category = page_category;
+            if (cursor_timestamp) {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
+            }
+            request.limit = static_cast<std::size_t>(page_size);
+            const auto selected = query_view->project_model_symbol_text_search_page(request);
+            if (!selected)
+                throw RpcError{-32001, "Global symbol search failed: " + selected.error().message};
+            for (const auto& [category, count] : selected->category_counts)
+                category_counts[category] += static_cast<std::int64_t>(count);
+
+            for (const auto& match : selected->rows) {
+                if (match.category == "global") {
+                    if (!match.address)
+                        throw RpcError{-32001, "Indexed global-symbol search returned a symbol without an address"};
+                    const auto address_text = context_.address_string(*match.address);
+                    const auto key = global_location_key(match.address->space.name(), match.address->offset);
                     if (!indexed_global_locations.insert(key).second)
                         continue;
-                    // The canonical symbol model distinguishes data from code, so keep a named global in one group.
-                    // Address-level de-duplication keeps its legacy and generated identities to one result row.
-                    add_result(object({{"id", symbol.id.value()},
+                    // SQL chooses a bounded recent page; address de-dup preserves one visible identity per global.
+                    add_result(object({{"id", match.entity_id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
-                                       {"name", symbol.name},
+                                       {"name", match.name},
                                        {"detail", "global variable at " + address_text},
-                                       {"lastModified", static_cast<std::int64_t>(
-                                                            entity_last_modified(symbol.id.value()))},
+                                       {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", context_.image_id},
-                                                              {"address", context_.address_string(*symbol.address)}})}}));
+                                                              {"address", address_text}})}}),
+                               {}, {}, false);
+                    continue;
                 }
+                const auto address = match.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0U});
+                const bool imported = match.category == "import";
+                add_result(object({{"id", match.entity_id},
+                                   {"kind", "functions"},
+                                   {"entityKind", "functions"},
+                                   {"category", match.category},
+                                   {"name", match.name},
+                                   {"detail", imported ? "external symbol" : "exported symbol"},
+                                   {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", context_.address_string(address)}})}}),
+                           {}, {}, false);
             }
-            if (filter == "all" || filter == "bookmarks") {
+        } else if (filter == "all" || filter == "functions" || filter == "globals") {
+            throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
+        }
+        if (filter == "all" || filter == "bookmarks") {
                 for (const auto& bookmark : context_.bookmarks) {
                     if (!lowered_query.empty() &&
                         !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
@@ -501,78 +513,159 @@ public:
                                               telemetry::Field{"recode.error.message",
                                                                std::string{error.what()}.substr(0U, 256U)}});
                 }
+        }
+        const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
+            switch (kind) {
+                case core::DataTypeKind::pointer:
+                    return "pointer";
+                case core::DataTypeKind::array:
+                    return "array";
+                case core::DataTypeKind::structure:
+                    return "struct";
+                case core::DataTypeKind::union_type:
+                    return "union";
+                case core::DataTypeKind::enumeration:
+                    return "enum";
+                case core::DataTypeKind::typedef_type:
+                    return "typedef";
+                case core::DataTypeKind::function_definition:
+                    return "function-signature";
+                default:
+                    return "primitive";
+            }
+        };
+        if (filter == "all" || filter == "types" || filter == "fields") {
+            if (!query_view)
+                throw RpcError{-32001, "Global type search requires a pinned SQLite project query"};
+            core::contracts::ProjectModelTypeTextSearchRequest request;
+            request.query = query;
+            request.filter = std::string{filter};
+            request.category_filter = category_filter;
+            request.page_category = page_category;
+            if (cursor_timestamp)
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+            request.cursor_entity_id = cursor_id;
+            request.limit = static_cast<std::size_t>(page_size);
+            auto selected = query_view->project_model_type_text_search_page(request);
+            if (selected) {
+                for (const auto& [category, count] : selected->category_counts)
+                    category_counts[category] += static_cast<std::int64_t>(count);
+
+                std::unordered_map<std::string_view, const core::DataTypeDescriptor*> types_by_id;
+                types_by_id.reserve(selected->types.size());
+                for (const auto& type : selected->types)
+                    types_by_id.emplace(type.id, &type);
+                std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> fetched_types;
+                const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+                    if (const auto cached = types_by_id.find(id); cached != types_by_id.end())
+                        return cached->second;
+                    const auto [type, inserted] = fetched_types.try_emplace(std::string{id});
+                    if (inserted)
+                        type->second = query_view->data_type(id);
+                    return type->second ? &*type->second : nullptr;
+                };
+                const auto render_type_name = [&](const auto& self, std::string_view id,
+                                                  std::set<std::string_view>& active) ->
+                    std::pair<std::string, core::DataTypeKind> {
+                    const auto* type = find_type(id);
+                    if (type == nullptr)
+                        return {std::string{id}, core::DataTypeKind::unknown};
+                    const auto qualified_name = [type] {
+                        return type->namespace_name.empty() ? type->name : type->namespace_name + "::" + type->name;
+                    };
+                    if (!active.emplace(type->id).second)
+                        return {qualified_name(), type->kind};
+                    std::pair<std::string, core::DataTypeKind> rendered;
+                    if (type->kind == core::DataTypeKind::pointer) {
+                        const auto target = self(self, type->element_type, active);
+                        rendered = {target.second == core::DataTypeKind::array ? "(" + target.first + ")*"
+                                                                                : target.first + "*",
+                                    type->kind};
+                    } else if (type->kind == core::DataTypeKind::array) {
+                        const auto element = self(self, type->element_type, active);
+                        const auto suffix = "[" + std::to_string(type->element_count) + "]";
+                        rendered = {element.second == core::DataTypeKind::pointer
+                                        ? "(" + element.first + ")" + suffix
+                                        : element.first + suffix,
+                                    type->kind};
+                    } else {
+                        rendered = {qualified_name(), type->kind};
+                    }
+                    active.erase(type->id);
+                    return rendered;
+                };
+                const auto field_type_name = [&](std::string_view id) {
+                    std::set<std::string_view> active;
+                    return render_type_name(render_type_name, id, active).first;
+                };
+
+                for (const auto& match : selected->matches) {
+                    const auto parent = types_by_id.find(match.type_id);
+                    if (parent == types_by_id.end())
+                        throw RpcError{-32001, "Indexed type search returned a missing parent descriptor"};
+                    const auto& type = *parent->second;
+                    const auto relative_path = match.relative_path;
+                    if (match.category == "field") {
+                        const auto field = std::ranges::find(type.fields, match.entity_id, &core::DataTypeField::id);
+                        if (field == type.fields.end())
+                            throw RpcError{-32001, "Indexed type search returned a missing field descriptor"};
+                        const auto detail = type.name + "." + field->name + " : " + field_type_name(field->type_id);
+                        add_result(object({{"id", field->id},
+                                           {"kind", "fields"},
+                                           {"entityKind", "fields"},
+                                           {"category", "field"},
+                                           {"name", field->name},
+                                           {"detail", detail},
+                                           {"comment", field->comment.empty() ? "No comment" : field->comment},
+                                           {"parentName", type.name},
+                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
+                                   relative_path, "field", false);
+                    } else {
+                        const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
+                                            std::to_string(type.fields.size()) + " fields";
+                        add_result(object({{"id", type.id},
+                                           {"kind", "types"},
+                                           {"entityKind", "types"},
+                                           {"category", std::string{type_category(type.kind)}},
+                                           {"name", type.name},
+                                           {"detail", detail},
+                                           {"comment", type.comment.empty() ? "No comment" : type.comment},
+                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
+                                   relative_path, "type", false);
+                    }
+                }
+            } else {
+                throw RpcError{-32001, "Global type search failed: " + selected.error().message};
             }
         }
-        if (query_view) {
-            const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
-                switch (kind) {
-                    case core::DataTypeKind::pointer:
-                        return "pointer";
-                    case core::DataTypeKind::array:
-                        return "array";
-                    case core::DataTypeKind::structure:
-                        return "struct";
-                    case core::DataTypeKind::union_type:
-                        return "union";
-                    case core::DataTypeKind::enumeration:
-                        return "enum";
-                    case core::DataTypeKind::typedef_type:
-                        return "typedef";
-                    case core::DataTypeKind::function_definition:
-                        return "function-signature";
-                    default:
-                        return "primitive";
-                }
-            };
-            std::unordered_map<std::string, std::string> type_file_paths;
-            for (const auto& binding : query_view->data_type_files())
-                for (const auto& type_id : binding.type_ids)
-                    type_file_paths[type_id] = binding.relative_path;
-            const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
-                if (const auto binding = type_file_paths.find(type.id); binding != type_file_paths.end())
-                    return binding->second;
-                return "types/" + type.name + ".h";
-            };
-            const auto append_type = [&](const core::DataTypeDescriptor& type) {
-                const auto relative_path = type_file(type);
-                const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
-                                    std::to_string(type.fields.size()) + " fields";
-                if (!lowered_query.empty() &&
-                    !query_matches(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment))
-                    return;
-                add_result(object({{"id", type.id},
-                                   {"kind", "types"},
-                                   {"entityKind", "types"},
-                                   {"category", std::string(type_category(type.kind))},
-                                   {"name", type.name},
-                                   {"detail", detail},
-                                   {"comment", type.comment.empty() ? "No comment" : type.comment},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(type.id))}}),
-                           relative_path, "type");
-            };
-            const auto append_field = [&](const core::DataTypeDescriptor& parent, const core::DataTypeField& field) {
-                const auto relative_path = type_file(parent);
-                const auto detail = parent.name + "." + field.name + " : " + context_.type_name(field.type_id);
-                if (!lowered_query.empty() && !query_matches(field.id + " " + field.name + " " + detail + " " +
-                                                             field.comment + " " + parent.name + " " + relative_path))
-                    return;
-                add_result(object({{"id", field.id},
-                                   {"kind", "fields"},
-                                   {"entityKind", "fields"},
-                                   {"category", "field"},
-                                   {"name", field.name},
-                                   {"detail", detail},
-                                   {"comment", field.comment.empty() ? "No comment" : field.comment},
-                                   {"parentName", parent.name},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(parent.id))}}),
-                           relative_path, "field");
-            };
-            for (const auto& type : query_view->data_types()) {
-                if (filter == "all" || filter == "types")
-                    append_type(type);
-                if (filter == "all" || filter == "types" || filter == "fields")
-                    for (const auto& field : type.fields)
-                        append_field(type, field);
+        if (filter == "all" || filter == "strings") {
+            if (!query_view)
+                throw RpcError{-32001, "Global string search requires a pinned SQLite project query"};
+            core::contracts::ProjectModelStringTextSearchRequest request;
+            request.query = query;
+            request.limit = static_cast<std::size_t>(page_size);
+            // A continuation token belongs to one visible group; ignore it while SQL gathers the other All groups.
+            if (cursor_timestamp && page_category == "strings") {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
+            }
+            auto selected = query_view->project_model_string_text_search_page(request);
+            if (!selected)
+                throw RpcError{-32001, "Global string search failed: " + selected.error().message};
+            category_counts["strings"] += static_cast<std::int64_t>(selected->total_count);
+            for (const auto& match : selected->matches) {
+                const core::Address address{core::AddressSpaceId{match.address_space}, match.address};
+                const auto address_text = context_.address_string(address);
+                add_result(object({{"id", match.entity_id},
+                                   {"kind", "strings"},
+                                   {"entityKind", "strings"},
+                                   {"name", match.name},
+                                   {"detail", "string at " + address_text},
+                                   {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address_text}})}}),
+                           {}, {}, false);
             }
         }
         for (auto& [bucket, page] : pages) {

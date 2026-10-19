@@ -598,10 +598,12 @@ private:
 
             failure_stage = "request_validation";
             const auto function_id = required_string(params, "functionId");
-            failure_stage = "source_tree_publish";
-            static_cast<void>(source_rpc_.source_tree());
             failure_stage = "function_lookup";
             const auto& function = find_function(function_id);
+            // Editing one function needs only that function's canonical source and header. Publishing the complete
+            // tree here scanned unrelated types and functions before the targeted materialization below.
+            failure_stage = "function_source_materialization";
+            static_cast<void>(source_rpc_.refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "function_metadata";
             const auto metadata = function_metadata(function);
             failure_stage = "function_source_identity";
@@ -612,10 +614,6 @@ private:
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
             const auto header_path =
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / header_relative;
-            // Large projects intentionally defer whole-tree generation, but this RPC needs the selected function's
-            // canonical source immediately; materialize only that function through the existing interactive path.
-            if (!std::filesystem::is_regular_file(source_path) || !std::filesystem::is_regular_file(header_path))
-                static_cast<void>(source_rpc_.refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "canonical_source_open";
             std::ifstream source_file{source_path, std::ios::binary};
             if (!source_file)
@@ -2035,18 +2033,20 @@ private:
             .breakpoints = listing_state_.breakpoints,
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .address_string = [](const core::Address& address) { return address_string(address); },
-            .type_name = [this](std::string_view id) { return source_rpc_.type_name_for_id(id); },
             .generated_global_symbols = [this]() -> GeneratedGlobalSymbolsHandle {
-                // Rebuild the lightweight map from already-created artifacts so symbol lookup never triggers decompilation.
-                auto generated_globals = source_state_.repository.generated_global_symbols();
-                if (!generated_globals || generated_globals->empty()) {
-                    source_state_.repository.set_generated_global_symbols(source_rpc_.collect_generated_global_symbols(true));
-                    generated_globals = source_state_.repository.generated_global_symbols();
-                }
-                return generated_globals;
+                // Search may run against very large function inventories, so only pin globals already assembled by
+                // source generation; cache discovery must not scan every function on this request path.
+                return source_state_.repository.generated_global_symbols();
             },
             .source_map =
                 [this](std::string_view path) { return source_rpc_.source_map(object({{"documentPath", std::string{path}}})); },
+            .source_map_with_query =
+                [this](std::string_view path, std::string_view type_file_path, std::string_view search_request_id,
+                       std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                    return source_rpc_.source_map(object({{"documentPath", std::string{path}},
+                                                         {"typeFileRelativePath", std::string{type_file_path}}}),
+                                                  std::move(pinned_query), search_request_id);
+                },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle { return source_rpc_.generated_function_artifact(function); },
             .generated_function_source_map =
@@ -2056,10 +2056,6 @@ private:
             .is_generated_global_symbol =
                 [this](std::string_view id) {
                     auto generated_globals = source_state_.repository.generated_global_symbols();
-                    if (!generated_globals || generated_globals->empty()) {
-                        source_state_.repository.set_generated_global_symbols(source_rpc_.collect_generated_global_symbols(true));
-                        generated_globals = source_state_.repository.generated_global_symbols();
-                    }
                     const std::string symbol_id{id};
                     return source_state_.global_symbol_names.contains(symbol_id) ||
                            (generated_globals && generated_globals->contains(symbol_id));

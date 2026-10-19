@@ -119,7 +119,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
     const auto original_prototype = original.at("prototype");
-    const auto initial_tree = service().handle("source/tree", object({}));
+    const auto initial_tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto source_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -673,7 +673,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto& files = source_tree.at("files").array();
     const auto function_id = function_id_for_export("filler_engine_a");
     const auto engine_state_symbol_id = global_id_for_export("engine_state");
@@ -808,7 +808,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto tree = service().handle("source/tree", object({}));
+    const auto tree = service().handle("source/tree", object({{"generateAll", true}}));
     const auto player_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
         return file.at("relativePath").string() == "types/player.h";
     });

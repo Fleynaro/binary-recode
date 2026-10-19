@@ -196,11 +196,14 @@ public:
             result.emplace("functionSignature", JsonValue{});
         }
         result.emplace("fileBinding", JsonValue{});
-        for (const auto& file : context_.facade->query()->data_type_files()) {
-            if (file.id != type.file_id)
-                continue;
-            result["fileBinding"] = type_file_value(file);
-            break;
+        // The type descriptor carries the binding identity, so opening one result must not page and hydrate the
+        // complete generated-header catalog merely to reconstruct its editor navigation metadata.
+        if (!type.file_id.empty()) {
+            const auto file = context_.facade->query()->data_type_file(type.file_id);
+            if (!file)
+                throw RpcError{-32001, "Unable to resolve generated type file: " + file.error().message};
+            if (*file)
+                result["fileBinding"] = type_file_value(**file);
         }
         return JsonValue{std::move(result)};
     }

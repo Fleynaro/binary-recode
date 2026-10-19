@@ -100,7 +100,9 @@ public:
             std::string_view{"listing_active_publications"}, std::string_view{"listing_instruction_overlays"},
             std::string_view{"functions"}, std::string_view{"memory_regions"}, std::string_view{"symbols"},
             std::string_view{"analysis_runs"}, std::string_view{"data_objects"},
+            std::string_view{"data_object_string_search_fts"}, std::string_view{"symbol_search_fts"},
             std::string_view{"data_types"}, std::string_view{"data_type_files"},
+            std::string_view{"data_type_search_documents"}, std::string_view{"data_type_search_fts"},
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
             std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
@@ -240,7 +242,11 @@ public:
             "NOT NULL, file_backed INTEGER NOT NULL, artifact_range_state INTEGER NOT NULL, artifact_range_start TEXT "
             "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
-            "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL);"
+            "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
+            "global_search_text TEXT NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
+            "CREATE VIRTUAL TABLE IF NOT EXISTS symbol_search_fts USING "
+            "fts5(name,global_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS analysis_runs(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, sequence INTEGER "
             "NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
@@ -249,10 +255,21 @@ public:
             "value TEXT NOT NULL, read_only INTEGER NOT NULL, aligned INTEGER NOT NULL, string_value INTEGER NOT NULL, "
             "selection INTEGER NOT NULL, provenance TEXT NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_objects_by_range ON data_objects(space,start_key,end_key,selection,entity_id);"
+            "CREATE INDEX IF NOT EXISTS data_objects_by_string_identity ON data_objects(entity_id) WHERE string_value=1;"
+            "CREATE VIRTUAL TABLE IF NOT EXISTS data_object_string_search_fts USING "
+            "fts5(display,value,content='data_objects',content_rowid='rowid',tokenize='trigram');"
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
+            "CREATE TABLE IF NOT EXISTS data_type_search_documents(project_id TEXT NOT NULL,type_id TEXT NOT NULL,"
+            "result_id TEXT NOT NULL,event_id TEXT NOT NULL,category TEXT NOT NULL,name TEXT NOT NULL,"
+            "namespace TEXT NOT NULL,parent_name TEXT NOT NULL,type_path TEXT NOT NULL,field_type_id TEXT NOT NULL,"
+            "search_text TEXT NOT NULL,PRIMARY KEY(project_id,result_id));"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_type ON data_type_search_documents(project_id,type_id);"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON data_type_search_documents(project_id,category);"
+            "CREATE VIRTUAL TABLE IF NOT EXISTS data_type_search_fts USING fts5(search_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
             "entity_id TEXT NOT NULL,event_id TEXT NOT NULL,sequence_key TEXT NOT NULL,created_key TEXT NOT NULL,"
             "PRIMARY KEY(project_id,aggregate_kind,entity_id));"
@@ -260,6 +277,8 @@ public:
             "aggregate_kind,entity_id,event_id);"
             "CREATE INDEX IF NOT EXISTS current_function_events_by_recent ON current_entity_events(project_id,"
             "created_key DESC,entity_id ASC) WHERE aggregate_kind='function';"
+            "CREATE INDEX IF NOT EXISTS current_symbol_events_by_recent ON current_entity_events(project_id,"
+            "created_key DESC,entity_id ASC) WHERE aggregate_kind='symbol';"
             "CREATE TABLE IF NOT EXISTS function_current_by_entry(project_id TEXT NOT NULL,space TEXT NOT NULL,"
             "entry_key TEXT NOT NULL,end_key TEXT NOT NULL,entity_id TEXT NOT NULL,event_id TEXT NOT NULL,"
             "sequence_key TEXT NOT NULL,PRIMARY KEY(project_id,space,entry_key,entity_id));"
@@ -1728,14 +1747,46 @@ private:
                 values);
         } else if (event.event_type == "SymbolStateChanged") {
             const auto address = field("address");
-            const std::vector<SqliteParameter> values{
-                field("id"), field("address_space"), sqlite_integer_or_text(address), field("name"),
-                field("namespace"), sqlite_integer_or_text(field("priority"))};
+            const auto entity_id = field("id");
+            const auto name = field("name");
+            // The UI searches globals by the exact hexadecimal address spelling returned by address_string().
+            std::string global_search_text = entity_id + " " + name;
+            if (!address.empty()) {
+                std::uint64_t numeric_address{};
+                const auto [end, error] =
+                    std::from_chars(address.data(), address.data() + address.size(), numeric_address);
+                if (error != std::errc{} || end != address.data() + address.size())
+                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "Symbol address cannot be indexed for Global Search"));
+                global_search_text += " " + address + " " + std::format("0x{:X}", numeric_address);
+            }
+            const std::vector<SqliteParameter> values{entity_id,
+                                                       field("address_space"),
+                                                       sqlite_integer_or_text(address),
+                                                       name,
+                                                       field("namespace"),
+                                                       sqlite_integer_or_text(field("priority")),
+                                                       field("kind"),
+                                                       field("source"),
+                                                       global_search_text};
             entity_result = execute_entity(
-                "INSERT INTO symbols(entity_id,space,address,name,namespace,priority) VALUES(?,?,?,?,?,?) "
+                "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
+                "VALUES(?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
-                "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority;",
+                "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
+                "source=excluded.source,global_search_text=excluded.global_search_text;",
                 values);
+            const std::vector<SqliteParameter> identity_values{entity_id};
+            // Keep the trigram row in the same event transaction so rename/classification changes cannot leave stale hits.
+            if (entity_result)
+                entity_result = execute_entity(
+                    "DELETE FROM symbol_search_fts WHERE rowid=(SELECT rowid FROM symbols WHERE entity_id=?);",
+                    identity_values);
+            if (entity_result)
+                entity_result = execute_entity(
+                    "INSERT INTO symbol_search_fts(rowid,name,global_text) "
+                    "SELECT rowid,name,global_search_text FROM symbols WHERE entity_id=?;",
+                    identity_values);
         } else if (event.event_type == "DataObjectStateChanged") {
             const auto start = number("start");
             const auto end = number("end");
@@ -1754,19 +1805,37 @@ private:
                 sqlite_integer_or_text(field("read_only")), sqlite_integer_or_text(field("aligned")),
                 sqlite_integer_or_text(field("string_value")), sqlite_integer_or_text(field("selection")),
                 field("provenance")};
+            const std::vector<SqliteParameter> identity_values{field("id")};
+            // Remove the old postings before replacing their external-content row so FTS5 can read the prior text.
             entity_result = execute_entity(
-                "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
-                "display,value_state,value,read_only,aligned,string_value,selection,provenance) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
-                "space=excluded.space,start_address=excluded.start_address,start_key=excluded.start_key,"
-                "end_address=excluded.end_address,end_key=excluded.end_key,type_state=excluded.type_state,"
-                "type=excluded.type,display=excluded.display,value_state=excluded.value_state,value=excluded.value,"
-                "read_only=excluded.read_only,aligned=excluded.aligned,string_value=excluded.string_value,"
-                "selection=excluded.selection,provenance=excluded.provenance;",
-                values);
+                "DELETE FROM data_object_string_search_fts WHERE rowid="
+                "(SELECT rowid FROM data_objects WHERE entity_id=?);",
+                identity_values);
+            if (entity_result)
+                entity_result = execute_entity(
+                    "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
+                    "display,value_state,value,read_only,aligned,string_value,selection,provenance) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
+                    "space=excluded.space,start_address=excluded.start_address,start_key=excluded.start_key,"
+                    "end_address=excluded.end_address,end_key=excluded.end_key,type_state=excluded.type_state,"
+                    "type=excluded.type,display=excluded.display,value_state=excluded.value_state,value=excluded.value,"
+                    "read_only=excluded.read_only,aligned=excluded.aligned,string_value=excluded.string_value,"
+                    "selection=excluded.selection,provenance=excluded.provenance;",
+                    values);
+            if (entity_result)
+                entity_result = execute_entity(
+                    "INSERT INTO data_object_string_search_fts(rowid,display,value) "
+                    "SELECT rowid,display,value FROM data_objects WHERE entity_id=? AND string_value=1 "
+                    "AND (display<>'' OR value<>'');",
+                    identity_values);
         } else if (event.event_type == "DataObjectRemoved") {
             const std::vector<SqliteParameter> values{field("id")};
-            entity_result = execute_entity("DELETE FROM data_objects WHERE entity_id=?;", values);
+            entity_result = execute_entity(
+                "DELETE FROM data_object_string_search_fts WHERE rowid="
+                "(SELECT rowid FROM data_objects WHERE entity_id=?);",
+                values);
+            if (entity_result)
+                entity_result = execute_entity("DELETE FROM data_objects WHERE entity_id=?;", values);
         } else if (event.event_type == "TypeRemoved") {
             const std::vector<std::string> values{field("id")};
             entity_result = execute_entity("DELETE FROM data_types WHERE entity_id=?;", values);
@@ -1840,9 +1909,21 @@ private:
                 {project_->value(), event.aggregate_kind, event.aggregate_id});
             if (!removed)
                 return removed;
-            if (event.event_type == "TypeRemoved")
+            if (event.event_type == "TypeRemoved") {
+                if (const auto removed_fts = execute(
+                        "DELETE FROM data_type_search_fts WHERE rowid IN (SELECT rowid FROM "
+                        "data_type_search_documents WHERE project_id=? AND type_id=?);",
+                        {project_->value(), event.aggregate_id});
+                    !removed_fts)
+                    return removed_fts;
+                if (const auto removed_documents = execute(
+                        "DELETE FROM data_type_search_documents WHERE project_id=? AND type_id=?;",
+                        {project_->value(), event.aggregate_id});
+                    !removed_documents)
+                    return removed_documents;
                 return execute("DELETE FROM current_type_file_members WHERE project_id=? AND type_id=?;",
                                {project_->value(), event.aggregate_id});
+            }
             return execute("DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
                            {project_->value(), event.aggregate_id});
         }
@@ -1913,6 +1994,110 @@ private:
                 current_event_values);
             !written)
             return written;
+
+        if (event.event_type == "TypeStateChanged") {
+            // Replace only this type's search rows inside the same event transaction, keeping indexed matches aligned
+            // with the authoritative current-entity pointer.
+            if (const auto removed_fts = execute(
+                    "DELETE FROM data_type_search_fts WHERE rowid IN (SELECT rowid FROM "
+                    "data_type_search_documents WHERE project_id=? AND type_id=?);",
+                    {project_->value(), entity_id});
+                !removed_fts)
+                return removed_fts;
+            if (const auto removed_documents = execute(
+                    "DELETE FROM data_type_search_documents WHERE project_id=? AND type_id=?;",
+                    {project_->value(), entity_id});
+                !removed_documents)
+                return removed_documents;
+
+            const auto search_category = [](std::string_view kind) -> std::string_view {
+                if (kind == "structure")
+                    return "struct";
+                if (kind == "union")
+                    return "union";
+                if (kind == "enumeration")
+                    return "enum";
+                if (kind == "typedef")
+                    return "typedef";
+                if (kind == "pointer")
+                    return "pointer";
+                if (kind == "array")
+                    return "array";
+                if (kind == "function_definition")
+                    return "function-signature";
+                return "primitive";
+            };
+            const auto append_search_part = [](std::string& text, std::string_view value) {
+                if (value.empty() || value.size() > 512U || text.size() >= 16384U)
+                    return;
+                text.push_back(' ');
+                text.append(value.substr(0U, 16384U - text.size()));
+            };
+            const auto type_name = field("name");
+            const auto type_namespace = field("namespace");
+            const auto type_path = field("path");
+            const auto type_comment = field("comment");
+            const auto kind = field("kind");
+            const auto type_size = field("size");
+            const auto field_count = parse_offset(field("field_count"));
+            if (!field_count || *field_count > fields.size())
+                return std::unexpected(!field_count ? field_count.error()
+                                                    : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                        "Type search field count exceeds its event fields"));
+            const auto insert_document = [&](std::string_view result_id, std::string_view category,
+                                             std::string_view name, std::string_view name_space,
+                                             std::string_view parent_name, std::string_view source_path,
+                                             std::string_view field_type_id, const std::string& search_text)
+                -> core::Result<void> {
+                if (const auto inserted = execute(
+                        "INSERT INTO data_type_search_documents(project_id,type_id,result_id,event_id,category,name,"
+                        "namespace,parent_name,type_path,field_type_id,search_text) VALUES(?,?,?,?,?,?,?,?,?,?,?);",
+                        {project_->value(), entity_id, std::string{result_id}, event.event_id.value(),
+                         std::string{category}, std::string{name}, std::string{name_space},
+                         std::string{parent_name}, std::string{source_path}, std::string{field_type_id}, search_text});
+                    !inserted)
+                    return inserted;
+                return execute(
+                    "INSERT INTO data_type_search_fts(rowid,search_text) SELECT rowid,search_text FROM "
+                    "data_type_search_documents WHERE project_id=? AND result_id=?;",
+                    {project_->value(), std::string{result_id}});
+            };
+
+            std::string type_search_text;
+            for (const auto value : {std::string_view{entity_id}, std::string_view{type_name},
+                                     std::string_view{type_namespace}, std::string_view{type_path},
+                                     std::string_view{type_comment}, std::string_view{kind},
+                                     std::string_view{type_size}})
+                append_search_part(type_search_text, value);
+            append_search_part(type_search_text, "types/");
+            append_search_part(type_search_text, type_name + ".h");
+            append_search_part(type_search_text, std::to_string(*field_count));
+            if (const auto inserted = insert_document(entity_id, search_category(kind), type_name, type_namespace,
+                                                       {}, type_path, {}, type_search_text);
+                !inserted)
+                return inserted;
+
+            for (std::uint64_t index = 0U; index < *field_count; ++index) {
+                const auto prefix = "field." + std::to_string(index) + ".";
+                const auto field_id = field(prefix + "id");
+                const auto field_name = field(prefix + "name");
+                const auto field_type_id = field(prefix + "type_id");
+                const auto field_comment = field(prefix + "comment");
+                if (field_id.empty() || field_name.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type search field row is missing its identity or name"));
+                std::string field_search_text;
+                for (const auto value : {std::string_view{field_id}, std::string_view{field_name},
+                                         std::string_view{field_type_id}, std::string_view{field_comment},
+                                         std::string_view{entity_id}, std::string_view{type_name},
+                                         std::string_view{type_namespace}, std::string_view{type_path}})
+                    append_search_part(field_search_text, value);
+                if (const auto inserted = insert_document(field_id, "field", field_name, type_namespace,
+                                                           type_name, type_path, field_type_id, field_search_text);
+                    !inserted)
+                    return inserted;
+            }
+        }
 
         if (function_event) {
             const auto space = field("space");
@@ -2414,17 +2599,24 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 28> derived_tables{
+        static constexpr std::array<std::string_view, 32> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
-            "analysis_runs", "data_objects", "data_types", "data_type_files", "reference_scope_heads",
+            "symbol_search_fts", "analysis_runs", "data_object_string_search_fts", "data_objects", "data_types",
+            "data_type_files",
+            "data_type_search_documents", "data_type_search_fts", "reference_scope_heads",
             "reference_set_parts", "references_projection",
             "current_entity_events", "function_current_by_entry", "function_current_by_range",
             "function_current_by_name", "function_current_prototypes",
             "current_type_file_members", "instruction_current_by_address"};
         for (const auto table : derived_tables) {
-            const auto deleted = connection_->execute("DELETE FROM " + std::string{table} + ";");
+            // External-content FTS cannot reconstruct prior indexed text after another reset has removed its content.
+            const auto statement = table == "data_object_string_search_fts"
+                                       ? "INSERT INTO data_object_string_search_fts(data_object_string_search_fts) "
+                                         "VALUES('delete-all');"
+                                       : "DELETE FROM " + std::string{table} + ";";
+            const auto deleted = connection_->execute(statement);
             if (!deleted) {
                 const auto rolled_back = connection_->execute("ROLLBACK;");
                 auto error = deleted.error();

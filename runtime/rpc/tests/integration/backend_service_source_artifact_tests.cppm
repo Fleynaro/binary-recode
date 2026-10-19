@@ -24,11 +24,14 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
+
 /// Verifies real caller/callee artifacts keep root-relative includes and emit a compilable unknown-convention header.
 TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknownCallingConvention) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -77,8 +80,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     EXPECT_EQ(header.find(" default "), std::string::npos) << header;
 }
 
-/// Verifies Edit Function and Create Tests are backend-owned, use this checkout's SDK, and preserve callback/global
-/// behavior.
+/// Verifies Edit Function materializes only the selected function before creating artifacts, and Create Tests
+/// remains backend-owned, uses this checkout's SDK, and preserves callback/global behavior.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("update_entity");
@@ -88,7 +91,21 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     const auto function_directory = function_test_directory.parent_path().parent_path();
     const auto build_directory = function_directory / "build";
 
-    const auto selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+    JsonValue selection;
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+        const auto source_tree_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "source.tree";
+        });
+        const auto targeted_materialization_count =
+            std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+                return span.name == "source.function.materialize";
+            });
+        // A single-function editor request must not synchronously build the project-wide source inventory.
+        EXPECT_EQ(source_tree_span_count, 0U);
+        EXPECT_EQ(targeted_materialization_count, 1U);
+    }
     const auto selection_status = selection.at("status").string();
     ASSERT_TRUE(selection_status == "implementation-required" || selection_status == "existing")
         << selection.stringify();

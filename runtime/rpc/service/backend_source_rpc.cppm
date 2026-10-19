@@ -726,6 +726,107 @@ public:
                                                                     generated_source_text_context());
     }
 
+    /// Renders one selected type header using its pinned binding and indexed dependency paths only.
+    /// @param types Canonical descriptors already selected for this generated header.
+    /// @param relative_path Exact project-relative path whose source map is being built.
+    /// @param query Immutable project query pinned by the parent Global Search request.
+    /// @return Generated header text with the same dependency includes as the canonical renderer.
+    /// @throws RpcError when the binding, dependency index, or referenced descriptors cannot be read.
+    [[nodiscard]] std::string generated_type_file(
+        const std::vector<core::DataTypeDescriptor>& types, std::string_view relative_path,
+        std::shared_ptr<const core::contracts::IProjectQuery> query) const {
+        if (!query)
+            throw RpcError{-32001, "Global Search type rendering requires its pinned project query."};
+        auto selected_binding = query->data_type_file_by_path(relative_path);
+        if (!selected_binding)
+            throw RpcError{-32001, "Unable to resolve the selected generated type file: " +
+                                      selected_binding.error().message};
+        if (!*selected_binding)
+            throw RpcError{-32001, "The selected generated type file is no longer present in the pinned query."};
+
+        // A small per-render cache shares selected parent descriptors and each referenced type across dependency
+        // discovery and C++ spelling, avoiding both whole-catalog copies and repeated hydration of the same event.
+        auto type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
+        type_cache->reserve(types.size() + 32U);
+        for (const auto& type : types)
+            type_cache->try_emplace(type.id, type);
+        const auto find_type = [query, type_cache](std::string_view id)
+            -> std::optional<core::DataTypeDescriptor> {
+            const std::string key{id};
+            if (const auto found = type_cache->find(key); found != type_cache->end())
+                return found->second;
+            auto selected = query->data_type(id);
+            type_cache->emplace(key, selected);
+            return selected;
+        };
+
+        std::vector<std::string> pending_type_ids;
+        for (const auto& type : types) {
+            if (!type.element_type.empty())
+                pending_type_ids.push_back(type.element_type);
+            for (const auto& field : type.fields)
+                pending_type_ids.push_back(field.type_id);
+            if (type.function_signature) {
+                if (!type.function_signature->return_type.empty())
+                    pending_type_ids.push_back(type.function_signature->return_type);
+                for (const auto& parameter : type.function_signature->parameters)
+                    pending_type_ids.push_back(parameter.type_id);
+            }
+        }
+        std::unordered_set<std::string> visited_type_ids;
+        std::vector<std::string> emitted_dependency_ids;
+        for (std::size_t next = 0U; next < pending_type_ids.size(); ++next) {
+            const auto& type_id = pending_type_ids[next];
+            if (type_id.empty() || !visited_type_ids.emplace(type_id).second)
+                continue;
+            const auto type = find_type(type_id);
+            if (!type)
+                continue;
+            // Pointer and array wrappers emit no declaration in the header, so follow their element chain before
+            // asking SQLite which file contributes an include, matching GeneratedSourceTextBuilder's rule.
+            if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
+                if (!type->element_type.empty())
+                    pending_type_ids.push_back(type->element_type);
+            } else {
+                emitted_dependency_ids.push_back(type->id);
+            }
+        }
+
+        auto memberships = query->data_type_file_paths_for_types(emitted_dependency_ids);
+        if (!memberships)
+            throw RpcError{-32001, "Unable to resolve generated type-header dependencies: " +
+                                      memberships.error().message};
+        std::map<std::string, core::DataTypeFileBinding> bindings_by_path;
+        const auto& own_binding = **selected_binding;
+        bindings_by_path.emplace(own_binding.relative_path, own_binding);
+        for (const auto& membership : *memberships) {
+            if (membership.relative_path == relative_path)
+                continue;
+            auto& binding = bindings_by_path[membership.relative_path];
+            binding.relative_path = membership.relative_path;
+            binding.type_ids.push_back(membership.type_id);
+        }
+        std::vector<core::DataTypeFileBinding> bounded_bindings;
+        bounded_bindings.reserve(bindings_by_path.size());
+        for (auto& [path, binding] : bindings_by_path) {
+            static_cast<void>(path);
+            bounded_bindings.push_back(std::move(binding));
+        }
+
+        // The renderer receives only the selected file and files containing its named dependencies; path count is
+        // therefore proportional to the rendered declaration graph, not the project-wide type catalog.
+        const source::GeneratedSourceTextContext render_context{
+            .data_type_files = std::move(bounded_bindings),
+            .find_type = find_type,
+            .source_type_spelling = [find_type](std::string_view id) {
+                return TypeRendering::source_spelling(id, find_type);
+            },
+            .source_type_declaration = [find_type](std::string_view id, std::string declarator) {
+                return TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            }};
+        return source::GeneratedSourceTextBuilder::render_type_file(types, relative_path, render_context);
+    }
+
     /// Renders all discovered globals and imports the generated headers for their canonical types.
     /// @param symbols Symbols to resolve, index, or include in the result.
     [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
@@ -1210,14 +1311,45 @@ public:
 
     /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
     /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
+    /// @param pinned_query Immutable project query to reuse when a parent operation already selected its revision.
+    /// @param search_request_id Optional parent Global Search request identifier for trace-level attribution.
+    [[nodiscard]] JsonValue source_map(
+        const JsonValue& params,
+        std::shared_ptr<const core::contracts::IProjectQuery> pinned_query = {},
+        std::string_view search_request_id = {}) const {
+        telemetry::Span span{"rpc.source.map", telemetry::current_operation_id(), telemetry::SpanKind::server, "rpc"};
+        span.attribute("rpc.method", "source/map");
+        if (!search_request_id.empty())
+            span.attribute("recode.search.request_id", search_request_id);
         const auto path = required_string(params, "documentPath");
+        const auto* type_file_path_value = params.find("typeFileRelativePath");
+        if (type_file_path_value != nullptr &&
+            (!type_file_path_value->is_string() || type_file_path_value->string().empty() ||
+             type_file_path_value->string().size() > 4096U))
+            throw RpcError{-32602, "typeFileRelativePath must be a nonempty project-relative path"};
         const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
         if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
             throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
 
-        const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
-        const auto data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{};
+        const auto query = pinned_query ? std::move(pinned_query)
+                                        : context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        span.attribute("recode.source.map.lookup_mode",
+                       !query ? "no_project_query"
+                              : type_file_path_value != nullptr ? "indexed_type_file" : "project_type_file_catalog");
+        std::vector<core::DataTypeFileBinding> data_type_files;
+        if (query && type_file_path_value != nullptr) {
+            // Global Search already knows the matching header path, so resolve one binding by SQLite index instead
+            // of copying the project-wide generated-file catalog for every navigated result path.
+            auto selected_file = query->data_type_file_by_path(type_file_path_value->string());
+            if (!selected_file)
+                throw RpcError{-32001, "Unable to resolve the selected generated type file: " +
+                                          selected_file.error().message};
+            if (*selected_file)
+                data_type_files.push_back(std::move(**selected_file));
+        } else if (query) {
+            data_type_files = query->data_type_files();
+        }
+        std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_lookup_cache;
         const source::SourceMappingContext context{
             .project_root = context_.project_state.descriptor.rootPath,
             .source_version = source_version(),
@@ -1225,12 +1357,16 @@ public:
             .data_type_files = std::span<const core::DataTypeFileBinding>{data_type_files},
             .functions = std::span<const core::FunctionSnapshot>{context_.query_state.functions},
             .find_type =
-                [query](std::string_view type_id) {
-                    return query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
+                [query, &type_lookup_cache](std::string_view type_id) {
+                    if (const auto cached = type_lookup_cache.find(std::string{type_id});
+                        cached != type_lookup_cache.end())
+                        return cached->second;
+                    auto type = query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
+                    return type_lookup_cache.emplace(std::string{type_id}, std::move(type)).first->second;
                 },
             .render_type_file =
-                [this](const auto& types, std::string_view relative_path) {
-                    return generated_type_file(types, relative_path);
+                [this, query](const auto& types, std::string_view relative_path) {
+                    return generated_type_file(types, relative_path, query);
                 },
             .global_entries =
                 [this] {
@@ -1245,8 +1381,12 @@ public:
                 [this](const auto& function, std::string_view document_path, bool include_pcode) {
                     return generated_function_source_map(function, document_path, include_pcode);
                 }};
-        return source::SourceMappingService::map(
+        auto response = source::SourceMappingService::map(
             path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
+        span.attribute("recode.source.map.entry_count",
+                       static_cast<std::int64_t>(response.at("entries").array().size()));
+        span.result("mapped");
+        return response;
     }
     /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
     /// @return Resolver using the same pinned function and listing revision as the surrounding RPC request.
@@ -1795,9 +1935,31 @@ public:
     /// Converts a canonical generated-file binding to its complete wire DTO.
     /// Builds the type service with the current project and narrow rendering/source-tree callbacks.
     [[nodiscard]] TypeRpcService type_rpc_service() {
+        // Scope descriptor and rendered-name reuse to this RPC so field types share SQLite reads without stale cache
+        // state surviving a project mutation or a later request.
+        auto descriptors = std::make_shared<
+            std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
+        auto rendered_names = std::make_shared<std::unordered_map<std::string, std::string>>();
+        const auto resolve_type_name = [this, descriptors, rendered_names](std::string_view id) {
+            if (const auto cached = rendered_names->find(std::string{id}); cached != rendered_names->end())
+                return cached->second;
+
+            // Remember absent IDs as well, because partial project models can repeat one unresolved type reference.
+            const auto resolve_descriptor = [this, descriptors](std::string_view requested_id) {
+                const auto [cached, inserted] = descriptors->try_emplace(std::string{requested_id});
+                if (inserted)
+                    cached->second = context_.project_state.facade
+                                         ? context_.project_state.facade->query()->data_type(requested_id)
+                                         : std::nullopt;
+                return cached->second;
+            };
+            auto name = TypeRendering::display_name(id, resolve_descriptor);
+            rendered_names->emplace(std::string{id}, name);
+            return name;
+        };
         return TypeRpcService{TypeRpcContext{
             context_.project_state.facade, context_.project_state.descriptor.rootPath, context_.listing_state.marker_sequence,
-            [this](std::string_view id) { return type_name_for_id(id); },
+            resolve_type_name,
             [this](std::string_view id) { return invoke_entity_last_modified(id); }, [this] { return source_tree(); },
             [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); }}};
     }

@@ -16,7 +16,8 @@ namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
 /// Default maximum project function count for automatic full-source generation after analysis.
-inline constexpr std::size_t automatic_function_generation_limit{500U};
+/// Zero keeps project-wide decompilation opt-in so opening Search cannot compete with a background source sweep.
+inline constexpr std::size_t automatic_function_generation_limit{0U};
 
 /// Environment setting that overrides the default automatic full-generation threshold.
 inline constexpr std::string_view automatic_function_generation_limit_environment_variable{
@@ -36,7 +37,7 @@ enum class FunctionGenerationLimitSource {
 
 /// Carries the validated generation threshold and its startup configuration provenance.
 struct FunctionGenerationConfiguration final {
-    /// Number of analyzed functions permitted for automatic full-source generation; defaults to 500.
+    /// Number of analyzed functions permitted for automatic full-source generation; defaults to zero (disabled).
     std::size_t automatic_full_generation_limit{automatic_function_generation_limit};
     /// Configuration source selected by process-environment and dotenv precedence.
     FunctionGenerationLimitSource source{FunctionGenerationLimitSource::default_value};
@@ -145,7 +146,7 @@ struct FunctionGenerationConfiguration final {
 /// @param process_override Optional raw process-environment value, which takes precedence when present.
 /// @param executable_dotenv Optional contents of the executable-adjacent `.env` file.
 /// @param working_directory_dotenv Optional contents of the current-working-directory `.env` file.
-/// @return The validated threshold, selected source, and whether a malformed override fell back to 500.
+/// @return The validated threshold, selected source, and whether a malformed override fell back to zero.
 [[nodiscard]] FunctionGenerationConfiguration resolve_function_generation_configuration(
     std::optional<std::string_view> process_override, std::optional<std::string_view> executable_dotenv,
     std::optional<std::string_view> working_directory_dotenv) noexcept {
@@ -161,7 +162,7 @@ struct FunctionGenerationConfiguration final {
         configured_value = dotenv_generation_limit(*working_directory_dotenv);
         source = FunctionGenerationLimitSource::working_directory_dotenv;
     }
-    // No source defined a value, so preserve the public 500-function default without marking it invalid.
+    // No source defined a value, so preserve the opt-in project-wide generation policy without marking it invalid.
     if (!configured_value)
         return {};
 
