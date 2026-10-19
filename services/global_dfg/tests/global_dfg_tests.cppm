@@ -4588,6 +4588,219 @@ TEST(GlobalDfgMemory, OverlappingFieldStoresComposeAddressOrderedBytes) {
     EXPECT_FALSE(composed.value.memory_components[0].source_value.is_operation);
 }
 
+/// Verifies complementary half-width stores compose separately on both guarded paths through a CFG diamond.
+/// Keeping both guarded source maps proves the merge does not mix bytes written by mutually exclusive branches.
+TEST(GlobalDfgMemory, DiamondPathsComposeComplementaryByteFragments) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4b00U;
+    constexpr std::uint64_t memory_address = 0x5300U;
+    constexpr std::uint64_t join = entry + 6U;
+    const auto condition = storage("register", 0x90U, 1U);
+    const auto lower_left = operation(PcodeOpcode::store, std::nullopt,
+                                      {storage("const", 1U), storage("const", memory_address),
+                                       storage("const", 0x1122U, 2U)},
+                                      memory_space("ram"));
+    const auto upper_left = operation(PcodeOpcode::store, std::nullopt,
+                                      {storage("const", 1U), storage("const", memory_address + 2U),
+                                       storage("const", 0x3344U, 2U)},
+                                      memory_space("ram"));
+    const auto lower_right = operation(PcodeOpcode::store, std::nullopt,
+                                       {storage("const", 1U), storage("const", memory_address),
+                                        storage("const", 0xaabbU, 2U)},
+                                       memory_space("ram"));
+    const auto upper_right = operation(PcodeOpcode::store, std::nullopt,
+                                       {storage("const", 1U), storage("const", memory_address + 2U),
+                                        storage("const", 0xccddU, 2U)},
+                                       memory_space("ram"));
+    auto input = function_input(
+        "diamond_fragmented_memory", "ram", entry,
+        {one_operation_instruction("diamond_fragmented_memory", "ram", entry,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 4U), condition}),
+                                   conditional_flow("ram", entry + 4U)),
+         one_operation_instruction("diamond_fragmented_memory", "ram", entry + 1U, lower_left),
+         one_operation_instruction("diamond_fragmented_memory", "ram", entry + 2U, upper_left),
+         one_operation_instruction("diamond_fragmented_memory", "ram", entry + 3U,
+                                   operation(PcodeOpcode::branch, std::nullopt, {storage("const", join)}),
+                                   branch_flow("ram", join)),
+         one_operation_instruction("diamond_fragmented_memory", "ram", entry + 4U, lower_right),
+         one_operation_instruction("diamond_fragmented_memory", "ram", entry + 5U, upper_right),
+         one_operation_instruction("diamond_fragmented_memory", "ram", join,
+                                   operation(PcodeOpcode::load, storage("unique", 0x20U, 4U),
+                                             {storage("const", 1U), storage("const", memory_address, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("diamond_fragmented_memory", "ram", join + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    // Select the joined LOAD as a pre-operation query point for its two branch-local memory histories.
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    const auto contents = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    ASSERT_TRUE(contents);
+    // Include compact edge and operation guards in assertion failures to make a path-proof regression diagnosable.
+    std::string cfg_diagnostic;
+    for (const auto& edge : (*graph)->cfg_edges)
+        cfg_diagnostic += " edge=" + std::to_string(edge.source) + "->" +
+                          (edge.destination ? std::to_string(*edge.destination) : "unknown") +
+                          " guard=" + edge.guard_expression;
+    for (const auto& store : (*graph)->operations) {
+        if (store.low_pcode.opcode != PcodeOpcode::store)
+            continue;
+        const auto guard = (*graph)->operation_guards.find(store.id);
+        cfg_diagnostic += " store@" + std::to_string(store.instruction_address.offset) + " guard=" +
+                          (guard == (*graph)->operation_guards.end() ? "missing" : guard->second.expression);
+    }
+    EXPECT_FALSE(contents->has_unresolved_remainder) << contents->incomplete_reason << cfg_diagnostic;
+    ASSERT_EQ(contents->alternatives.size(), 2U);
+    // Require two complete guarded memory maps; an Unknown or a flattened map must fail this contract.
+    EXPECT_TRUE(std::ranges::all_of(contents->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+               alternative.certainty == GlobalDfgProofState::may &&
+               alternative.value.detail.starts_with("cfg_path_") &&
+               alternative.value.memory_components.size() == 2U;
+    })) << "Each complete byte map remains a separate guarded alternative at the join.";
+
+    // Resolve each path by instruction address so writes to the same memory ranges remain branch-distinct.
+    const std::array<std::array<std::uint64_t, 2>, 2> expected_store_addresses{{
+        {entry + 1U, entry + 2U},
+        {entry + 4U, entry + 5U},
+    }};
+    const std::array<std::string_view, 2> expected_path_predicates{
+        "register:144:1 == 0", "register:144:1 != 0"};
+    for (std::size_t path_index = 0U; path_index < expected_store_addresses.size(); ++path_index) {
+        const auto& path_store_addresses = expected_store_addresses[path_index];
+        const auto expected_predicate = expected_path_predicates[path_index];
+        const auto first = std::ranges::find_if((*graph)->operations, [&](const auto& item) {
+            return item.low_pcode.opcode == PcodeOpcode::store &&
+                   item.instruction_address.offset == path_store_addresses[0];
+        });
+        ASSERT_NE(first, (*graph)->operations.end());
+        const auto second = std::ranges::find_if((*graph)->operations, [&](const auto& item) {
+            return item.low_pcode.opcode == PcodeOpcode::store &&
+                   item.instruction_address.offset == path_store_addresses[1];
+        });
+        ASSERT_NE(second, (*graph)->operations.end());
+        // A passing route must retain both exact STORE identities and their adjacent destination byte ranges.
+        EXPECT_TRUE(std::ranges::any_of(contents->alternatives, [&](const auto& alternative) {
+            if (alternative.value.kind != GlobalDfgValueKind::memory_result ||
+                alternative.value.memory_components.size() != 2U)
+                return false;
+            return alternative.value.memory_components[0].source_store &&
+                   alternative.value.memory_components[1].source_store &&
+                   alternative.value.memory_components[0].source_store->id == first->id &&
+                   alternative.value.memory_components[1].source_store->id == second->id &&
+                   alternative.guard.find(expected_predicate) != std::string::npos &&
+                   alternative.value.memory_components[0].destination_byte_offset == 0U &&
+                   alternative.value.memory_components[0].size_bytes == 2U &&
+                   alternative.value.memory_components[1].destination_byte_offset == 2U &&
+                   alternative.value.memory_components[1].size_bytes == 2U;
+        })) << "Both adjacent source stores must be retained in address order for one branch.";
+    }
+    EXPECT_NE(contents->alternatives[0].guard, contents->alternatives[1].guard)
+        << "The left and right source maps must retain distinct CFG path predicates.";
+    GlobalDfgQueryPolicy bounded_policy;
+    bounded_policy.maximum_visited_states = 1U;
+    const auto budget_result = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")}, bounded_policy);
+    ASSERT_TRUE(budget_result);
+    EXPECT_TRUE(budget_result->has_unresolved_remainder);
+    EXPECT_EQ(budget_result->incomplete_reason, "visited_state_budget");
+    EXPECT_TRUE(std::ranges::any_of(budget_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "A small route budget must stop with explicit Unknown instead of a partial exact composition.";
+
+    const auto captured_spans = spans.spans();
+    // The aggregate span must identify the CFG composition mode and its bounded alternative count.
+    const auto query_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_value_at";
+    });
+    ASSERT_NE(query_span, captured_spans.end());
+    const auto path_count = std::ranges::find(query_span->attributes,
+                                              "recode.global_dfg.memory.cfg_path_alternative_count",
+                                              &telemetry::Field::key);
+    ASSERT_NE(path_count, query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(path_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(path_count->value), 2);
+}
+
+/// Verifies incomplete branch-local coverage never becomes a complete four-byte value at the join.
+/// Each branch contributes only one half-word, so the other half must remain caller-state Unknown.
+TEST(GlobalDfgMemory, DiamondPathsKeepUncoveredByteFragmentsUnknown) {
+    constexpr std::uint64_t entry = 0x4b20U;
+    constexpr std::uint64_t memory_address = 0x5340U;
+    constexpr std::uint64_t join = entry + 5U;
+    const auto condition = storage("register", 0x90U, 1U);
+    auto input = function_input(
+        "diamond_partial_memory", "ram", entry,
+        {one_operation_instruction("diamond_partial_memory", "ram", entry,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 3U), condition}),
+                                   conditional_flow("ram", entry + 3U)),
+         one_operation_instruction("diamond_partial_memory", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address),
+                                              storage("const", 0x1122U, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("diamond_partial_memory", "ram", entry + 2U,
+                                   operation(PcodeOpcode::branch, std::nullopt, {storage("const", join)}),
+                                   branch_flow("ram", join)),
+         one_operation_instruction("diamond_partial_memory", "ram", entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address + 2U),
+                                              storage("const", 0x3344U, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("diamond_partial_memory", "ram", entry + 4U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x18U, 1U),
+                                             {storage("const", 0U, 1U)})),
+         one_operation_instruction("diamond_partial_memory", "ram", join,
+                                   operation(PcodeOpcode::load, storage("unique", 0x20U, 4U),
+                                             {storage("const", 1U), storage("const", memory_address, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("diamond_partial_memory", "ram", join + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    // The query point is the join LOAD before any value is materialized from its output.
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    const auto contents = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    ASSERT_TRUE(contents);
+    EXPECT_TRUE(contents->has_unresolved_remainder);
+    EXPECT_EQ(contents->incomplete_reason, "partial_memory_byte_coverage");
+    // Both known halves remain path-local partial values instead of being combined across exclusive branches.
+    EXPECT_EQ(std::ranges::count_if(contents->alternatives, [](const auto& alternative) {
+                  return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                         alternative.value.memory_reaches_entry &&
+                         alternative.value.memory_components.size() == 1U &&
+                         alternative.value.memory_components.front().size_bytes == 2U &&
+                         alternative.certainty == GlobalDfgProofState::may;
+              }),
+              2U) << "Each branch may retain its own known half while the other half reaches entry.";
+    // Each partial value is paired with an Unknown entry remainder under the same path guard.
+    EXPECT_EQ(std::ranges::count_if(contents->alternatives, [](const auto& alternative) {
+                  return alternative.value.kind == GlobalDfgValueKind::unknown;
+              }),
+              2U) << "Each partial route needs an explicit unresolved remainder, not a fabricated four-byte value.";
+}
+
 /// Verifies a versioned PSM memory overlay joins stores through distinct SSA bases by exact region coordinates.
 /// The exact binding composes two byte fragments; closed disjoint regions are skipped, while open bindings retain
 /// an explicit may-alias route and stale overlays are rejected against the current graph/target snapshot.

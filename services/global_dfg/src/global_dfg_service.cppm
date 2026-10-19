@@ -3605,11 +3605,22 @@ public:
         result->target_snapshot_version = target_snapshot_version_;
         // Report bounded composition shape without emitting storage coordinates or source byte contents.
         std::size_t memory_fragment_count = 0U;
-        for (const auto& alternative : result->alternatives)
+        std::size_t cfg_path_alternative_count = 0U;
+        for (const auto& alternative : result->alternatives) {
             memory_fragment_count += alternative.value.memory_components.size();
+            if (alternative.value.detail.starts_with("cfg_path_") ||
+                alternative.value.detail.starts_with("partial_cfg_path_"))
+                ++cfg_path_alternative_count;
+        }
         span.attribute("recode.global_dfg.memory_fragment_count",
                        static_cast<std::int64_t>(memory_fragment_count));
         span.attribute("recode.global_dfg.memory_composition_applied", memory_fragment_count != 0U);
+        span.attribute("recode.global_dfg.memory.cfg_path_alternative_count",
+                       static_cast<std::int64_t>(cfg_path_alternative_count));
+        span.attribute("recode.global_dfg.memory.composition_mode",
+                       cfg_path_alternative_count != 0U ? "cfg_path"
+                       : memory_fragment_count != 0U  ? "straight_line"
+                                                     : "none");
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(target_snapshot_version_));
@@ -7301,15 +7312,459 @@ private:
         return result;
     }
 
-    /// Carries the work and optional exact result of a bounded straight-line memory-fragment probe.
+    /// Carries the work and optional exact result of a bounded memory-fragment probe.
     struct MemoryCompositionProbe final {
         /// Exact or caller-composable byte fragments recognized before conservative fallback.
         std::optional<GlobalDfgResolutionResult> composed_result;
-        /// Number of local operations inspected before completion or fallback.
+        /// Number of local route states and operations inspected before completion or fallback.
         std::size_t visited_states{};
         /// True when the probe exhausted the caller's shared state budget before proving coverage.
         bool budget_exhausted{};
     };
+
+    /// Resolves exact memory byte fragments while enumerating each bounded CFG predecessor route.
+    /// @param graph Immutable local graph owning the candidate STORE operations and byte sources.
+    /// @param position Block and operation ordinal at the selected query point.
+    /// @param location Absolute, exact symbolic-base, or semantic-region byte range being queried.
+    /// @param policy Shared state and alias limits for this query.
+    /// @param include_selected_operation True when the query is immediately after its selected operation.
+    /// @return Guarded per-path compositions when the CFG provides complete exact routes; otherwise an empty probe
+    ///         leaves calls, aliases, loops, and incomplete control flow to the conservative memory resolver.
+    [[nodiscard]] MemoryCompositionProbe probe_memory_composition_cfg_paths_locked(
+        const GlobalDfgLocalGraph& graph, std::pair<GlobalDfgId, std::size_t> position,
+        const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
+        bool include_selected_operation) const {
+        MemoryCompositionProbe probe;
+        const bool absolute_query = location.memory_contents && !location.memory_base && !location.memory_offset &&
+                                    location.storage.space.name() == "const";
+        const bool symbolic_query = location.memory_contents && location.memory_base && location.memory_offset;
+        const bool semantic_region_query = location.memory_contents && location.semantic_memory_range &&
+                                           location.semantic_memory_range->byte_offset;
+        if ((!absolute_query && !symbolic_query && !semantic_region_query) || location.storage.size == 0U ||
+            location.storage.size > 4096U || position.first == 0U || position.first > graph.blocks.size() ||
+            graph.cfg_incomplete)
+            return probe;
+
+        const auto& query_block = graph.blocks[static_cast<std::size_t>(position.first - 1U)];
+        // CFG joins require path-local byte maps; a single-entry block remains the cheaper straight-line case.
+        const bool has_local_predecessor = std::ranges::any_of(query_block.predecessors, [&](GlobalDfgId edge_id) {
+            return edge_id != 0U && edge_id <= graph.cfg_edges.size() &&
+                   graph.cfg_edges[static_cast<std::size_t>(edge_id - 1U)].source != 0U;
+        });
+        // The existing straight-line probe is cheaper and already handles function-entry partial compositions.
+        if (!has_local_predecessor)
+            return probe;
+
+        std::int64_t query_start{};
+        if (absolute_query) {
+            if (location.storage.offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return probe;
+            query_start = static_cast<std::int64_t>(location.storage.offset);
+        } else if (symbolic_query) {
+            query_start = *location.memory_offset;
+        } else {
+            query_start = *location.semantic_memory_range->byte_offset;
+        }
+        if (query_start > std::numeric_limits<std::int64_t>::max() -
+                              static_cast<std::int64_t>(location.storage.size))
+            return probe;
+        const auto query_end = query_start + static_cast<std::int64_t>(location.storage.size);
+
+        /// Identifies the exact source and STORE for one address-ordered destination byte.
+        struct ByteSource final {
+            /// SSA value supplied by the STORE that last wrote this byte on the selected path.
+            GlobalDfgId value{};
+            /// Byte displacement within the source STORE's content value.
+            std::uint32_t source_offset{};
+            /// STORE operation retained as durable provenance for later traversal and reports.
+            GlobalDfgId store_operation{};
+        };
+        /// Carries one path-specific byte map while the search moves backward through basic blocks.
+        struct MemoryPathState final {
+            /// Basic block whose operation sequence is currently inspected.
+            GlobalDfgId block{};
+            /// Number of operations preceding the selected query point in this block.
+            std::size_t operation_limit{};
+            /// Most recent exact writer for every destination byte, if known.
+            std::vector<std::optional<ByteSource>> byte_sources;
+            /// Conjunction of exact CFG predicates crossed by this route.
+            std::string guard{"true"};
+            /// Blocks already inspected on this route; a repeated block requires a fixed-point memory model.
+            std::vector<GlobalDfgId> ancestry;
+            /// Incoming edge selected before inspecting this block, so its predicate guards operations in the block.
+            std::optional<GlobalDfgId> incoming_edge;
+        };
+        /// Checks whether every destination byte has a latest exact STORE on this route.
+        const auto fully_covered = [](const auto& bytes) {
+            return std::ranges::all_of(bytes, [](const auto& source) { return source.has_value(); });
+        };
+        /// Checks whether a partial route has any exact bytes worth preserving beside its unknown remainder.
+        const auto has_known_fragment = [](const auto& bytes) {
+            return std::ranges::any_of(bytes, [](const auto& source) { return source.has_value(); });
+        };
+
+        MemoryPathState initial;
+        initial.block = position.first;
+        initial.operation_limit = std::min(position.second + (include_selected_operation ? 1U : 0U),
+                                           query_block.operations.size());
+        initial.byte_sources.resize(location.storage.size);
+        std::vector<MemoryPathState> pending{std::move(initial)};
+        GlobalDfgResolutionResult result;
+        std::size_t terminal_path_count{};
+        bool unsupported_boundary{};
+
+        /// Adds one route's fragment map and exposes any caller-provided bytes as an explicit unknown.
+        /// @param state Path state whose newest writes have been collected.
+        /// @param complete True when all queried bytes have local exact sources.
+        /// @param reaches_entry True when at least one byte remains caller-provided.
+        /// @return Appends a guarded memory-result alternative and any necessary unresolved remainder.
+        const auto append_path_result = [&](const MemoryPathState& state, bool complete, bool reaches_entry) {
+            if (!has_known_fragment(state.byte_sources))
+                return;
+            GlobalDfgSymbolicValue composed;
+            composed.kind = GlobalDfgValueKind::memory_result;
+            composed.function = graph.function;
+            composed.graph_version = graph.graph_version;
+            composed.storage = location.storage;
+            composed.memory_reaches_entry = reaches_entry;
+            composed.detail = complete
+                                  ? (absolute_query ? "cfg_path_address_ordered_byte_fragments; scalar endianness is not inferred"
+                                    : semantic_region_query
+                                        ? "cfg_path_semantic_region_byte_fragments; scalar endianness is not inferred"
+                                        : "cfg_path_symbolic_base_byte_fragments; scalar endianness is not inferred")
+                                  : "partial_cfg_path_byte_fragments; uncovered bytes reach caller state";
+            for (std::size_t start_offset = 0U; start_offset < state.byte_sources.size();) {
+                if (!state.byte_sources[start_offset]) {
+                    ++start_offset;
+                    continue;
+                }
+                const auto source_value = state.byte_sources[start_offset]->value;
+                const auto source_offset = state.byte_sources[start_offset]->source_offset;
+                const auto store_operation = state.byte_sources[start_offset]->store_operation;
+                std::size_t end_offset = start_offset + 1U;
+                while (end_offset < state.byte_sources.size() && state.byte_sources[end_offset] &&
+                       state.byte_sources[end_offset]->value == source_value &&
+                       state.byte_sources[end_offset]->source_offset == source_offset + end_offset - start_offset &&
+                       state.byte_sources[end_offset]->store_operation == store_operation)
+                    ++end_offset;
+                composed.memory_components.push_back(GlobalDfgMemoryComponent{
+                    GlobalDfgNodeRef{graph.function, graph.graph_version, source_value, false},
+                    static_cast<std::uint32_t>(start_offset), source_offset,
+                    static_cast<std::uint32_t>(end_offset - start_offset),
+                    GlobalDfgNodeRef{graph.function, graph.graph_version, store_operation, true}});
+                start_offset = end_offset;
+            }
+            GlobalDfgResolutionAlternative alternative;
+            alternative.value = std::move(composed);
+            alternative.guard = state.guard;
+            alternative.certainty = state.guard.starts_with("unknown") ? GlobalDfgProofState::unknown
+                                                                          : GlobalDfgProofState::may;
+            for (const auto& component : alternative.value.memory_components) {
+                alternative.provenance.push_back(component.source_value);
+                if (component.source_store)
+                    alternative.provenance.push_back(*component.source_store);
+                const auto source = find_value(graph, component.source_value.id);
+                if (source != graph.values.end() && source->defining_operation)
+                    alternative.provenance.push_back(
+                        GlobalDfgNodeRef{graph.function, graph.graph_version, *source->defining_operation, true});
+            }
+            append_alternative(result, std::move(alternative));
+            if (!complete) {
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "partial_memory_byte_coverage";
+                auto unknown = unknown_alternative(
+                    graph.function, location.storage,
+                    "uncovered memory bytes enter from caller state on this CFG path");
+                unknown.guard = state.guard;
+                append_alternative(result, std::move(unknown));
+            } else if (state.guard.starts_with("unknown")) {
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "unknown_memory_path_guard";
+                auto unknown = unknown_alternative(graph.function, location.storage,
+                                                   "CFG path guard is unresolved");
+                append_alternative(result, std::move(unknown));
+            }
+        };
+
+        /// Applies one exact STORE to the currently uncovered bytes, returning false at any possible alias boundary.
+        /// @param state Current guarded memory route being searched backward.
+        /// @param operation Candidate local operation, known to be a STORE with its required operands.
+        /// @return True when the write is disjoint or exactly modeled; false when its memory effect is unresolved.
+        const auto apply_store = [&](MemoryPathState& state, const GlobalDfgOperation& operation) {
+            if (location.memory_space && operation.low_pcode.memory_space &&
+                location.memory_space != operation.low_pcode.memory_space)
+                return true;
+            if (location.memory_space != operation.low_pcode.memory_space)
+                return false;
+
+            const auto write_size = operation.low_pcode.inputs[2].size;
+            if (write_size == 0U)
+                return false;
+            std::int64_t write_start{};
+            if (absolute_query) {
+                const auto& address = operation.low_pcode.inputs[1];
+                if (address.space.name() != "const" ||
+                    address.offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return false;
+                write_start = static_cast<std::int64_t>(address.offset);
+            } else if (symbolic_query) {
+                // Identical normalized bases prove address order; a different or opaque base must remain may-alias.
+                const auto access_index = operation.memory_access
+                                              ? graph.memory_access_index.find(*operation.memory_access)
+                                              : graph.memory_access_index.end();
+                if (access_index == graph.memory_access_index.end() ||
+                    access_index->second >= graph.memory_accesses.size())
+                    return false;
+                const auto& access = graph.memory_accesses[access_index->second];
+                if (access.normalized_base != location.memory_base || !access.normalized_offset)
+                    return false;
+                write_start = *access.normalized_offset;
+            } else {
+                // Semantic coordinates compose only when the overlay closes this access to one exact region.
+                const auto access_index = operation.memory_access
+                                              ? graph.memory_access_index.find(*operation.memory_access)
+                                              : graph.memory_access_index.end();
+                if (access_index == graph.memory_access_index.end() ||
+                    access_index->second >= graph.memory_accesses.size())
+                    return false;
+                const auto& access = graph.memory_accesses[access_index->second];
+                const auto write_range = memory_region_coordinate_locked(graph, access, policy);
+                if (!write_range)
+                    return false;
+                const auto relation = compare_memory_region_ranges(*location.semantic_memory_range, *write_range);
+                if (relation == MemoryRegionRelation::no_alias)
+                    return true;
+                if (relation == MemoryRegionRelation::possible_alias)
+                    return false;
+                write_start = *write_range->byte_offset;
+            }
+            if (write_start > std::numeric_limits<std::int64_t>::max() -
+                                  static_cast<std::int64_t>(write_size))
+                return false;
+
+            const auto guard = graph.operation_guards.find(operation.id);
+            if (guard == graph.operation_guards.end() || !guard->second.complete ||
+                guard->second.expression.starts_with("unknown")) {
+                // An unknown operation context cannot establish whether this STORE participates on the route.
+                return false;
+            }
+            if (guard->second.expression != "true")
+                state.guard = state.guard == "true"
+                                  ? guard->second.expression
+                                  : conjoin_guard_expressions(state.guard + " && " + guard->second.expression);
+            if (state.guard.starts_with("unknown"))
+                return false;
+            const auto overlap_start = std::max(query_start, write_start);
+            const auto overlap_end = std::min(query_end, write_start + static_cast<std::int64_t>(write_size));
+            if (overlap_start >= overlap_end)
+                return true;
+            const auto source = find_value(graph, operation.inputs[2]);
+            if (source == graph.values.end())
+                return false;
+            for (auto byte = overlap_start; byte < overlap_end; ++byte) {
+                const auto destination_offset = static_cast<std::size_t>(byte - query_start);
+                if (!state.byte_sources[destination_offset])
+                    state.byte_sources[destination_offset] = ByteSource{
+                        source->id, static_cast<std::uint32_t>(byte - write_start), operation.id};
+            }
+            return true;
+        };
+
+        while (!pending.empty()) {
+            if (probe.visited_states >= policy.maximum_visited_states) {
+                probe.budget_exhausted = true;
+                return probe;
+            }
+            auto state = std::move(pending.back());
+            pending.pop_back();
+            ++probe.visited_states;
+            if (state.block == 0U || state.block > graph.blocks.size())
+                return probe;
+            if (std::ranges::find(state.ancestry, state.block) != state.ancestry.end()) {
+                // A loop can contribute a newer write on a later iteration, so only an explicit unknown is sound.
+                ++terminal_path_count;
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "memory_definition_cycle";
+                auto unknown = unknown_alternative(
+                    graph.function, location.storage,
+                    "memory history re-enters a CFG block before reaching a definition");
+                unknown.guard = state.guard;
+                append_alternative(result, std::move(unknown));
+                continue;
+            }
+            const auto& block = graph.blocks[static_cast<std::size_t>(state.block - 1U)];
+            if (!state.incoming_edge) {
+                if (block.predecessors.empty()) {
+                    state.incoming_edge = 0U;
+                } else {
+                    // Select and accumulate the block-entry predicate before inspecting operations controlled by it.
+                    for (const auto edge_id : block.predecessors) {
+                        if (edge_id == 0U || edge_id > graph.cfg_edges.size())
+                            return probe;
+                        const auto& edge = graph.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                        if (!edge.destination || *edge.destination != state.block ||
+                            edge.transfer_kind != GlobalDfgControlTransferKind::normal) {
+                            unsupported_boundary = true;
+                            break;
+                        }
+                        auto predecessor_state = state;
+                        predecessor_state.incoming_edge = edge_id;
+                        if (edge.guard_expression == "unknown" || edge.guard_expression.starts_with("unknown")) {
+                            predecessor_state.guard = "unknown(cfg_edge_guard)";
+                        } else if (edge.guard_expression != "true") {
+                            predecessor_state.guard =
+                                predecessor_state.guard == "true"
+                                    ? edge.guard_expression
+                                    : conjoin_guard_expressions(predecessor_state.guard + " && " +
+                                                                edge.guard_expression);
+                        }
+                        if (pending.size() >= policy.maximum_visited_states -
+                                                  std::min(probe.visited_states,
+                                                           policy.maximum_visited_states)) {
+                            probe.budget_exhausted = true;
+                            return probe;
+                        }
+                        pending.push_back(std::move(predecessor_state));
+                    }
+                    if (unsupported_boundary)
+                        break;
+                    continue;
+                }
+            }
+
+            state.ancestry.push_back(state.block);
+            bool path_stopped_at_boundary{};
+            while (state.operation_limit > 0U && !fully_covered(state.byte_sources)) {
+                if (probe.visited_states >= policy.maximum_visited_states) {
+                    probe.budget_exhausted = true;
+                    return probe;
+                }
+                const auto operation_id = block.operations[--state.operation_limit];
+                ++probe.visited_states;
+                if (operation_id == 0U || operation_id > graph.operations.size())
+                    return probe;
+                const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
+                // Calls, volatile accesses, and atomics can alter bytes outside the locally ordered STORE chain.
+                if (((operation.low_pcode.volatile_access || operation.low_pcode.atomic_access) &&
+                     (!operation.low_pcode.memory_space ||
+                      operation.low_pcode.memory_space == location.memory_space)) ||
+                    std::ranges::find(graph.call_boundaries, operation_id,
+                                     &GlobalDfgCallBoundary::operation) != graph.call_boundaries.end()) {
+                    path_stopped_at_boundary = true;
+                    break;
+                }
+                if (operation.low_pcode.opcode != PcodeOpcode::store ||
+                    operation.low_pcode.inputs.size() < 3U || operation.inputs.size() < 3U)
+                    continue;
+                if (!apply_store(state, operation)) {
+                    path_stopped_at_boundary = true;
+                    break;
+                }
+            }
+            if (path_stopped_at_boundary) {
+                unsupported_boundary = true;
+                break;
+            }
+            if (fully_covered(state.byte_sources)) {
+                ++terminal_path_count;
+                append_path_result(state, true, false);
+                continue;
+            }
+            if (!state.incoming_edge || *state.incoming_edge == 0U) {
+                ++terminal_path_count;
+                if (has_known_fragment(state.byte_sources)) {
+                    append_path_result(state, false, true);
+                } else {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "memory_entry_state_reaches_query";
+                    auto unknown = unknown_alternative(
+                        graph.function, location.storage,
+                        "memory bytes enter from caller state without a local STORE");
+                    unknown.guard = state.guard;
+                    append_alternative(result, std::move(unknown));
+                }
+                continue;
+            }
+
+            const auto& incoming = graph.cfg_edges[static_cast<std::size_t>(*state.incoming_edge - 1U)];
+            if (incoming.source == 0U) {
+                ++terminal_path_count;
+                if (has_known_fragment(state.byte_sources)) {
+                    append_path_result(state, false, true);
+                } else {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "memory_entry_state_reaches_query";
+                    auto unknown = unknown_alternative(
+                        graph.function, location.storage,
+                        "memory bytes enter from caller state without a local STORE");
+                    unknown.guard = state.guard;
+                    append_alternative(result, std::move(unknown));
+                }
+                continue;
+            }
+            if (incoming.source > graph.blocks.size()) {
+                unsupported_boundary = true;
+                break;
+            }
+            const auto& predecessor = graph.blocks[static_cast<std::size_t>(incoming.source - 1U)];
+            state.block = incoming.source;
+            state.operation_limit = predecessor.operations.size();
+            state.incoming_edge.reset();
+            pending.push_back(std::move(state));
+        }
+        if (unsupported_boundary || terminal_path_count == 0U)
+            return probe;
+        result.visited_states = probe.visited_states;
+        if (!std::ranges::any_of(result.alternatives, [](const auto& alternative) {
+                return alternative.value.kind == GlobalDfgValueKind::memory_result;
+            }))
+            return probe;
+
+        const bool one_complete_value_on_all_routes = !result.has_unresolved_remainder &&
+            std::ranges::all_of(result.alternatives, [&](const auto& alternative) {
+                return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                       !alternative.value.memory_reaches_entry &&
+                       alternative.value.memory_components ==
+                           result.alternatives.front().value.memory_components;
+            });
+        if (one_complete_value_on_all_routes) {
+            result.alternatives.resize(1U);
+            result.alternatives.front().guard = "true";
+            result.alternatives.front().certainty = GlobalDfgProofState::must;
+        } else {
+            for (auto& alternative : result.alternatives) {
+                if (alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                    alternative.certainty != GlobalDfgProofState::unknown)
+                    alternative.certainty = GlobalDfgProofState::may;
+            }
+        }
+
+        // Whole-value stores remain on the ordinary resolver path, which can return their existing scalar nodes.
+        const bool only_legacy_whole_values = !result.has_unresolved_remainder &&
+            std::ranges::all_of(result.alternatives, [&](const auto& alternative) {
+                if (alternative.value.kind != GlobalDfgValueKind::memory_result ||
+                    alternative.value.memory_components.size() != 1U)
+                    return false;
+                const auto& only = alternative.value.memory_components.front();
+                const auto source_graph = functions_.find(function_key(only.source_value.function));
+                if (source_graph == functions_.end() ||
+                    source_graph->second->graph_version != only.source_value.graph_version)
+                    return false;
+                const auto source_value = find_value(*source_graph->second, only.source_value.id);
+                return source_value != source_graph->second->values.end() && source_value->storage &&
+                       only.destination_byte_offset == 0U && only.source_byte_offset == 0U &&
+                       only.size_bytes == location.storage.size && only.size_bytes == source_value->storage->size;
+            });
+        if (only_legacy_whole_values)
+            return probe;
+        probe.composed_result = std::move(result);
+        return probe;
+    }
 
     /// Resolves address-ordered fragments from unconditional stores to one constant or exact symbolic byte range.
     /// @param graph Immutable local graph owning candidate stores and their SSA content values.
@@ -7317,13 +7772,17 @@ private:
     /// @param location Absolute constant-space bytes or an exact object-relative base-plus-offset range.
     /// @param policy Shared per-query work and alias limits.
     /// @param include_selected_operation True when the query point is after its selected operation.
-    /// @return Composed fragments when one straight-line path proves their sources; otherwise an empty probe asks
-    ///         the ordinary memory resolver to preserve CFG, call, alias, or caller-entry uncertainty.
+    /// @return Composed fragments when one local history proves their sources; otherwise an empty probe asks the
+    ///         ordinary memory resolver to preserve CFG, call, alias, or caller-entry uncertainty.
     [[nodiscard]] MemoryCompositionProbe probe_memory_composition_locked(
         const GlobalDfgLocalGraph& graph, std::pair<GlobalDfgId, std::size_t> position,
         const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
         bool include_selected_operation) const {
         MemoryCompositionProbe probe;
+        const auto cfg_path_probe = probe_memory_composition_cfg_paths_locked(
+            graph, position, location, policy, include_selected_operation);
+        if (cfg_path_probe.composed_result || cfg_path_probe.budget_exhausted)
+            return cfg_path_probe;
         const bool absolute_query = location.memory_contents && !location.memory_base && !location.memory_offset &&
                                     location.storage.space.name() == "const";
         const bool symbolic_query = location.memory_contents && location.memory_base && location.memory_offset;
