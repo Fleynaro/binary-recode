@@ -7,8 +7,8 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v20-f3ba9c2f70535c169139db2b49901cfce011f5574ee959400694548f93349a7a` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-65ddc6514cbafbc1f26b0fa466ea063ec863ddbae878798542c742f6f0be2e73` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -393,9 +393,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G0 | 8 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: (true && register:16:4 <u value:v2[unique:slot1:4]))<br/>data pointer (unspecified width, must, C1: (true && register:16:4 <u value:v2[unique:slot1:4])) | `(true && register:16:4 <u value:v2[unique:slot1:4])` | must | machine observation |
@@ -411,10 +411,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G7 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G7 | 24 | 4 bytes | whole access | O166 * 16 | read | unknown (no typed use) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
 | G7 | 28 | 4 bytes | whole access | O166 * 16 | read | integer (32 bits, must) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
-| G7 | 28 | 4 bytes | [1,32) | O166 * 16 | read | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
+| G7 | 28 | 4 bytes | memory[1,32) | O166 * 16 | read | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_read_guard)` | must | machine observation |
 | G7 | 28 | 4 bytes | whole access | O166 * 16 | write | integer (32 bits, must) | `((true && register:16:4 <u value:v2[unique:slot1:4]) && register:16:4 <u const:32:4)` | must | machine observation |
-| G7 | 28 | 4 bytes | [0,1) | O166 * 16 | write | integer (1 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
-| G7 | 28 | 4 bytes | [1,32) | O166 * 16 | write | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G7 | 28 | 4 bytes | memory[0,1) | O166 * 16 | write | integer (1 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
+| G7 | 28 | 4 bytes | memory[1,32) | O166 * 16 | write | integer (31 logical bits, 32-bit carrier, must) | `unknown(packed_write_guard)` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -427,7 +427,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S2 | G4 | 1 | no | +0x8/4B / R | F7 |
 | S3 | G5 | 1 | yes | +0x4/4B strides{16,128} / R | F8 |
 | S4 | G6 | 2 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{20} / R | F9, F10 |
-| S5 | G7 | 5 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{16} / R<br>+0x1c/4B strides{16} / RW / integer<br>+0x1c/4B bits[0,1) strides{16} / W / integer<br>+0x1c/4B bits[1,32) strides{16} / RW / integer | F11, F12, F13, F14, F15, F16, F17 |
+| S5 | G7 | 5 | yes | +0x0/4B / R / integer<br>+0x18/4B strides{16} / R<br>+0x1c/4B strides{16} / RW / integer<br>+0x1c/4B memory[0,1) strides{16} / W / integer<br>+0x1c/4B memory[1,32) strides{16} / RW / integer | F11, F12, F13, F14, F15, F16, F17 |
 
 ## Object origin evidence
 

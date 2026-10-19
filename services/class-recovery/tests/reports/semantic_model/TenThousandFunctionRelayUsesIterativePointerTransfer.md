@@ -7,8 +7,8 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v20-7bbaff0acb0e4144aed5baa2025a3fb3ca81b59e52d75264538d59019313a64c` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-f4aaef8dd625785b4359976acfa3290eb5fbd3e5917be6aa0b3f9492442dd9eb` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -687,9 +687,9 @@ _Showing 128 evenly sampled rows out of 10000; model counts and test assertions 
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G78 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #3941 / original machine field #0 / source guard context C0 `true` via call O2 / actual O2 / delta 0 |

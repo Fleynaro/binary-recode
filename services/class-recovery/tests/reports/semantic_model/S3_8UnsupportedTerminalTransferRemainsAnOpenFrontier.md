@@ -7,8 +7,8 @@ A precise +0x08 field read executes before an opaque terminal transfer. The prov
 | Item | Value |
 |---|---|
 | Program identity | `s3-8-unsupported-terminal-transfer-frontier` |
-| Model identity | `psm-model-sha256-v20-69ad1a52b0e25407127014ddaca8ee25a9c6e807808a829689bff5f1578a2d20` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-808be9c3ad012b6cb08c07bb1f9c487ab17068b3e1142f32b1beec7c0f701787` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -102,9 +102,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |

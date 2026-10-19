@@ -7,8 +7,8 @@ One external function injects a concrete object pointer into an A-to-B-to-C-to-A
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v20-73bdcb191dd0e8586e622a5b971cf3bf9afda0d7ab00319b1de4f85e91d3bd16` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-7a5522835ada21bd84a2e062f39e7e7100877df9e222c2056e507ee394cf2fb4` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -210,9 +210,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 0 |

@@ -7,8 +7,8 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-0f31189db6fa2c5ab2f30a97ec415281ae1758666d7f1159ba5d6f1dfa0788d3` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-0a05e29a68d5538703bb1f15026e38caaf42d98bae274a9fb58374279cfb56d3` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -117,9 +117,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v2[unique:slot1:4] == const:1:4)` | must | machine observation |

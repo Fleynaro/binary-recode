@@ -63,6 +63,11 @@ Markdown golden snapshot comparison.
   reversal, a masked `[1,4)` value-bit range mapped to physical `[9,12)` without reversing intra-byte positions, and
   an unresolved frontier that prevents unknown endianness from being displayed as little-endian. Its raw value-flow
   companion is under [global_dfg/bitfields/](global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
+- [Big-endian scattered packed update](semantic_model/PackedBigEndianScatteredReadAndWriteRanges.md) keeps one
+  eight-bit logical field as two paired value-to-memory bit segments through both a LOAD projection and an INSERT/STORE
+  update. Its raw [bit-range report](global_dfg/bitfields/PackedBigEndianScatteredReadAndWriteRanges.md) shows the
+  exact extraction and composition routes, marks arithmetic as computed influence, and includes backward/forward
+  traversal diagrams with their remaining memory and dependency frontiers.
 - [Tagged-pointer report](semantic_model/TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate.md) preserves the
   `[3,64)` exact range map from `INT_AND`, rejects full pointer identity, and keeps the pointee view behind an explicit
   opaque-address frontier. [Signed-relative-pointer report](semantic_model/RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate.md)

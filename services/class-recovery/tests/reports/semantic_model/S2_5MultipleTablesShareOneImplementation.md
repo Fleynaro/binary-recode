@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v20-47abb74a3ace489b67f0f24ad3f1bfeb5ca52129f8d8eef2009afb03ab0bf9ab` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-adcfc9164a5d06a3112ae61c72283f18f6e8899f34503a989a83bc483ca61c1e` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -295,9 +295,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G0 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O5 / actual O4 / delta 0 |

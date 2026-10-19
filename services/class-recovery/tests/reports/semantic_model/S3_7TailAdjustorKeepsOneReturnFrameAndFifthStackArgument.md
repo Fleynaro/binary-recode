@@ -7,8 +7,8 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-tail-adjustor-matched-continuation` |
-| Model identity | `psm-model-sha256-v20-d86f07836829c802b63b0a7d2fe11a1401837e568912884e5134dd92ceaa1188` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-d13fc303c7313d4890aba2ab150c8eb407bb28d77fb1458a3ad9af5648868ed2` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -206,9 +206,9 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G1 | 64 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |

@@ -275,7 +275,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->type_evidence, [](const SemanticTypeEvidence& evidence) {

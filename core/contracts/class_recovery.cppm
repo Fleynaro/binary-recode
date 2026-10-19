@@ -628,6 +628,25 @@ struct SemanticBitRange final {
     friend bool operator==(const SemanticBitRange&, const SemanticBitRange&) = default;
 };
 
+/// Maps one half-open value-bit interval to the physical bit interval that stores those bits.
+struct SemanticBitRangeMapping final {
+    /// Selected range in the logical SSA value carried by the field observation.
+    SemanticBitRange value_bits;
+    /// Corresponding range relative to the physical memory access container.
+    SemanticBitRange memory_bits;
+
+    /// Orders mappings by logical source position so scatter ranges have deterministic persistence and rendering.
+    bool operator<(const SemanticBitRangeMapping& right) const {
+        return std::tie(value_bits.begin_bit, value_bits.end_bit,
+                        memory_bits.begin_bit, memory_bits.end_bit) <
+               std::tie(right.value_bits.begin_bit, right.value_bits.end_bit,
+                        right.memory_bits.begin_bit, right.memory_bits.end_bit);
+    }
+
+    /// Compares both coordinate spaces to preserve the exact value-to-memory relation.
+    friend bool operator==(const SemanticBitRangeMapping&, const SemanticBitRangeMapping&) = default;
+};
+
 /// Binds one source graph node to dense model relations and an optional selected bit range.
 struct SemanticOccurrence final {
     /// Index into the model's deduplicated function manifest.
@@ -934,8 +953,10 @@ struct SemanticObservedLayoutField final {
     std::int64_t byte_offset{};
     /// Physical byte width accessed by the contributing LOAD or STORE operations.
     std::uint32_t access_width_bytes{};
-    /// Selected logical lane for packed accesses; absent for a whole-container observation.
+    /// Physical bit range for a contiguous packed lane; absent for whole accesses and scattered lanes.
     std::optional<SemanticBitRange> logical_bits;
+    /// Source-to-memory coordinate pieces when byte-order projection scatters one logical field across intervals.
+    std::vector<SemanticBitRangeMapping> bit_mappings;
     /// Canonically ordered affine index strides; the index values remain in field provenance rows.
     std::vector<std::int64_t> index_strides;
     /// Distinct machine-use interpretations observed for the accessed contents, if any.
@@ -1116,8 +1137,10 @@ struct SemanticFieldObservation final {
     std::int64_t byte_offset{};
     /// Physical memory access width, in bytes.
     std::uint32_t access_width_bytes{};
-    /// Logical selected bits for packed observations; absent for a whole-byte access.
+    /// Physical bit range for a contiguous packed observation; absent for whole-byte and scattered observations.
     std::optional<SemanticBitRange> logical_bits;
+    /// Coordinate-paired segments for a packed logical field whose physical projection is not contiguous.
+    std::vector<SemanticBitRangeMapping> bit_mappings;
     /// Byte stride for an affine indexed field observation, when proven.
     std::optional<std::int64_t> array_stride_bytes;
     /// Independent index terms for multidimensional or strength-reduced accesses.
@@ -1760,7 +1783,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v21"};
+    std::string rule_set_version{"program-semantic-model.rules.v22"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.

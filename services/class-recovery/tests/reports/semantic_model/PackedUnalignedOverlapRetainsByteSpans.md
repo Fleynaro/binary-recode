@@ -7,8 +7,8 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Item | Value |
 |---|---|
 | Program identity | `S1.12_packed_wire_and_overlap_views_v1` |
-| Model identity | `psm-model-sha256-v20-c470cce67de2f186e4464abbb633e56c33b5049c7bdda3b442954ae99fbb1386` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-e001f374b3a055b44a1001a415015fe95a6efb8cf91bf9b05b50710b78186cce` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -200,15 +200,15 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 1 bytes | whole access |  | read | integer (8 bits, must) | `true` | must | machine observation |
 | G0 | 0 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G0 | 1 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 | G0 | 3 | 1 bytes | whole access |  | read | integer (8 bits, must) | `true` | must | machine observation |
-| G0 | 3 | 1 bytes | [2,5) |  | read | integer (3 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 1 bytes | memory[2,5) |  | read | integer (3 logical bits, 32-bit carrier, must) | `true` | must | machine observation |
 | G0 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G1 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && register:16:8 == const:0:8)` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | floating point (64 bits, must) | `(true && register:16:8 != const:0:8)` | must | machine observation |
@@ -220,7 +220,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 6 | yes | +0x0/1B / R / integer<br>+0x0/8B / R / integer<br>+0x1/2B / R / integer<br>+0x3/1B / R / integer<br>+0x3/1B bits[2,5) / R / integer<br>+0x4/4B / R / integer | F0, F1, F2, F3, F4, F8 |
+| S0 | G0 | 6 | yes | +0x0/1B / R / integer<br>+0x0/8B / R / integer<br>+0x1/2B / R / integer<br>+0x3/1B / R / integer<br>+0x3/1B memory[2,5) / R / integer<br>+0x4/4B / R / integer | F0, F1, F2, F3, F4, F8 |
 | S1 | G1 | 3 | yes | +0x0/4B / R / integer<br>+0x0/8B / R / floating point<br>+0x4/4B / R / integer | F5, F6, F7 |
 
 ## Object origin evidence

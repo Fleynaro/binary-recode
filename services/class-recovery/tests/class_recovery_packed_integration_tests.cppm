@@ -1,6 +1,6 @@
 // Module purpose: This module keeps packed and wide-memory integration scenarios separate from broad class-recovery
-// stress fixtures. It verifies that a word-sized copy remains intact while later SUBPIECE uses recover narrower
-// logical lanes with exact Global DFG provenance and reviewable semantic/raw reports.
+// stress fixtures. It verifies that word-sized copies, byte-order projections, and read-modify-write bitfields retain
+// their exact Global DFG provenance and produce reviewable paired semantic/raw reports.
 module;
 
 #include <gtest/gtest.h>
@@ -106,6 +106,46 @@ using recode::services::global_dfg::tests::storage;
         }, return_flow()),
     });
     input.memory_big_endian = memory_big_endian;
+    const auto profile = microsoft_x64_test_profile();
+    if (profile && *profile)
+        input.calling_convention_profile = **profile;
+    return input;
+}
+
+/// Builds a big-endian 16-bit read-modify-write path whose selected eight value bits cross a byte boundary.
+/// @param entry Stable function entry used for Low P-code operation identities.
+/// @return Machine-only fixture with exact shift, mask, arithmetic, INSERT, LOAD, and STORE operations.
+/// @pre Microsoft x64 RCX contains the object pointer and the target memory byte order is big-endian.
+/// @post The field value bits [0,8) map to two distinct physical intervals in the same two-byte access.
+[[nodiscard]] GlobalDfgFunctionInput big_endian_scattered_field_fixture(std::uint64_t entry) {
+    constexpr std::string_view name{"big_endian_scattered_field_update"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_word = storage("unique", entry + 0x108U, 2U);
+    const auto shifted_lane = storage("unique", entry + 0x110U, 2U);
+    const auto lane_value = storage("unique", entry + 0x118U, 2U);
+    const auto updated_lane = storage("unique", entry + 0x120U, 2U);
+    const auto recomposed_word = storage("unique", entry + 0x128U, 2U);
+    auto input = function_input(std::string{name}, "ram", entry, {
+        instruction(std::string{name}, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, loaded_word,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_right, shifted_lane,
+                      {loaded_word, storage("const", 4U, 2U)}),
+            operation(PcodeOpcode::int_and, lane_value,
+                      {shifted_lane, storage("const", 0xffU, 2U)}),
+            operation(PcodeOpcode::int_add, updated_lane,
+                      {lane_value, storage("const", 1U, 2U)}),
+            operation(PcodeOpcode::insert, recomposed_word,
+                      {loaded_word, updated_lane, storage("const", 4U, 4U), storage("const", 8U, 4U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, recomposed_word}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = true;
     const auto profile = microsoft_x64_test_profile();
     if (profile && *profile)
         input.calling_convention_profile = **profile;
@@ -794,6 +834,198 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndia
                             {"A missing endianness fact defaults to little-endian.",
                              "Big-endian mapping reverses bit numbering inside each byte."},
                             flow_origins, traversal_origins, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Verifies a logical field crossing a big-endian byte boundary stays an exact scatter/gather fact for both reads
+/// and writes, survives the current snapshot format, and remains navigable through raw transparent value flow.
+/// The fixture increments the extracted eight-bit field before INSERT writes it back into the original 16-bit word.
+TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianScatteredReadAndWriteRanges) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0x824000U;
+    const auto input = big_endian_scattered_field_fixture(entry);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->memory_big_endian, std::optional<bool>{true});
+
+    const auto load = find_local_graph_operation(
+        *graph, PcodeOpcode::load, StorageLocation{"unique", entry + 0x108U, 2U});
+    const auto shift = find_local_graph_operation(
+        *graph, PcodeOpcode::int_right, StorageLocation{"unique", entry + 0x110U, 2U});
+    const auto mask = find_local_graph_operation(
+        *graph, PcodeOpcode::int_and, StorageLocation{"unique", entry + 0x118U, 2U});
+    const auto add = find_local_graph_operation(
+        *graph, PcodeOpcode::int_add, StorageLocation{"unique", entry + 0x120U, 2U});
+    const auto insert = find_local_graph_operation(
+        *graph, PcodeOpcode::insert, StorageLocation{"unique", entry + 0x128U, 2U});
+    const auto store = find_local_graph_operation(*graph, PcodeOpcode::store);
+    ASSERT_NE(load, nullptr);
+    ASSERT_NE(shift, nullptr);
+    ASSERT_NE(mask, nullptr);
+    ASSERT_NE(add, nullptr);
+    ASSERT_NE(insert, nullptr);
+    ASSERT_NE(store, nullptr);
+    const auto loaded_word = find_local_operation_output(*graph, load->id);
+    const auto logical_lane = find_local_operation_output(*graph, mask->id);
+    const auto updated_lane = find_local_operation_output(*graph, add->id);
+    ASSERT_TRUE(loaded_word);
+    ASSERT_TRUE(logical_lane);
+    ASSERT_TRUE(updated_lane);
+
+    const auto model_result = class_recovery->build(*global_dfg, "packed-big-endian-scatter-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto function = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& candidate) {
+        return candidate.function == input.function.key;
+    });
+    ASSERT_NE(function, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(std::ranges::distance(model.functions.begin(), function));
+    /// Resolves one local operation to its durable model occurrence within the fixture function.
+    /// @param operation_id Graph-local ID of the LOAD or STORE operation.
+    /// @return Dense semantic operation occurrence, or no value if model construction omitted the operation.
+    const auto operation_occurrence = [&](GlobalDfgId operation_id) -> std::optional<std::uint32_t> {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::operation &&
+                   candidate.local_id == operation_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::ranges::distance(model.occurrences.begin(), occurrence));
+    };
+    const auto load_occurrence = operation_occurrence(load->id);
+    const auto store_occurrence = operation_occurrence(store->id);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    const std::vector<SemanticBitRangeMapping> expected_mappings{
+        {{0U, 4U}, {12U, 16U}},
+        {{4U, 8U}, {0U, 4U}},
+    };
+    const auto read_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *load_occurrence && !field.is_write && field.byte_offset == 0x20 &&
+               field.access_width_bytes == 2U && field.bit_mappings == expected_mappings;
+    });
+    const auto write_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *store_occurrence && field.is_write && field.byte_offset == 0x20 &&
+               field.access_width_bytes == 2U && field.bit_mappings == expected_mappings;
+    });
+    ASSERT_NE(read_field, model.fields.end())
+        << "The read lane must retain both physical pieces instead of becoming a false contiguous interval.";
+    ASSERT_NE(write_field, model.fields.end())
+        << "INSERT must map the updated field back to the same two physical byte fragments.";
+    EXPECT_FALSE(read_field->logical_bits);
+    EXPECT_FALSE(write_field->logical_bits);
+    EXPECT_EQ(read_field->content_occurrence.has_value(), true);
+    EXPECT_EQ(write_field->content_occurrence.has_value(), true);
+    EXPECT_FALSE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "unsupported_memory_bit_projection" ||
+               frontier.reason == "unknown_memory_endianness";
+    }));
+
+    const auto backward_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, *logical_lane, graph->graph_version, {{0U, 8U}}});
+    const auto forward_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, *logical_lane, graph->graph_version, {{0U, 8U}}});
+    EXPECT_TRUE(backward_flow.incomplete)
+        << "A function-local LOAD has no whole-program reaching definition before its memory-content frontier.";
+    EXPECT_EQ(backward_flow.incomplete_reason, "unresolved_memory_content_range");
+    EXPECT_TRUE(forward_flow.incomplete)
+        << "Computed arithmetic remains an influence edge while unsupported side dependencies stay explicit.";
+    EXPECT_EQ(forward_flow.incomplete_reason, "unmodeled_dependency_relation");
+    EXPECT_TRUE(std::ranges::any_of(backward_flow.transitions, [](const auto& transition) {
+        return transition.operation == PcodeOpcode::int_right &&
+               transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping;
+    })) << "Backward traversal must expose the right-shift extraction that selects the cross-byte lane.";
+    EXPECT_TRUE(std::ranges::any_of(backward_flow.transitions, [](const auto& transition) {
+        return transition.operation == PcodeOpcode::load;
+    })) << "The selected lane's backward route must reach its physical LOAD origin.";
+    EXPECT_TRUE(std::ranges::any_of(forward_flow.transitions, [](const auto& transition) {
+        return transition.operation == PcodeOpcode::int_add &&
+               transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support;
+    })) << "Incrementing the packed value is a computed dependency, never an exact-copy edge.";
+    EXPECT_TRUE(std::ranges::any_of(forward_flow.transitions, [](const auto& transition) {
+        return transition.operation == PcodeOpcode::insert;
+    })) << "The updated lane must continue through INSERT during forward traversal.";
+    EXPECT_TRUE(std::ranges::any_of(forward_flow.transitions, [](const auto& transition) {
+        return transition.operation == PcodeOpcode::store;
+    })) << "The recomposed packed word must reach its STORE consumer.";
+
+    const auto encoded = class_recovery->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
+    const auto decoded = class_recovery->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*decoded)->fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *load_occurrence && !field.is_write &&
+               field.bit_mappings == expected_mappings;
+    })) << "Schema-v32 snapshots preserve both coordinate spaces for every scatter segment.";
+    const auto schema_v31 = recode::services::class_recovery::tests::schema_v31_snapshot_from_v32(*encoded);
+    ASSERT_TRUE(schema_v31) << "The compatibility fixture removes only metadata unavailable before schema v32.";
+    const auto decoded_v31 = class_recovery->decode_snapshot(*schema_v31);
+    ASSERT_TRUE(decoded_v31) << decoded_v31.error().message;
+    EXPECT_EQ((*decoded_v31)->rule_set_version, "program-semantic-model.rules.v21");
+    EXPECT_TRUE(std::ranges::none_of((*decoded_v31)->fields, [](const SemanticFieldObservation& field) {
+        return !field.bit_mappings.empty();
+    })) << "Schema-v31 cannot fabricate value-to-memory segments it never stored.";
+    EXPECT_TRUE((*decoded_v31)->observed_layout_shapes.empty())
+        << "The downgrade drops derived shape summaries because their v32 scatter slots cannot be represented.";
+    const auto packed_span = std::ranges::find(spans.spans(), "class_recovery.packed_value_projection",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(packed_span, spans.spans().end());
+    const auto scatter_count = std::ranges::find(packed_span->attributes,
+                                                "class_recovery.scatter_mapping_field_count",
+                                                &telemetry::Field::key);
+    ASSERT_NE(scatter_count, packed_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(scatter_count->value));
+    EXPECT_GE(std::get<std::int64_t>(scatter_count->value), 2);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               (log.message == "Packed value-flow projection completed" ||
+                log.message == "Packed value-flow projection retained unresolved frontiers") &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "scatter_mapping_field_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) >= 2;
+               });
+    })) << "The packed-flow stage log reports how many fields required scatter mappings.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {input, graph,
+         "struct BigEndianPackedRecord {\n"
+         "    unsigned char low_value_nibble : 4;  // physical bits 12..15 of the 16-bit word\n"
+         "    unsigned char high_value_nibble : 4; // physical bits 0..3 of the 16-bit word\n"
+         "};\n"
+         "void update_packed_field(BigEndianPackedRecord *p) {\n"
+         "    unsigned short word = read16_be((char *)p + 0x20);\n"
+         "    unsigned char field = (word >> 4) & 0xff;\n"
+         "    field = field + 1;\n"
+         "    word = insert_bits(word, field, 4, 8);\n"
+         "    write16_be((char *)p + 0x20, word);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "PackedBigEndianScatteredReadAndWriteRanges",
+        "A big-endian 16-bit read-modify-write selects an eight-bit logical field across two physical byte ranges. "
+        "The report shows the read extraction, arithmetic update, INSERT reconstruction, STORE projection, and both "
+        "raw DFG traversal directions. Traversal summaries retain explicit completeness reasons where a local "
+        "memory read lacks a whole-program predecessor or a computed operation has unresolved side dependencies.",
+        report_functions, model,
+        {"The LOAD read maps value bits [0,4) to memory [12,16) and value bits [4,8) to memory [0,4).",
+         "The STORE update maps the same logical field back to the same two discontiguous physical bit ranges.",
+         "Backward value flow reaches LOAD through INT_RIGHT and INT_AND; forward flow reaches INT_ADD, INSERT, and STORE."},
+        {"The increment output depends on the selected field but is not an exact copy of its input."},
+        {"The two memory pieces are flattened into one false physical interval.",
+         "The computed INT_ADD transition is reported as exact bit equality."},
+        {GlobalDfgValueFlowOrigin{input.function.key, *loaded_word, graph->graph_version, {{0U, 16U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, *logical_lane, graph->graph_version, {{0U, 8U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, *updated_lane, graph->graph_version, {{0U, 8U}}}},
+        {GlobalDfgSliceOrigin{input.function.key, *logical_lane, false, graph->graph_version},
+         GlobalDfgSliceOrigin{input.function.key, *updated_lane, false, graph->graph_version}}, {},
+        std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies unaligned byte spans, masked sub-byte uses, and guarded alternative widths remain independently visible.

@@ -14,6 +14,7 @@ import recode.core.hypothesis;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.bit_mapping;
 import recode.service.class_recovery.packed_value_flow;
 import recode.service.class_recovery.regular_type_graph;
 import recode.service.class_recovery.type_constraints;
@@ -28,6 +29,7 @@ using recode::core::FunctionKey;
 using recode::core::PcodeOpcode;
 using recode::core::Result;
 using recode::core::StorageLocation;
+using recode::services::class_recovery::project_memory_bit_mappings;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 
@@ -98,6 +100,8 @@ struct ExternalCallbackRelationWork final {
 struct PackedReadProjection final {
     /// Final extracted SSA value that carries the logical field contents.
     GlobalDfgNodeRef value;
+    /// Selected bit interval in the final value occurrence.
+    GlobalDfgBitRange value_bits;
     /// Original LOAD bits that flow exactly into this logical value.
     GlobalDfgBitRange memory_bits;
     /// Must/may/unknown certainty accumulated along the exact projection path.
@@ -585,15 +589,17 @@ void derive_observed_layout_shapes(ProgramSemanticModel& model) {
         std::uint32_t begin_bit{};
         /// Exclusive end coordinate for a packed lane.
         std::uint32_t end_bit{};
+        /// Ordered value-to-memory segments when byte order scatters one logical lane.
+        std::vector<SemanticBitRangeMapping> bit_mappings;
         /// Sorted affine strides; index identities remain in the supporting field rows.
         std::vector<std::int64_t> index_strides;
 
         /// Orders physical and logical slot coordinates independently of source insertion order.
         bool operator<(const SlotKey& right) const {
             return std::tie(byte_offset, access_width_bytes, has_logical_bits,
-                            begin_bit, end_bit, index_strides) <
+                            begin_bit, end_bit, bit_mappings, index_strides) <
                    std::tie(right.byte_offset, right.access_width_bytes, right.has_logical_bits,
-                            right.begin_bit, right.end_bit, right.index_strides);
+                            right.begin_bit, right.end_bit, right.bit_mappings, right.index_strides);
         }
     };
 
@@ -619,6 +625,7 @@ void derive_observed_layout_shapes(ProgramSemanticModel& model) {
                 key.begin_bit = field.logical_bits->begin_bit;
                 key.end_bit = field.logical_bits->end_bit;
             }
+            key.bit_mappings = field.bit_mappings;
             for (const auto& term : field.address_terms)
                 key.index_strides.push_back(term.stride_bytes);
             std::ranges::sort(key.index_strides);
@@ -630,6 +637,7 @@ void derive_observed_layout_shapes(ProgramSemanticModel& model) {
                 shape_field.access_width_bytes = key.access_width_bytes;
                 if (key.has_logical_bits)
                     shape_field.logical_bits = SemanticBitRange{key.begin_bit, key.end_bit};
+                shape_field.bit_mappings = key.bit_mappings;
                 shape_field.index_strides = key.index_strides;
             }
             shape_field.read_observed = shape_field.read_observed || !field.is_write;
@@ -660,6 +668,13 @@ void derive_observed_layout_shapes(ProgramSemanticModel& model) {
             if (shape_field.logical_bits) {
                 append_integer(signature, shape_field.logical_bits->begin_bit);
                 append_integer(signature, shape_field.logical_bits->end_bit);
+            }
+            append_integer(signature, shape_field.bit_mappings.size());
+            for (const auto& mapping : shape_field.bit_mappings) {
+                append_integer(signature, mapping.value_bits.begin_bit);
+                append_integer(signature, mapping.value_bits.end_bit);
+                append_integer(signature, mapping.memory_bits.begin_bit);
+                append_integer(signature, mapping.memory_bits.end_bit);
             }
             append_integer(signature, shape_field.index_strides.size());
             for (const auto stride : shape_field.index_strides)
@@ -1643,7 +1658,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_pointer_capability_contract = model.rule_set_version == "program-semantic-model.rules.v21";
+    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v22";
+    const bool has_pointer_capability_contract = has_scattered_bit_mapping_contract ||
+                                                  model.rule_set_version == "program-semantic-model.rules.v21";
     const bool has_directional_type_contract = has_pointer_capability_contract ||
                                                model.rule_set_version == "program-semantic-model.rules.v20";
     const bool has_type_flow_contract = has_directional_type_contract ||
@@ -1661,7 +1678,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_pointer_capability_contract ? "recode.program_semantic_model.identity.v19"
+    identity.component(has_scattered_bit_mapping_contract ? "recode.program_semantic_model.identity.v20"
+                       : has_pointer_capability_contract ? "recode.program_semantic_model.identity.v19"
                        : has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
                        : has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
                        : has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
@@ -1970,6 +1988,15 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(range->begin_bit);
         identity.integer(range->end_bit);
     };
+    const auto append_bit_mappings = [&](const std::vector<SemanticBitRangeMapping>& mappings) {
+        identity.integer(mappings.size());
+        for (const auto& mapping : mappings) {
+            identity.integer(mapping.value_bits.begin_bit);
+            identity.integer(mapping.value_bits.end_bit);
+            identity.integer(mapping.memory_bits.begin_bit);
+            identity.integer(mapping.memory_bits.end_bit);
+        }
+    };
     const auto append_optional_occurrence = [&](const std::optional<std::uint32_t>& occurrence) {
         identity.integer(occurrence ? static_cast<std::uint64_t>(*occurrence) + 1U : 0U);
     };
@@ -2077,6 +2104,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             identity.integer(std::bit_cast<std::uint64_t>(field.byte_offset));
             identity.integer(field.access_width_bytes);
             append_range(field.logical_bits);
+            if (has_scattered_bit_mapping_contract)
+                append_bit_mappings(field.bit_mappings);
             identity.integer(field.index_strides.size());
             for (const auto stride : field.index_strides)
                 identity.integer(std::bit_cast<std::uint64_t>(stride));
@@ -2093,6 +2122,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(std::bit_cast<std::uint64_t>(field.byte_offset));
         identity.integer(field.access_width_bytes);
         append_range(field.logical_bits);
+        if (has_scattered_bit_mapping_contract)
+            append_bit_mappings(field.bit_mappings);
         identity.integer(field.array_stride_bytes ? 1U : 0U);
         if (field.array_stride_bytes)
             identity.integer(std::bit_cast<std::uint64_t>(*field.array_stride_bytes));
@@ -2935,16 +2966,19 @@ struct DurableNodeIdentityMaterial final {
     };
     /// Adds one projection only when the same value, range, certainty, and guard are not already represented.
     const auto append_projection = [](std::vector<PackedReadProjection>& output,
-                                      const GlobalDfgNodeRef& value, GlobalDfgBitRange memory_bits,
+                                      const GlobalDfgNodeRef& value, GlobalDfgBitRange value_bits,
+                                      GlobalDfgBitRange memory_bits,
                                       GlobalDfgProofState certainty, std::string guard) {
-        if (memory_bits.begin_bit >= memory_bits.end_bit)
+        if (value_bits.begin_bit >= value_bits.end_bit || memory_bits.begin_bit >= memory_bits.end_bit ||
+            value_bits.end_bit - value_bits.begin_bit != memory_bits.end_bit - memory_bits.begin_bit)
             return;
         const auto duplicate = std::ranges::any_of(output, [&](const PackedReadProjection& candidate) {
-            return candidate.value == value && candidate.memory_bits == memory_bits &&
+            return candidate.value == value && candidate.value_bits == value_bits &&
+                   candidate.memory_bits == memory_bits &&
                    candidate.certainty == certainty && candidate.guard == guard;
         });
         if (!duplicate)
-            output.push_back(PackedReadProjection{value, memory_bits, certainty, std::move(guard)});
+            output.push_back(PackedReadProjection{value, value_bits, memory_bits, certainty, std::move(guard)});
     };
 
     std::vector<PackedReadProjection> projections;
@@ -2981,6 +3015,7 @@ struct DurableNodeIdentityMaterial final {
                         const auto memory_begin = path.memory_bits.begin_bit + overlap_begin -
                                                   path.value_bits.begin_bit;
                         append_projection(projections, path.value,
+                                          {overlap_begin, overlap_end},
                                           {memory_begin, memory_begin + overlap_end - overlap_begin},
                                           path.certainty, join_guard(path.guard, transition->guard));
                     }
@@ -3023,7 +3058,11 @@ struct DurableNodeIdentityMaterial final {
                 if (computed_boundary || inserted_lane_boundary || store_boundary) {
                     const auto& projected_value = !forward && inserted_lane_boundary
                                                       ? *transition->source : path.value;
-                    append_projection(projections, projected_value, {memory_begin, memory_end}, certainty,
+                    const auto projected_value_bits = !forward && inserted_lane_boundary
+                                                          ? GlobalDfgBitRange{mapped_begin, mapped_end}
+                                                          : GlobalDfgBitRange{overlap_begin, overlap_end};
+                    append_projection(projections, projected_value, projected_value_bits,
+                                      {memory_begin, memory_end}, certainty,
                                       std::move(guard));
                     continue;
                 }
@@ -5156,46 +5195,6 @@ struct OperationTypeEvidenceKinds final {
             return SemanticTransformationKind::unresolved;
     }
     return SemanticTransformationKind::unresolved;
-}
-
-/// Converts a value-bit interval into a single physical memory-bit interval without guessing byte order.
-/// @param range LSB-oriented interval emitted by Global DFG transparent value flow.
-/// @param container_bits Physical access width in bits.
-/// @param memory_big_endian Known memory byte order, or empty when the provider did not establish one.
-/// @return Checked half-open memory interval when the mapping is unique and contiguous; otherwise no value.
-[[nodiscard]] std::optional<SemanticBitRange> memory_layout_range(
-    GlobalDfgBitRange range, std::uint32_t container_bits, std::optional<bool> memory_big_endian) {
-    if (range.begin_bit >= range.end_bit || range.end_bit > container_bits)
-        return std::nullopt;
-    // A complete container maps to itself regardless of byte order, so even incomplete architecture metadata
-    // cannot make this observation ambiguous.
-    if (range.begin_bit == 0U && range.end_bit == container_bits)
-        return SemanticBitRange{0U, container_bits};
-    if (!memory_big_endian)
-        return std::nullopt;
-    if (!*memory_big_endian)
-        return SemanticBitRange{range.begin_bit, range.end_bit};
-
-    // Big-endian order reverses byte positions, not bit positions within each byte. A partial interval confined
-    // to one source byte therefore keeps its intra-byte coordinates after that byte is moved.
-    const auto byte_count = container_bits / 8U;
-    if (container_bits % 8U != 0U || byte_count == 0U)
-        return std::nullopt;
-    const auto first_byte = range.begin_bit / 8U;
-    const auto last_byte = (range.end_bit - 1U) / 8U;
-    if (first_byte == last_byte) {
-        const auto destination_byte = byte_count - 1U - first_byte;
-        const auto begin_in_byte = range.begin_bit % 8U;
-        const auto end_in_byte = ((range.end_bit - 1U) % 8U) + 1U;
-        return SemanticBitRange{destination_byte * 8U + begin_in_byte,
-                                destination_byte * 8U + end_in_byte};
-    }
-
-    // A range spanning partial bytes can become discontiguous after byte reversal. The current field contract
-    // stores one interval, so retain raw value-flow evidence and refuse to flatten that mapping into a false span.
-    if (range.begin_bit % 8U != 0U || range.end_bit % 8U != 0U)
-        return std::nullopt;
-    return SemanticBitRange{container_bits - range.end_bit, container_bits - range.begin_bit};
 }
 
 /// Propagates pointer interpretations only across full-width value transfers and preserves each call context.
@@ -7872,7 +7871,7 @@ public:
                                                 ? SemanticEvidenceStrength::may
                                                 : SemanticEvidenceStrength::must;
                 model->fields.push_back(SemanticFieldObservation{
-                    object->second, address.constant_offset, access.size_bytes, std::nullopt,
+                    object->second, address.constant_offset, access.size_bytes, std::nullopt, {},
                     address_terms.size() == 1U ? std::optional<std::int64_t>{address_terms.front().stride_bytes}
                                                : std::nullopt,
                     std::move(address_terms), operation_occurrence->second, content_occurrence,
@@ -8109,6 +8108,7 @@ public:
         std::uint64_t packed_read_candidate_count{};
         std::uint64_t packed_read_query_count{};
         std::uint64_t endian_mapping_frontier_count{};
+        std::uint64_t scatter_mapping_field_count{};
 
         for (auto& item : work) {
             const auto& graph = *item.graph;
@@ -8198,21 +8198,23 @@ public:
                              projection.memory_bits.end_bit == container_bits))
                             continue;
                         const auto content_occurrence = find_occurrence(projection.value);
-                        const auto logical_bits = memory_layout_range(
-                            projection.memory_bits, container_bits, graph.memory_big_endian);
-                        if (!logical_bits) {
+                        // Preserve the logical-to-physical pairing when byte reversal scatters a selected lane;
+                        // storing only the physical envelope would falsely claim intervening bits belong to it.
+                        const auto bit_mappings = project_memory_bit_mappings(
+                            projection.value_bits, projection.memory_bits, container_bits, graph.memory_big_endian);
+                        if (!bit_mappings || bit_mappings->empty()) {
                             if (!endian_mapping_frontier_added) {
                                 model->complete = false;
                                 model->frontiers.push_back(SemanticFrontier{
-                                    graph.memory_big_endian ? "noncontiguous_memory_bit_projection"
+                                    graph.memory_big_endian ? "unsupported_memory_bit_projection"
                                                             : "unknown_memory_endianness",
                                     load_occurrence->second,
                                     model->fields[field_index->second].owner_group,
                                     graph.memory_big_endian
-                                        ? "A demanded packed read maps to multiple physical bit intervals after byte "
-                                          "order projection; the single-range field view was withheld."
+                                        ? "The demanded packed read could not be represented by valid physical bit "
+                                          "segments for its selected value range."
                                         : "The provider did not establish memory byte order, so a partial value-bit "
-                                          "range cannot be assigned one physical field interval."});
+                                          "range cannot be assigned physical field coordinates."});
                                 ++endian_mapping_frontier_count;
                                 const auto owner_group = model->fields[field_index->second].owner_group;
                                 if (owner_group < model->object_groups.size())
@@ -8231,7 +8233,12 @@ public:
                             break;
                         }
                         auto packed = model->fields[field_index->second];
-                        packed.logical_bits = *logical_bits;
+                        packed.logical_bits.reset();
+                        packed.bit_mappings.clear();
+                        if (bit_mappings->size() == 1U)
+                            packed.logical_bits = bit_mappings->front().memory_bits;
+                        else
+                            packed.bit_mappings = *bit_mappings;
                         packed.content_occurrence = *content_occurrence;
                         packed.strength = proof_strength(projection.certainty);
                         if (projection.guard != "true") {
@@ -8249,6 +8256,8 @@ public:
                         const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
                         model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
                             packed_index);
+                        if (bit_mappings->size() > 1U)
+                            ++scatter_mapping_field_count;
                     }
                 }
                 if (flow.incomplete) {
@@ -8320,21 +8329,23 @@ public:
                          projection.memory_bits.end_bit == logical_width_bits))
                         continue;
                     const auto content_occurrence = find_occurrence(projection.value);
-                    const auto logical_bits = memory_layout_range(
-                        projection.memory_bits, logical_width_bits, graph.memory_big_endian);
-                    if (!logical_bits) {
+                    // The reverse INSERT walk selects value bits, while this projection converts those exact bits
+                    // into the memory container's byte order for the STORE observation.
+                    const auto bit_mappings = project_memory_bit_mappings(
+                        projection.value_bits, projection.memory_bits, logical_width_bits, graph.memory_big_endian);
+                    if (!bit_mappings || bit_mappings->empty()) {
                         if (!endian_mapping_frontier_added) {
                             model->complete = false;
                             model->frontiers.push_back(SemanticFrontier{
-                                graph.memory_big_endian ? "noncontiguous_memory_bit_projection"
+                                graph.memory_big_endian ? "unsupported_memory_bit_projection"
                                                         : "unknown_memory_endianness",
                                 store_occurrence->second,
                                 model->fields[store_field->second].owner_group,
                                 graph.memory_big_endian
-                                    ? "A demanded packed STORE value maps to multiple physical bit intervals after "
-                                      "byte order projection; the single-range field view was withheld."
+                                    ? "The demanded packed STORE could not be represented by valid physical bit "
+                                      "segments for its selected value range."
                                     : "The provider did not establish memory byte order, so a partial value-bit range "
-                                      "cannot be assigned one physical field interval."});
+                                      "cannot be assigned physical field coordinates."});
                             ++endian_mapping_frontier_count;
                             const auto owner_group = model->fields[store_field->second].owner_group;
                             if (owner_group < model->object_groups.size())
@@ -8353,7 +8364,12 @@ public:
                         break;
                     }
                     auto packed = model->fields[store_field->second];
-                    packed.logical_bits = *logical_bits;
+                    packed.logical_bits.reset();
+                    packed.bit_mappings.clear();
+                    if (bit_mappings->size() == 1U)
+                        packed.logical_bits = bit_mappings->front().memory_bits;
+                    else
+                        packed.bit_mappings = *bit_mappings;
                     packed.content_occurrence = *content_occurrence;
                     packed.strength = proof_strength(projection.certainty);
                     if (projection.guard != "true") {
@@ -8370,6 +8386,8 @@ public:
                     const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
                     model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
                         packed_index);
+                    if (bit_mappings->size() > 1U)
+                        ++scatter_mapping_field_count;
                 }
                 // A pre-existing memory value is a valid externally supplied input to this write route. The field
                 // write remains explained through the exact LOAD value, so an unavailable earlier STORE does not
@@ -8399,6 +8417,8 @@ public:
                                    static_cast<std::int64_t>(packed_read_query_count));
         packed_flow_span.attribute("class_recovery.endian_mapping_frontier_count",
                                    static_cast<std::int64_t>(endian_mapping_frontier_count));
+        packed_flow_span.attribute("class_recovery.scatter_mapping_field_count",
+                                   static_cast<std::int64_t>(scatter_mapping_field_count));
         packed_flow_span.attribute("class_recovery.query_count_delta",
                                    static_cast<std::int64_t>(
                                        model->statistics.value_flow_queries - packed_flow_query_start));
@@ -8426,6 +8446,8 @@ public:
                        telemetry::Field{"read_query_count", static_cast<std::int64_t>(packed_read_query_count)},
                        telemetry::Field{"endian_mapping_frontier_count",
                                         static_cast<std::int64_t>(endian_mapping_frontier_count)},
+                       telemetry::Field{"scatter_mapping_field_count",
+                                        static_cast<std::int64_t>(scatter_mapping_field_count)},
                        telemetry::Field{"query_count_delta", static_cast<std::int64_t>(
                                                                 model->statistics.value_flow_queries -
                                                                 packed_flow_query_start)},
@@ -10374,7 +10396,7 @@ public:
                 std::optional<std::int64_t> end;
                 for (const auto field_index : model->object_groups[parent_group].field_indexes) {
                     const auto& field = model->fields[field_index];
-                    if (field.logical_bits)
+                    if (field.logical_bits || !field.bit_mappings.empty())
                         continue;
                     const auto width = static_cast<std::int64_t>(field.access_width_bytes);
                     const auto field_end = checked_add(field.byte_offset, width);
@@ -11511,7 +11533,8 @@ public:
             for (const auto& field : projected->fields) {
                 if (field.operation_occurrence != *subject || field.projection_source_field ||
                     !field.user_hypothesis_id.empty() ||
-                    (hypothesis->logical_bits && field.logical_bits != hypothesis->logical_bits))
+                    (hypothesis->logical_bits && field.logical_bits != hypothesis->logical_bits) ||
+                    (!hypothesis->logical_bits && !field.bit_mappings.empty()))
                     continue;
                 access_candidates.push_back(field);
             }

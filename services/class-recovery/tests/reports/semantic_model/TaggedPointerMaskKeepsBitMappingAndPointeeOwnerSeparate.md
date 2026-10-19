@@ -7,8 +7,8 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_tagged_pointer_mask` |
-| Model identity | `psm-model-sha256-v20-e0040ee2636d2f28f9c63a3601338ef2e53e693cd2a1c2a9c962eea69ff47a95` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-dfdea6f803e9a4ce0c259b15c13cde83f0078242159053914006384e63bdefb0` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -101,12 +101,12 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 0 | 8 bytes | [3,64) |  | read | data pointer (61 logical bits, 64-bit carrier, must, C0: true)<br/>data pointer (61 logical bits, must, C0: true) | `true` | must | machine observation |
+| G0 | 0 | 8 bytes | memory[3,64) |  | read | data pointer (61 logical bits, 64-bit carrier, must, C0: true)<br/>data pointer (61 logical bits, must, C0: true) | `true` | must | machine observation |
 | G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -115,7 +115,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 2 | yes | +0x0/8B / R<br>+0x0/8B bits[3,64) / R / data pointer | F0, F2 |
+| S0 | G0 | 2 | yes | +0x0/8B / R<br>+0x0/8B memory[3,64) / R / data pointer | F0, F2 |
 | S1 | G1 | 1 | no | +0x10/4B / R | F1 |
 
 ## Object origin evidence

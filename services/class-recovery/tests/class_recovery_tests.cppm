@@ -362,15 +362,23 @@ export [[nodiscard]] std::vector<fixture_oracle::FixtureOracleFunctionGraph> ora
     if (*field.content_occurrence >= model.occurrences.size())
         return "unknown (invalid content handle)";
 
+    std::optional<std::uint64_t> logical_width;
+    if (field.logical_bits)
+        logical_width = field.logical_bits->end_bit - field.logical_bits->begin_bit;
+    else if (!field.bit_mappings.empty()) {
+        logical_width = 0U;
+        for (const auto& mapping : field.bit_mappings)
+            *logical_width += mapping.value_bits.end_bit - mapping.value_bits.begin_bit;
+    }
+
     std::vector<std::string> uses;
     for (const auto& evidence : model.type_evidence) {
         if (evidence.subject_occurrence != *field.content_occurrence)
             continue;
         auto label = std::string{semantic_type_kind_name(evidence.kind)} + " (";
-        if (field.logical_bits) {
-            const auto logical_width = field.logical_bits->end_bit - field.logical_bits->begin_bit;
-            label += std::to_string(logical_width) + " logical bits";
-            if (evidence.bit_width != 0U && evidence.bit_width != logical_width)
+        if (logical_width) {
+            label += std::to_string(*logical_width) + " logical bits";
+            if (evidence.bit_width != 0U && evidence.bit_width != *logical_width)
                 label += ", " + std::to_string(evidence.bit_width) + "-bit carrier";
         } else {
             label += evidence.bit_width == 0U ? std::string{"unspecified width"}
@@ -1382,9 +1390,10 @@ export [[nodiscard]] std::string render_semantic_model_report(
     output << "\n## Recovered field observations\n\n"
               "Content interpretations are machine-use candidates attached to the field's logical value. They do not "
               "claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges "
-              "through extraction and insertion operations. Projected rows are contextual index views of an existing "
+              "through extraction and insertion operations. Single intervals name physical access-container bits; "
+              "scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing "
               "memory observation, not additional LOAD or STORE instructions.\n\n"
-              "| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |\n"
+              "| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |\n"
               "|---:|---:|---:|---|---|---|---|---|---|---|\n";
     std::vector<const SemanticFieldObservation*> ordered_fields;
     ordered_fields.reserve(model.fields.size());
@@ -1397,9 +1406,9 @@ export [[nodiscard]] std::string render_semantic_model_report(
         const auto right_begin = right->logical_bits ? right->logical_bits->begin_bit : 0U;
         const auto right_end = right->logical_bits ? right->logical_bits->end_bit : 0U;
         return std::tuple{left->owner_group, left->byte_offset, left->is_write, left->logical_bits.has_value(),
-                          left_begin, left_end, left->operation_occurrence} <
+                          left_begin, left_end, left->bit_mappings, left->operation_occurrence} <
                std::tuple{right->owner_group, right->byte_offset, right->is_write, right->logical_bits.has_value(),
-                          right_begin, right_end, right->operation_occurrence};
+                          right_begin, right_end, right->bit_mappings, right->operation_occurrence};
     });
     const auto field_indexes = sample_indexes(ordered_fields.size());
     for (const auto index : field_indexes) {
@@ -1408,7 +1417,17 @@ export [[nodiscard]] std::string render_semantic_model_report(
         output << "| G" << field.owner_group << " | " << field.byte_offset << " | " << field.access_width_bytes
                << " bytes | ";
         if (field.logical_bits)
-            output << "[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
+            output << "memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
+        else if (!field.bit_mappings.empty()) {
+            for (std::size_t mapping_index = 0U; mapping_index < field.bit_mappings.size(); ++mapping_index) {
+                if (mapping_index != 0U)
+                    output << "; ";
+                const auto& mapping = field.bit_mappings[mapping_index];
+                output << "value[" << mapping.value_bits.begin_bit << "," << mapping.value_bits.end_bit
+                       << ") -> memory[" << mapping.memory_bits.begin_bit << ","
+                       << mapping.memory_bits.end_bit << ")";
+            }
+        }
         else
             output << "whole access";
         output << " | ";
@@ -1483,7 +1502,19 @@ export [[nodiscard]] std::string render_semantic_model_report(
             output << (field.byte_offset < 0 ? "-0x" : "+0x") << std::format("{:x}", magnitude) << "/"
                    << field.access_width_bytes << "B";
             if (field.logical_bits)
-                output << " bits[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
+                output << " memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
+            else if (!field.bit_mappings.empty()) {
+                output << " scatter{";
+                for (std::size_t mapping_index = 0U; mapping_index < field.bit_mappings.size(); ++mapping_index) {
+                    if (mapping_index != 0U)
+                        output << ";";
+                    const auto& mapping = field.bit_mappings[mapping_index];
+                    output << "V[" << mapping.value_bits.begin_bit << "," << mapping.value_bits.end_bit
+                           << ")->M[" << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit
+                           << ")";
+                }
+                output << "}";
+            }
             if (!field.index_strides.empty()) {
                 output << " strides{";
                 for (std::size_t stride_index = 0U; stride_index < field.index_strides.size(); ++stride_index) {
@@ -2977,11 +3008,109 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Replaces one root-level JSON array with an empty array without confusing nested arrays or escaped strings.
+/// @param document Compact JSON snapshot that owns the array property.
+/// @param property_name Exact array property name, without JSON quotes.
+/// @return True when exactly one syntactically bounded array property was replaced.
+[[nodiscard]] bool empty_json_array_property(std::string& document, std::string_view property_name) {
+    const auto key = std::string{"\""} + std::string{property_name} + "\":";
+    const auto property = document.find(key);
+    if (property == std::string::npos || document.find(key, property + key.size()) != std::string::npos)
+        return false;
+    const auto array_start = document.find_first_not_of(" \t\r\n", property + key.size());
+    if (array_start == std::string::npos || document[array_start] != '[')
+        return false;
+    std::vector<char> closing;
+    bool in_string{};
+    bool escaped{};
+    for (std::size_t cursor = array_start; cursor < document.size(); ++cursor) {
+        const auto character = document[cursor];
+        if (in_string) {
+            if (escaped)
+                escaped = false;
+            else if (character == '\\')
+                escaped = true;
+            else if (character == '"')
+                in_string = false;
+            continue;
+        }
+        if (character == '"')
+            in_string = true;
+        else if (character == '[')
+            closing.push_back(']');
+        else if (character == '{')
+            closing.push_back('}');
+        else if (character == ']' || character == '}') {
+            if (closing.empty() || closing.back() != character)
+                return false;
+            closing.pop_back();
+            if (closing.empty()) {
+                document.replace(array_start, cursor - array_start + 1U, "[]");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Clears optional observed-layout shape handles when a newer snapshot is downgraded to a schema without scatter maps.
+/// @param document Compact JSON snapshot with object-group shape references.
+/// @param property_name Exact scalar/null property name, without JSON quotes.
+/// @return True when no shape references exist or every matching scalar/null value was replaced safely.
+[[nodiscard]] bool clear_json_scalar_property(std::string& document, std::string_view property_name) {
+    const auto key = std::string{"\""} + std::string{property_name} + "\":";
+    bool found_any{};
+    for (auto property = document.find(key); property != std::string::npos; property = document.find(key, property)) {
+        found_any = true;
+        const auto value_start = document.find_first_not_of(" \t\r\n", property + key.size());
+        if (value_start == std::string::npos)
+            return false;
+        auto value_end = value_start;
+        while (value_end < document.size() && document[value_end] != ',' && document[value_end] != '}')
+            ++value_end;
+        if (value_end == value_start)
+            return false;
+        document.replace(value_start, value_end - value_start, "null");
+        property = value_start + 4U;
+    }
+    // Empty models and unprojected fixtures have no object shape handles to clear; absence is already compatible with
+    // the older schema and must not make an otherwise valid migration fixture fail.
+    return true;
+}
+
+/// Removes schema-v32 scatter mappings to recreate the schema-v31 compatibility boundary.
+/// @param snapshot Deterministic schema-v32 JSON emitted by the current semantic snapshot encoder, or an older
+///        snapshot passed through by a chained migration helper.
+/// @return Schema-v31 bytes without fabricated scatter mappings, or no value for malformed current metadata.
+export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
+    constexpr std::string_view schema_marker{"\"schema\":32"};
+    if (snapshot.find(schema_marker) == std::string::npos)
+        return snapshot;
+    if (!erase_json_property(snapshot, "bit_mappings") ||
+        !empty_json_array_property(snapshot, "observed_layout_shapes") ||
+        !clear_json_scalar_property(snapshot, "observed_layout_shape"))
+        return std::nullopt;
+    constexpr std::string_view current_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v22\""};
+    if (const auto rules_marker = snapshot.find(current_rules_marker); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, current_rules_marker.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v21\"");
+    else
+        return std::nullopt;
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":31");
+    return snapshot;
+}
+
 /// Removes schema-v31 pointee-capability metadata to recreate the schema-v30 compatibility boundary.
-/// @param snapshot Deterministic schema-v31 JSON emitted by the current semantic snapshot encoder, or an older
+/// @param snapshot Deterministic schema-v32 JSON emitted by the current semantic snapshot encoder, or an older
 ///        snapshot passed through by a chained migration helper.
 /// @return Schema-v30 bytes with directional bounds but no fabricated pointer capabilities.
 export [[nodiscard]] std::optional<std::string> schema_v30_snapshot_from_v31(std::string snapshot) {
+    auto schema_v31 = schema_v31_snapshot_from_v32(std::move(snapshot));
+    if (!schema_v31)
+        return std::nullopt;
+    snapshot = std::move(*schema_v31);
     constexpr std::string_view schema_marker{"\"schema\":31"};
     if (snapshot.find(schema_marker) == std::string::npos)
         return snapshot;
@@ -4003,10 +4132,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v21\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v22\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v21\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v22\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -4136,7 +4265,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4426,7 +4555,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4575,7 +4704,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4764,7 +4893,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -5044,7 +5173,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -5610,7 +5739,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -5706,7 +5835,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -6236,7 +6365,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -6486,7 +6615,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -6621,7 +6750,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":32"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -6927,7 +7056,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":32"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -9780,7 +9909,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":31"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":32"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

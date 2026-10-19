@@ -1546,9 +1546,9 @@ remain open.
 
 ### P6 — Packed/SIMD logical fields
 
-- [ ] Integrate transparent range cursors and multi-consumer demand propagation.
+- [x] Integrate transparent range cursors and multi-consumer demand propagation.
 - [ ] Preserve byte overlap, endian projection, logical-use evidence, computed updates and store coverage.
-- [ ] Add packed and wide-copy semantic reports.
+- [x] Add packed and wide-copy semantic reports.
 
 **Gate:** full observable packed layouts recovered; no computed exact-copy claim, artificial sink requirement, erased overlap or unrelated-lane tag propagation.
 
@@ -1573,6 +1573,19 @@ relations remain and a frontier records the withheld layout interpretation. The 
 locks down byte-lane and `[1,4) -> [9,12)` behavior alongside unknown-endian uncertainty. This closes only one part of
 the endian gate. Comprehensive discontiguous scatter/gather mappings, endian-aware STORE coverage, overlap variants,
 arithmetic update composition, and artificial-sink independence still require acceptance coverage.
+
+2026-10-19 continuation: schema v32 adds canonical value-to-memory segment mappings for packed lanes whose known
+big-endian projection crosses byte boundaries. The range projector splits at source-byte boundaries, reverses byte
+positions while preserving intra-byte offsets, and never flattens discontiguous pieces into a false physical interval.
+Both LOAD projection and reverse INSERT/STORE projection use the same contract; identity, observed-layout shape,
+snapshot validation, and report rendering include both coordinate spaces. The paired
+[`PackedBigEndianScatteredReadAndWriteRanges`](../../services/class-recovery/tests/reports/semantic_model/PackedBigEndianScatteredReadAndWriteRanges.md)
+fixture extracts value bits `[4,12)`, increments them as computed influence, reinserts them, and checks matching
+physical segments on read and write. Its raw report traverses backward through `INT_RIGHT`/`INT_AND` to LOAD and
+forward through `INT_ADD`/`INSERT` to STORE. Schema-v31 migration drops only unavailable segment facts and derived
+shape summaries; it does not invent a contiguous range. Full-Class-Recovery REWRITE and VERIFY plus the Mermaid
+validator passed. This closes endian scatter coverage for the exercised read-modify-write path, not comprehensive
+overlap/store-coverage or no-artificial-sink acceptance; the P6 gate remains open.
 
 ### P7 — Dispatch feedback and hierarchy evidence
 

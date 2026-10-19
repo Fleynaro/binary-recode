@@ -7,8 +7,8 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Item | Value |
 |---|---|
 | Program identity | `packed-endian-projection-v1` |
-| Model identity | `psm-model-sha256-v20-88dacc1b1c6a4ffd103a16e9e00191366b2b9c59cfd2813369bd74c36eca504c` |
-| Rule set | `program-semantic-model.rules.v21` |
+| Model identity | `psm-model-sha256-v20-62d4bc5375d9e4ad62c0e90a02a807e92dd2c1dbb1805e03fe4fa7207e089e92` |
+| Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -163,14 +163,14 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
-| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | [0,8) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | [8,16) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | [9,12) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | memory[0,8) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | memory[8,16) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | memory[9,12) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G1 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -179,7 +179,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 4 | yes | +0x10/2B / R / integer<br>+0x10/2B bits[0,8) / R / integer<br>+0x10/2B bits[8,16) / R / integer<br>+0x10/2B bits[9,12) / R / integer | F0, F2, F3, F4 |
+| S0 | G0 | 4 | yes | +0x10/2B / R / integer<br>+0x10/2B memory[0,8) / R / integer<br>+0x10/2B memory[8,16) / R / integer<br>+0x10/2B memory[9,12) / R / integer | F0, F2, F3, F4 |
 | S1 | G1 | 1 | no | +0x10/2B / R / integer | F1 |
 
 ## Object origin evidence
@@ -448,4 +448,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **unknown_memory_endianness** at `unknown_endian_packed_reader/V2` / G1 / context C1: The provider did not establish memory byte order, so a partial value-bit range cannot be assigned one physical field interval.
+- **unknown_memory_endianness** at `unknown_endian_packed_reader/V2` / G1 / context C1: The provider did not establish memory byte order, so a partial value-bit range cannot be assigned physical field coordinates.

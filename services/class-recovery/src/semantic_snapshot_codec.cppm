@@ -368,6 +368,81 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     return Json{{"begin", range->begin_bit}, {"end", range->end_bit}};
 }
 
+/// Encodes ordered value-to-memory segments used when one packed field is physically scattered.
+/// @param mappings Canonically value-ordered mappings retained by a semantic field or layout slot.
+/// @return JSON array with both coordinate ranges for every exact segment.
+[[nodiscard]] Json encode_bit_mappings(const std::vector<SemanticBitRangeMapping>& mappings) {
+    Json encoded = Json::array();
+    for (const auto& mapping : mappings)
+        encoded.push_back(Json{{"value_bits", encode_bit_range(mapping.value_bits)},
+                               {"memory_bits", encode_bit_range(mapping.memory_bits)}});
+    return encoded;
+}
+
+/// Decodes coordinate-paired segments without accepting empty or width-changing bit maps.
+/// @param encoded JSON array from a schema-v32 field or observed-layout slot.
+/// @param owner Human-readable row category included in safe diagnostics.
+/// @return Ordered range mappings; global ordering and container bounds are checked by model validation.
+/// @errors Returns invalid_argument when the persisted arrays or range coordinates are malformed.
+[[nodiscard]] Result<std::vector<SemanticBitRangeMapping>> decode_bit_mappings(
+    const Json& encoded, std::string_view owner) {
+    if (!encoded.is_array())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic " + std::string{owner} + " mappings are not an array"));
+    std::vector<SemanticBitRangeMapping> mappings;
+    mappings.reserve(encoded.size());
+    for (const auto& row : encoded) {
+        const auto value_begin = row.at("value_bits").at("begin").get<std::uint32_t>();
+        const auto value_end = row.at("value_bits").at("end").get<std::uint32_t>();
+        const auto memory_begin = row.at("memory_bits").at("begin").get<std::uint32_t>();
+        const auto memory_end = row.at("memory_bits").at("end").get<std::uint32_t>();
+        if (value_begin >= value_end || memory_begin >= memory_end || value_end - value_begin != memory_end - memory_begin)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic " + std::string{owner} +
+                                                   " mapping has empty ranges or mismatched widths"));
+        mappings.push_back(SemanticBitRangeMapping{
+            SemanticBitRange{value_begin, value_end}, SemanticBitRange{memory_begin, memory_end}});
+    }
+    return mappings;
+}
+
+/// Checks the canonical shape required for a scatter field mapping.
+/// @param mappings Value-ordered exact source and memory interval pairs.
+/// @param logical_bits Legacy contiguous physical range, if the observation has one.
+/// @param access_width_bytes Physical container size in bytes.
+/// @return True for no scatter mapping or for a non-overlapping, adjacent-value, multi-segment mapping in bounds.
+[[nodiscard]] bool valid_scattered_bit_mappings(const std::vector<SemanticBitRangeMapping>& mappings,
+                                                const std::optional<SemanticBitRange>& logical_bits,
+                                                std::uint32_t access_width_bytes) {
+    if (mappings.empty())
+        return true;
+    if (logical_bits || mappings.size() < 2U ||
+        access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
+        return false;
+    const auto container_bits = access_width_bytes * 8U;
+    if (!std::ranges::is_sorted(mappings, [](const auto& left, const auto& right) {
+            return left < right;
+        }))
+        return false;
+    std::vector<SemanticBitRange> physical_ranges;
+    physical_ranges.reserve(mappings.size());
+    for (std::size_t index = 0U; index < mappings.size(); ++index) {
+        const auto& mapping = mappings[index];
+        if (mapping.value_bits.begin_bit >= mapping.value_bits.end_bit ||
+            mapping.memory_bits.begin_bit >= mapping.memory_bits.end_bit ||
+            mapping.value_bits.end_bit - mapping.value_bits.begin_bit !=
+                mapping.memory_bits.end_bit - mapping.memory_bits.begin_bit ||
+            mapping.memory_bits.end_bit > container_bits ||
+            (index > 0U && mappings[index - 1U].value_bits.end_bit != mapping.value_bits.begin_bit))
+            return false;
+        physical_ranges.push_back(mapping.memory_bits);
+    }
+    std::ranges::sort(physical_ranges, {}, &SemanticBitRange::begin_bit);
+    return std::adjacent_find(physical_ranges.begin(), physical_ranges.end(), [](const auto& left, const auto& right) {
+        return left.end_bit > right.begin_bit;
+    }) == physical_ranges.end();
+}
+
 /// Encodes one semantic model into a versioned JSON value with deterministic field names.
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
@@ -423,7 +498,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 31U},
+    Json root{{"schema", 32U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -598,6 +673,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             fields.push_back(Json{{"offset", field.byte_offset},
                                   {"width", field.access_width_bytes},
                                   {"bits", encode_bit_range(field.logical_bits)},
+                                  {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
                                   {"strides", field.index_strides},
                                   {"value_kinds", [&] {
                                        std::vector<std::uint8_t> kinds;
@@ -622,6 +698,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
         fields.push_back(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
                               {"width", field.access_width_bytes}, {"bits", encode_bit_range(field.logical_bits)},
+                              {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
                               {"array_stride", field.array_stride_bytes ? Json(*field.array_stride_bytes) : Json(nullptr)},
                               {"address_terms", std::move(terms)},
                               {"operation", field.operation_occurrence},
@@ -1354,7 +1431,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     const auto observed_slot_key = [](const SemanticObservedLayoutField& field) {
         return std::tuple{field.byte_offset, field.access_width_bytes, field.logical_bits.has_value(),
                           field.logical_bits ? field.logical_bits->begin_bit : 0U,
-                          field.logical_bits ? field.logical_bits->end_bit : 0U, field.index_strides};
+                          field.logical_bits ? field.logical_bits->end_bit : 0U,
+                          field.bit_mappings, field.index_strides};
     };
     for (std::size_t index = 0U; index < model.observed_layout_shapes.size(); ++index) {
         const auto& shape = model.observed_layout_shapes[index];
@@ -1372,7 +1450,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Observed-layout shape has an invalid object-group member"));
         }
         using ObservedSlotKey = std::tuple<std::int64_t, std::uint32_t, bool, std::uint32_t, std::uint32_t,
-                                           std::vector<std::int64_t>>;
+                                           std::vector<SemanticBitRangeMapping>, std::vector<std::int64_t>>;
         std::map<ObservedSlotKey, SemanticObservedLayoutField> expected_slots;
         std::vector<std::uint32_t> expected_support_fields;
         bool expected_complete = true;
@@ -1394,13 +1472,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 const auto begin_bit = has_bits ? source.logical_bits->begin_bit : 0U;
                 const auto end_bit = has_bits ? source.logical_bits->end_bit : 0U;
                 const ObservedSlotKey key{source.byte_offset, source.access_width_bytes, has_bits,
-                                          begin_bit, end_bit, strides};
+                                          begin_bit, end_bit, source.bit_mappings, strides};
                 auto [slot, inserted] = expected_slots.try_emplace(key);
                 auto& descriptor = slot->second;
                 if (inserted) {
                     descriptor.byte_offset = source.byte_offset;
                     descriptor.access_width_bytes = source.access_width_bytes;
                     descriptor.logical_bits = source.logical_bits;
+                    descriptor.bit_mappings = source.bit_mappings;
                     descriptor.index_strides = std::move(strides);
                 }
                 descriptor.read_observed = descriptor.read_observed || !source.is_write;
@@ -1439,6 +1518,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             const auto& field = shape.fields[field_index];
             if (field.access_width_bytes == 0U ||
                 (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
+                !valid_scattered_bit_mappings(field.bit_mappings, field.logical_bits,
+                                              field.access_width_bytes) ||
                 !std::ranges::is_sorted(field.index_strides) ||
                 !std::ranges::is_sorted(field.value_kinds) ||
                 std::ranges::adjacent_find(field.value_kinds) != field.value_kinds.end() ||
@@ -1460,6 +1541,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             field.operation_occurrence >= model.occurrences.size() ||
             (field.content_occurrence && *field.content_occurrence >= model.occurrences.size()) ||
             (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
+            !valid_scattered_bit_mappings(field.bit_mappings, field.logical_bits,
+                                          field.access_width_bytes) ||
             field.user_hypothesis_id.size() > 256U ||
             (!field.user_hypothesis_id.empty() && field.strength != SemanticEvidenceStrength::hypothesis) ||
             (field.context_id != std::numeric_limits<std::uint32_t>::max() &&
@@ -1513,6 +1596,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             });
             if (field.operation_occurrence != source.operation_occurrence ||
                 field.access_width_bytes != source.access_width_bytes || field.logical_bits != source.logical_bits ||
+                field.bit_mappings != source.bit_mappings ||
                 field.is_write != source.is_write || overflows ||
                 field.byte_offset != source.byte_offset + displacement || matching_binding == model.relations.end() ||
                 field.strength != static_cast<SemanticEvidenceStrength>(std::max(
@@ -1945,7 +2029,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
                                   root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
-                                  root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U))
+                                  root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
+                                  root.value("schema", 0U) != 32U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2366,6 +2451,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                        "Semantic field has an empty or reversed bit range"));
                 bits = SemanticBitRange{begin, end};
             }
+            std::vector<SemanticBitRangeMapping> bit_mappings;
+            if (schema >= 32U) {
+                auto decoded_mappings = decode_bit_mappings(row.at("bit_mappings"), "field");
+                if (!decoded_mappings)
+                    return std::unexpected(decoded_mappings.error());
+                bit_mappings = std::move(*decoded_mappings);
+            }
             std::vector<SemanticAddressIndexTerm> terms;
             for (const auto& term : row.at("address_terms"))
                 terms.push_back(SemanticAddressIndexTerm{term.at("index").get<std::uint32_t>(),
@@ -2402,7 +2494,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(projection_displacement.error());
             model.fields.push_back(SemanticFieldObservation{
                 row.at("owner").get<std::uint32_t>(), row.at("offset").get<std::int64_t>(),
-                row.at("width").get<std::uint32_t>(), bits, *stride, std::move(terms),
+                row.at("width").get<std::uint32_t>(), bits, std::move(bit_mappings), *stride, std::move(terms),
                 row.at("operation").get<std::uint32_t>(), *content, row.at("guard").get<std::string>(),
                 static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
                 row.at("write").get<bool>(),
@@ -2504,9 +2596,18 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                                "Observed-layout field has an empty bit range"));
                         bits = SemanticBitRange{begin, end};
                     }
+                    std::vector<SemanticBitRangeMapping> bit_mappings;
+                    if (schema >= 32U) {
+                        auto decoded_mappings = decode_bit_mappings(field_row.at("bit_mappings"),
+                                                                    "observed-layout field");
+                        if (!decoded_mappings)
+                            return std::unexpected(decoded_mappings.error());
+                        bit_mappings = std::move(*decoded_mappings);
+                    }
                     shape.fields.push_back(SemanticObservedLayoutField{
                         field_row.at("offset").get<std::int64_t>(),
                         field_row.at("width").get<std::uint32_t>(), bits,
+                        std::move(bit_mappings),
                         field_row.at("strides").get<std::vector<std::int64_t>>(), std::move(kinds),
                         field_row.at("read").get<bool>(), field_row.at("write").get<bool>()});
                 }
