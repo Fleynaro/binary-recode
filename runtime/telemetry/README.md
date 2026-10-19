@@ -32,7 +32,10 @@ compiled into `ReCode::RuntimeTelemetry` and uses the vcpkg
 `opentelemetry-cpp[otlp-http]` package declared through the parent runtime
 build. SDK provider state and exporter lifetimes remain owned by the facade;
 log callers own their `Field` values and captured context snapshots own only
-the opaque propagation state needed to restore asynchronous work.
+the opaque propagation state needed to restore asynchronous work. `telemetry::Span`
+also accepts an `enabled` flag so work already covered by a bounded aggregate
+span can avoid allocating one child span per item; disabled spans do not attach
+contexts, export records, or appear in span-capture scopes.
 
 ## Build and tests
 

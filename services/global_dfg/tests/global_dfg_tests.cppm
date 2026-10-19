@@ -8942,8 +8942,9 @@ TEST(GlobalDfgTelemetry, BuildEmitsStageSpansAndCounts) {
     EXPECT_GT(service_span->duration_ms, 0.0);
 }
 
-/// Verifies a graph batch is published in caller-supplied order and resolves direct targets after the whole batch is installed.
-/// Input order intentionally places the caller before its callee so the call index cannot depend on incremental insertion.
+/// Verifies a graph batch is atomically indexed and exposes bounded aggregate telemetry instead of per-function spans.
+/// Input order places the caller before its callee, while span capture proves stage instrumentation does not scale
+/// linearly with the batch's function count.
 TEST(GlobalDfgBatchPublication, PublishesInInputOrderAndIndexesTargetsAtomically) {
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t caller_entry = 0x5100U;
@@ -8994,6 +8995,17 @@ TEST(GlobalDfgBatchPublication, PublishesInInputOrderAndIndexesTargetsAtomically
     ASSERT_NE(graph_count, batch_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(graph_count->value));
     EXPECT_EQ(std::get<std::int64_t>(graph_count->value), 2);
+    const auto stage_telemetry = std::ranges::find(batch_span->attributes, "recode.global_dfg.batch_stage_telemetry",
+                                                   &telemetry::Field::key);
+    ASSERT_NE(stage_telemetry, batch_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(stage_telemetry->value));
+    EXPECT_EQ(std::get<std::string>(stage_telemetry->value), "aggregate_only");
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& captured) {
+                  return captured.name == "global_dfg.build_local_graph" ||
+                         captured.name == "global_dfg.build_cfg" ||
+                         captured.name == "global_dfg.build_sparse_ssa";
+              }),
+              0U);
 }
 
 /// Verifies duplicate identities and empty batches do not partially mutate the installed graph inventory.

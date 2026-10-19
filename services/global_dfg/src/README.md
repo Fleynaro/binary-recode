@@ -14,6 +14,8 @@ The source modules implement a Low P-code-only function graph builder and a read
   resolution with distinct incomplete reasons until a concurrency/external-state model is available. The builder
   also computes digest-only source-body coverage and exact contiguous instruction
   ranges before releasing the decoded inputs; missing or partial encodings cannot produce a complete-body digest.
+  The service disables per-function stage telemetry when the enclosing batch span already aggregates graph builds;
+  single-graph builds retain detailed stage spans and their bounded lifecycle logs.
   Schema-v7 local CFG graphs retain that provenance, while schema-v6 edges retain typed predicates for
   simple SSA comparisons, including operand identities, bit widths, signedness, BOOL_NEGATE, and taken/fallthrough
   polarity; compound or merged conditions stay text-only/unknown rather than being guessed from storage labels.

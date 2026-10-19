@@ -1424,9 +1424,21 @@ TEST(GlobalDfgReturnRelaySummaries, ResolvesTenThousandRelaysAndKeepsRepeatedCal
     functions.push_back(leaf.finish());
 
     GlobalDataFlowService service;
+    telemetry::SpanCaptureScope batch_spans;
     const auto published = service.build_functions(functions);
     ASSERT_TRUE(published);
     ASSERT_EQ(published->size(), relay_count + 1U);
+    EXPECT_EQ(std::ranges::count_if(batch_spans.spans(), [](const auto& captured) {
+                  return captured.name == "global_dfg.build_local_graph" ||
+                         captured.name == "global_dfg.build_cfg" ||
+                         captured.name == "global_dfg.build_sparse_ssa";
+              }),
+              0U)
+        << "A 10,000-function publication must remain observable through its aggregate batch span, not per-function stages.";
+    EXPECT_EQ(std::ranges::count_if(batch_spans.spans(), [](const auto& captured) {
+                  return captured.name == "global_dfg.service.build_functions";
+              }),
+              1U);
 
     // Two statically distinct root call sites exercise one shared callee chain with separate matched continuations.
     const auto caller_entry = leaf_entry + 0x100U;

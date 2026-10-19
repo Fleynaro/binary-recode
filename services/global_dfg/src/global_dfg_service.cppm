@@ -1978,7 +1978,8 @@ public:
             if (!dependent_input.calling_convention_profile)
                 dependent_input.calling_convention_profile = options_.default_calling_convention_profile;
             auto dependent_graph = build_global_dfg_local_graph(dependent_input, known_no_return_entry_keys_,
-                                                                no_return_delta.added, no_return_delta.removed);
+                                                                no_return_delta.added, no_return_delta.removed,
+                                                                false);
             if (!dependent_graph) {
                 span.fail(dependent_graph.error(), "direct_caller_rebuild");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "direct_caller_rebuild",
@@ -2052,6 +2053,9 @@ public:
         telemetry::Span span{"global_dfg.service.build_functions", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         span.attribute("recode.global_dfg.batch_function_count", static_cast<std::int64_t>(inputs.size()));
+        // The enclosing batch span owns per-batch observability; function-local stage spans would multiply by the
+        // number of functions and overwhelm bounded exporters for large program inventories.
+        span.attribute("recode.global_dfg.batch_stage_telemetry", "aggregate_only");
         if (inputs.empty()) {
             span.attribute("recode.global_dfg.batch_graph_count", std::int64_t{0});
             span.attribute("recode.global_dfg.batch_result", "empty");
@@ -2117,7 +2121,7 @@ public:
             revision_input.body_revision = reserve_graph_version(input.body_revision);
             if (!revision_input.calling_convention_profile)
                 revision_input.calling_convention_profile = options_.default_calling_convention_profile;
-            auto built = build_global_dfg_local_graph(revision_input, no_return_targets);
+            auto built = build_global_dfg_local_graph(revision_input, no_return_targets, {}, {}, false);
             if (!built) {
                 span.fail(built.error(), "stage_local_graph");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "stage_local_graph",
@@ -2136,7 +2140,7 @@ public:
             dependent_input.body_revision = reserve_graph_version(dependent_input.body_revision);
             if (!dependent_input.calling_convention_profile)
                 dependent_input.calling_convention_profile = options_.default_calling_convention_profile;
-            auto dependent_graph = build_global_dfg_local_graph(dependent_input, no_return_targets);
+            auto dependent_graph = build_global_dfg_local_graph(dependent_input, no_return_targets, {}, {}, false);
             if (!dependent_graph) {
                 span.fail(dependent_graph.error(), "direct_caller_rebuild");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "direct_caller_rebuild",
@@ -2243,7 +2247,8 @@ public:
         for (auto dependent_input : dependent_inputs) {
             dependent_input.body_revision = reserve_graph_version(dependent_input.body_revision);
             auto dependent_graph = build_global_dfg_local_graph(dependent_input, known_no_return_entry_keys_,
-                                                                no_return_delta.added, no_return_delta.removed);
+                                                                no_return_delta.added, no_return_delta.removed,
+                                                                false);
             if (!dependent_graph) {
                 span.fail(dependent_graph.error(), "direct_caller_rebuild");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "direct_caller_rebuild",

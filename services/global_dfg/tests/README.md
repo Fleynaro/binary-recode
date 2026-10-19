@@ -45,7 +45,11 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   across a separate 128-function/127-call chain; it writes nondeterministic timing/counter data to
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
   Batch graph publication is covered by the class-recovery 10,000-function relay case; it publishes all bodies before
-  one cross-function index refresh and checks direct-target resolution independently of batch input order.
+  one cross-function index refresh, checks direct-target resolution independently of batch input order, and asserts
+  that the build emits one aggregate span instead of per-function stage telemetry.
+  `GlobalDfgBatchPublication.PublishesInInputOrderAndIndexesTargetsAtomically` also checks that batches emit one
+  aggregate telemetry span and no per-function stage spans, while `GlobalDfgTelemetry.BuildEmitsStageSpansAndCounts`
+  preserves detailed spans for an individual `build_function` call.
   That relay also runs a 10,000-function forward DFG slice, confirms the leaf LOAD is reached, reconstructs the full
   9,999-call route through result-local context IDs, and checks the compatibility chain is omitted past its cap.
   `GlobalDfgCallBoundary.ForwardSliceRetainsDistinctCompactRouteIds` verifies two invocations of the same static

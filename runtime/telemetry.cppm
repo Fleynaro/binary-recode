@@ -313,8 +313,9 @@ public:
     /// @param kind Telemetry span kind assigned when the span is created.
     /// @param component Telemetry component name used for filtering and attribution.
     /// @param parent Captured parent telemetry context for the new span.
+    /// @param enabled Whether this operation is a telemetry boundary; false avoids creating or capturing a span.
     explicit Span(std::string name, core::OperationId operation_id = {}, SpanKind kind = SpanKind::internal,
-                  std::string component = {}, const ContextSnapshot* parent = nullptr);
+                  std::string component = {}, const ContextSnapshot* parent = nullptr, bool enabled = true);
 
     /// Ends the span after restoring its parent context.
     ~Span();
@@ -1599,8 +1600,17 @@ ContextScope::~ContextScope() {
 
 ContextScope::ContextScope(ContextScope&& other) noexcept : state_(std::move(other.state_)) {}
 
+/// Starts a span only for an enabled instrumentation boundary, leaving disabled hot-loop work under its aggregate parent.
+/// @param name Bounded operation name associated with this span.
+/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+/// @param kind Telemetry span kind assigned to the operation.
+/// @param component Component used for filtering and attribution.
+/// @param parent Captured parent telemetry context, or null to inherit the current context.
+/// @param enabled False for work already summarized by an enclosing aggregate boundary.
 Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std::string component,
-           const ContextSnapshot* parent) {
+           const ContextSnapshot* parent, bool enabled) {
+    if (!enabled)
+        return;
     initialize("recode-backend");
     auto& current = state();
     if (!current.tracer)

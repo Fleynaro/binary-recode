@@ -8,7 +8,10 @@ source.
 Whole-program consumers can use `build_functions` to stage a set of local graphs and refresh cross-function indexes
 once after atomic publication. Direct calls can resolve regardless of batch input order. Its telemetry exposes
 `recode.global_dfg.batch_result` to distinguish an empty successful no-op from a batch that published graph bodies;
-both outcomes retain the bounded success class for metric aggregation. Consumers can use `get_function_inventory_page`
+both outcomes retain the bounded success class for metric aggregation. Batch construction records one aggregate
+`global_dfg.service.build_functions` span and suppresses per-function stage spans/logs so trace volume stays bounded;
+single-function construction keeps detailed builder-stage instrumentation for diagnosis. Consumers can use
+`get_function_inventory_page`
 to enumerate bounded function metadata without copying
 or retaining graph-body handles. The first page captures target and machine-data revisions; its continuation cursor
 is bound to its originating service instance and rejects foreign-service use or later pages after either revision

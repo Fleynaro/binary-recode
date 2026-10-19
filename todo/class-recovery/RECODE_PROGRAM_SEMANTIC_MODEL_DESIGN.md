@@ -1712,6 +1712,12 @@ regression only; general recursive value/memory SCC solving, widening, and the P
 
 **Gate:** no graph cloning per invocation, no target-only SSA rebuilds, no silent budget loss, reproducible model content and verified scoped partial results. Scale claims include measured node/fact counts and machine profile, not only function count.
 
+2026-10-19 P12 continuation: Global DFG batch publication now keeps detailed CFG/SSA/memory builder spans and
+per-function DEBUG/INFO lifecycle logs disabled beneath its aggregate `build_functions` boundary. Single-function
+builds retain their stage detail. Both the two-function batch contract and the existing 10,000-function relay stress
+case capture spans and assert that per-function stage spans are absent while the aggregate batch span remains. This
+is a focused telemetry-volume guard, not the required working-set measurement or 200,000-function scale gate.
+
 ### 20.1 Validation workflow during implementation
 
 Use the new focused wrapper mode and GoogleTest filters for the changed feature. Run directly affected Global DFG tests when its contracts/resolver change. Do not use build.bat all as an iteration loop.

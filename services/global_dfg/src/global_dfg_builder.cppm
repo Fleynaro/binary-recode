@@ -178,13 +178,16 @@ public:
     /// @param known_no_return_entry_keys Closed entry keys whose installed function facts prove no normal return.
     /// @param added_no_return_entry_keys Entries newly proven no-return in this publication.
     /// @param removed_no_return_entry_keys Entries whose no-return proof is removed in this publication.
+    /// @param stage_telemetry_enabled Whether this graph owns detailed stage telemetry rather than an aggregate batch span.
     explicit LocalGraphBuilder(const GlobalDfgFunctionInput& input,
                                const std::unordered_set<std::string>& known_no_return_entry_keys = {},
                                const std::unordered_set<std::string>& added_no_return_entry_keys = {},
-                               const std::unordered_set<std::string>& removed_no_return_entry_keys = {})
+                               const std::unordered_set<std::string>& removed_no_return_entry_keys = {},
+                               bool stage_telemetry_enabled = true)
         : input_(input), known_no_return_entry_keys_(known_no_return_entry_keys),
           added_no_return_entry_keys_(added_no_return_entry_keys),
-          removed_no_return_entry_keys_(removed_no_return_entry_keys) {
+          removed_no_return_entry_keys_(removed_no_return_entry_keys),
+          stage_telemetry_enabled_(stage_telemetry_enabled) {
         graph_.function = input.function.key;
         graph_.graph_version = input.body_revision;
         graph_.effect_profile = input.effect_profile;
@@ -198,12 +201,14 @@ public:
     /// @errors Returns invalid_argument for malformed function or Low P-code records.
     [[nodiscard]] Result<GlobalDfgLocalGraph> run() {
         telemetry::Span span{"global_dfg.build_local_graph", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         span.attribute("recode.global_dfg.instruction_count", static_cast<std::int64_t>(input_.instructions.size()));
         span.attribute("recode.global_dfg.body_revision", static_cast<std::int64_t>(input_.body_revision));
-        telemetry::log(telemetry::Severity::debug, "global_dfg", "Building an isolated Low P-code function graph",
-                       std::array{telemetry::Field{"recode.global_dfg.instruction_count",
-                                                   static_cast<std::int64_t>(input_.instructions.size())}});
+        if (stage_telemetry_enabled_)
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Building an isolated Low P-code function graph",
+                           std::array{telemetry::Field{"recode.global_dfg.instruction_count",
+                                                       static_cast<std::int64_t>(input_.instructions.size())}});
 
         auto input_check = collect_instructions();
         if (!input_check) {
@@ -250,19 +255,20 @@ public:
         span.attribute("recode.global_dfg.memory_access_count", static_cast<std::int64_t>(graph_.memory_accesses.size()));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result("ok");
-        telemetry::log(telemetry::Severity::info, "global_dfg", "Isolated Low P-code graph was built",
-                       std::array{telemetry::Field{"recode.global_dfg.block_count",
-                                                   static_cast<std::int64_t>(graph_.blocks.size())},
-                                  telemetry::Field{"recode.global_dfg.operation_count",
-                                                   static_cast<std::int64_t>(graph_.operations.size())},
-                                  telemetry::Field{"recode.global_dfg.value_count",
-                                                   static_cast<std::int64_t>(graph_.values.size())},
-                                  telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
-                                                   static_cast<std::int64_t>(
-                                                       graph_.source_body_manifest.exact_instruction_count)},
-                                  telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
-                                                   graph_.source_body_manifest.exact_byte_coverage_complete},
-                                  telemetry::Field{"recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete}});
+        if (stage_telemetry_enabled_)
+            telemetry::log(telemetry::Severity::info, "global_dfg", "Isolated Low P-code graph was built",
+                           std::array{telemetry::Field{"recode.global_dfg.block_count",
+                                                       static_cast<std::int64_t>(graph_.blocks.size())},
+                                      telemetry::Field{"recode.global_dfg.operation_count",
+                                                       static_cast<std::int64_t>(graph_.operations.size())},
+                                      telemetry::Field{"recode.global_dfg.value_count",
+                                                       static_cast<std::int64_t>(graph_.values.size())},
+                                      telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                       static_cast<std::int64_t>(
+                                                           graph_.source_body_manifest.exact_instruction_count)},
+                                      telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                       graph_.source_body_manifest.exact_byte_coverage_complete},
+                                      telemetry::Field{"recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete}});
         return std::move(graph_);
     }
 
@@ -394,16 +400,17 @@ private:
             // Portable source snapshots omit raw decoder bytes by design; restoring the validated digest record
             // prevents a cache reload from silently replacing a known body identity with an all-missing one.
             manifest = *input_.source_body_manifest;
-            telemetry::log(telemetry::Severity::debug, "global_dfg",
-                           "Restored digest-only source-body provenance from a portable function input",
-                           std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
-                                                       static_cast<std::int64_t>(manifest.instruction_count)},
-                                      telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
-                                                       static_cast<std::int64_t>(manifest.exact_instruction_count)},
-                                      telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
-                                                       static_cast<std::int64_t>(manifest.exact_ranges.size())},
-                                      telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
-                                                       manifest.exact_byte_coverage_complete}});
+            if (stage_telemetry_enabled_)
+                telemetry::log(telemetry::Severity::debug, "global_dfg",
+                               "Restored digest-only source-body provenance from a portable function input",
+                               std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
+                                                           static_cast<std::int64_t>(manifest.instruction_count)},
+                                          telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                           static_cast<std::int64_t>(manifest.exact_instruction_count)},
+                                          telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
+                                                           static_cast<std::int64_t>(manifest.exact_ranges.size())},
+                                          telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                           manifest.exact_byte_coverage_complete}});
             return;
         }
         manifest.instruction_count = instructions_.size();
@@ -483,16 +490,17 @@ private:
         if (manifest.exact_byte_coverage_complete)
             manifest.complete_content_id = source_body_digest("gdf-source-body-sha256-v1-", manifest.manifest_id);
 
-        telemetry::log(telemetry::Severity::debug, "global_dfg",
-                       "Captured source instruction byte coverage for the local graph",
-                       std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
-                                                   static_cast<std::int64_t>(manifest.instruction_count)},
-                                  telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
-                                                   static_cast<std::int64_t>(manifest.exact_instruction_count)},
-                                  telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
-                                                   static_cast<std::int64_t>(manifest.exact_ranges.size())},
-                                  telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
-                                                   manifest.exact_byte_coverage_complete}});
+        if (stage_telemetry_enabled_)
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Captured source instruction byte coverage for the local graph",
+                           std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
+                                                       static_cast<std::int64_t>(manifest.instruction_count)},
+                                      telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                       static_cast<std::int64_t>(manifest.exact_instruction_count)},
+                                      telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
+                                                       static_cast<std::int64_t>(manifest.exact_ranges.size())},
+                                      telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                       manifest.exact_byte_coverage_complete}});
     }
 
     /// Returns the decoded flow kind, inferring only unambiguous terminal Low P-code opcodes.
@@ -581,7 +589,7 @@ private:
     /// @errors Returns a resource diagnostic if graph identity limits are exceeded.
     [[nodiscard]] Result<void> build_cfg() {
         telemetry::Span span{"global_dfg.build_cfg", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         std::size_t non_returning_call_count{};
         std::size_t unsupported_terminal_transfer_count{};
         std::set<std::size_t> leaders{0U};
@@ -809,7 +817,7 @@ private:
                        static_cast<std::int64_t>(unsupported_terminal_transfer_count));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result(graph_.cfg_incomplete ? "partial" : "ok");
-        if (unsupported_terminal_transfer_count != 0U) {
+        if (stage_telemetry_enabled_ && unsupported_terminal_transfer_count != 0U) {
             telemetry::log(telemetry::Severity::debug, "global_dfg",
                            "Unsupported terminal control transfers remain open CFG frontiers",
                            std::array{telemetry::Field{"recode.global_dfg.unsupported_terminal_transfer_count",
@@ -982,7 +990,7 @@ private:
     /// @return No value; stores sparse tree/frontier relations and marks any CFG or divergence limitation.
     void build_dominance_indexes() {
         telemetry::Span span{"global_dfg.index_dominance", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         graph_.dominance_complete = true;
         graph_.post_dominance_complete = true;
         const auto block_count = graph_.blocks.size();
@@ -1193,7 +1201,7 @@ private:
     /// @errors Returns a diagnostic if the source operation count exceeds the contract identity range.
     [[nodiscard]] Result<void> build_operations() {
         telemetry::Span span{"global_dfg.snapshot_low_pcode", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
             const auto& instruction = *instructions_[instruction_index];
             for (std::size_t ordinal = 0; ordinal < instruction.pcode.operations.size(); ++ordinal) {
@@ -1225,7 +1233,7 @@ private:
     /// @return No value; updates local call-boundary and inverse indexes.
     void build_call_boundaries() {
         telemetry::Span span{"global_dfg.index_call_boundaries", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         for (const auto& operation : graph_.operations) {
             const auto opcode = operation.low_pcode.opcode;
             const auto raw_target = !operation.low_pcode.inputs.empty()
@@ -1341,7 +1349,7 @@ private:
     /// @return No value; appends sparse effect values and indexes them by call operation and storage.
     void add_demanded_call_effects() {
         telemetry::Span span{"global_dfg.model_call_effect_barriers", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         std::map<std::string, StorageLocation> demanded_storage;
         for (const auto& operation : graph_.operations) {
             for (const auto& input_storage : operation.low_pcode.inputs) {
@@ -1636,7 +1644,7 @@ private:
     /// @return No value; fills output definitions, ordered uses, PHIs, and entry-read facts.
     void build_ssa_links() {
         telemetry::Span span{"global_dfg.build_sparse_ssa", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         for (auto& operation : graph_.operations) {
             if (!operation.low_pcode.output)
                 continue;
@@ -1774,7 +1782,7 @@ private:
     /// @return No value; records ordered LOAD/STORE accesses and possible preceding memory contributors.
     void build_memory_index() {
         telemetry::Span span{"global_dfg.index_memory_accesses", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         std::optional<GlobalDfgId> preceding_access;
         bool preceding_unknown_call = false;
         for (auto& operation : graph_.operations) {
@@ -2206,7 +2214,7 @@ private:
     /// @return No value; records one bounded path condition for each machine operation.
     void build_local_guards() {
         telemetry::Span span{"global_dfg.build_local_guards", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         refresh_branch_guards();
         std::vector<std::string> block_guards(graph_.blocks.size());
         block_guards.front() = "true";
@@ -2407,7 +2415,7 @@ private:
     /// @return No value; one explicit proof category is stored for every observed or relevant input slice.
     void build_input_summaries() {
         telemetry::Span span{"global_dfg.summarize_local_inputs", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, stage_telemetry_enabled_};
         std::map<std::string, StorageLocation> tracked;
         for (const auto& operation : graph_.operations) {
             for (const auto& input : operation.low_pcode.inputs) {
@@ -2570,6 +2578,8 @@ private:
     const std::unordered_set<std::string>& added_no_return_entry_keys_;
     /// Entry keys whose no-return proof is removed by the graph publication being staged.
     const std::unordered_set<std::string>& removed_no_return_entry_keys_;
+    /// Enables detail spans/logs only when an enclosing service has not already aggregated this graph build.
+    bool stage_telemetry_enabled_;
     /// Mutable graph under construction, moved out only after every index is complete.
     GlobalDfgLocalGraph graph_;
     /// In-scope machine instructions sorted by code address.
@@ -2609,15 +2619,17 @@ export namespace recode::services::global_dfg {
 /// @param known_no_return_entry_keys Closed installed callee entries that suppress exact constant CALL or CALLIND normal returns.
 /// @param added_no_return_entry_keys Entries newly proven no-return for the current publication.
 /// @param removed_no_return_entry_keys Entries whose no-return proof was removed for the current publication.
+/// @param enable_stage_telemetry False when a batch-level span aggregates per-function graph construction work.
 /// @return Immutable-ready portable local graph or a typed input/build diagnostic.
 [[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgLocalGraph>
 build_global_dfg_local_graph(
     const recode::core::contracts::GlobalDfgFunctionInput& input,
     const std::unordered_set<std::string>& known_no_return_entry_keys = {},
     const std::unordered_set<std::string>& added_no_return_entry_keys = {},
-    const std::unordered_set<std::string>& removed_no_return_entry_keys = {}) {
+    const std::unordered_set<std::string>& removed_no_return_entry_keys = {}, bool enable_stage_telemetry = true) {
     return recode::services::global_dfg::detail::LocalGraphBuilder{
-        input, known_no_return_entry_keys, added_no_return_entry_keys, removed_no_return_entry_keys}.run();
+        input, known_no_return_entry_keys, added_no_return_entry_keys, removed_no_return_entry_keys,
+        enable_stage_telemetry}.run();
 }
 
 } // namespace recode::services::global_dfg
