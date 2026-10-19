@@ -2189,6 +2189,21 @@ struct SemanticFactPage final {
     std::vector<Fact> rows;
 };
 
+/// Summarizes accessed byte coordinates without claiming that observed accesses reveal an object's full extent.
+struct SemanticObservedAccessEnvelope final {
+    /// Lowest signed owner-relative byte offset among the included physical memory accesses, when any exist.
+    std::optional<std::int64_t> lowest_observed_offset;
+    /// Highest exclusive end among the included static access bases; dynamic index terms can reach farther.
+    std::optional<std::int64_t> highest_observed_access_end_exclusive;
+    /// True when at least one contributing field has a runtime-dependent array/index term.
+    bool has_dynamic_index_terms{};
+    /// True when the static base/end envelope is representable; dynamic indexed reach is separately flagged and unbounded.
+    bool summary_complete{};
+    /// Exact allocation/object extent is absent unless independent machine evidence proves it; largest access alone
+    /// is never promoted to a complete source layout size.
+    std::optional<std::uint64_t> exact_object_extent_bytes;
+};
+
 /// Groups the self-contained parts of one candidate object view into page-bounded query results.
 struct SemanticObjectGroupView final {
     /// Dense object-group identity selected by the caller.
@@ -2205,6 +2220,8 @@ struct SemanticObjectGroupView final {
     std::optional<SemanticObjectOrigin> origin;
     /// Interned region containing this object view, if the builder has machine-supported address evidence.
     std::optional<std::uint32_t> abstract_region;
+    /// Compact access envelope computed over every owned field row, independent of the requested page.
+    SemanticObservedAccessEnvelope observed_access_envelope;
     /// Page of actual field observations owned by this view.
     SemanticFactPage<SemanticFieldObservation> fields;
     /// Page of current memory-state facts applying at this object's field-access points.
@@ -2316,6 +2333,8 @@ struct SemanticObservedLayoutShapeView final {
     std::uint32_t id{};
     /// Whether every member object view is free of a known unresolved path or field frontier.
     bool all_member_groups_complete{};
+    /// Byte-coordinate envelope across the canonical physical slots; this does not prove source allocation size.
+    SemanticObservedAccessEnvelope observed_access_envelope;
     /// Canonical byte/bit slots with machine-use summaries.
     SemanticFactPage<SemanticObservedLayoutField> fields;
     /// Distinct object views that share this observed signature; membership does not imply SameType.

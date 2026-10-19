@@ -7972,6 +7972,81 @@ TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerD
     EXPECT_EQ(projected_field->projection_byte_displacement, 0x08);
     EXPECT_NE(projected_field->owner_group, pointee_field->owner_group);
 
+    // Candidate views must expose complete support counts even when a client requests only the first field row.
+    // The envelope summarizes all represented static access coordinates, while unknown allocation size stays explicit.
+    const auto paged_owner_view = service->get_group(
+        model, wrapper_owner_group->id, SemanticQueryPage{0U, 1U});
+    ASSERT_TRUE(paged_owner_view) << paged_owner_view.error().message;
+    const auto& owner_envelope = paged_owner_view->observed_access_envelope;
+    ASSERT_TRUE(owner_envelope.summary_complete)
+        << "All owned physical access ranges in this fixture are bounded and representable.";
+    EXPECT_EQ(paged_owner_view->fields.total_count,
+              model.object_groups[wrapper_owner_group->id].field_indexes.size());
+    EXPECT_EQ(paged_owner_view->fields.rows.size(), 1U)
+        << "The test deliberately pages the field rows to ensure the envelope does not inherit page truncation.";
+    EXPECT_FALSE(owner_envelope.exact_object_extent_bytes)
+        << "Observed field accesses do not establish the complete source object or allocation extent.";
+    bool expected_dynamic_index_terms{};
+    std::optional<std::int64_t> expected_lowest_offset;
+    std::optional<std::int64_t> expected_highest_end;
+    for (const auto field_index : model.object_groups[wrapper_owner_group->id].field_indexes) {
+        ASSERT_LT(field_index, model.fields.size());
+        const auto& field = model.fields[field_index];
+        expected_dynamic_index_terms = expected_dynamic_index_terms || !field.address_terms.empty();
+        ASSERT_NE(field.access_width_bytes, 0U);
+        const auto width = static_cast<std::int64_t>(field.access_width_bytes);
+        ASSERT_LE(field.byte_offset, std::numeric_limits<std::int64_t>::max() - width);
+        const auto access_end = field.byte_offset + width;
+        expected_lowest_offset = expected_lowest_offset
+            ? std::min(*expected_lowest_offset, field.byte_offset)
+            : std::optional<std::int64_t>{field.byte_offset};
+        expected_highest_end = expected_highest_end
+            ? std::max(*expected_highest_end, access_end)
+            : std::optional<std::int64_t>{access_end};
+    }
+    EXPECT_EQ(owner_envelope.lowest_observed_offset, expected_lowest_offset);
+    EXPECT_EQ(owner_envelope.highest_observed_access_end_exclusive, expected_highest_end);
+    EXPECT_EQ(owner_envelope.has_dynamic_index_terms, expected_dynamic_index_terms);
+
+    // The public object-view projection carries evidence-tiered adjusted-view relations without claiming inheritance.
+    const auto complete_owner_view = service->get_group(
+        model, wrapper_owner_group->id, SemanticQueryPage{0U, 256U});
+    ASSERT_TRUE(complete_owner_view) << complete_owner_view.error().message;
+    const auto public_subobject = std::ranges::find_if(
+        complete_owner_view->relations.rows, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::subobject &&
+                   relation.source_occurrence == *wrapper_formal_occurrence &&
+                   relation.destination_occurrence == *adjusted_occurrence &&
+                   relation.byte_displacement == 0x08;
+        });
+    ASSERT_NE(public_subobject, complete_owner_view->relations.rows.end())
+        << "A client-facing candidate view must expose the adjusted pointer evidence and its support tier.";
+    EXPECT_NE(public_subobject->strength, SemanticEvidenceStrength::unknown);
+    EXPECT_EQ(public_subobject->strength, adjustment_relation->strength);
+    EXPECT_EQ(public_subobject->transformation, SemanticTransformationKind::address_calculation);
+    EXPECT_FALSE(public_subobject->support_occurrences.empty())
+        << "The adjusted-view interpretation must retain operation-level evidence provenance.";
+
+    ASSERT_TRUE(wrapper_owner_group->observed_layout_shape)
+        << "The projected physical access should participate in an observed layout candidate.";
+    ASSERT_LT(*wrapper_owner_group->observed_layout_shape, model.observed_layout_shapes.size());
+    const auto& owner_shape = model.observed_layout_shapes[*wrapper_owner_group->observed_layout_shape];
+    const auto shape_view = service->get_observed_layout_shape(
+        model, owner_shape.id, SemanticQueryPage{0U, 1U});
+    ASSERT_TRUE(shape_view) << shape_view.error().message;
+    EXPECT_EQ(shape_view->fields.total_count, owner_shape.fields.size());
+    EXPECT_EQ(shape_view->support_field_indexes.total_count, owner_shape.support_field_indexes.size());
+    EXPECT_EQ(shape_view->object_groups.total_count, owner_shape.object_groups.size());
+    EXPECT_TRUE(shape_view->observed_access_envelope.summary_complete);
+    EXPECT_FALSE(shape_view->observed_access_envelope.exact_object_extent_bytes)
+        << "A layout signature is still only an observed candidate; its maximum access is not a sizeof proof.";
+    EXPECT_FALSE(shape_view->observed_access_envelope.has_dynamic_index_terms);
+    const auto complete_shape_view = service->get_observed_layout_shape(
+        model, owner_shape.id, SemanticQueryPage{0U, 256U});
+    ASSERT_TRUE(complete_shape_view) << complete_shape_view.error().message;
+    EXPECT_EQ(complete_shape_view->support_field_indexes.rows, owner_shape.support_field_indexes)
+        << "The canonical candidate exposes every field row that supports its layout signature.";
+
     const auto owner_group = inline_field->owner_group;
     EXPECT_LT(owner_group, model.object_groups.size());
     const auto child_pointer_value_occurrence = find_model_occurrence(

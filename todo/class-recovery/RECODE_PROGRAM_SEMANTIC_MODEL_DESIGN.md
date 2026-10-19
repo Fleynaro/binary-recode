@@ -1704,7 +1704,7 @@ coverage and snapshot invalidation evidence; it does not implement the shared SC
 
 ### P9 — Layout and semantic tag projections
 
-- [ ] Produce field/type/hierarchy candidate views with complete supports and unknown extents.
+- [x] Produce field/type/hierarchy candidate views with complete supports and unknown extents.
 - [x] Add scoped semantic assignments and reviewed arithmetic/tag policies.
 - [x] Implement explain for included and missing results.
 
@@ -1717,9 +1717,16 @@ value under two distinct MUST contexts, follows the Vehicle branch into a nested
 bindings. `explain` now has direct coverage for a present node (including its use facts and snapshot reload) and a
 syntactically valid stale stable reference, which returns `source_present == false`, empty evidence pages, and a
 `recode.result=source_missing` span attribute. These tests close the scoped-tag and included/missing-explain items.
-The remaining candidate-view item is intentionally open: the model currently exposes field/type/observed-shape and
-hierarchy-related relation evidence through separate query projections, but a reviewed, evidence-tiered hierarchy
-candidate projection with explicit unknown extent still needs an end-to-end contract and fixture.
+2026-10-19 P9 candidate-view continuation: object-group and observed-layout-shape queries now include a
+page-independent static physical-access envelope, dynamic-index presence, and an explicit unknown exact object extent.
+The group query keeps full page counts for contextual fields, type-use facts, and relation evidence; shape queries
+retain the complete supporting field-index sequence through bounded paging. End-to-end tests verify that a selected
+page does not shrink the envelope, array index terms remain flagged without pretending to know the array length, and
+an adjusted subobject candidate carries the same evidence tier and operation supports as its machine address relation.
+The query does not convert adjusted views or matching layouts into C++ inheritance or nominal type equality. Together
+with the preceding scoped Ammo, nested variant, and included/missing explanation tests, this closes P9's projection
+gate for the current evidence vocabulary; broader type materialization and hierarchy-selection remain future client
+work and do not change the underlying machine facts.
 
 ### P10 — Compact persistence and graph eviction
 

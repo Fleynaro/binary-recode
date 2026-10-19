@@ -2396,6 +2396,44 @@ template <typename Fact>
     return result;
 }
 
+/// Builds an unpaged static physical-access envelope while keeping dynamic and allocation extents unresolved.
+/// @tparam Field Field-observation row that exposes a byte offset and physical width.
+/// @tparam IsDynamicIndexed Predicate identifying whether one row has runtime-dependent index terms.
+/// @param fields Complete source-row sequence for one object group or deduplicated layout shape.
+/// @param is_dynamic_indexed Row-specific check for affine accesses whose runtime index can extend past its base.
+/// @return Lowest/highest static byte coordinates, dynamic-index presence, representability, and extent uncertainty.
+/// @pre Callers supply the full fact sequence rather than a client-paged subset.
+template <typename Field, typename IsDynamicIndexed>
+[[nodiscard]] SemanticObservedAccessEnvelope summarize_observed_access_envelope(
+    std::span<const Field> fields, IsDynamicIndexed is_dynamic_indexed) {
+    SemanticObservedAccessEnvelope summary;
+    bool every_access_representable = !fields.empty();
+    for (const auto& field : fields) {
+        summary.has_dynamic_index_terms = summary.has_dynamic_index_terms || is_dynamic_indexed(field);
+        if (field.access_width_bytes == 0U) {
+            every_access_representable = false;
+            continue;
+        }
+        const auto width = static_cast<std::int64_t>(field.access_width_bytes);
+        summary.lowest_observed_offset = summary.lowest_observed_offset
+            ? std::min(*summary.lowest_observed_offset, field.byte_offset)
+            : std::optional<std::int64_t>{field.byte_offset};
+        if (field.byte_offset > std::numeric_limits<std::int64_t>::max() - width) {
+            every_access_representable = false;
+            continue;
+        }
+        const auto exclusive_end = field.byte_offset + width;
+        summary.highest_observed_access_end_exclusive = summary.highest_observed_access_end_exclusive
+            ? std::max(*summary.highest_observed_access_end_exclusive, exclusive_end)
+            : std::optional<std::int64_t>{exclusive_end};
+    }
+    summary.summary_complete = every_access_representable && summary.lowest_observed_offset.has_value() &&
+                               summary.highest_observed_access_end_exclusive.has_value();
+    // No current model fact proves an allocation's complete byte size; access coverage is only an observed envelope.
+    summary.exact_object_extent_bytes.reset();
+    return summary;
+}
+
 /// Checks the shared client-controlled bounds used by every semantic fact query.
 /// @param page Offset and requested result limit.
 /// @return True when the page limit is within the service's fixed safe range.
@@ -11995,6 +12033,9 @@ public:
             if (index < model.escape_facts.size() && group.abstract_region &&
                 model.escape_facts[index].region_id == *group.abstract_region)
                 escape_facts.push_back(model.escape_facts[index]);
+        view.observed_access_envelope = summarize_observed_access_envelope(
+            std::span<const SemanticFieldObservation>{fields},
+            [](const SemanticFieldObservation& field) { return !field.address_terms.empty(); });
         view.fields = make_fact_page(std::move(fields), page);
         view.memory_state_facts = make_fact_page(std::move(memory_state_facts), page);
         view.points_to_facts = make_fact_page(std::move(points_to_facts), page);
@@ -12011,6 +12052,11 @@ public:
         span.attribute("class_recovery.group_escape_fact_count",
                        static_cast<std::int64_t>(view.escape_facts.total_count));
         span.attribute("class_recovery.group_relation_count", static_cast<std::int64_t>(view.relations.total_count));
+        span.attribute("class_recovery.group_envelope_complete", view.observed_access_envelope.summary_complete);
+        span.attribute("class_recovery.group_has_dynamic_index_terms",
+                       view.observed_access_envelope.has_dynamic_index_terms);
+        span.attribute("class_recovery.group_exact_extent_known",
+                       view.observed_access_envelope.exact_object_extent_bytes.has_value());
         span.result("ok");
         return view;
     }
@@ -12038,6 +12084,9 @@ public:
         SemanticObservedLayoutShapeView view;
         view.id = shape.id;
         view.all_member_groups_complete = shape.all_member_groups_complete;
+        view.observed_access_envelope = summarize_observed_access_envelope(
+            std::span<const SemanticObservedLayoutField>{shape.fields},
+            [](const SemanticObservedLayoutField& field) { return !field.index_strides.empty(); });
         view.fields = make_fact_page(shape.fields, page);
         view.object_groups = make_fact_page(shape.object_groups, page);
         view.support_field_indexes = make_fact_page(shape.support_field_indexes, page);
@@ -12047,6 +12096,11 @@ public:
                        static_cast<std::int64_t>(view.object_groups.total_count));
         span.attribute("class_recovery.shape_support_field_count",
                        static_cast<std::int64_t>(view.support_field_indexes.total_count));
+        span.attribute("class_recovery.shape_envelope_complete", view.observed_access_envelope.summary_complete);
+        span.attribute("class_recovery.shape_has_dynamic_index_terms",
+                       view.observed_access_envelope.has_dynamic_index_terms);
+        span.attribute("class_recovery.shape_exact_extent_known",
+                       view.observed_access_envelope.exact_object_extent_bytes.has_value());
         span.result("ok");
         return view;
     }

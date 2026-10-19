@@ -79,6 +79,11 @@ semantic model.
   field-content occurrence is consumed, but do not invent a source declaration or assert SameType or SameObject.
   Recursive edges remain finite shape/inclusion references, and exhausting the annotation budget leaves the structural
   routes intact while marking the result partial.
+  Object-group and canonical-shape query views also summarize the full set of observed physical byte coordinates,
+  independent of the requested page. They expose whether runtime index terms can extend the access and whether the
+  static envelope was representable, while leaving exact object/allocation extent unknown unless independent evidence
+  proves it. Group relations retain support strength and provenance, so an adjusted subobject view remains an
+  evidence-qualified relation rather than a source-level inheritance claim.
   The public query contract is declared in [class_recovery.cppm](../../../core/contracts/class_recovery.cppm) and
   implemented by [class_recovery_service.cppm](class_recovery_service.cppm).
 - Pointer evidence also records read-pointee and write-pointee requirements at each dereference. These upper

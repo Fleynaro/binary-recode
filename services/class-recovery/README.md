@@ -22,6 +22,12 @@ marked, hypothesis-strength rows; removing that set restores the machine-only mo
 Class layouts are one projection of the model; the service is
 intended to support later type and semantic-tag consumers as well.
 
+Object-group and observed-layout-shape query views expose page-independent summaries of the static physical access
+envelope and whether any member uses runtime index terms. Their full paged field/type/support evidence remains
+available to callers, while exact object or allocation extent is left unknown unless independent machine facts prove
+it. Adjusted subobject relations retain their certainty and operation provenance; they are not presented as proof of
+C++ inheritance.
+
 ## Navigation
 
 - [Design and acceptance plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) defines the model,

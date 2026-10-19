@@ -3139,6 +3139,45 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
     EXPECT_FALSE(batch_y->guard.starts_with("unknown"));
     EXPECT_FALSE(batch_flags_read->guard.starts_with("unknown"));
     EXPECT_FALSE(batch_flags_write->guard.starts_with("unknown"));
+
+    // The indexed AoS projection must expose its unpaged static envelope and explicitly leave array/object extent open.
+    const auto paged_batch_view = semantic_service->get_group(
+        model, batch_y->owner_group, SemanticQueryPage{0U, 1U});
+    ASSERT_TRUE(paged_batch_view) << paged_batch_view.error().message;
+    ASSERT_GT(model.object_groups[batch_y->owner_group].field_indexes.size(), 1U);
+    EXPECT_EQ(paged_batch_view->fields.total_count,
+              model.object_groups[batch_y->owner_group].field_indexes.size());
+    ASSERT_EQ(paged_batch_view->fields.rows.size(), 1U)
+        << "The requested field page is intentionally smaller than the indexed object view.";
+    EXPECT_TRUE(paged_batch_view->observed_access_envelope.summary_complete);
+    EXPECT_TRUE(paged_batch_view->observed_access_envelope.has_dynamic_index_terms)
+        << "Array element accesses have a runtime index and must not look like a fixed-size layout.";
+    EXPECT_EQ(paged_batch_view->observed_access_envelope.lowest_observed_offset,
+              std::optional<std::int64_t>{0});
+    EXPECT_EQ(paged_batch_view->observed_access_envelope.highest_observed_access_end_exclusive,
+              std::optional<std::int64_t>{0x20});
+    EXPECT_FALSE(paged_batch_view->observed_access_envelope.exact_object_extent_bytes)
+        << "The observed element member coordinates do not prove the batch allocation or array length.";
+    const auto full_batch_view = semantic_service->get_group(
+        model, batch_y->owner_group, SemanticQueryPage{0U, 256U});
+    ASSERT_TRUE(full_batch_view) << full_batch_view.error().message;
+    EXPECT_EQ(full_batch_view->observed_access_envelope.lowest_observed_offset,
+              paged_batch_view->observed_access_envelope.lowest_observed_offset);
+    EXPECT_EQ(full_batch_view->observed_access_envelope.highest_observed_access_end_exclusive,
+              paged_batch_view->observed_access_envelope.highest_observed_access_end_exclusive)
+        << "Evidence summaries are independent of the client-selected fact page.";
+    ASSERT_TRUE(model.object_groups[batch_y->owner_group].observed_layout_shape);
+    const auto batch_shape_view = semantic_service->get_observed_layout_shape(
+        model, *model.object_groups[batch_y->owner_group].observed_layout_shape,
+        SemanticQueryPage{0U, 1U});
+    ASSERT_TRUE(batch_shape_view) << batch_shape_view.error().message;
+    EXPECT_TRUE(batch_shape_view->observed_access_envelope.summary_complete);
+    EXPECT_TRUE(batch_shape_view->observed_access_envelope.has_dynamic_index_terms);
+    EXPECT_FALSE(batch_shape_view->observed_access_envelope.exact_object_extent_bytes)
+        << "Canonical indexed shapes summarize observed slots without inventing a complete array layout.";
+    EXPECT_EQ(batch_shape_view->support_field_indexes.total_count,
+              model.observed_layout_shapes[*model.object_groups[batch_y->owner_group].observed_layout_shape]
+                  .support_field_indexes.size());
     EXPECT_FALSE(std::ranges::any_of(batch_fields, [](const SemanticFieldObservation* field) {
         return field->byte_offset == 0x0c && field->access_width_bytes == 4U;
     })) << "Particle.flags is element-relative +0x0c, not a fixed ParticleBatch field.";
