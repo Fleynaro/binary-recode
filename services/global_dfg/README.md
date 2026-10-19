@@ -29,6 +29,13 @@ to zero disables leases; this is not an eviction or total-memory bound. Each imm
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
+Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
+`GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
+with the coherent graph/call and machine-data revisions; the environment retains the immutable target and semantic
+memory overlays for that epoch. A query rejects a foreign service, stale source revision, or compatibility field that
+was edited after binding. Rebuild the environment after publishing another overlay epoch. This contract pins query
+meaning; it does not release graph bodies retained by the repository or by whole-program consumers.
+
 ## Module map
 
 - [GLOBAL_DFG_GUIDE.md](GLOBAL_DFG_GUIDE.md) explains local graph isolation, cross-function resolution, traversal,

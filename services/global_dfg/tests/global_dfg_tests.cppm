@@ -2417,6 +2417,7 @@ TEST(GlobalDfgCallBoundary, AnalysisOwnedTargetSourcesMergeAndRetractAtomically)
 /// Candidate-specific call-output summaries must follow the selected immutable view, and a changed base revision
 /// must reject the stale view instead of silently mixing target epochs. Forward slices must follow the same view.
 TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
+    telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t caller_entry = 0x65e0U;
     constexpr std::uint64_t first_entry = 0x65f0U;
     constexpr std::uint64_t second_entry = 0x6600U;
@@ -2485,7 +2486,8 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     ASSERT_TRUE(service.replace_analysis_call_targets(
         "query-overlay-shared-source.v1",
         {GlobalDfgAnalysisCallTargetFact{call->id, {first.function.key}, {}, false}}));
-    const auto pinned_revision = service.get_function_inventory_snapshot().target_snapshot_version;
+    const auto inventory = service.get_function_inventory_snapshot();
+    const auto pinned_revision = inventory.target_snapshot_version;
 
     /// Creates one deterministic view with an isolated candidate and the same pinned service revision.
     /// @param identity Stable session identifier used to prevent cache reuse across independent views.
@@ -2495,15 +2497,20 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     const auto make_policy = [&](std::string identity, std::uint64_t epoch,
                                  const GlobalDfgFunctionInput& target) {
         auto overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
-        overlay->session_identity = std::move(identity);
+        overlay->session_identity = identity;
         overlay->source_target_snapshot_version = pinned_revision;
         overlay->epoch = epoch;
         overlay->facts_by_call_site.emplace(
             call->id, GlobalDfgAnalysisCallTargetFact{call->id, {target.function.key}, {}, false});
+        auto environment = std::make_shared<GlobalDfgQueryTargetEnvironment>();
+        environment->session_identity = identity + "-environment";
+        environment->service_instance = inventory.service_instance;
+        environment->target_snapshot_version = inventory.target_snapshot_version;
+        environment->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
+        environment->analysis_target_overlay = overlay;
         GlobalDfgQueryPolicy policy;
         policy.expected_graph_version = (*caller_graph)->graph_version;
-        policy.expected_target_snapshot_version = pinned_revision;
-        policy.analysis_target_overlay = std::move(overlay);
+        policy.bind_target_environment(std::move(environment));
         return policy;
     };
     const auto second_policy = make_policy("query-view-second", 1U, second);
@@ -2520,6 +2527,34 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     EXPECT_EQ(third_snapshot->targets.functions, (std::vector<FunctionKey>{third.function.key}));
     EXPECT_FALSE(second_snapshot->targets.residual_unknown);
     EXPECT_FALSE(third_snapshot->targets.residual_unknown);
+
+    auto foreign_environment = std::make_shared<GlobalDfgQueryTargetEnvironment>(
+        *second_policy.target_environment);
+    ++foreign_environment->service_instance;
+    auto foreign_policy = second_policy;
+    foreign_policy.bind_target_environment(std::move(foreign_environment));
+    const auto foreign_query = service.get_call_site_snapshot(call->id, foreign_policy);
+    ASSERT_FALSE(foreign_query);
+    EXPECT_EQ(foreign_query.error().code, DiagnosticCode::conflict)
+        << "Matching numeric revisions cannot make a query environment portable between service instances.";
+
+    auto diverged_policy = second_policy;
+    ++*diverged_policy.expected_target_snapshot_version;
+    const auto diverged_query = service.get_call_site_snapshot(call->id, diverged_policy);
+    ASSERT_FALSE(diverged_query);
+    EXPECT_EQ(diverged_query.error().code, DiagnosticCode::invalid_argument)
+        << "A mutable compatibility field cannot silently diverge from the immutable environment it mirrors.";
+
+    auto stale_image_environment = std::make_shared<GlobalDfgQueryTargetEnvironment>(
+        *second_policy.target_environment);
+    ++stale_image_environment->machine_data_snapshot_version;
+    stale_image_environment->session_identity += "-stale-image";
+    auto stale_image_policy = second_policy;
+    stale_image_policy.bind_target_environment(std::move(stale_image_environment));
+    const auto stale_image_query = service.get_call_site_snapshot(call->id, stale_image_policy);
+    ASSERT_FALSE(stale_image_query);
+    EXPECT_EQ(stale_image_query.error().code, DiagnosticCode::conflict)
+        << "The image-data revision is part of the pinned query meaning even when the call overlay is unchanged.";
 
     const auto shared_output = service.resolve_call_output(call->id, GlobalDfgLocation{rcx, false, {}});
     const auto second_output = service.resolve_call_output(call->id, GlobalDfgLocation{rcx, false, {}}, second_policy);
@@ -2576,6 +2611,8 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     // Remove the separate target-revision precondition so every following assertion exercises overlay validation
     // itself, rather than succeeding only because the generic query revision became stale at the same mutation.
     auto stale_overlay_policy = second_policy;
+    stale_overlay_policy.target_environment.reset();
+    stale_overlay_policy.expected_service_instance.reset();
     stale_overlay_policy.expected_target_snapshot_version.reset();
     const auto stale_input_summary = service.effective_may_read_input(
         caller.function.key, rcx, stale_overlay_policy);
@@ -2635,6 +2672,14 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     const auto malformed_flow = service.forward_value_flow(flow_origin, flow_policy);
     EXPECT_TRUE(malformed_flow.incomplete);
     EXPECT_EQ(malformed_flow.incomplete_reason, "invalid_analysis_target_overlay");
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.get_call_site_snapshot" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.query.target_environment_pinned" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "Query telemetry records that the target environment contract was used without exposing its identity.";
 }
 
 /// Verifies a partial indirect target set retains a preserving candidate and an explicit residual unknown effect.
@@ -9471,6 +9516,9 @@ TEST(GlobalDfgInventory, RejectsForeignCursorWhenSourceRevisionsMatch) {
     ASSERT_TRUE(second_page->next_cursor);
     EXPECT_EQ(first_page->target_snapshot_version, second_page->target_snapshot_version);
     EXPECT_EQ(first_page->machine_data_snapshot_version, second_page->machine_data_snapshot_version);
+    EXPECT_NE(first_page->service_instance, 0U);
+    EXPECT_NE(first_page->service_instance, second_page->service_instance)
+        << "The query environment can distinguish services even when their local revisions match.";
 
     const auto foreign_continuation = second_service.get_function_inventory_page(
         GlobalDfgFunctionInventoryPageRequest{*first_page->next_cursor, 1U});

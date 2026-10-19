@@ -121,7 +121,11 @@ resolves the original STORE value, checking that the two service contracts work 
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
-static-image observations can identify the exact bytes and relocation map used during analysis. Bounded indirect
+static-image observations can identify the exact bytes and relocation map used during analysis. A build binds every
+Global DFG value, slice, and CALLIND query to one `GlobalDfgQueryTargetEnvironment` from its paged source inventory;
+productive indirect-target rounds create a new immutable environment for the newly published overlay epoch. This keeps
+service identity, graph/call revision, machine-data revision, and query-local target rows coherent across the build.
+Bounded indirect
 target discovery reads only complete read-only non-executable mappings or exact supported relocation expressions;
 its replaceable call-target contributions preserve residual Unknown and are recomputed after graph or image changes.
 The build also captures the full digest-only Global DFG machine-data inventory. Exact IDs retain loaded-byte content,

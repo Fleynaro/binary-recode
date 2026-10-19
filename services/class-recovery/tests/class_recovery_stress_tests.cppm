@@ -2515,9 +2515,18 @@ TEST(ClassRecoveryMutationTest, MidBuildCancellationPreservesPreviousGeneration)
     // Build checks cancellation once before discovery, once per inventory row, then once before each node scan.
     // Returning true on check six deterministically stops after the first graph's occurrences were indexed.
     std::uint32_t cancellation_checks{};
+    bool cancellation_callback_reentered_global_dfg{};
     ClassRecoveryBuildPolicy policy;
-    policy.is_cancelled = [&cancellation_checks] {
+    policy.is_cancelled = [&cancellation_checks, &cancellation_callback_reentered_global_dfg, &global_dfg] {
         ++cancellation_checks;
+        if (cancellation_checks == 6U) {
+            // The callback is caller-owned code; it must run after internal source locks are released so clients can
+            // safely inspect progress or cancel through their own coordination service.
+            GlobalDfgFunctionInventoryPageRequest request;
+            request.limit = 1U;
+            cancellation_callback_reentered_global_dfg =
+                static_cast<bool>(global_dfg->get_function_inventory_page(request));
+        }
         return cancellation_checks == 6U;
     };
     const auto cancelled_build = semantic_service->build(
@@ -2526,6 +2535,8 @@ TEST(ClassRecoveryMutationTest, MidBuildCancellationPreservesPreviousGeneration)
     EXPECT_EQ(cancelled_build.error().code, recode::core::DiagnosticCode::cancelled);
     EXPECT_EQ(cancellation_checks, 6U)
         << "Cancellation must be observed after staged work has begun, before the next graph scan.";
+    EXPECT_TRUE(cancellation_callback_reentered_global_dfg)
+        << "A cancellation callback can safely re-enter Global DFG inventory queries at the staging boundary.";
 
     // The build API returns immutable generations rather than maintaining a mutable current-model slot. Keeping and
     // querying this pre-existing generation proves the failed staging result cannot rewrite client-visible facts.

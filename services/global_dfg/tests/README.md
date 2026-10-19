@@ -76,6 +76,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   `GlobalDfgInventory.RejectsForeignCursorWhenSourceRevisionsMatch` proves a continuation from a different service
   is rejected even when both service instances have identical graph and image revision counters; telemetry records a
   bounded foreign-cursor outcome without exposing the process-local nonce.
+- `GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned` also binds each candidate view through
+  `GlobalDfgQueryTargetEnvironment` and verifies service-instance rejection, compatibility-field coherence, stale
+  revision behavior, overlay isolation, and a bounded telemetry attribute for pinned environments.
 - `GlobalDfgInventory.BoundedGraphLeasesReleaseOnMoveAndDestruction` verifies that move-only explicit graph leases
   consume one configured permit until destruction, that zero disables them, and that exhaustion is visible in
   bounded telemetry. The permit count limits explicit lease owners only; it does not evict repository-owned graph

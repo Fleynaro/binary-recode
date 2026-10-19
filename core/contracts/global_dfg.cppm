@@ -881,6 +881,11 @@ struct GlobalDfgQueryAnalysisTargetOverlay;
 /// Forward declaration for a versioned semantic memory-coordinate view stored in query policies.
 struct GlobalDfgQueryAnalysisMemoryOverlay;
 
+/// Pins a family of queries to one Global DFG service and one coherent target/image revision.
+/// A new immutable environment is required when an analysis publishes another target-overlay epoch; callers may
+/// share the same environment across all queries that must observe the same candidate and memory-coordinate view.
+struct GlobalDfgQueryTargetEnvironment;
+
 /// Limits a value, path, or call-context query and makes its approximation explicit.
 struct GlobalDfgQueryPolicy final {
     /// Maximum distinct local and global states visited before an incomplete result is returned.
@@ -902,6 +907,8 @@ struct GlobalDfgQueryPolicy final {
     std::optional<std::uint64_t> expected_graph_version;
     /// Optional coherent call-target snapshot precondition for interprocedural queries.
     std::optional<std::uint64_t> expected_target_snapshot_version;
+    /// Optional process-local service identity copied from the inventory that produced this query session.
+    std::optional<std::uint64_t> expected_service_instance;
     /// Immutable analysis-local target view. When present, its derived rows replace service-wide analysis rows for
     /// this query while manual/external targets and direct call targets remain visible. Every policy-consuming query
     /// validates its session identity, nonzero epoch, and pinned source target revision before using the view.
@@ -909,10 +916,18 @@ struct GlobalDfgQueryPolicy final {
     /// Optional immutable PSM-derived region coordinates for symbolic LOAD/STORE matching. The overlay is isolated
     /// per analysis session and is pinned to the same Global DFG target/graph revision as call-target overlays.
     std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> memory_region_overlay;
+    /// Optional immutable source snapshot and overlays shared by a coherent family of queries.
+    std::shared_ptr<const GlobalDfgQueryTargetEnvironment> target_environment;
     /// Execution boundary used to interpret local/effective input-use proof states.
     GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
     /// Return-value route implementation; this controls only exact relay acceleration and leaves other summaries intact.
     GlobalDfgReturnResolutionMode return_resolution_mode{GlobalDfgReturnResolutionMode::iterative_relay_summaries};
+
+    /// Binds compatibility preconditions to one immutable query environment.
+    /// @param environment Target/image revisions and optional overlays captured from one inventory snapshot.
+    /// @post The explicit environment and compatibility fields describe the same service, target revision, and views.
+    /// @sideeffects Replaces any previously bound environment and its mirrored revision/overlay preconditions.
+    void bind_target_environment(std::shared_ptr<const GlobalDfgQueryTargetEnvironment> environment);
 };
 
 /// Describes a local or global symbolic value without requiring graph pointer identity.
@@ -1619,6 +1634,45 @@ struct GlobalDfgQueryAnalysisMemoryOverlay final {
         ranges_by_access;
 };
 
+/// Immutable target and image snapshot shared by queries belonging to one analysis session.
+/// The service identity rejects same-counter snapshots from another repository instance, while both revisions make
+/// graph/call mutations and image-byte replacements visible as stale-environment conflicts. Analysis overlays are
+/// retained with the snapshot so every query in one epoch sees identical contextual target and memory facts.
+struct GlobalDfgQueryTargetEnvironment final {
+    /// Stable nonempty query-session identity used for diagnostics and cache separation.
+    std::string session_identity;
+    /// Process-local service identity copied from the inventory page; zero is never a valid bound identity.
+    std::uint64_t service_instance{};
+    /// Coherent graph and call-target revision captured by the first inventory page.
+    std::uint64_t target_snapshot_version{};
+    /// Static-image bytes and relocation revision captured by the same inventory snapshot.
+    std::uint64_t machine_data_snapshot_version{};
+    /// Immutable contextual target alternatives for this analysis epoch, when the producer has them.
+    std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> analysis_target_overlay;
+    /// Immutable semantic memory coordinates for this analysis epoch, when the producer has them.
+    std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> memory_region_overlay;
+};
+
+/// Copies one immutable query environment into the policy's legacy precondition fields for compatibility.
+/// @param environment Target/image revisions and optional overlays captured from one inventory snapshot.
+/// @return None; the policy retains the environment and mirrors its identity and overlays for existing query paths.
+/// @sideeffects Replaces any previously bound environment and its mirrored revision/overlay preconditions.
+inline void GlobalDfgQueryPolicy::bind_target_environment(
+    std::shared_ptr<const GlobalDfgQueryTargetEnvironment> environment) {
+    target_environment = std::move(environment);
+    if (!target_environment) {
+        expected_service_instance.reset();
+        expected_target_snapshot_version.reset();
+        analysis_target_overlay.reset();
+        memory_region_overlay.reset();
+        return;
+    }
+    expected_service_instance = target_environment->service_instance;
+    expected_target_snapshot_version = target_environment->target_snapshot_version;
+    analysis_target_overlay = target_environment->analysis_target_overlay;
+    memory_region_overlay = target_environment->memory_region_overlay;
+}
+
 /// Captures one indexed call boundary, its caller revision, target row, and service-wide target revision coherently.
 struct GlobalDfgCallSiteSnapshot final {
     /// Stable call boundary identity supplied by the caller.
@@ -1643,6 +1697,8 @@ struct GlobalDfgFunctionInventorySnapshot final {
     std::uint64_t target_snapshot_version{};
     /// Machine-data image revision captured under the same service lock as the graph inventory.
     std::uint64_t machine_data_snapshot_version{};
+    /// Process-local repository identity that prevents snapshots from being rebound to another service instance.
+    std::uint64_t service_instance{};
 };
 
 /// Maximum metadata rows returned by one paged function-inventory request.
@@ -1690,6 +1746,8 @@ struct GlobalDfgFunctionInventoryPage final {
     std::uint64_t target_snapshot_version{};
     /// Coherent static-image revision captured with this page.
     std::uint64_t machine_data_snapshot_version{};
+    /// Process-local repository identity required to bind a query target environment.
+    std::uint64_t service_instance{};
     /// Cursor for the next page; absent means the inventory is exhausted.
     std::optional<GlobalDfgFunctionInventoryCursor> next_cursor;
 };

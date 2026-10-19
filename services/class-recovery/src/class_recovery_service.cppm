@@ -3978,6 +3978,7 @@ struct VirtualTableMetadataReadCapture final {
 /// @param target_overlay Immutable candidate targets consulted by interprocedural memory queries, when available.
 /// @param entry_input_overrides Exact caller-side evaluations substituted for callee local-entry values.
 /// @param interprocedural_return_count Optional aggregate counter for call-effect return expansions.
+/// @param query_environment Complete immutable service, graph/target, image, and overlay snapshot for this epoch.
 /// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
 [[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
     const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
@@ -3986,7 +3987,8 @@ struct VirtualTableMetadataReadCapture final {
     std::uint32_t maximum_depth, std::uint64_t maximum_states,
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {},
     const std::unordered_map<GlobalDfgId, StaticDispatchEvaluation>* entry_input_overrides = nullptr,
-    std::uint64_t* interprocedural_return_count = nullptr) {
+    std::uint64_t* interprocedural_return_count = nullptr,
+    std::shared_ptr<const GlobalDfgQueryTargetEnvironment> query_environment = {}) {
     constexpr std::size_t maximum_alternatives = 64U;
     std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
     std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
@@ -4119,8 +4121,12 @@ struct VirtualTableMetadataReadCapture final {
             call_policy.maximum_call_depth = static_cast<std::size_t>(remaining_depth - 1U);
             call_policy.maximum_pointer_dereference_depth = remaining_depth - 1U;
             call_policy.expected_graph_version = graph.graph_version;
-            call_policy.expected_target_snapshot_version = target_revision;
-            call_policy.analysis_target_overlay = target_overlay;
+            if (query_environment)
+                call_policy.bind_target_environment(query_environment);
+            else {
+                call_policy.expected_target_snapshot_version = target_revision;
+                call_policy.analysis_target_overlay = target_overlay;
+            }
             const auto returned = global_dfg.resolve_call_output(
                 call->id, GlobalDfgLocation{*value.storage, false, {}}, call_policy);
             if (!returned) {
@@ -4282,7 +4288,7 @@ struct VirtualTableMetadataReadCapture final {
                 const auto returned_evaluation = evaluate_static_dispatch_target(
                     callee_graph, *alternative.value.value_id, global_dfg, source_manifest,
                     image_revision, target_revision, remaining_depth - 1U, maximum_states,
-                    target_overlay, &substituted_entries, interprocedural_return_count);
+                    target_overlay, &substituted_entries, interprocedural_return_count, query_environment);
                 result.values.insert(returned_evaluation.values.begin(), returned_evaluation.values.end());
                 result.reads.insert(result.reads.end(), returned_evaluation.reads.begin(),
                                     returned_evaluation.reads.end());
@@ -4457,8 +4463,12 @@ struct VirtualTableMetadataReadCapture final {
             memory_policy.maximum_visited_states = static_cast<std::size_t>(maximum_states);
             memory_policy.maximum_pointer_dereference_depth = maximum_depth;
             memory_policy.expected_graph_version = graph.graph_version;
-            memory_policy.expected_target_snapshot_version = target_revision;
-            memory_policy.analysis_target_overlay = target_overlay;
+            if (query_environment)
+                memory_policy.bind_target_environment(query_environment);
+            else {
+                memory_policy.expected_target_snapshot_version = target_revision;
+                memory_policy.analysis_target_overlay = target_overlay;
+            }
             const GlobalDfgProgramPoint memory_point{operation.id, GlobalDfgPointPosition::before,
                                                      graph.graph_version};
             if (access.normalized_base && access.normalized_offset) {
@@ -5711,6 +5721,8 @@ public:
             std::uint64_t target_snapshot_version{};
             /// Static-image revision pinned by the first page.
             std::uint64_t machine_data_snapshot_version{};
+            /// Process-local source identity required by every query in this build session.
+            std::uint64_t service_instance{};
         };
         const auto read_inventory_metadata = [&](std::uint64_t maximum_entries)
             -> Result<InventoryMetadataSnapshot> {
@@ -5726,6 +5738,7 @@ public:
             snapshot.total_function_count = page.total_function_count;
             snapshot.target_snapshot_version = page.target_snapshot_version;
             snapshot.machine_data_snapshot_version = page.machine_data_snapshot_version;
+            snapshot.service_instance = page.service_instance;
             snapshot.functions.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(
                 maximum_entries, snapshot.total_function_count)));
             while (true) {
@@ -5746,10 +5759,11 @@ public:
                 page = std::move(*page_result);
                 if (page.total_function_count != snapshot.total_function_count ||
                     page.target_snapshot_version != snapshot.target_snapshot_version ||
-                    page.machine_data_snapshot_version != snapshot.machine_data_snapshot_version)
+                    page.machine_data_snapshot_version != snapshot.machine_data_snapshot_version ||
+                    page.service_instance != snapshot.service_instance)
                     return std::unexpected(Error::make(
                         DiagnosticCode::conflict,
-                        "Global DFG inventory pages do not belong to one coherent source revision"));
+                        "Global DFG inventory pages do not belong to one coherent source environment"));
             }
             return snapshot;
         };
@@ -5766,6 +5780,56 @@ public:
             span.fail(error, "function_budget");
             return std::unexpected(error);
         }
+
+        /// Creates a stable immutable view that all service queries in one staging epoch must share.
+        /// @param target_overlay Optional analysis-local CALLIND target rows for the current feedback epoch.
+        /// @param memory_overlay Optional semantic memory coordinates derived from this same source snapshot.
+        /// @return Query environment pinned to the inventory's service, graph/target, and image revisions.
+        const auto make_query_environment = [&](
+            std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay,
+            std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> memory_overlay) {
+            auto environment = std::make_shared<GlobalDfgQueryTargetEnvironment>();
+            environment->service_instance = inventory.service_instance;
+            environment->target_snapshot_version = inventory.target_snapshot_version;
+            environment->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
+            environment->analysis_target_overlay = std::move(target_overlay);
+            environment->memory_region_overlay = std::move(memory_overlay);
+            std::string identity_material{"recode.global_dfg.query_target_environment.v1"};
+            append_component(identity_material, program_identity);
+            append_integer(identity_material, environment->service_instance);
+            append_integer(identity_material, environment->target_snapshot_version);
+            append_integer(identity_material, environment->machine_data_snapshot_version);
+            if (environment->analysis_target_overlay) {
+                append_component(identity_material, environment->analysis_target_overlay->session_identity);
+                append_integer(identity_material, environment->analysis_target_overlay->epoch);
+            }
+            if (environment->memory_region_overlay) {
+                append_component(identity_material, environment->memory_region_overlay->session_identity);
+                append_integer(identity_material, environment->memory_region_overlay->epoch);
+            }
+            environment->session_identity =
+                "psm-query-environment-sha256-v1-" + recode::core::hypothesis_digest_hex(identity_material);
+            return std::shared_ptr<const GlobalDfgQueryTargetEnvironment>{std::move(environment)};
+        };
+        auto query_environment = make_query_environment(policy.query.analysis_target_overlay,
+                                                        policy.query.memory_region_overlay);
+        /// Applies a pinned source environment while retaining a query's root-function body precondition.
+        /// @param query Mutable traversal or value-flow query policy to bind to this build snapshot.
+        /// @param graph_version Exact local body revision that owns the query root.
+        /// @param environment Immutable environment for the current staging or feedback epoch.
+        /// @return None; updates the policy's graph precondition and mirrors the environment into compatibility fields.
+        const auto bind_query_environment = [](GlobalDfgQueryPolicy& query, std::uint64_t graph_version,
+                                               std::shared_ptr<const GlobalDfgQueryTargetEnvironment> environment) {
+            query.expected_graph_version = graph_version;
+            query.bind_target_environment(std::move(environment));
+        };
+        span.attribute("class_recovery.query_environment.pinned", true);
+        span.attribute("class_recovery.query_environment.target_snapshot_version",
+                       static_cast<std::int64_t>(inventory.target_snapshot_version));
+        span.attribute("class_recovery.query_environment.machine_data_snapshot_version",
+                       static_cast<std::int64_t>(inventory.machine_data_snapshot_version));
+        span.attribute("class_recovery.query_environment.has_analysis_target_overlay",
+                       query_environment->analysis_target_overlay != nullptr);
 
         telemetry::Span data_manifest_span{"class_recovery.build_machine_data_manifest",
                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -6515,8 +6579,7 @@ public:
                 if (formals == pointer_register_formals.end())
                     continue;
                 auto query_policy = policy.query;
-                query_policy.expected_graph_version = caller.graph->graph_version;
-                query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                bind_query_environment(query_policy, caller.graph->graph_version, query_environment);
                 for (const auto& formal_storage : formals->second) {
                     const CallInputCacheKey key{caller.function_anchor + ":" + call.id,
                                                 formal_storage.space.name(), formal_storage.offset,
@@ -6649,8 +6712,7 @@ public:
                             continue;
 
                         auto query_policy = policy.query;
-                        query_policy.expected_graph_version = graph.graph_version;
-                        query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                        bind_query_environment(query_policy, graph.graph_version, query_environment);
                         const auto before_call = global_dfg.resolve_value_at(
                             graph.function,
                             GlobalDfgProgramPoint{boundary->operation, GlobalDfgPointPosition::before,
@@ -7499,7 +7561,7 @@ public:
                                 inventory.machine_data_snapshot_version,
                                 inventory.target_snapshot_version,
                                 policy.maximum_address_expression_depth,
-                                policy.maximum_work_items)).first;
+                                policy.maximum_work_items, {}, nullptr, nullptr, query_environment)).first;
                     }
                     retain_static_image_reads(evaluation->second);
                     runtime_address_evaluation = &evaluation->second;
@@ -7714,7 +7776,7 @@ public:
                                         inventory.machine_data_snapshot_version,
                                         inventory.target_snapshot_version,
                                         policy.maximum_address_expression_depth,
-                                        policy.maximum_work_items);
+                                        policy.maximum_work_items, {}, nullptr, nullptr, query_environment);
                                     retain_static_image_reads(parent_evaluation);
                                     if (!parent_evaluation.complete || parent_evaluation.values.size() != 1U)
                                         return;
@@ -8243,8 +8305,7 @@ public:
                 }
                 GlobalDfgValueFlowPolicy flow_policy;
                 flow_policy.query = policy.query;
-                flow_policy.query.expected_graph_version = graph.graph_version;
-                flow_policy.query.expected_target_snapshot_version = inventory.target_snapshot_version;
+                bind_query_environment(flow_policy.query, graph.graph_version, query_environment);
                 flow_policy.query.maximum_visited_states =
                     std::min<std::size_t>(flow_policy.query.maximum_visited_states,
                                           static_cast<std::size_t>(policy.maximum_work_items));
@@ -8382,8 +8443,7 @@ public:
                 }
                 GlobalDfgValueFlowPolicy flow_policy;
                 flow_policy.query = policy.query;
-                flow_policy.query.expected_graph_version = graph.graph_version;
-                flow_policy.query.expected_target_snapshot_version = inventory.target_snapshot_version;
+                bind_query_environment(flow_policy.query, graph.graph_version, query_environment);
                 flow_policy.query.maximum_visited_states =
                     std::min<std::size_t>(flow_policy.query.maximum_visited_states,
                                           static_cast<std::size_t>(policy.maximum_work_items));
@@ -8618,8 +8678,7 @@ public:
                     continue;
                 }
                 GlobalDfgQueryPolicy slice_policy = policy.query;
-                slice_policy.expected_graph_version = source_graph.graph_version;
-                slice_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                bind_query_environment(slice_policy, source_graph.graph_version, query_environment);
                 slice_policy.maximum_visited_states = std::min<std::size_t>(
                     slice_policy.maximum_visited_states, static_cast<std::size_t>(policy.maximum_work_items));
                 const auto slice = global_dfg.forward_slice(
@@ -8917,6 +8976,10 @@ public:
                 "psm-target-view-sha256-v2-" + recode::core::hypothesis_digest_hex(overlay_identity);
         };
         refresh_overlay_identity(*analysis_target_overlay);
+        query_environment = make_query_environment(analysis_target_overlay, policy.query.memory_region_overlay);
+        span.attribute("class_recovery.query_environment.has_analysis_target_overlay", true);
+        span.attribute("class_recovery.query_environment.analysis_target_overlay_epoch",
+                       static_cast<std::int64_t>(analysis_target_overlay->epoch));
         if (!initial_analysis_call_targets.empty()) {
             // A nonempty seed is an explicit immutable analysis input; expose only bounded counts in telemetry.
             std::uint64_t candidate_entry_count{};
@@ -8967,7 +9030,7 @@ public:
                             *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                             inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                             policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay,
-                            nullptr, &static_dispatch_interprocedural_return_count);
+                            nullptr, &static_dispatch_interprocedural_return_count, query_environment);
                         // An expression with no concrete scalar contributes no candidate, but its unresolved state
                         // is revisited in the next productive round after other callsites may add useful effects.
                         if (evaluated.values.empty())
@@ -9014,6 +9077,10 @@ public:
                 ++static_dispatch_feedback_productive_round_count;
                 analysis_target_overlay = std::move(next_overlay);
                 refresh_overlay_identity(*analysis_target_overlay);
+                query_environment = make_query_environment(analysis_target_overlay,
+                                                           policy.query.memory_region_overlay);
+                span.attribute("class_recovery.query_environment.analysis_target_overlay_epoch",
+                               static_cast<std::int64_t>(analysis_target_overlay->epoch));
                 if (round + 1U == policy.maximum_static_dispatch_feedback_rounds)
                     static_dispatch_feedback_round_budget_exhausted = true;
             }
@@ -9041,7 +9108,7 @@ public:
                         inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                         policy.maximum_pointer_depth,
                         policy.maximum_work_items, analysis_target_overlay, nullptr,
-                        &static_dispatch_interprocedural_return_count);
+                        &static_dispatch_interprocedural_return_count, query_environment);
                     const auto call_operation = caller.operation_occurrences.find(call.operation);
                     if (call_operation == caller.operation_occurrences.end()) {
                         model->complete = false;
@@ -9431,9 +9498,7 @@ public:
                     continue;
                 }
                 auto query_policy = policy.query;
-                query_policy.expected_graph_version = caller.graph->graph_version;
-                query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
-                query_policy.analysis_target_overlay = analysis_target_overlay;
+                bind_query_environment(query_policy, caller.graph->graph_version, query_environment);
                 const auto site = global_dfg.get_call_site_snapshot(call.id, query_policy);
                 if (!site) {
                     const auto error = site.error();
@@ -9951,9 +10016,7 @@ public:
             if (!formal_occurrence)
                 return;
             auto query_policy = policy.query;
-            query_policy.expected_graph_version = call_owner.graph->graph_version;
-            query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
-            query_policy.analysis_target_overlay = analysis_target_overlay;
+            bind_query_environment(query_policy, call_owner.graph->graph_version, query_environment);
             auto resolved = global_dfg.resolve_call_input(
                 call.id, GlobalDfgLocation{argument_storage, false, {}}, query_policy);
             ++model->statistics.call_input_queries;
@@ -10093,9 +10156,8 @@ public:
         for (const auto& relation_work : external_callback_work) {
             const auto& contract = *relation_work.contract;
             auto query_policy = policy.query;
-            query_policy.expected_graph_version = relation_work.registration_owner->graph->graph_version;
-            query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
-            query_policy.analysis_target_overlay = analysis_target_overlay;
+            bind_query_environment(query_policy, relation_work.registration_owner->graph->graph_version,
+                                   query_environment);
             const auto registered_target = global_dfg.resolve_call_input(
                 relation_work.registration_boundary->id,
                 GlobalDfgLocation{contract.callback_argument_storage, false, {}}, query_policy);
@@ -10513,11 +10575,9 @@ public:
                 if (!first || !end || *first >= *end)
                     continue;
                 GlobalDfgQueryPolicy discriminator_policy;
-                discriminator_policy.expected_graph_version = source->graph->graph_version;
-                discriminator_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                bind_query_environment(discriminator_policy, source->graph->graph_version, query_environment);
                 // Keep discriminator and current-memory proofs on the same discovered target epoch as call binding;
                 // otherwise a closed preserving candidate set is incorrectly treated as an opaque mutating call.
-                discriminator_policy.analysis_target_overlay = analysis_target_overlay;
                 const auto evidence = global_dfg.analyze_discriminator(
                     GlobalDfgObjectFamilyCandidate{source->graph->function, *root_value->storage,
                                                    *first, *end, source->graph->graph_version},

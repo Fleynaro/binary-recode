@@ -391,7 +391,8 @@ documentation-only oracles and are never passed to the analyzer.
   the final model against an independent cold rebuild. A third mutation installs and removes the body for a
   previously known CALLIND entry, checking pending-target wakeup, field-evidence retraction, and unchanged caller
   graph identity. The cancellation mutation cancels a rebuild after the first graph enters the staging node scan,
-  checks the typed failure and stage span, and proves a held prior generation still answers queries and serializes
+  re-enters the paged Global DFG inventory from the caller-owned callback, checks the typed failure and stage span,
+  and proves a held prior generation still answers queries and serializes
   byte-for-byte identically. The cache-reload mutation restores both portable source graphs and the semantic snapshot
   in fresh services, checks stable-content identity and lookup, then replaces one body to prove the old handle does not
   bind to recycled local IDs. The mutation-order replay installs caller and target in opposite orders, adds and removes

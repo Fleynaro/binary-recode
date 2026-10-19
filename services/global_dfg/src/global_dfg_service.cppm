@@ -2420,7 +2420,7 @@ public:
     }
 
     /// Copies immutable graph handles and their shared mutation revision for automatic semantic scans.
-    /// @return Deterministic graph inventory whose members were all current at target_snapshot_version.
+    /// @return Deterministic graph inventory, source revisions, and process-local service identity.
     [[nodiscard]] GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const override {
         telemetry::Span span{"global_dfg.service.function_inventory_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
@@ -2428,6 +2428,7 @@ public:
         GlobalDfgFunctionInventorySnapshot snapshot;
         snapshot.target_snapshot_version = target_snapshot_version_;
         snapshot.machine_data_snapshot_version = machine_data_snapshot_version_;
+        snapshot.service_instance = cursor_service_identity_;
         snapshot.functions.reserve(functions_.size());
         for (const auto& [key, graph] : functions_) {
             static_cast<void>(key);
@@ -2443,13 +2444,14 @@ public:
                        static_cast<std::int64_t>(snapshot.target_snapshot_version));
         span.attribute("recode.global_dfg.machine_data_snapshot_version",
                        static_cast<std::int64_t>(snapshot.machine_data_snapshot_version));
+        span.attribute("recode.global_dfg.inventory_service_identity_present", snapshot.service_instance != 0U);
         span.result("ok");
         return snapshot;
     }
 
     /// Pages deterministic graph metadata while holding only one bounded result and one shared service lock.
     /// @param request Page size and revision-qualified continuation from the previous inventory page.
-    /// @return A bounded page whose continuation pins target and machine-data revisions.
+    /// @return A bounded page carrying target/image revisions and the identity used by target query environments.
     /// @errors Returns invalid_argument for malformed cursor/page inputs and conflict for a changed snapshot.
     [[nodiscard]] Result<GlobalDfgFunctionInventoryPage> get_function_inventory_page(
         const GlobalDfgFunctionInventoryPageRequest& request = {}) const override {
@@ -2508,6 +2510,7 @@ public:
         page.total_function_count = functions_.size();
         page.target_snapshot_version = target_snapshot_version_;
         page.machine_data_snapshot_version = machine_data_snapshot_version_;
+        page.service_instance = cursor_service_identity_;
         page.functions.reserve(request.limit);
         std::string last_key;
         while (position != functions_.end() && page.functions.size() < request.limit) {
@@ -2532,6 +2535,7 @@ public:
                        static_cast<std::int64_t>(page.total_function_count));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(page.target_snapshot_version));
+        span.attribute("recode.global_dfg.inventory_service_identity_present", page.service_instance != 0U);
         span.result("ok");
         return page;
     }
@@ -3194,6 +3198,16 @@ public:
         std::string_view call_site, GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.service.get_call_site_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.query.target_environment_pinned",
+                       policy.target_environment != nullptr);
+        if (policy.target_environment) {
+            span.attribute("recode.global_dfg.query.target_snapshot_version",
+                           static_cast<std::int64_t>(policy.target_environment->target_snapshot_version));
+            span.attribute("recode.global_dfg.query.analysis_target_overlay_epoch",
+                           static_cast<std::int64_t>(policy.target_environment->analysis_target_overlay
+                                                        ? policy.target_environment->analysis_target_overlay->epoch
+                                                        : 0U));
+        }
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary || !call.graph) {
@@ -6514,11 +6528,54 @@ private:
         return invalidated;
     }
 
-    /// Rejects stale or malformed immutable target views before any query consumes their rows.
-    /// @param policy Query settings containing an optional analysis-owned target view.
-    /// @return A diagnostic when the view has no identity/epoch or its base service revision is stale.
+    /// Rejects stale or malformed query environments and target/memory views before a query consumes their rows.
+    /// @param policy Query settings containing an optional pinned environment and its compatibility mirrors.
+    /// @return A diagnostic when the environment is foreign, stale, incoherent, or contains an invalid overlay.
     [[nodiscard]] std::optional<Error> query_overlay_validation_error_locked(
         const GlobalDfgQueryPolicy& policy) const {
+        if (policy.expected_service_instance &&
+            *policy.expected_service_instance != cursor_service_identity_)
+            return Error::make(DiagnosticCode::conflict,
+                               "Global DFG query belongs to another service instance",
+                               "Create the query environment from an inventory captured from this service.");
+        if (policy.target_environment) {
+            const auto& environment = *policy.target_environment;
+            if (environment.session_identity.empty() || environment.service_instance == 0U)
+                return Error::make(DiagnosticCode::invalid_argument,
+                                   "Global DFG query environment has no identity or service instance",
+                                   "Bind a complete target environment returned from a function inventory.");
+            if (environment.service_instance != cursor_service_identity_)
+                return Error::make(DiagnosticCode::conflict,
+                                   "Global DFG query environment belongs to another service instance",
+                                   "Restart the query session against the service that created its inventory.");
+            if (policy.expected_service_instance != environment.service_instance ||
+                policy.expected_target_snapshot_version != environment.target_snapshot_version ||
+                policy.analysis_target_overlay != environment.analysis_target_overlay ||
+                policy.memory_region_overlay != environment.memory_region_overlay)
+                return Error::make(DiagnosticCode::invalid_argument,
+                                   "Global DFG query policy diverges from its bound target environment",
+                                   "Rebind the complete immutable environment after changing a target or memory overlay.");
+            if (environment.target_snapshot_version != target_snapshot_version_)
+                return Error::make(DiagnosticCode::conflict,
+                                   "Global DFG query environment references a stale target snapshot",
+                                   "Refresh the inventory and rebuild the query environment before continuing.");
+            if (environment.machine_data_snapshot_version != machine_data_snapshot_version_)
+                return Error::make(DiagnosticCode::conflict,
+                                   "Global DFG query environment references a stale machine-data snapshot",
+                                   "Refresh the inventory and rebuild the query environment before continuing.");
+            if (environment.analysis_target_overlay &&
+                environment.analysis_target_overlay->source_target_snapshot_version !=
+                    environment.target_snapshot_version)
+                return Error::make(DiagnosticCode::conflict,
+                                   "Global DFG query environment contains a stale target overlay",
+                                   "Refresh the target overlay against the pinned inventory revision.");
+            if (environment.memory_region_overlay &&
+                environment.memory_region_overlay->source_target_snapshot_version !=
+                    environment.target_snapshot_version)
+                return Error::make(DiagnosticCode::conflict,
+                                   "Global DFG query environment contains stale memory coordinates",
+                                   "Refresh the memory overlay against the pinned inventory revision.");
+        }
         const auto& overlay = policy.analysis_target_overlay;
         if (overlay && (overlay->session_identity.empty() || overlay->epoch == 0U))
             return Error::make(DiagnosticCode::invalid_argument,
