@@ -4584,7 +4584,8 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     EXPECT_FALSE(std::ranges::any_of((*memory_overlay)->ranges_by_access, [&](const auto& item) {
         return item.first.function == inputs[4].function.key || item.first.function == inputs[5].function.key ||
                item.first.function == inputs[6].function.key;
-    })) << "Entry-stack frames and the dynamically aligned frame base remain outside this static/TLS overlay.";
+    })) << "Stack-frame origins have no dynamic invocation token, and dynamic alignment is unresolved, so neither "
+           "can be exported as an exact cross-call coordinate.";
 
     // Exercise the exported row through Global DFG using a synthetic query storage that has no native address.
     const auto writer_return = std::ranges::find_if((*graph_batch)[1]->operations, [](const auto& operation) {

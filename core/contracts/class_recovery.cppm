@@ -992,7 +992,7 @@ enum class SemanticObjectOriginKind : std::uint8_t {
     absolute_storage,
     /// An explicitly identified TLS address space names a per-thread storage template.
     thread_local_storage,
-    /// A normalized entry stack pointer names one function activation's frame coordinate system.
+    /// A normalized entry stack pointer names function-scoped frame coordinates, not one dynamic invocation.
     stack_frame,
 };
 
@@ -1004,7 +1004,7 @@ enum class SemanticAbstractRegionKind : std::uint8_t {
     absolute_storage,
     /// One TLS template coordinate whose runtime instance is selected per thread.
     thread_local_template,
-    /// One function activation's stack frame for a particular inferred lifetime epoch.
+    /// A function-scoped abstract frame for an inferred lifetime epoch; repeated runtime activations are not distinct.
     stack_frame,
 };
 
@@ -1075,13 +1075,13 @@ struct SemanticAbstractRegion final {
     std::uint32_t id{};
     /// Region storage class grounded by machine origin facts.
     SemanticAbstractRegionKind kind{SemanticAbstractRegionKind::unknown_external};
-    /// Stable canonical identity material used to make region interning independent of process memory addresses.
+    /// Stable abstract-region identity material; this is not a runtime object or dynamic activation handle.
     std::string stable_identity;
     /// Address-space-qualified location for static/TLS regions; absent for unknown and activation-local frames.
     std::optional<Address> address;
-    /// Function manifest ordinal for stack-frame regions; absent for process-visible locations.
+    /// Function manifest ordinal that scopes a stack-frame abstraction; it does not identify a dynamic invocation.
     std::optional<std::uint32_t> function_scope;
-    /// Inferred stack lifetime epoch; zero is the initial activation view and later epochs remain distinct.
+    /// Inferred static stack lifetime epoch; repeated or recursive runtime activations remain indistinguishable here.
     std::uint32_t lifetime_epoch{};
     /// True when the region's represented target set or extent is deliberately open to unmodeled memory.
     bool open_world{true};

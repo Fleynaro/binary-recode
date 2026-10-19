@@ -1582,6 +1582,17 @@ cover direct opaque-call invalidation, residual indirect-target invalidation, an
 slice did not duplicate those cases. P4/G07 remains open for general memory epochs, alias-driven strong/weak updates,
 guarded alternatives, stack-region export, and concurrency semantics.
 
+2026-10-19 continuation: Stack-region export is not safe through the current memory-coordinate contract. A Class
+Recovery stack region is interned from function anchor plus an inferred static lifetime epoch, while each Global DFG
+overlay row is keyed only by static function body/access and carries region identity plus byte range. The resolver's
+exact/disjoint comparison has no dynamic invocation coordinate, so repeated calls to one helper or recursive
+activations would share one nominal stack region and could be falsely merged. The implementation therefore continues
+to omit stack bindings; source-contract comments now state explicitly that these identities are abstract frame classes,
+not runtime activation handles, and `SeparatesStaticTlsAndStackStorageOrigins` checks the omitted-binding boundary.
+Safe stack effects require context-qualified per-access bindings plus resolver-side activation matching (including
+recursive depth and escaped stack arguments). This is a prerequisite to positive stack-overlay coverage, not evidence
+that stack-region export has been implemented. P4/G07 remains open.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.

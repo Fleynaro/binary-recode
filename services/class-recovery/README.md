@@ -119,9 +119,13 @@ and explicitly addressed TLS-template fields. It pins each binding to the source
 snapshot, uses stable abstract-region identity plus signed byte coordinates, and drops access rows whose contextual
 owners disagree. A TLS coordinate names a per-thread storage template; it can carry a same-thread synchronous call's
 memory effect but does not identify one concrete thread instance or establish cross-thread object identity. The
-exporter still omits activation-local stack, affine-array, dynamic, open-target, and otherwise ambiguous mappings; it
-does not yet implement general strong/weak updates, CFG-wide byte reaching definitions, or opaque-call memory
-summaries. The stress fixture passes both global and TLS rows through synthetic query storages into Global DFG; the TLS
+exporter still omits activation-local stack, affine-array, dynamic, open-target, and otherwise ambiguous mappings.
+The current stack-region identity contains function scope and inferred static lifetime epoch, but no dynamic call-stack
+activation token; exporting it as an exact cross-call coordinate would merge separate invocations of a helper or
+recursive frame. Supporting stack effects in this overlay requires call-context-qualified bindings and resolver-side
+activation matching. The exporter also does not yet implement general strong/weak updates, CFG-wide byte reaching
+definitions, or opaque-call memory summaries. The stress fixture passes both global and TLS rows through synthetic
+query storages into Global DFG; the TLS
 case checks a direct writer call and the original callee STORE provenance, while separate assertions keep equal
 numeric RAM/TLS coordinates distinct and stack frames unexported.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
