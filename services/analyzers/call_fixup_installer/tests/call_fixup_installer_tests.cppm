@@ -29,6 +29,29 @@ TEST(CallFixupInstallerAnalyzerTest, AppliesCompilerSpecRule) {
     EXPECT_EQ(context.symbols().front().demangled_name, "fixture_fixup");
 }
 
+/// Verifies the built-in rule snapshot can install the same exported PE target mapping observed in the Ghidra fixture.
+TEST(CallFixupInstallerAnalyzerTest, ReadsCompilerSpecMappingFromAnalysisOptions) {
+    auto context = load_fixture("call_fixup_installer");
+    const auto target = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                     [](const pe::ExportedSymbol& symbol) {
+                                         return symbol.name && *symbol.name == "__security_check_cookie";
+                                     });
+    ASSERT_NE(target, context.image().exported_symbols().end());
+    ASSERT_GT(context.disassemble_flow(target->address_va), 0U);
+    ASSERT_TRUE(context.create_function(target->address_va, "__security_check_cookie"));
+    context.options().call_fixup_rules.push_back(
+        CallFixupRule{"__security_check_cookie", "security_check_cookie", false, true});
+
+    CallFixupInstallerAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const Function* function = context.function_at(target->address_va);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->call_fixup_name.value_or(""), "security_check_cookie");
+    EXPECT_TRUE(function->call_fixup_fallthrough);
+}
+
 /// Verifies no compiler-spec mappings means no guessed fixup or function state.
 TEST(CallFixupInstallerAnalyzerTest, DoesNotGuessMissingCompilerSpecRules) {
     auto context = load_fixture("call_fixup_installer");

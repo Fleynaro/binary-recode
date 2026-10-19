@@ -7,18 +7,6 @@ import std;
 // Original source:
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/CallFixupAnalyzer.java
 
-/// Describes a compiler-spec call-fixup target mapping supplied by a native compiler-spec adapter.
-export struct CallFixupRule {
-    /// Local function or import target name matched by the supplied compiler-spec rule.
-    std::string target_name;
-    /// Compiler-spec call-fixup payload applied to matching calls.
-    std::string fixup_name;
-    /// Whether the payload terminates control flow and therefore implies no-return behavior.
-    bool no_return{};
-    /// Whether injected p-code permits flow to continue at the original caller fall-through address.
-    bool fallthrough{true};
-};
-
 /// Installs supplied compiler-spec fixup mappings and repairs known non-fallthrough callers.
 export namespace recode::analyzer {
 class CallFixupInstallerAnalyzer final : public Analyzer {
@@ -114,11 +102,14 @@ AnalyzerDescriptor CallFixupInstallerAnalyzer::descriptor() const {
 /// Applies only rules supplied by the existing compiler-spec integration boundary.
 void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                          CancellationToken& cancellation) {
+    // The analyzer's explicit constructor rules support focused unit adapters; benchmark and production contexts use
+    // their immutable compiler-spec snapshot so the built-in registration does not silently become a no-op.
+    const auto& rules = rules_.empty() ? context.options().call_fixup_rules : rules_;
     telemetry::Span span{"analyzer.call_fixup_installer", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analyzer"};
     span.attribute("recode.analyzer.enabled", context.options().call_fixup_installer);
-    span.attribute("recode.analyzer.rule_count", static_cast<std::int64_t>(rules_.size()));
-    span.attribute("recode.analyzer.rule_set_digest", rule_set_digest(rules_));
+    span.attribute("recode.analyzer.rule_count", static_cast<std::int64_t>(rules.size()));
+    span.attribute("recode.analyzer.rule_set_digest", rule_set_digest(rules));
     std::size_t functions_scanned{};
     std::size_t functions_matched{};
     std::size_t fixup_writes{};
@@ -126,9 +117,9 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
     std::size_t caller_repairs{};
     std::size_t no_op_fallthrough_rules{};
     bool cancelled = false;
-    if (!context.options().call_fixup_installer || rules_.empty()) {
+    if (!context.options().call_fixup_installer || rules.empty()) {
         span.result(!context.options().call_fixup_installer ? "disabled"
-                    : rules_.empty()                   ? "no_rules"
+                    : rules.empty()                    ? "no_rules"
                                                        : "empty_rules");
         return;
     }
@@ -138,7 +129,7 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
             break;
         }
         ++functions_scanned;
-        const auto* rule = find_rule(rules_, function.name);
+        const auto* rule = find_rule(rules, function.name);
         if (!rule) {
             continue;
         }

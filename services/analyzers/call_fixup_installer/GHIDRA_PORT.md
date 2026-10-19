@@ -12,8 +12,11 @@ function as its fixup name plus the supplied fall-through property, while `Symbo
 selected mapping as observable evidence. The discovered no-return analyzer consumes that property to
 avoid overriding an explicitly returning call-fixup.
 
-**Partial:** rules still arrive through the public `CallFixupRule` adapter boundary; the active
-compiler-spec target map is not resolved here. The PE compiler-spec provider must supply a
+**Partial:** rules arrive through the public `CallFixupRule` adapter boundary or the shared
+`AnalysisOptions::call_fixup_rules` snapshot. The analyzer CLI exposes this snapshot as
+`options.call_fixup_rules`; its `default`, `all`, and GTA5 profiles include all seven x86-64 Windows
+target-name mappings declared across three fixups in Ghidra's [`x86-64-win.cspec`](../../../../Ghidra/Processors/x86/data/languages/x86-64-win.cspec).
+The active compiler-spec target map is still not resolved automatically. The PE compiler-spec provider must supply a
 fall-through value equivalent to `InjectPayload.isFallThru()`. Native call-fixup assignment into the
 decompiler prototype and actual injected p-code execution are separate pending work; this analyzer
 records metadata and repairs flow but does not claim to install payload semantics itself.
