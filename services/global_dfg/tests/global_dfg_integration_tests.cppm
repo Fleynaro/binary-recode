@@ -3658,12 +3658,14 @@ TEST(GlobalDfgLowPcodeReports, IndirectSelfRecursionKeepsGroundedReturnAndUpdate
         false, {}, {}, {traversal_origin}, true);
 }
 
-/// Verifies a closed CALLIND cycle across two distinct function entries preserves its argument relay and base return.
-/// The fixture distinguishes dynamic cross-function recursion from a same-function indirect back edge.
+/// Verifies recursive indirect target fan-out keeps grounded and residual return routes distinct.
+/// The fixture starts with a closed A/B cycle, then adds an independent C leaf and an open residual target.
 TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter) {
     constexpr std::uint64_t a_entry = 0x13500U;
     constexpr std::uint64_t b_entry = 0x13600U;
+    constexpr std::uint64_t c_entry = 0x13700U;
     constexpr std::uint64_t base_constant = 0x55U;
+    constexpr std::uint64_t leaf_constant = 0x66U;
     const auto rcx = storage("register", 0x08U, 8U);
     const auto rax = storage("register", 0x00U, 8U);
     const auto condition = storage("unique", 0x30U, 1U);
@@ -3691,14 +3693,22 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
     b.return_from_function();
     const auto function_b = b.finish();
 
+    // C is an independent known target whose concrete leaf value must survive the recursive B candidate.
+    LowPcodeFixture c{"mutual_indirect_C", c_entry};
+    c.emit(operation(PcodeOpcode::copy, rax, {storage("const", leaf_constant, 8U)}));
+    c.return_from_function();
+    const auto function_c = c.finish();
+
     GlobalDataFlowService service;
-    const std::array inputs{function_a, function_b};
+    const std::array inputs{function_a, function_b, function_c};
     const auto published = service.build_functions(inputs);
     ASSERT_TRUE(published);
     const auto graph_a = service.get_local_graph(function_a.function.key);
     const auto graph_b = service.get_local_graph(function_b.function.key);
+    const auto graph_c = service.get_local_graph(function_c.function.key);
     ASSERT_TRUE(graph_a);
     ASSERT_TRUE(graph_b);
+    ASSERT_TRUE(graph_c);
 
     const auto indirect_call_in = [](const GlobalDfgLocalGraph& graph) {
         return std::ranges::find(graph.call_boundaries, GlobalDfgCallKind::indirect,
@@ -3737,6 +3747,15 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
                !definition->low_pcode.inputs.empty() && definition->low_pcode.inputs.front().space.name() == "const" &&
                definition->low_pcode.inputs.front().offset == base_constant;
     });
+    const auto leaf_return = std::ranges::find_if((*graph_c)->values, [&](const auto& value) {
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rax || !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*graph_c)->operations, *value.defining_operation,
+                                                  &GlobalDfgOperation::id);
+        return definition != (*graph_c)->operations.end() && definition->low_pcode.opcode == PcodeOpcode::copy &&
+               !definition->low_pcode.inputs.empty() && definition->low_pcode.inputs.front().space.name() == "const" &&
+               definition->low_pcode.inputs.front().offset == leaf_constant;
+    });
     const auto call_effect = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
         return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
                value.call_site == call_a_b->id;
@@ -3746,6 +3765,7 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
     });
     ASSERT_NE(recursive_parameter, (*graph_a)->values.end());
     ASSERT_NE(base_return, (*graph_a)->values.end());
+    ASSERT_NE(leaf_return, (*graph_c)->values.end());
     ASSERT_NE(call_effect, (*graph_a)->values.end());
     ASSERT_NE(observer_value, (*graph_a)->values.end());
 
@@ -3870,12 +3890,14 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
         return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
     })) << "Forward traversal must expose the interprocedural parameter-binding relation.";
 
-    // Opening the same recursive target set must keep B's known route while adding a separate residual Unknown.
-    ASSERT_TRUE(service.update_call_targets(call_a_b->id, {function_b.function.key}, true));
+    // Expanding the recursive target set adds C's leaf result and a separate residual Unknown beside B's cycle.
+    ASSERT_TRUE(service.update_call_targets(call_a_b->id,
+                                            {function_b.function.key, function_c.function.key}, true));
     const auto open_targets_a_b = service.get_call_targets(call_a_b->id);
     ASSERT_TRUE(open_targets_a_b);
     EXPECT_TRUE(open_targets_a_b->residual_unknown);
-    EXPECT_EQ(open_targets_a_b->functions, (std::vector<FunctionKey>{function_b.function.key}));
+    EXPECT_EQ(open_targets_a_b->functions,
+              (std::vector<FunctionKey>{function_b.function.key, function_c.function.key}));
     const auto open_return = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(open_return);
     EXPECT_GT(open_return->target_snapshot_version, returned->target_snapshot_version);
@@ -3886,6 +3908,12 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
                alternative.value.graph_version == (*graph_a)->graph_version &&
                alternative.value.value_id == base_return->id;
     })) << "Adding a residual target must not retract the independently grounded base return.";
+    EXPECT_TRUE(std::ranges::any_of(open_return->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_c.function.key} &&
+               alternative.value.graph_version == (*graph_c)->graph_version &&
+               alternative.value.value_id == leaf_return->id;
+    })) << "The independent C candidate's concrete return must remain visible beside B's recursive route.";
     EXPECT_TRUE(std::ranges::any_of(open_return->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     })) << "An open recursive CALLIND target set must retain its unresolved candidate beside known values.";
@@ -3900,6 +3928,12 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
                alternative.value.graph_version == (*graph_a)->graph_version &&
                alternative.value.value_id == base_return->id;
     })) << "The recursive-reference mode must retain the same grounded base case under the expanded target overlay.";
+    EXPECT_TRUE(std::ranges::any_of(open_reference->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_c.function.key} &&
+               alternative.value.graph_version == (*graph_c)->graph_version &&
+               alternative.value.value_id == leaf_return->id;
+    })) << "The reference query must retain C's independent leaf return as well.";
     for (const auto& actual : open_return->alternatives) {
         // The open target's Unknown may be cut at a different recursive boundary, but all grounded values stay exact.
         EXPECT_TRUE(std::ranges::any_of(open_reference->alternatives, [&](const auto& expected) {
@@ -3913,6 +3947,10 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
         })) << "Every open-overlay alternative must agree with the recursive-reference result.";
     }
     const auto open_backward = service.backward_slice(return_origin);
+    const GlobalDfgNodeRef leaf_return_ref{
+        function_c.function.key, (*graph_c)->graph_version, leaf_return->id, false};
+    EXPECT_TRUE(std::ranges::find(open_backward.nodes, leaf_return_ref) != open_backward.nodes.end())
+        << "Backward traversal must enter the independent C candidate while preserving the recursive B context.";
     EXPECT_TRUE(std::ranges::any_of(open_backward.frontiers, [&](const auto& frontier) {
         return frontier.reason == "residual_call_target" && frontier.node && frontier.node->is_operation &&
                frontier.node->function == function_a.function.key &&
@@ -3932,6 +3970,7 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
          {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
          R"c(uint64_t mutual_indirect_A(uint64_t value);
 uint64_t mutual_indirect_B(uint64_t value);
+uint64_t mutual_indirect_C(void);
 
 uint64_t mutual_indirect_A(uint64_t value) {
     if (value == 0U) {
@@ -3944,20 +3983,24 @@ uint64_t mutual_indirect_A(uint64_t value) {
          {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
          R"c(uint64_t mutual_indirect_B(uint64_t value) {
     return mutual_indirect_A(value); // closes the dynamic CALLIND cycle
+})c"},
+        {function_c, *graph_c,
+         {{"register:0x0:8", "RAX"}},
+         R"c(uint64_t mutual_indirect_C(void) {
+    return UINT64_C(0x66); // independent known indirect candidate
 })c"}};
     report::verify_function_report(
         service, "IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter",
-        "Two distinct functions form a query-time indirect-call SCC. A decrements its single RCX parameter, calls B "
-        "through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay back to A. "
-        "The final target overlay retains B as a known candidate beside a residual unknown target. The report shows "
-        "both function CFGs, grounded and unresolved return paths, and the argument/return traversals.",
+        "A and B form a recursive query-time CALLIND cycle; A also targets independent leaf C and an open residual "
+        "candidate. A decrements RCX and has a guarded 0x55 base return, while C returns 0x66. The report separates "
+        "the recursive B route, C's grounded leaf, A's base case, and the unknown residual target.",
         report_functions,
-        {"The initial closed overlay routes A to B and B back to A; the final A-to-B overlay keeps B plus a residual target.",
+        {"The initial closed overlay routes A to B and B back to A; the expanded overlay lists B and C plus a residual target.",
          "A passes the exact decrement COPY to B; B's recursive call reads B's own RCX local-entry value.",
-         "The expanded overlay preserves A's grounded 0x55 base return beside recursive and residual Unknown alternatives.",
-         "The recursive-reference query retains the grounded base case and unresolved status after target expansion.",
+         "The expanded overlay preserves both grounded returns, 0x55 from A and 0x66 from C, beside Unknown alternatives.",
+         "The recursive-reference query retains both grounded values and the unresolved status after target expansion.",
          "B's exact transit body may use the relay summary, while A's guarded branch remains on the general resolver.",
-         "Backward return traversal reaches A's base producer and anchors the open residual frontier to A's CALLIND."},
+         "Backward traversal reaches A and C's return producers and anchors the residual frontier to A's CALLIND."},
         false, {}, {}, {parameter_origin, return_origin}, true);
 }
 

@@ -1,6 +1,6 @@
 # Global DFG Integration Report: IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter
 
-Two distinct functions form a query-time indirect-call SCC. A decrements its single RCX parameter, calls B through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay back to A. The final target overlay retains B as a known candidate beside a residual unknown target. The report shows both function CFGs, grounded and unresolved return paths, and the argument/return traversals.
+A and B form a recursive query-time CALLIND cycle; A also targets independent leaf C and an open residual candidate. A decrements RCX and has a guarded 0x55 base return, while C returns 0x66. The report separates the recursive B route, C's grounded leaf, A's base case, and the unknown residual target.
 
 ## Call graph
 
@@ -10,7 +10,9 @@ Each function appears once. Solid edges identify direct targets or externally li
 flowchart TD
 CALL_F0(["mutual_indirect_A<br/>ram:0x13500"])
 CALL_F1(["mutual_indirect_B<br/>ram:0x13600"])
+CALL_F2(["mutual_indirect_C<br/>ram:0x13700"])
 CALL_F0 -->|O5 at ram:0x13504 / listed candidate| CALL_F1
+CALL_F0 -->|O5 at ram:0x13504 / listed candidate| CALL_F2
 CALL_UNKNOWN_F0_C0{{"Residual target/effect unknown"}}
 CALL_F0 -.->|O5 at ram:0x13504 / residual unknown| CALL_UNKNOWN_F0_C0
 CALL_F1 -->|O1 at ram:0x13600 / listed candidate| CALL_F0
@@ -19,6 +21,7 @@ classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333
 classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class CALL_F0 reportFunction;
 class CALL_F1 reportFunction;
+class CALL_F2 reportFunction;
 class CALL_UNKNOWN_F0_C0 unresolvedTarget;
 ```
 
@@ -34,6 +37,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 |---|---|---|---|
 | mutual_indirect_A | none | no | none |
 | mutual_indirect_B | none | no | none |
+| mutual_indirect_C | none | no | none |
 
 ## Function inventory
 
@@ -41,15 +45,16 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 |---|---|---:|---:|---:|---:|---:|---|
 | mutual_indirect_A | ram:0x13500 | 5 | 9 | 13 | 1 | 0 | yes |
 | mutual_indirect_B | ram:0x13600 | 2 | 2 | 2 | 1 | 0 | yes |
+| mutual_indirect_C | ram:0x13700 | 1 | 2 | 3 | 0 | 0 | yes |
 
 ## Query observations
 
-- The initial closed overlay routes A to B and B back to A; the final A-to-B overlay keeps B plus a residual target.
+- The initial closed overlay routes A to B and B back to A; the expanded overlay lists B and C plus a residual target.
 - A passes the exact decrement COPY to B; B's recursive call reads B's own RCX local-entry value.
-- The expanded overlay preserves A's grounded 0x55 base return beside recursive and residual Unknown alternatives.
-- The recursive-reference query retains the grounded base case and unresolved status after target expansion.
+- The expanded overlay preserves both grounded returns, 0x55 from A and 0x66 from C, beside Unknown alternatives.
+- The recursive-reference query retains both grounded values and the unresolved status after target expansion.
 - B's exact transit body may use the relay summary, while A's guarded branch remains on the general resolver.
-- Backward return traversal reaches A's base producer and anchors the open residual frontier to A's CALLIND.
+- Backward traversal reaches A and C's return producers and anchors the residual frontier to A's CALLIND.
 
 ## Function mutual_indirect_A
 
@@ -62,6 +67,7 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 ```c
 uint64_t mutual_indirect_A(uint64_t value);
 uint64_t mutual_indirect_B(uint64_t value);
+uint64_t mutual_indirect_C(void);
 
 uint64_t mutual_indirect_A(uint64_t value) {
     if (value == 0U) {
@@ -345,6 +351,111 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 
+## Function mutual_indirect_C
+
+Entry: ram:0x13700; local graph revision: 3; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+uint64_t mutual_indirect_C(void) {
+    return UINT64_C(0x66); // independent known indirect candidate
+}
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x13700 | 0 | COPY | RAX | 0x66:8 |
+| ram:0x13701 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F2_ENTRY([function entry])
+F2_B1["B1\nram:0x13700 … ram:0x13701\nops=2"]
+F2_ENTRY -->|entry e1| F2_B1
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F2_V1["V1 SSA output\nRAX"]
+F2_V2["V2 constant\n0x66:8\n0x66"]
+class F2_V2 constantValue;
+F2_V3["V3 constant\n0x0:8\n0x0"]
+class F2_V3 constantValue;
+F2_O1["O1 COPY\nB1"]
+F2_O2["O2 RETURN\nB1"]
+F2_V2 -->|input 0| F2_O1
+F2_O1 -->|writes RAX| F2_V1
+F2_V3 -->|input 0| F2_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0x13700 + 0 | COPY | V2 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x13701 + 0 | RETURN | V3 | — | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | RAX | O1 | — |  | yes |
+| V2 | constant | 0x66:8 | — | 0x66 |  | yes |
+| V3 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
+
+### Actual local input reads
+
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
+
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RAX (register offset 0x0, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
 
 ## DFG traversal
 
@@ -391,7 +502,7 @@ class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **118**; nodes: **9**; edges: **36**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **477**; nodes: **9**; edges: **36**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -455,7 +566,7 @@ class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `residual_call_target`; traversed states: **4**; nodes: **6**; edges: **5**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_call_target`; traversed states: **10**; nodes: **9**; edges: **14**; frontiers: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -467,17 +578,33 @@ class F0_V13 constantValue;
 F0_O5["mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8"]
 F0_O8["mutual_indirect_A / O8 COPY<br/>ram:0x13507<br/>writes RAX<br/>inputs 0x55:8"]
 F1_O1["mutual_indirect_B / O1 CALLIND<br/>ram:0x13600<br/>inputs 0x13500:8"]
+F2_V1(["mutual_indirect_C / V1 SSA output<br/>RAX<br/>def O1"])
+F2_V2(["mutual_indirect_C / V2 constant<br/>0x66:8<br/>0x66"])
+class F2_V2 constantValue;
+F2_O1["mutual_indirect_C / O1 COPY<br/>ram:0x13700<br/>writes RAX<br/>inputs 0x66:8"]
 F1_O1 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F0_V6
 F0_O8 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_V13
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41;| F0_O5
 F0_V1 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F0_O5
+F1_O1 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41;| F0_O5
 F0_V6 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_O8
+F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41;| F1_O1
 F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F1_O1
+F0_V1 -.->|call effect / return state / may / target&#40;mutual_indirect_C@ram:79616&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0| F2_V1
+F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41;| F2_V1
+F2_O1 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F2_V2
+F2_O1 -->|value / def-use / must / target&#40;mutual_indirect_C@ram:79616&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0| F2_V2
+F2_V1 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_C@ram:79616&#41;&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F2_O1
+F2_V1 -->|value / def-use / must / target&#40;mutual_indirect_C@ram:79616&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0| F2_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>certainty: unknown"}}
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; register:8:8 != 0x0:8&#41;<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0<br/>certainty: unknown"}}
 F0_O5 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+F0_V1_BACKWARD_FRONTIER_1{{"Traversal frontier<br/>reason: residual_call_target<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_1
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V1_BACKWARD_FRONTIER_1 traversalFrontier;
 ```
 
 #### Forward traversal

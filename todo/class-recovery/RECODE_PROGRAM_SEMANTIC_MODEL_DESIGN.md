@@ -1694,11 +1694,11 @@ when each provenance hop matches the pinned target set. The guarded constant bas
 path in the same report. These frontier diagnostics do not implement the shared recursive value/memory SCC solver
 or close P8.
 The A/B fixture now repeats the return query after expanding A's target overlay from a closed B-only set to B plus
-a residual candidate. Grounded `0x55` remains beside the recursive and residual Unknown alternatives in both the
-iterative and recursive-reference modes. Backward and forward return traversal both anchor the residual target to
-A's `O5 CALLIND`, and the report call graph distinguishes B's listed edge from the residual-target edge. This is
-open-target recursive coverage and snapshot invalidation evidence; it does not implement the shared SCC output
-lattice.
+a residual candidate. The expanded fixture now also lists independent leaf C, which returns `0x66`. Grounded `0x55`
+from A and `0x66` from C remain beside recursive and residual Unknown alternatives in both iterative and
+recursive-reference modes. Backward and forward return traversal anchor the residual target to A's `O5 CALLIND`, and
+the report call graph distinguishes B and C's listed edges from the residual edge. This is multi-target recursive
+coverage and snapshot invalidation evidence; it does not implement the shared SCC output lattice.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
