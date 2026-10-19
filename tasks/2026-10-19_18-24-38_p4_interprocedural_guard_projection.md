@@ -8,8 +8,8 @@ Continue the Program Semantic Model and Class Recovery implementation after chec
 
 - 2026-10-19 18:24:38 UTC - Created this report before investigating caller-guard projection.
 - 2026-10-19 18:26 UTC - Confirmed direct guarded caller views and typed context-to-call-binding postings already existed. The missing case was ancestry through an unchanged formal/actual relay into a shared reader.
-- 2026-10-20 - Added an ordered route result to node views and a bounded backwards traversal over call-argument relations. The first test run exposed sibling-context pollution in copied base views; route construction was corrected to remove inherited caller alternatives before applying one route.
-- 2026-10-20 - Reviewed generated report content, rewrote the two owning snapshots, and reran the focused case in VERIFY. Both the semantic test and Mermaid validation passed.
+- 2026-10-19 UTC / 2026-10-20 local - Added an ordered route result to node views and a bounded backwards traversal over call-argument relations. The first test run exposed sibling-context pollution in copied base views; route construction was corrected to remove inherited caller alternatives before applying one route.
+- 2026-10-19 UTC / 2026-10-20 local - Reviewed generated report content, rewrote the two owning snapshots, and reran the focused case in VERIFY. Both the semantic test and Mermaid validation passed.
 
 ## Implementation Details
 
@@ -40,12 +40,12 @@ The focused GoogleTest filter was used because this change affects node-view rou
 
 ## Performance and Process Reflection
 
-- Wall-clock span from report creation to the last recorded successful test: approximately 24 h 35 min; this includes idle time and continuation across sessions, not continuous execution.
-- Active investigation, implementation, and review time is estimated at 25-40 min; exact per-edit timing was not collected. The four measured-at-tool-output build/test cycles took approximately 7 min 18 s combined; each also ran Mermaid validation in about 16 s.
+- Wall-clock span from report creation to the last recorded successful test: approximately 36 min 23 s; active implementation and review continued intermittently during that interval.
+- Active investigation, implementation, and review time is estimated at 25-35 min; exact per-edit timing was not collected. The four measured-at-tool-output build/test cycles took approximately 7 min 18 s combined; each also ran Mermaid validation in about 16 s.
 - A current-directory command-resolution failure cost under 1 s. Snapshot-mode switching caused two broad rebuilds of the Class Recovery test executable despite a focused GoogleTest filter. Those rebuilds were necessary for the REWRITE/VERIFY protocol; the module target aggregates the feature's test sources.
 - No parallel-agent, worktree, rebase, or blocked-file conflicts occurred. The main process improvement would be to keep test snapshot mode stable during implementation and perform one intentional REWRITE/VERIFY pair at the reporting milestone; C++ module dependencies still require rebuilding the aggregate test target after interface changes.
 
 ## Final Outcome
 
-The bounded route-projection increment is implemented and its focused VERIFY run, report snapshots, and Mermaid validation pass. Exact full-range MAY routes are exposed without certainty promotion, sibling caller guards remain separate, and computed pointer adjustment stops outer-guard projection. The updated documentation explicitly leaves general interprocedural memory-state propagation and the rest of P4/G07 open. This checkpoint is ready to commit; continue with the next plan item afterward.
+The bounded route-projection increment is implemented and its focused VERIFY run, report snapshots, and Mermaid validation pass. Exact full-range MAY routes are exposed without certainty promotion, sibling caller guards remain separate, and computed pointer adjustment stops outer-guard projection. The updated documentation explicitly leaves general interprocedural memory-state propagation and the rest of P4/G07 open. The implementation checkpoint was committed as f0eb4c6d; continue with the next plan item afterward.
 
