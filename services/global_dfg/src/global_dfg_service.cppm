@@ -9368,8 +9368,10 @@ private:
 
             if (visited_call_sites.contains(current.boundary->id) ||
                 active_calls.contains(current.boundary->id))
-                return finish(unresolved_chain("return_summary_cycle_without_grounded_exit",
-                                               "a return-only relay cycle has no grounded exit value"), "cycle");
+                return finish(unresolved_chain("return_relay_cycle",
+                                               "the exact return-relay walk re-entered a call boundary "
+                                               "before reaching a non-relay leaf"),
+                              "cycle");
 
             // Entering the first relay adds one callee-exit frame and one nested call frame. Every further relay
             // adds the same two explicit recursive frames, so the iterative summary must spend an equivalent budget.

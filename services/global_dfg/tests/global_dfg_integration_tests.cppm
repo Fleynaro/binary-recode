@@ -2164,7 +2164,7 @@ TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicS
     const auto result = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(result);
     EXPECT_TRUE(result->has_unresolved_remainder);
-    EXPECT_EQ(result->incomplete_reason, "return_summary_cycle_without_grounded_exit");
+    EXPECT_EQ(result->incomplete_reason, "return_relay_cycle");
     ASSERT_EQ(result->alternatives.size(), 1U);
     EXPECT_EQ(result->alternatives.front().value.kind, GlobalDfgValueKind::unknown);
     EXPECT_TRUE(std::ranges::none_of(result->alternatives, [](const auto& alternative) {

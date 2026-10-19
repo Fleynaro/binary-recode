@@ -450,7 +450,7 @@ class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `return_summary_cycle_without_grounded_exit`; traversed states: **4**; nodes: **6**; edges: **5**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `return_relay_cycle`; traversed states: **4**; nodes: **6**; edges: **5**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -469,7 +469,7 @@ F0_V6 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#
 F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F1_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: return_summary_cycle_without_grounded_exit<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: return_relay_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

@@ -1684,7 +1684,8 @@ fixture checks both target sets, the exact A-to-B parameter value and B's implic
 beside the conservative recursive frontier, and agreement with recursive-reference mode. Its report renders both
 local CFGs, the dynamic call cycle, the parameter route, and both RAX traversal directions. This exercises the
 cross-function indirect-recursion boundary but does not add a general recursive value/memory SCC solver; P8 remains
-open.
+open. The follow-up report review also renamed the relay-cycle frontier to `return_relay_cycle`: a cyclic relay
+subroute can be incomplete while another branch of the same enclosing query still contributes a grounded value.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
