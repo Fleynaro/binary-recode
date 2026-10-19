@@ -1,6 +1,6 @@
 # Independent Source-Faithful Analyzer Port
 
-This module is being developed under the [execution plan](PLAN.md). It is a fresh C++23 translation of selected Ghidra Java analysis behavior and does not import the existing [analyzers](../analyzers/README.md) implementation. **The analyzers and end-to-end GTA V equivalence are not implemented yet.** See [port status](GHIDRA_PORT.md) before using any part as compatibility evidence.
+This module is being developed under the [execution plan](PLAN.md) and [oracle-first verification workflow](ORACLE_VERIFICATION_PLAN.md). It is a fresh C++23 translation of selected Ghidra Java analysis behavior and does not import the existing [analyzers](../analyzers/README.md) implementation. **The ten analyzer source directories compile and execute on the core PE fixture; exact source/dependency and end-to-end GTA V equivalence are not established.** See [port status](GHIDRA_PORT.md) before using any part as compatibility evidence.
 
 - [Shared source-level dependencies](shared/README.md): priority identity, source precedence and FIFO priority buckets.
 - [Behavioral dependency ledger](DEPENDENCIES.md): the current discovered source lock covers 230 Java files and 4,467 explicit methods; transitive closure, method-by-method status and runtime parity remain open.

@@ -1,5 +1,7 @@
 # Exact Ghidra Analyzer Port Plan
 
+Verification strategy superseded on 2026-10-19 by [Oracle-First Analyzer Equivalence Workflow](ORACLE_VERIFICATION_PLAN.md). That document governs source/provenance, import-state, instrumentation, first-divergence and final acceptance gates. The historical implementation checkpoints below remain evidence, not a recommendation to continue result-driven patching or full GTA reruns before those gates pass.
+
 Status: all ten analyzer source directories compile and the real PE/Sleigh CLI completed an unrestricted core-PE run with every selected analyzer dispatched (81 tasks, zero pending, 44 functions/460 instructions/477 references/106 data). HashMap tree bins, pattern resource selection, source parse-conflict classification, source transaction identity, unsigned clipping and provenance lifetime bugs were fixed from runtime evidence. Exact Ghidra equivalence and GTA validation remain pending; the manifest explicitly marks export omissions. Current evidence: [compile-and-run report](../../tasks/2026-10-19_16-50-20_compile-run-analyzers.md).
 
 Current checkpoint (2026-10-19 20:02 UTC): five focused checks pass, including the real all-ten PE pipeline. GTA diagnostic runs have not completed; the latest has no final manifest and no live process, with telemetry ending during Disassemble. Function interval indexes and mutation-only event collection are validated on the fixture, but no GTA speedup or Java parity is claimed. Instrumented Java launch recovery has not produced a matched final export.
