@@ -3842,6 +3842,22 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
             });
         return false;
     })) << "The bounded return query should anchor its recursive frontier to a CALLIND site even though A's base return remains visible.";
+    // The forward view must retain the call-boundary stop site too, so a partial cycle is not reduced to a result-wide marker.
+    EXPECT_TRUE(std::ranges::any_of(return_forward.frontiers, [&](const auto& frontier) {
+        if (frontier.reason != "call_depth_or_cycle" || !frontier.node || !frontier.node->is_operation)
+            return false;
+        if (frontier.node->function == function_a.function.key &&
+            frontier.node->graph_version == (*graph_a)->graph_version)
+            return std::ranges::any_of((*graph_a)->call_boundaries, [&](const auto& boundary) {
+                return boundary.operation == frontier.node->id;
+            });
+        if (frontier.node->function == function_b.function.key &&
+            frontier.node->graph_version == (*graph_b)->graph_version)
+            return std::ranges::any_of((*graph_b)->call_boundaries, [&](const auto& boundary) {
+                return boundary.operation == frontier.node->id;
+            });
+        return false;
+    })) << "The forward recursive result should identify a real stopping CALLIND boundary when exit provenance provides one.";
     EXPECT_TRUE(std::ranges::any_of(return_forward.edges, [&](const auto& edge) {
         return edge.dependency == call_effect_ref && edge.dependent == observer_ref &&
                edge.kind == GlobalDfgEdgeKind::value_def_use;

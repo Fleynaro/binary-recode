@@ -12356,6 +12356,70 @@ private:
                                     result.incomplete_reason = exit_state->incomplete_reason.empty()
                                                                    ? "incomplete_exit_state"
                                                                    : exit_state->incomplete_reason;
+                                // Preserve a recursive stop site when an exit query found one; otherwise the
+                                // final result-level frontier would hide which call boundary made this route partial.
+                                for (const auto& alternative : exit_state->alternatives) {
+                                    if (alternative.value.kind != GlobalDfgValueKind::unknown)
+                                        continue;
+                                    const auto relay_references = call_boundary_relays(alternative.provenance);
+                                    if (relay_references.empty())
+                                        continue;
+                                    SliceCallContext frontier_context = current.call_context;
+                                    auto active_function = function_key(graph.function);
+                                    bool context_is_exact = true;
+                                    std::vector<std::pair<std::string, std::string>> frontier_frames;
+                                    for (std::size_t relay_index = 0U;
+                                         relay_index + 1U < relay_references.size(); ++relay_index) {
+                                        const auto& relay = relay_references[relay_index];
+                                        if (function_key(relay.function) != active_function) {
+                                            context_is_exact = false;
+                                            break;
+                                        }
+                                        const auto relay_owner = functions_.find(active_function);
+                                        if (relay_owner == functions_.end()) {
+                                            context_is_exact = false;
+                                            break;
+                                        }
+                                        const auto relay_boundary = std::ranges::find(
+                                            relay_owner->second->call_boundaries, relay.id,
+                                            &GlobalDfgCallBoundary::operation);
+                                        const auto next_function = function_key(
+                                            relay_references[relay_index + 1U].function);
+                                        if (relay_boundary == relay_owner->second->call_boundaries.end()) {
+                                            context_is_exact = false;
+                                            break;
+                                        }
+                                        const auto [relay_targets, residual, relay_revision] =
+                                            target_keys_locked(relay_boundary->id, *relay_boundary, &policy);
+                                        static_cast<void>(residual);
+                                        static_cast<void>(relay_revision);
+                                        if (std::ranges::find(relay_targets, next_function) == relay_targets.end()) {
+                                            context_is_exact = false;
+                                            break;
+                                        }
+                                        frontier_frames.emplace_back(relay_boundary->id, next_function);
+                                        active_function = next_function;
+                                    }
+                                    if (function_key(relay_references.back().function) != active_function)
+                                        context_is_exact = false;
+                                    if (context_is_exact) {
+                                        // Build route IDs only after the whole provenance chain is validated; a
+                                        // rejected partial chain must not leave unreachable context records behind.
+                                        for (const auto& [site, callee] : frontier_frames)
+                                            frontier_context = enter_call(frontier_context, site, callee);
+                                    }
+                                    GlobalDfgTraversalFrontier frontier{
+                                        relay_references.back(), {},
+                                        exit_state->incomplete_reason.empty()
+                                            ? "incomplete_exit_state"
+                                            : exit_state->incomplete_reason,
+                                        combine_guard(current.guard, alternative.guard), {},
+                                        GlobalDfgProofState::unknown};
+                                    if (context_is_exact)
+                                        assign_public_call_context(frontier, frontier_context);
+                                    append_frontier(result.frontiers, result.frontiers_truncated,
+                                                    std::move(frontier));
+                                }
                             }
                         }
                         if (!saw_function_exit)

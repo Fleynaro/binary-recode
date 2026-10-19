@@ -388,7 +388,7 @@ class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **80**; nodes: **9**; edges: **36**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **80**; nodes: **9**; edges: **36**; frontiers: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -403,6 +403,7 @@ F0_O2["mutual_indirect_A / O2 CBRANCH<br/>ram:0x13501<br/>inputs 0x13507:8, u_30
 F0_O3["mutual_indirect_A / O3 INT_SUB<br/>ram:0x13502<br/>writes u_38:8<br/>inputs RCX, 0x1:8"]
 F0_O4["mutual_indirect_A / O4 COPY<br/>ram:0x13503<br/>writes RCX<br/>inputs u_38:8"]
 F1_O1["mutual_indirect_B / O1 CALLIND<br/>ram:0x13600<br/>inputs 0x13500:8"]
+F0_O5["mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8"]
 F0_V2 -->|control / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_O2
 F0_V2 -->|control / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_O2
 F0_V2 -->|control / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_O2
@@ -441,9 +442,16 @@ F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / 
 F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_V7
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: &#40;register:8:8 != 0x0:8 &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_B@ram:79360&#41;&#41;<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
+F0_V4_FORWARD_FRONTIER_1{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_1
+F0_V4_FORWARD_FRONTIER_2{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_2
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V4_FORWARD_FRONTIER_1 traversalFrontier;
+class F0_V4_FORWARD_FRONTIER_2 traversalFrontier;
 ```
 
 ### Traversal 2: mutual_indirect_A / V1 call effect / RAX
@@ -485,10 +493,12 @@ F0_V1(("mutual_indirect_A / V1 call effect<br/>RAX<br/>def O5<br/>[TRAVERSAL ORI
 class F0_V1 traversalOrigin;
 F0_V5(["mutual_indirect_A / V5 SSA output<br/>u_40:8<br/>def O6"])
 F0_O6["mutual_indirect_A / O6 COPY<br/>ram:0x13505<br/>writes u_40:8<br/>inputs RAX"]
+F0_O5["mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8"]
 F0_V1 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V1_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
