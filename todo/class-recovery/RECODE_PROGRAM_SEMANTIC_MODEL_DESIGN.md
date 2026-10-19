@@ -2054,3 +2054,19 @@ computed Ped receiver adjustment negative, sibling/direct caller separation, rep
 the semantic and raw Global DFG snapshots pass VERIFY and Mermaid validation. This adds route provenance at the node
 query layer, not general interprocedural guard substitution for memory epochs: call/return memory state, aliases,
 activation identity, and opaque-call effects remain open, so P4/G07 remains incomplete.
+
+2026-10-20 continuation: Exact current-state discriminator alternatives now carry Global DFG's individual caller
+invocation guards with the reaching STORE provenance. Class Recovery reverses the resolver's unwind order into an
+access-to-STORE route. Each hop retains the exact caller/callee memory-base storage pair proven by the resolver;
+ordinary `call_argument` relation rows are supplemental provenance and do not by themselves prove that the same
+memory object crosses the call. This storage pair covers a transit-only function whose implicit ABI input has no
+local SSA value or relation row; the pointer is selected only by exact full-width identity, and ambiguous mappings
+remain incomplete frontiers. Missing call occurrences or substitutions are never converted to unconditional
+bindings. Schema 34 persists the call occurrence, normalized guard, relation indexes, storage pair, and
+route-completeness state, while schemas through 33 still decode without fabricated invocation routes.
+`RetainsGuardedCalleeStoreInvocationRoute` follows a guarded caller through an SSA-silent relay into a writer callee,
+checks the caller `RDI -> RCX` and relay `RCX -> RCX` substitutions, both call guards, snapshot round-trip and aggregate
+telemetry, and generates a semantic route table plus the raw Global DFG report. This closes only the exact guarded
+invocation-provenance link for resolved current discriminator STOREs;
+general memory epochs/lifetimes, alias-driven strong/weak updates, activation identity, volatile/atomic and opaque-call
+clobbers, and open/unmapped call routes remain P4/G07 work.

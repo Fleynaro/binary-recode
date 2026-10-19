@@ -53,7 +53,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the
   explicit function-input data byte order for partial memory-fragment projections; absent layout facts remain
   unresolved. Unequal-width call effects stay unresolved without an explicit ABI bit-range rule. Nested
-  context queries carry object bindings and typed tag predicates across caller edges without cloning local graphs.
+context queries carry object bindings and typed tag predicates across caller edges without cloning local graphs.
+Exact current-state memory alternatives also retain full-width caller/callee memory-base substitutions per resolved
+target, allowing downstream clients to follow a forwarded object through a transit-only ABI entry with no local SSA
+node. Ambiguous target or pointer-port mappings stay absent and leave the route incomplete.
   They preserve CFG path alternatives and distinguish complete route coverage from untyped compound predicates, so
   known necessary tag atoms can filter a contradiction without parsing guard display strings. The batch slice APIs
   seed several roots into one call-context-aware worklist and deduplicate shared states without merging distinct
@@ -76,6 +79,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   annotations without raw instruction bytes; the decoder also accepts schema-v1/v2/v3/v4/v5/v6 snapshots, defaults
   their untagged routes to normal and missing atomic facts to false, and leaves
   their unavailable source-byte provenance explicitly absent.
+- [global_dfg_service.cppm](global_dfg_service.cppm) keeps each exact callsite guard attached to a current-memory
+  discriminator STORE alternative. Its discriminator-query span reports the aggregate number of retained invocation
+  guards without exposing callsite IDs or predicate text.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

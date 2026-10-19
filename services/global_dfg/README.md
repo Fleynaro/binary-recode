@@ -292,6 +292,11 @@ branch's value retains its own predicate instead of becoming one unconditional w
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.
+Exact current-state discriminator evidence also retains the memory resolver's callsite-guard chain. Nested invocations
+remain individually identified when a callee STORE establishes bytes later read by a guarded caller. Each hop carries
+an exact full-width memory-base substitution when Global DFG proves the same pointer value at caller and callee ports;
+this preserves routes through transit-only functions that have no local SSA entry node for a forwarded ABI argument.
+Class Recovery also retains any canonical call-argument relation rows after relation canonicalization.
 Backward slices from caller return effects also treat a recognized terminal tail-transfer block as a modeled function
 exit. They resolve the tail target's requested return register and keep the original caller continuation, rather than
 dropping the result because the tail block has an external CFG successor instead of an empty successor list.

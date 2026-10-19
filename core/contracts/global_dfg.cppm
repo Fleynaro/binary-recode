@@ -958,8 +958,12 @@ struct GlobalDfgInvocationGuard final {
     GlobalDfgCallSiteId call_site;
     /// Complete readable caller predicate, or an explicit unknown marker when the caller CFG is incomplete.
     std::string expression{"unknown"};
+    /// Exact caller-side symbolic object base used by a memory query, when this call forwards that object.
+    std::optional<StorageLocation> caller_memory_base;
+    /// Exact callee-side argument or access base matched to caller_memory_base by full-width value identity.
+    std::optional<StorageLocation> callee_memory_base;
 
-    /// Compares invocation context by both call identity and its recorded reachability condition.
+    /// Compares invocation context by call identity, reachability condition, and any exact memory-base substitution.
     friend bool operator==(const GlobalDfgInvocationGuard&, const GlobalDfgInvocationGuard&) = default;
 };
 
@@ -1512,6 +1516,8 @@ struct GlobalDfgDiscriminatorEvidence final {
     GlobalDfgProofState state_alternative_certainty{GlobalDfgProofState::unknown};
     /// Exact resolver path that carries a reaching STORE; the ordinary guard remains branch-history evidence.
     std::string state_guard{"unknown"};
+    /// Ordered invocation predicates retained by the memory resolver for this current-state STORE route.
+    std::vector<GlobalDfgInvocationGuard> state_call_context_guards;
     /// True when every memory alternative at the access was resolved and agrees on the current value.
     bool state_alternatives_complete{};
     /// Ordered call-site and local graph provenance supporting the observation.

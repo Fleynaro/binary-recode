@@ -505,7 +505,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 33U},
+    Json root{{"schema", 34U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -726,14 +726,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     auto& memory_state_facts = root["memory_state_facts"] = Json::array();
     for (const auto& fact : model.memory_state_facts) {
         Json alternatives = Json::array();
-        for (const auto& alternative : fact.alternatives)
+        for (const auto& alternative : fact.alternatives) {
+            Json invocation_routes = Json::array();
+            for (const auto& route : alternative.invocation_routes)
+                invocation_routes.push_back(Json{{"call", route.call_occurrence
+                                                       ? Json(*route.call_occurrence) : Json(nullptr)},
+                                                  {"guard", route.guard},
+                                                  {"caller_memory_base", route.caller_memory_base
+                                                       ? encode_storage(*route.caller_memory_base) : Json(nullptr)},
+                                                  {"callee_memory_base", route.callee_memory_base
+                                                       ? encode_storage(*route.callee_memory_base) : Json(nullptr)},
+                                                  {"bindings", route.argument_relation_indexes},
+                                                  {"complete", route.binding_complete}});
             alternatives.push_back(Json{{"source_operation", alternative.source_operation_occurrence},
                                         {"value", alternative.value_occurrence},
                                         {"constant", alternative.constant_value
                                              ? Json(*alternative.constant_value) : Json(nullptr)},
                                         {"guard", alternative.guard},
                                         {"context", alternative.context_id},
-                                        {"strength", std::to_underlying(alternative.strength)}});
+                                        {"strength", std::to_underlying(alternative.strength)},
+                                        {"invocation_routes", std::move(invocation_routes)},
+                                        {"invocation_routes_complete", alternative.invocation_routes_complete}});
+        }
         memory_state_facts.push_back(Json{{"owner", fact.owner_group},
                                           {"offset", fact.byte_offset},
                                           {"width", fact.access_width_bytes},
@@ -1643,12 +1657,30 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                             : std::numeric_limits<std::uint32_t>::max();
             const bool same_function_route = source_function == access_function &&
                                               value_function == access_function;
+            const bool invocation_route_reaches_source = alternative.invocation_routes_complete &&
+                !alternative.invocation_routes.empty() &&
+                std::ranges::all_of(alternative.invocation_routes,
+                    [&](const SemanticMemoryInvocationRoute& route) {
+                        return route.binding_complete && route.call_occurrence &&
+                               *route.call_occurrence < model.occurrences.size();
+                    }) &&
+                model.occurrences[*alternative.invocation_routes.front().call_occurrence].function_index ==
+                    access_function &&
+                std::ranges::all_of(std::views::iota(
+                    std::size_t{0U}, alternative.invocation_routes.size()), [&](std::size_t route_index) {
+                    const auto& route = alternative.invocation_routes[route_index];
+                    const bool exact_base_binding = route.caller_memory_base && route.callee_memory_base &&
+                        route.caller_memory_base->size != 0U &&
+                        route.caller_memory_base->size == route.callee_memory_base->size;
+                    return exact_base_binding;
+                });
             // A memory-state alternative may be introduced by a callee STORE, but its source operation and written
-            // SSA value must still belong to that same callee. The call-argument edge is the durable bridge back to
-            // the object view whose later access owns the state fact.
+            // SSA value must still belong to that same callee. A canonical call-argument relation or a complete
+            // exact memory-base route is the durable bridge back to the object view that owns the later access.
             const bool cross_function_route = source_function != access_function &&
                 source_function == value_function &&
-                std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+                (invocation_route_reaches_source || std::ranges::any_of(model.relations,
+                    [&](const SemanticRelationFact& relation) {
                     if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
                         relation.source_occurrence >= model.occurrences.size() ||
                         relation.destination_occurrence >= model.occurrences.size() ||
@@ -1668,7 +1700,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     return selected_targets == model.indirect_call_targets.end() ||
                            std::ranges::find(selected_targets->candidate_function_indexes, source_function) !=
                                selected_targets->candidate_function_indexes.end();
-                });
+                }));
             // Pre-context snapshots carry only text, so the sentinel remains valid without fabricating a route.
             const bool has_store_context = alternative.context_id != std::numeric_limits<std::uint32_t>::max();
             const bool valid_store_context = !has_store_context || alternative.context_id < model.contexts.size();
@@ -1684,6 +1716,76 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 (!same_function_route && !cross_function_route))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state alternative has invalid provenance"));
+            bool invocation_bindings_valid = true;
+            for (std::size_t route_index = 0U;
+                 route_index < alternative.invocation_routes.size(); ++route_index) {
+                const auto& route = alternative.invocation_routes[route_index];
+                const bool has_caller_memory_base = route.caller_memory_base.has_value();
+                const bool has_callee_memory_base = route.callee_memory_base.has_value();
+                const bool exact_memory_base_binding = has_caller_memory_base && has_callee_memory_base &&
+                    route.caller_memory_base->size != 0U &&
+                    route.caller_memory_base->size == route.callee_memory_base->size;
+                if (route.guard.empty() ||
+                    has_caller_memory_base != has_callee_memory_base ||
+                    (has_caller_memory_base && !exact_memory_base_binding) ||
+                    (route.call_occurrence &&
+                     (*route.call_occurrence >= model.occurrences.size() ||
+                      model.occurrences[*route.call_occurrence].kind != SemanticNodeKind::operation)) ||
+                    route.binding_complete != (route.call_occurrence.has_value() && exact_memory_base_binding)) {
+                    invocation_bindings_valid = false;
+                    break;
+                }
+                const auto expected_callee_function = route_index + 1U < alternative.invocation_routes.size()
+                    ? (alternative.invocation_routes[route_index + 1U].call_occurrence &&
+                               *alternative.invocation_routes[route_index + 1U].call_occurrence <
+                                   model.occurrences.size()
+                           ? model.occurrences[*alternative.invocation_routes[route_index + 1U].call_occurrence]
+                                 .function_index
+                           : std::numeric_limits<std::uint32_t>::max())
+                    : source_function;
+                if (!route.call_occurrence || expected_callee_function >= model.functions.size() ||
+                    (route_index == 0U &&
+                     model.occurrences[*route.call_occurrence].function_index != access_function)) {
+                    if (route.binding_complete) {
+                        invocation_bindings_valid = false;
+                        break;
+                    }
+                    continue;
+                }
+                for (const auto relation_index : route.argument_relation_indexes) {
+                    if (relation_index >= model.relations.size()) {
+                        invocation_bindings_valid = false;
+                        break;
+                    }
+                    const auto& relation = model.relations[relation_index];
+                    if (relation.kind != SemanticRelationKind::call_argument ||
+                        relation.boundary_occurrence != route.call_occurrence ||
+                        relation.source_occurrence >= model.occurrences.size() ||
+                        relation.destination_occurrence >= model.occurrences.size() ||
+                        model.occurrences[relation.source_occurrence].function_index !=
+                            model.occurrences[*route.call_occurrence].function_index ||
+                        model.occurrences[relation.destination_occurrence].function_index !=
+                            expected_callee_function) {
+                        invocation_bindings_valid = false;
+                        break;
+                    }
+                }
+                if (!invocation_bindings_valid ||
+                    (route.binding_complete && route.argument_relation_indexes.empty() &&
+                     !exact_memory_base_binding)) {
+                    invocation_bindings_valid = false;
+                    break;
+                }
+            }
+            if (!invocation_bindings_valid ||
+                (alternative.invocation_routes_complete &&
+                 ((alternative.invocation_routes.empty() && source_function != access_function) ||
+                  std::ranges::any_of(alternative.invocation_routes,
+                                      [](const SemanticMemoryInvocationRoute& route) {
+                                          return !route.binding_complete;
+                                      }))))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic memory-state invocation route is invalid"));
             if (!alternative.constant_value) {
                 all_alternatives_constant = false;
                 continue;
@@ -2044,7 +2146,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
-                                  root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U))
+                                  root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
+                                  root.value("schema", 0U) != 34U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2542,12 +2645,43 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     const auto context_id = schema >= 33U
                         ? alternative_row.at("context").get<std::uint32_t>()
                         : std::numeric_limits<std::uint32_t>::max();
-                    fact.alternatives.push_back(SemanticMemoryStateAlternative{
+                    SemanticMemoryStateAlternative alternative{
                         alternative_row.at("source_operation").get<std::uint32_t>(),
                         alternative_row.at("value").get<std::uint32_t>(), constant,
                         alternative_row.at("guard").get<std::string>(),
                         context_id,
-                        static_cast<SemanticEvidenceStrength>(alternative_strength)});
+                        static_cast<SemanticEvidenceStrength>(alternative_strength)};
+                    if (schema >= 34U) {
+                        for (const auto& route_row : alternative_row.at("invocation_routes")) {
+                            const auto call_occurrence = optional_handle(
+                                route_row.at("call"), "memory-state invocation call occurrence");
+                            if (!call_occurrence)
+                                return std::unexpected(call_occurrence.error());
+                            const auto relation_indexes =
+                                route_row.at("bindings").get<std::vector<std::uint32_t>>();
+                            std::optional<recode::core::StorageLocation> caller_memory_base;
+                            if (!route_row.at("caller_memory_base").is_null()) {
+                                auto storage = decode_storage(route_row.at("caller_memory_base"));
+                                if (!storage)
+                                    return std::unexpected(storage.error());
+                                caller_memory_base = std::move(*storage);
+                            }
+                            std::optional<recode::core::StorageLocation> callee_memory_base;
+                            if (!route_row.at("callee_memory_base").is_null()) {
+                                auto storage = decode_storage(route_row.at("callee_memory_base"));
+                                if (!storage)
+                                    return std::unexpected(storage.error());
+                                callee_memory_base = std::move(*storage);
+                            }
+                            alternative.invocation_routes.push_back(SemanticMemoryInvocationRoute{
+                                *call_occurrence, route_row.at("guard").get<std::string>(),
+                                std::move(caller_memory_base), std::move(callee_memory_base), relation_indexes,
+                                route_row.at("complete").get<bool>()});
+                        }
+                        alternative.invocation_routes_complete =
+                            alternative_row.at("invocation_routes_complete").get<bool>();
+                    }
+                    fact.alternatives.push_back(std::move(alternative));
                 }
                 model.memory_state_facts.push_back(std::move(fact));
             }

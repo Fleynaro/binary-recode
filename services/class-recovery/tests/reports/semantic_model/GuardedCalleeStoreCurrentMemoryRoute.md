@@ -1,0 +1,392 @@
+# GuardedCalleeStoreCurrentMemoryRoute
+
+A caller reads its discriminator, invokes a writer on the matching CFG branch, and then reads a payload. The current discriminator comes from the callee STORE; the earlier predicate remains attached to the exact call hop and argument substitution.
+
+## Analysis manifest
+
+| Item | Value |
+|---|---|
+| Program identity | `guarded-callee-current-memory-state-v1` |
+| Model identity | `psm-model-sha256-v20-5687accc59ace067ae2c29d6a12094ec86c05e10431ea5635ce6f507581ab973` |
+| Rule set | `program-semantic-model.rules.v22` |
+| Global DFG target epoch | 5 |
+| Global DFG machine-data epoch | 0 |
+| Completeness | complete |
+| Functions / operations / values | 3 / 16 / 24 |
+| Memory accesses / transparent queries | 3 / 1 |
+| Current memory-state facts | 1 |
+| Call input / return queries | 1 / 1 |
+| Relations / fields / type uses / frontiers | 27 / 3 / 27 / 0 |
+| Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `guarded_memory_state_caller` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `guarded_memory_state_writer` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `guarded_memory_state_relay` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+
+## Captured per-function machine profiles
+
+These are the exact ABI, call-effect, and byte-order facts retained from each source graph. They are machine inputs, not inferred source-language prototypes. Storage labels use `space:offset:size` in bytes.
+
+| Function | Memory byte order | ABI calling convention | Machine call effects |
+|---|---|---|---|
+| `guarded_memory_state_caller` at `ram:0x81c800` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | test.msvc_x64.rdi_preserved.v1; established: yes; return address: 8 B; stack pointer: register:0x20:8; preserved: register:0x38:8; volatile: register:0x0:8, register:0x8:8, register:0x10:8, register:0x40:8, register:0x48:8; register writes: none |
+| `guarded_memory_state_writer` at `ram:0x81d800` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `guarded_memory_state_relay` at `ram:0x81d000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+
+The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
+
+## Function guarded_memory_state_caller
+
+Entry: `ram:0x81c800`; graph revision: 3; operations: 11; values: 16.
+
+### Independent source-model oracle
+
+```c
+struct GuardedRecord { unsigned int type; unsigned int payload; };
+void relay_update_type(GuardedRecord *object);
+unsigned int read_payload(GuardedRecord *object) {
+    if (object->type == 1) { relay_update_type(object); return object->payload; }
+    return 0;
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x81c800 | 0 | COPY | register:0x8:8 | register:0x38:8 |
+| ram:0x81c800 | 1 | INT_ADD | unique:0x81c900:8 | register:0x38:8, const:0x4:8 |
+| ram:0x81c800 | 2 | LOAD | unique:0x81c908:4 | const:0x1:8, unique:0x81c900:8 |
+| ram:0x81c800 | 3 | INT_EQUAL | unique:0x81c90c:1 | unique:0x81c908:4, const:0x1:4 |
+| ram:0x81c800 | 4 | CBRANCH | - | const:0x81c804:8, unique:0x81c90c:1 |
+| ram:0x81c801 | 0 | RETURN | - | const:0x0:8 |
+| ram:0x81c804 | 0 | CALL | - | const:0x81d000:8 |
+| ram:0x81c805 | 0 | INT_ADD | unique:0x81c910:8 | register:0x38:8, const:0x10:8 |
+| ram:0x81c805 | 1 | LOAD | unique:0x81c918:4 | const:0x1:8, unique:0x81c910:8 |
+| ram:0x81c805 | 2 | COPY | register:0x0:4 | unique:0x81c918:4 |
+| ram:0x81c805 | 3 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F0([function entry])
+  B_F0_1["block 1"]
+  B_F0_2["block 2"]
+  B_F0_3["block 3"]
+  B_F0_4["block 4"]
+  ENTRY_F0 -->|entry e1| B_F0_1
+  B_F0_1 -->|e2 / guarded| B_F0_3
+  B_F0_1 -->|e3 / guarded| B_F0_2
+  B_F0_3 -->|e4 / unconditional| B_F0_4
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 3 | `value:v4[unique:8505608:4] == const:1:4` | no |
+| 3 | 1 | 2 | `value:v4[unique:8505608:4] != const:1:4` | no |
+| 4 | 3 | 4 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 3 | 4 bytes | read | 4 | no |
+| 2 | 9 | 4 bytes | read | 16 | yes |
+
+## Function guarded_memory_state_relay
+
+Entry: `ram:0x81d000`; graph revision: 2; operations: 2; values: 2.
+
+### Independent source-model oracle
+
+```c
+void relay_update_type(GuardedRecord *object) { update_type(object); }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x81d000 | 0 | CALL | - | const:0x81d800:8 |
+| ram:0x81d001 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F1([function entry])
+  B_F1_1["block 1"]
+  B_F1_2["block 2"]
+  ENTRY_F1 -->|entry e1| B_F1_1
+  B_F1_1 -->|e2 / unconditional| B_F1_2
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 2 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+
+## Function guarded_memory_state_writer
+
+Entry: `ram:0x81d800`; graph revision: 1; operations: 3; values: 6.
+
+### Independent source-model oracle
+
+```c
+void update_type(GuardedRecord *object) { object->type = 2; }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x81d800 | 0 | INT_ADD | unique:0x81d900:8 | register:0x8:8, const:0x4:8 |
+| ram:0x81d800 | 1 | STORE | - | const:0x1:8, unique:0x81d900:8, const:0x2:4 |
+| ram:0x81d800 | 2 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F2([function entry])
+  B_F2_1["block 1"]
+  ENTRY_F2 -->|entry e1| B_F2_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | write | 4 | no |
+
+## Exact value groups
+
+Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
+
+| Group | Members |
+|---:|---|
+| 0 | O12 (F0/V2), O19 (F0/V9) |
+| 1 | O17 (F0/V7), O18 (F0/V8) |
+
+## Semantic quantity domains
+
+| Domain | Members | Rules |
+|---:|---|---|
+| 0 | O12, O19 | `copy.same-width.bits.v1` |
+| 1 | O17, O18 | `copy.same-width.bits.v1` |
+
+## Recovered field observations
+
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+
+| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+|---:|---:|---:|---|---|---|---|---|---|---|
+| G0 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | machine observation |
+| G2 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+
+## Observed layout-shape candidates
+
+Shapes deduplicate identical machine-observed slot signatures for downstream analysis. Their member object groups remain distinct: matching offsets, widths, packed ranges, strides, and use categories do not prove nominal type identity, allocation identity, or a complete source declaration.
+
+| Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
+|---:|---|---:|---|---|---|
+| S0 | G0 | 1 | yes | +0x4/4B / R / integer | F0 |
+| S1 | G1 | 1 | yes | +0x10/4B / R | F1 |
+| S2 | G2 | 1 | yes | +0x4/4B / W | F2 |
+
+## Object origin evidence
+
+Origins identify the machine-supported storage region for each candidate view. An absolute address does not prove the extent or source name of an aggregate; an explicit TLS space describes a per-thread template; a stack-frame origin is scoped to one function activation and is not a heap object. Unknown origins remain explicit.
+
+| Object view | Origin | Address | Function activation scope | Strength |
+|---:|---|---|---|---|
+| G0 | unknown origin | - | - | unknown |
+| G1 | unknown origin | - | - | unknown |
+| G2 | unknown origin | - | - | unknown |
+| G3 | unknown origin | - | - | unknown |
+| G4 | unknown origin | - | - | unknown |
+| G5 | unknown origin | - | - | unknown |
+| G6 | unknown origin | - | - | unknown |
+
+## Current memory state at access points
+
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+
+| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
+|---:|---|---|---|---|---|---|
+| G1 | +0x4 / 4 bytes | `O8 (guarded_memory_state_caller / op9)` | must value `0x2` | `O28 (guarded_memory_state_writer / op2)` = `O34 (guarded_memory_state_writer / V5)` (`0x2`) / must / guard `((true && value:v4[unique:slot1:4] == const:1:4) && (target(guarded_memory_state_relay@ram:8507392) && target(guarded_memory_state_writer@ram:8509440) && value:v4[unique:slot1:4] == const:1:4))` | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | yes |
+
+## Interprocedural current-memory routes
+
+Each route starts at the field access and follows exact call-argument substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+
+| Access | Reaching STORE | Call hop | Invocation guard | Exact argument substitutions | Hop complete | Route complete |
+|---|---|---|---|---|---|---|
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | memory base `register:0x38:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | memory base `register:0x8:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |
+
+## Type-use evidence
+
+Each row records a machine-supported interpretation constraint. Lower alternatives follow value transfers; upper requirements flow backward to producers. Legacy rows retain their historical symmetric interpretation. Pointer rows constrain the address value; a pointee capability names an observed read or write and its absence does not prove the opposite capability is forbidden. Context and provenance keep conditional or interprocedural uses separate.
+
+| Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|---|---|
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O13 (guarded_memory_state_caller / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O13 (guarded_memory_state_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | lower alternative | none | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O15 (guarded_memory_state_caller / V5)` | boolean | 8 bits | lower alternative | none | must | - | `O3 (guarded_memory_state_caller / op4)` |
+| `O14 (guarded_memory_state_caller / V4)` | integer | 32 bits | upper requirement | none | must | - | `O3 (guarded_memory_state_caller / op4)` |
+| `O15 (guarded_memory_state_caller / V5)` | boolean | 8 bits | upper requirement | none | must | - | `O4 (guarded_memory_state_caller / op5)` |
+| `O13 (guarded_memory_state_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O25 (guarded_memory_state_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O6 (guarded_memory_state_caller / op7)` |
+| `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O38 (guarded_memory_state_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O36 (guarded_memory_state_relay / op1)` |
+| `O12 (guarded_memory_state_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (guarded_memory_state_caller / op1)` |
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+
+## Typed guard atoms
+
+Path rows are disjunctive alternatives and atoms inside one path are conjunctive. Atoms retain value occurrences and exact local CFG edges; an incomplete path is not a proof of exhaustive whole-program type alternatives.
+
+| Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
+|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
+| C1 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C4 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C5 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C7 | 0 | yes | F0 | O11 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+
+## Context-qualified relation graph
+
+Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
+
+```mermaid
+flowchart LR
+  O11["F0 / V1"]
+  O12["F0 / V2"]
+  O13["F0 / V3"]
+  O14["F0 / V4"]
+  O15["F0 / V5"]
+  O16["F0 / V6"]
+  O17["F0 / V7"]
+  O18["F0 / V8"]
+  O19["F0 / V9"]
+  O20["F0 / V10"]
+  O21["F0 / V11"]
+  O22["F0 / V12"]
+  O26["F0 / V16"]
+  O30["F1 / V1"]
+  O31["F1 / V2"]
+  O32["F1 / V3"]
+  O19 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O13
+  O11 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O16
+  O31 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O30
+  O19 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O0| O12
+  O19 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O1| O13
+  O20 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O1| O13
+  O21 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O2| O14
+  O13 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O2| O14
+  O14 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O3| O15
+  O22 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O3| O15
+  O11 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O16
+  O26 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O16
+  O21 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O8| O17
+  O16 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O8| O17
+  O17 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O9| O18
+  O31 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O30
+  O32 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O30
+  O19 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O0| O12
+  O19 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O13
+  O11 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O16
+  O31 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O30
+  O19 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O13
+  O11 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O7| O16
+  O31 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O30
+  O19 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O13
+  O11 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O7| O16
+  O31 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O30
+```
+
+| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
+|---|---|---:|---|---:|---|---:|---|---|---:|
+| address expression / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 2 |
+| address expression / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 8 |
+| address expression / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 28 |
+| exact bits | exact identity | O19 | [0,64) | O12 | [0,64) | - | `true` | must | 0 |
+| computed dependency | address calculation | O19 | unspecified | O13 | unspecified | - | `true` | may | 1 |
+| computed dependency | address calculation | O20 | unspecified | O13 | unspecified | - | `true` | may | 1 |
+| computed dependency | memory load | O21 | unspecified | O14 | unspecified | - | `true` | may | 2 |
+| computed dependency | memory load | O13 | unspecified | O14 | unspecified | - | `true` | may | 2 |
+| computed dependency | computed | O14 | unspecified | O15 | unspecified | - | `true` | may | 3 |
+| computed dependency | computed | O22 | unspecified | O15 | unspecified | - | `true` | may | 3 |
+| computed dependency | address calculation | O11 | unspecified | O16 | unspecified | - | `true` | may | 7 |
+| computed dependency | address calculation | O26 | unspecified | O16 | unspecified | - | `true` | may | 7 |
+| computed dependency | memory load | O21 | unspecified | O17 | unspecified | - | `true` | may | 8 |
+| computed dependency | memory load | O16 | unspecified | O17 | unspecified | - | `true` | may | 8 |
+| exact bits | exact identity | O17 | [0,32) | O18 | [0,32) | - | `true` | must | 9 |
+| computed dependency | address calculation | O31 | unspecified | O30 | unspecified | - | `true` | may | 27 |
+| computed dependency | address calculation | O32 | unspecified | O30 | unspecified | - | `true` | may | 27 |
+| same object | exact identity | O19 | [0,64) | O12 | [0,64) | - | `true` | must | 0 |
+| subobject / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 2 |
+| subobject / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 8 |
+| subobject / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 28 |
+| address expression / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
+| address expression / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
+| address expression / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 27 |
+| subobject / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
+| subobject / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
+| subobject / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 27 |
+
+## Independent machine oracle
+
+### MUST
+
+- The callee STORE is retained as the current discriminator source at the caller payload access.
+- Both call hops are ordered from the guarded caller toward the STORE-owning function.
+- Each hop names an exact full-width caller-to-callee storage substitution for the object base.
+
+### MAY
+
+- The invocation guard is path history; it does not imply that the callee still sees the old tag value.
+
+### MUST NOT
+
+- A caller guard is copied onto sibling callsites or another indirect target.
+- A cross-function STORE is treated as an unconditional memory fact when its argument substitution is absent.
+
+## Unresolved frontiers
+
+No unresolved frontiers were returned.

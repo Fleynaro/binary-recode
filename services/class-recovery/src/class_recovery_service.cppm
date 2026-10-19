@@ -306,6 +306,104 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     return {removed_relations, removed_type_evidence};
 }
 
+/// Rebinds retained Global DFG memory-call hops to canonical call rows or exact memory-base substitutions.
+/// @param model Staging model whose relations have already been canonicalized.
+/// @return Number of STORE alternatives whose complete invocation route could not be rebound.
+/// @sideeffects Stores compact relation indexes or exact ABI storage pairs and publishes frontiers for missing hops.
+[[nodiscard]] std::size_t bind_memory_state_invocation_routes(ProgramSemanticModel& model) {
+    std::size_t incomplete_alternative_count{};
+    for (auto& fact : model.memory_state_facts) {
+        if (fact.access_operation_occurrence >= model.occurrences.size())
+            continue;
+        const auto access_function = model.occurrences[fact.access_operation_occurrence].function_index;
+        for (auto& alternative : fact.alternatives) {
+            alternative.invocation_routes_complete = false;
+            const auto source_function = alternative.source_operation_occurrence < model.occurrences.size()
+                ? model.occurrences[alternative.source_operation_occurrence].function_index
+                : std::numeric_limits<std::uint32_t>::max();
+            if (source_function == access_function && alternative.invocation_routes.empty()) {
+                // Same-function STORE routes do not need fabricated call substitutions to be complete.
+                alternative.invocation_routes_complete = true;
+                continue;
+            }
+
+            bool route_complete = source_function < model.functions.size() &&
+                                  !alternative.invocation_routes.empty();
+            for (std::size_t route_index = 0U;
+                 route_index < alternative.invocation_routes.size(); ++route_index) {
+                auto& route = alternative.invocation_routes[route_index];
+                route.argument_relation_indexes.clear();
+                route.binding_complete = false;
+                if (!route.call_occurrence || *route.call_occurrence >= model.occurrences.size()) {
+                    route_complete = false;
+                    continue;
+                }
+                const bool has_caller_memory_base = route.caller_memory_base.has_value();
+                const bool has_callee_memory_base = route.callee_memory_base.has_value();
+                const bool exact_memory_base_binding = has_caller_memory_base && has_callee_memory_base &&
+                    route.caller_memory_base->size != 0U &&
+                    route.caller_memory_base->size == route.callee_memory_base->size;
+                if (has_caller_memory_base != has_callee_memory_base) {
+                    route_complete = false;
+                    continue;
+                }
+                const auto caller_function = model.occurrences[*route.call_occurrence].function_index;
+                const auto expected_callee_function = route_index + 1U < alternative.invocation_routes.size()
+                    ? (alternative.invocation_routes[route_index + 1U].call_occurrence &&
+                               *alternative.invocation_routes[route_index + 1U].call_occurrence <
+                                   model.occurrences.size()
+                           ? model.occurrences[*alternative.invocation_routes[route_index + 1U].call_occurrence]
+                                 .function_index
+                           : std::numeric_limits<std::uint32_t>::max())
+                    : source_function;
+                if ((route_index == 0U && caller_function != access_function) ||
+                    expected_callee_function == std::numeric_limits<std::uint32_t>::max()) {
+                    route_complete = false;
+                    continue;
+                }
+
+                for (std::uint32_t relation_index = 0U;
+                     relation_index < model.relations.size(); ++relation_index) {
+                    const auto& relation = model.relations[relation_index];
+                    if (relation.kind != SemanticRelationKind::call_argument ||
+                        relation.boundary_occurrence != route.call_occurrence ||
+                        relation.source_occurrence >= model.occurrences.size() ||
+                        relation.destination_occurrence >= model.occurrences.size() ||
+                        model.occurrences[relation.source_occurrence].function_index != caller_function ||
+                        model.occurrences[relation.destination_occurrence].function_index !=
+                            expected_callee_function)
+                        continue;
+                    route.argument_relation_indexes.push_back(relation_index);
+                }
+                // An unrelated scalar argument relation cannot prove that this memory object crosses the call.
+                // Require the resolver's exact full-width base substitution; relation rows remain supplemental.
+                route.binding_complete = exact_memory_base_binding;
+                route_complete = route_complete && route.binding_complete;
+            }
+
+            alternative.invocation_routes_complete = route_complete;
+            if (route_complete)
+                continue;
+
+            ++incomplete_alternative_count;
+            model.complete = false;
+            const auto frontier_occurrence = std::ranges::find_if(
+                alternative.invocation_routes, [](const SemanticMemoryInvocationRoute& route) {
+                    return route.call_occurrence.has_value();
+                });
+            model.frontiers.push_back(SemanticFrontier{
+                "memory_state_invocation_binding_incomplete",
+                frontier_occurrence == alternative.invocation_routes.end()
+                    ? std::optional<std::uint32_t>{fact.access_operation_occurrence}
+                    : frontier_occurrence->call_occurrence,
+                fact.owner_group,
+                "A cross-function current-memory STORE route retained its call guard, but one or more exact "
+                "caller-to-callee argument substitutions could not be rebound."});
+        }
+    }
+    return incomplete_alternative_count;
+}
+
 /// Collects explicit value-use roles after relation canonicalization so every derived row can retain a compact link.
 /// @param model Staging model with final occurrences, field observations, and canonical relation rows.
 /// @param work Deterministically ordered graph work records whose operation/value maps own those occurrences.
@@ -2296,6 +2394,29 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                 identity.integer(alternative.context_id);
             }
             identity.integer(std::to_underlying(alternative.strength));
+            if (alternative.invocation_routes_complete || !alternative.invocation_routes.empty()) {
+                identity.component("memory-state-invocation-route.v1");
+                identity.integer(alternative.invocation_routes_complete ? 1U : 0U);
+                identity.integer(alternative.invocation_routes.size());
+                for (const auto& route : alternative.invocation_routes) {
+                    identity.integer(route.call_occurrence
+                                         ? static_cast<std::uint64_t>(*route.call_occurrence) + 1U
+                                         : 0U);
+                    identity.component(route.guard);
+                    identity.integer(route.binding_complete ? 1U : 0U);
+                    for (const auto* storage : {&route.caller_memory_base, &route.callee_memory_base}) {
+                        identity.integer(storage->has_value() ? 1U : 0U);
+                        if (*storage) {
+                            identity.component((*storage)->space.name());
+                            identity.integer((*storage)->offset);
+                            identity.integer((*storage)->size);
+                        }
+                    }
+                    identity.integer(route.argument_relation_indexes.size());
+                    for (const auto relation_index : route.argument_relation_indexes)
+                        identity.integer(relation_index);
+                }
+            }
         }
     }
     identity.integer(model.relations.size());
@@ -10869,15 +10990,40 @@ public:
                                 const auto alternative_guard = item_evidence.state_guard == "unknown"
                                     ? item_evidence.guard : item_evidence.state_guard;
                                 const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
+                                std::vector<SemanticMemoryInvocationRoute> invocation_routes;
+                                invocation_routes.reserve(item_evidence.state_call_context_guards.size());
+                                // Global DFG accumulates guards as nested calls unwind, so reverse its inner-to-outer
+                                // list to expose a client-friendly route from the field access toward the STORE.
+                                for (auto invocation = item_evidence.state_call_context_guards.rbegin();
+                                     invocation != item_evidence.state_call_context_guards.rend(); ++invocation) {
+                                    SemanticMemoryInvocationRoute route;
+                                    route.guard = invocation->expression;
+                                    route.caller_memory_base = invocation->caller_memory_base;
+                                    route.callee_memory_base = invocation->callee_memory_base;
+                                    for (const auto& caller_work : work) {
+                                        const auto boundary = std::ranges::find(
+                                            caller_work.graph->call_boundaries, invocation->call_site,
+                                            &GlobalDfgCallBoundary::id);
+                                        if (boundary == caller_work.graph->call_boundaries.end())
+                                            continue;
+                                        const auto call_occurrence = caller_work.operation_occurrences.find(
+                                            boundary->operation);
+                                        if (call_occurrence != caller_work.operation_occurrences.end())
+                                            route.call_occurrence = call_occurrence->second;
+                                        break;
+                                    }
+                                    invocation_routes.push_back(std::move(route));
+                                }
                                 // The memory resolver's path certainty and the local typed STORE context are separate
                                 // evidence dimensions, so retain each source route without replacing access context.
                                 const auto append_state_alternative = [&](std::uint32_t store_context_id) {
-                                    const SemanticMemoryStateAlternative alternative{
+                                    SemanticMemoryStateAlternative alternative{
                                         store_occurrence->second, written_value->second,
                                         item_evidence.discriminator_value, alternative_guard, store_context_id,
                                         item_evidence.state_alternative_certainty == GlobalDfgProofState::must
                                             ? SemanticEvidenceStrength::must
                                             : SemanticEvidenceStrength::may};
+                                    alternative.invocation_routes = invocation_routes;
                                     const auto existing_alternative = std::ranges::find_if(
                                         state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
                                             return current.source_operation_occurrence ==
@@ -11508,6 +11654,10 @@ public:
         // Two solver passes can rediscover the same fact through different stages. Keep one interpretation row and
         // union its provenance before hashing or indexing, so staged discovery is idempotent for clients.
         const auto [removed_relation_facts, removed_type_evidence] = canonicalize_semantic_facts(*model);
+        // Relation indexes are assigned only after canonicalization so these durable route links cannot point at
+        // duplicate rows that were removed during semantic fact coalescing.
+        const auto incomplete_memory_state_invocation_route_count =
+            bind_memory_state_invocation_routes(*model);
         // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
         // relation-table indexes that must remain stable in snapshots and offline client queries.
         const auto use_observation_budget_exhausted = derive_semantic_use_observations(
@@ -11536,8 +11686,12 @@ public:
             if (fact.access_operation_occurrence >= model->occurrences.size())
                 continue;
             const auto function_index = model->occurrences[fact.access_operation_occurrence].function_index;
-            for (auto& alternative : fact.alternatives)
+            for (auto& alternative : fact.alternatives) {
                 normalize_guard(function_index, alternative.guard);
+                for (auto& route : alternative.invocation_routes)
+                    if (route.call_occurrence && *route.call_occurrence < model->occurrences.size())
+                        normalize_guard(model->occurrences[*route.call_occurrence].function_index, route.guard);
+            }
         }
         for (auto& relation : model->relations) {
             auto function_index = relation.source_occurrence < model->occurrences.size()
@@ -11617,13 +11771,24 @@ public:
         // Count durable source paths separately so operators can distinguish contextual STORE alternatives from
         // memory-state rows alone without emitting high-cardinality occurrence or context identifiers.
         std::size_t memory_state_source_context_alternative_count{};
+        std::size_t memory_state_invocation_route_count{};
+        std::size_t memory_state_invocation_binding_count{};
         for (const auto& fact : model->memory_state_facts)
-            memory_state_source_context_alternative_count += std::ranges::count_if(
-                fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
-                    return alternative.context_id != std::numeric_limits<std::uint32_t>::max();
-                });
+            for (const auto& alternative : fact.alternatives) {
+                memory_state_source_context_alternative_count +=
+                    alternative.context_id != std::numeric_limits<std::uint32_t>::max() ? 1U : 0U;
+                memory_state_invocation_route_count += alternative.invocation_routes.size();
+                for (const auto& route : alternative.invocation_routes)
+                    memory_state_invocation_binding_count += route.argument_relation_indexes.size();
+            }
         span.attribute("class_recovery.memory_state_source_context_alternative_count",
                        static_cast<std::int64_t>(memory_state_source_context_alternative_count));
+        span.attribute("class_recovery.memory_state_invocation_route_count",
+                       static_cast<std::int64_t>(memory_state_invocation_route_count));
+        span.attribute("class_recovery.memory_state_invocation_binding_count",
+                       static_cast<std::int64_t>(memory_state_invocation_binding_count));
+        span.attribute("class_recovery.incomplete_memory_state_invocation_route_count",
+                       static_cast<std::int64_t>(incomplete_memory_state_invocation_route_count));
         span.attribute("class_recovery.abstract_region_count",
                        static_cast<std::int64_t>(model->abstract_regions.size()));
         span.attribute("class_recovery.points_to_fact_count",
@@ -11695,7 +11860,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 53>{
+            std::array<telemetry::Field, 56>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -11727,6 +11892,12 @@ public:
                                  static_cast<std::int64_t>(model->memory_state_facts.size())},
                 telemetry::Field{"memory_state_source_context_alternative_count",
                                  static_cast<std::int64_t>(memory_state_source_context_alternative_count)},
+                telemetry::Field{"memory_state_invocation_route_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_route_count)},
+                telemetry::Field{"memory_state_invocation_binding_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_binding_count)},
+                telemetry::Field{"incomplete_memory_state_invocation_route_count",
+                                 static_cast<std::int64_t>(incomplete_memory_state_invocation_route_count)},
                 telemetry::Field{"abstract_region_count",
                                  static_cast<std::int64_t>(model->abstract_regions.size())},
                 telemetry::Field{"points_to_fact_count",

@@ -1221,6 +1221,25 @@ struct SemanticMemoryAliasResult final {
     friend bool operator==(const SemanticMemoryAliasResult&, const SemanticMemoryAliasResult&) = default;
 };
 
+/// Retains one exact caller-to-callee hop in a memory-state provenance route.
+struct SemanticMemoryInvocationRoute final {
+    /// Exact caller CALL occurrence for this hop, absent only when a stale resolver site cannot be rebound.
+    std::optional<std::uint32_t> call_occurrence;
+    /// Caller-side path predicate attached to this invocation by Global DFG.
+    std::string guard{"unknown"};
+    /// Exact source object-base storage when a full-width identity-preserving memory argument was resolved.
+    std::optional<recode::core::StorageLocation> caller_memory_base;
+    /// Exact destination argument/access-base storage paired with caller_memory_base.
+    std::optional<recode::core::StorageLocation> callee_memory_base;
+    /// Exact call-argument relation rows that bind this hop to the next function in the memory route.
+    std::vector<std::uint32_t> argument_relation_indexes;
+    /// True only when this hop carries a nonempty exact full-width substitution for the memory object's base.
+    bool binding_complete{};
+
+    /// Compares the call identity, path predicate, binding rows, and their completeness as one route hop.
+    friend bool operator==(const SemanticMemoryInvocationRoute&, const SemanticMemoryInvocationRoute&) = default;
+};
+
 /// Retains one concrete reaching STORE alternative for a value known at a later access point.
 struct SemanticMemoryStateAlternative final {
     /// STORE operation that introduced this memory version on the represented path.
@@ -1235,8 +1254,12 @@ struct SemanticMemoryStateAlternative final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Certainty of this alternative after alias and path effects were considered.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Caller-to-callee route from the queried access toward this STORE, outermost call first.
+    std::vector<SemanticMemoryInvocationRoute> invocation_routes;
+    /// False when any invocation guard or exact argument substitution could not be durably rebound.
+    bool invocation_routes_complete{};
 
-    /// Compares the complete stored-value route and its certainty.
+    /// Compares the stored-value route, invocation substitutions, and their certainty.
     friend bool operator==(const SemanticMemoryStateAlternative&, const SemanticMemoryStateAlternative&) = default;
 };
 
