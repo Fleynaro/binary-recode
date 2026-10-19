@@ -2070,3 +2070,16 @@ telemetry, and generates a semantic route table plus the raw Global DFG report. 
 invocation-provenance link for resolved current discriminator STOREs;
 general memory epochs/lifetimes, alias-driven strong/weak updates, activation identity, volatile/atomic and opaque-call
 clobbers, and open/unmapped call routes remain P4/G07 work.
+
+2026-10-19 continuation: Class Recovery schema v35 now persists selected packed bit intervals for local current-memory
+facts, plus exact STORE-source-to-memory bit maps. Before a subrange or partial-mask LOAD, the service uses Global DFG
+to retain each reaching local STORE as its own guarded alternative when exact STORE provenance and bit coverage are
+proven. Adjacent exact source intervals may jointly cover a selected field; computed, ambiguous, uncovered, or
+otherwise unresolved routes remain explicit frontiers. Ordinary whole-container loads and normal function-entry
+memory without local STOREs do not become false packed frontiers. A no-write direct leaf callee may preserve the
+memory route only when its unique direct target and lack of writes are proven. The CFG fixture covers two guarded
+STORE branches, a joined packed read-modify-write of bits `[3,6)`, traversal, telemetry/log assertions, and schema
+validation; paired semantic and raw Global DFG reports are snapshot-verified, including Mermaid parsing. Full
+Class Recovery VERIFY passes (147 cases and both CTest entries). This closes only the tested local CFG packed
+current-memory projection subset; general interprocedural fragment composition, alias-driven strong/weak updates,
+lifetime/activation state, opaque-call effects, and broader P4/G07 work remain open.

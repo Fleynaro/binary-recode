@@ -17,9 +17,10 @@ documentation-only oracles and are never passed to the analyzer.
   scenarios. Rows enumerate machine-memory, call, CFG, image, semantic field/relation/frontier, mutation, and scale
   obligations; plan-bound machine manifests fail early when required typed anchor vectors are empty. The catalog is a
   traceability contract and does not claim that every scenario's full acceptance gate has already passed.
-- [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 width-overlap and
-  volatile/atomic access fixtures from the broad stress module. It emits paired semantic/raw-DFG snapshots for the
-  one-, two-, and four-byte unaligned tag writes and for distinct volatile versus atomic state frontiers.
+- [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 byte-overlap,
+  volatile/atomic, and packed current-memory fixtures from the broad stress module. It emits paired semantic/raw-DFG
+  snapshots for unaligned tag writes, externally mutable state frontiers, and a branch-joined three-bit read-modify-write
+  whose current byte alternatives retain separate guards and exact STORE-value-to-container bit maps.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
@@ -36,14 +37,16 @@ documentation-only oracles and are never passed to the analyzer.
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
-  schema-v34 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
+  schema-v35 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
   replace the detailed field/range or interprocedural relation tables.
   `ClassRecoveryMemoryStateIntegration.RetainsGuardedCalleeStoreInvocationRoute` follows a guarded caller through a
   relay to a callee that overwrites the discriminator. It checks Global DFG retains both call guards, Class Recovery
   orders the route from the access toward the reaching STORE, and each hop retains an exact full-width caller/callee
   memory-base storage pair. This is the required proof that the same object crosses the hop; any canonical
   call-argument relations are supplemental provenance. The storage pair covers transit-only functions whose
-  implicit ABI input has no local SSA node. Schema-v34 round-trip preserves the route. Its semantic report adds a focused
+  implicit ABI input has no local SSA node. A separate no-write-call case proves that a known direct leaf with no
+  memory writes preserves caller memory without inventing a pointer substitution, while an unresolved indirect target
+  remains partial. Current schema-v35 round-trip preserves the route. Its semantic report adds a focused
   interprocedural current-memory route table beside the ordinary field/CFG and raw Global DFG reports.
   `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
   absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
@@ -56,7 +59,7 @@ documentation-only oracles and are never passed to the analyzer.
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
   relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
-  unmapped fallback ranges, current schema-v34 persistence, conservative schema-v25 migration, schema-v22 migration, and a
+  unmapped fallback ranges, current schema-v35 persistence, conservative schema-v25 migration, schema-v22 migration, and a
   paired detailed semantic/Global DFG report.
   `DerivesImageSetIdentityAcrossRelocationFormulaKinds` checks absolute cross-module, place-relative, and image-relative
   formulas across rebased complete modules whose runtime address order can reverse, confirms formula and architecture
@@ -291,18 +294,18 @@ documentation-only oracles and are never passed to the analyzer.
   [raw Global DFG report](reports/global_dfg/memory/S1_15StackEscapePointerSlotReuse.md).
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v34 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v35 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
   callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
   applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,
   captured context and event-value source ranges, the guarded callback field read, hypothesis strength, exact callsite
-  provenance, schema-v34 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
+  provenance, schema-v35 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
   asynchronous context/event relations separate from synchronous call edges.
   `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
   starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
   method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
-  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v34 persistence and schema-v23
+  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v35 persistence and schema-v23
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).
@@ -468,6 +471,12 @@ documentation-only oracles and are never passed to the analyzer.
   atomic STORE of the same known value. The memory resolver returns the corresponding open-state reason, the model
   refuses a must-current tag, and the paired raw report labels the access semantics. Atomic annotations round-trip in
   Global DFG schema v6; schema-v5 operations default to non-atomic.
+- `ClassRecoveryStress.PackedCurrentMemoryAlternativesRetainBitRanges` builds two guarded CFG read-modify-write routes
+  to one joined packed LOAD. It records the selected physical bits `[3,6)`, preserves each reaching STORE and its exact
+  value-to-byte mapping, traverses the producer without flattening `INT_OR` into a whole-value copy, and checks schema-v35
+  round-trip plus rejection of out-of-range or incomplete mappings. A fragmented-map codec case proves adjacent STORE
+  fragments may jointly cover a selected lane. The paired semantic report shows current-memory alternatives and packed
+  provenance; the categorized raw report shows the CFG and value-flow routes.
 - The S1.2 scalar repeated-call fixture invokes one `x + 1` callee with `0x111` and `0x222`, checks both resolved RCX
   inputs and RAX outputs, and traverses each route to ensure one callsite's input cannot reach the other callsite's
   result effect. It writes paired semantic-model and raw Global DFG reports.

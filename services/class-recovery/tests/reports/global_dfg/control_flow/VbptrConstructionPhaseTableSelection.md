@@ -29,7 +29,7 @@ class CALL_UNKNOWN_F0_C1 unresolvedTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-e50f0e88244a0a345b49cfd01caa73f15af169d0a6c2b56bac04242e7172d879` (epoch 1) pinned to Global DFG target revision 4. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-508dc9b0773e62b6e0f9ddd144bee141b1c77c19d6f94cae832ff19b5d01900f` (epoch 1) pinned to Global DFG target revision 4. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -725,7 +725,7 @@ F0_O6 -->|value / def-use / must| F0_V25
 F0_V1 -->|value / def-use / must| F0_O1
 F0_V2 -->|value / def-use / must| F0_O2
 F0_V3 -->|value / def-use / must| F0_O3
-F0_O5 -.->|memory contents / may| F0_O4
+F0_O5 -->|memory contents / must| F0_O4
 F0_V4 -->|value / def-use / must| F0_O5
 F0_O7 -.->|memory contents / unknown| F0_O5
 F0_V5 -->|value / def-use / must| F0_O6
@@ -899,7 +899,7 @@ F0_O16 -->|value / def-use / must| F0_V29
 F0_V1 -->|value / def-use / must| F0_O1
 F0_V2 -->|value / def-use / must| F0_O2
 F0_V3 -->|value / def-use / must| F0_O3
-F0_O5 -.->|memory contents / may| F0_O4
+F0_O5 -->|memory contents / must| F0_O4
 F0_V4 -->|value / def-use / must| F0_O5
 F0_O7 -.->|memory contents / unknown| F0_O5
 F0_V5 -->|value / def-use / must| F0_O6
@@ -912,7 +912,7 @@ F0_V9 -->|value / def-use / must| F0_O11
 F0_V10 -->|value / def-use / must| F0_O12
 F0_V11 -->|value / def-use / must| F0_O13
 F0_O19 -.->|memory contents / unknown| F0_O15
-F0_O17 -.->|memory contents / may| F0_O16
+F0_O17 -->|memory contents / must| F0_O16
 F0_V13 -->|value / def-use / must| F0_O17
 F0_O19 -.->|memory contents / unknown| F0_O17
 F0_V14 -->|value / def-use / must| F0_O18

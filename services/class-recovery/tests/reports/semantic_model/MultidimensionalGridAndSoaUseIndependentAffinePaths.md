@@ -7,7 +7,7 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v20-65ddc6514cbafbc1f26b0fa466ea063ec863ddbae878798542c742f6f0be2e73` |
+| Model identity | `psm-model-sha256-v20-6b2f69b042a10f8b607c0370e234e22520733cba7018bc1ad3bd0e4cff6f9fda` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Memory accesses / transparent queries | 15 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 172 / 18 / 148 / 3 |
+| Relations / fields / type uses / frontiers | 172 / 18 / 148 / 4 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -1156,3 +1156,4 @@ flowchart LR
 - **opaque_address_root** at `wrapped_shift_reader/O6` / G4 / context C2: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **unmodeled_dependency_relation** at `particle_batch_reader/V12` / context C7 / bits [1,32): Transparent value flow stopped before every packed-field route was resolved.
 - **unclassified_local_discriminator_guard** at `struct_of_arrays_reader/V17` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
+- **packed_memory_address_unresolved** at `particle_batch_reader/O16` / G7 / context C7 / bits [1,32): The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup.

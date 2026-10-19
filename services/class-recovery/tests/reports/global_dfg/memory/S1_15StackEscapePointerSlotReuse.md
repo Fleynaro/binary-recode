@@ -907,7 +907,7 @@ F3_O4 -->|value / def-use / must| F3_V10
 F3_O3 -->|value / def-use / must| F3_V11
 F3_V1 -->|value / def-use / must| F3_O1
 F3_V2 -->|value / def-use / must| F3_O2
-F3_O4 -.->|memory contents / may| F3_O3
+F3_O4 -->|memory contents / must| F3_O3
 F3_V3 -->|value / def-use / must| F3_O4
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;

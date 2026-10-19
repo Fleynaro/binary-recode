@@ -5588,6 +5588,24 @@ TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknown
     const auto& known_model = **known_model_result;
     EXPECT_TRUE(known_model.complete)
         << "Both conditional constructor paths and the exhaustive no-write target are modeled.";
+    bool saw_complete_no_write_hop{};
+    for (const auto& state : known_model.memory_state_facts) {
+        for (const auto& alternative : state.alternatives) {
+            if (alternative.invocation_routes.empty())
+                continue;
+            EXPECT_TRUE(alternative.invocation_routes_complete)
+                << "A memory route through the known no-write leaf must remain complete without a pointer binding.";
+            saw_complete_no_write_hop = saw_complete_no_write_hop || std::ranges::any_of(
+                alternative.invocation_routes, [](const SemanticMemoryInvocationRoute& route) {
+                    return route.binding_complete &&
+                           !(route.caller_memory_base && route.callee_memory_base) &&
+                           route.argument_relation_indexes.empty();
+                });
+        }
+    }
+    EXPECT_TRUE(saw_complete_no_write_hop)
+        << "The model must record that the exact no-write leaf, rather than an invented pointer substitution, "
+           "preserves caller memory.";
     for (const auto offset : {0x20, 0x28, 0x30}) {
         EXPECT_TRUE(std::ranges::any_of(known_model.fields, [&](const SemanticFieldObservation& field) {
             return !field.is_write && field.byte_offset == offset && field.access_width_bytes == 8U;

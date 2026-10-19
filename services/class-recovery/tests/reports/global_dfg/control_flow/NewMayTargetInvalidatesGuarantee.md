@@ -26,7 +26,7 @@ class CALL_UNKNOWN_F0_C0 unresolvedTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-58e608001e1a525940af0268eff402fbd575a198bee4cfe5c98b686437ccae04` (epoch 1) pinned to Global DFG target revision 4. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-a11a8816bf6df7d35d00faec067c7d584f9ccced0bfe231e14a0256861c276c6` (epoch 1) pinned to Global DFG target revision 4. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -666,7 +666,7 @@ F0_O2 -->|value / def-use / must| F0_V18
 F0_O3 -->|value / def-use / must| F0_V18
 F0_O2 -->|value / def-use / must| F0_V19
 F0_V2 -->|value / def-use / must| F0_O1
-F0_O3 -.->|memory contents / may| F0_O2
+F0_O3 -->|memory contents / must| F0_O2
 F0_V3 -->|value / def-use / must| F0_O3
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -701,7 +701,7 @@ class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **34**; nodes: **21**; edges: **38**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **34**; nodes: **21**; edges: **40**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -772,8 +772,10 @@ F0_O7 -.->|memory contents / may| F0_O2
 F0_O7 -.->|memory contents / may / unknown&#40;slice_loop_guard&#41;| F0_O2
 F0_V5 -->|value / def-use / must| F0_O7
 F0_V5 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O7
+F0_O22 -.->|memory contents / may / unknown&#40;slice_loop_guard&#41;| F0_O7
 F0_O22 -.->|memory contents / may / unknown&#40;slice_loop_guard&#41;| F0_O8
 F0_O22 -.->|memory contents / may / unknown&#40;slice_loop_guard&#41;| F0_O13
+F0_O22 -->|memory contents / must / unknown&#40;slice_loop_guard&#41;| F0_O13
 F0_O22 -.->|memory contents / unknown / unknown&#40;slice_loop_guard&#41;| F0_O13
 F0_V15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O22
 F1_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V1

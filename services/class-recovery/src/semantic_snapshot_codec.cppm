@@ -379,6 +379,83 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     return encoded;
 }
 
+/// Encodes exact reaching-STORE value bits as mappings into one later memory-access container.
+/// @param mappings Canonically source-ordered bit transfers retained on a memory-state alternative.
+/// @return JSON array that keeps STORE-value and address-container coordinates distinct.
+[[nodiscard]] Json encode_memory_bit_mappings(const std::vector<SemanticMemoryValueBitMapping>& mappings) {
+    Json encoded = Json::array();
+    for (const auto& mapping : mappings)
+        encoded.push_back(Json{{"source_value_bits", encode_bit_range(mapping.source_value_bits)},
+                               {"memory_bits", encode_bit_range(mapping.memory_bits)}});
+    return encoded;
+}
+
+/// Decodes exact STORE-value-to-memory intervals while allowing identity mappings as explicit evidence.
+/// @param encoded JSON array from a schema-v35 memory-state alternative.
+/// @return Ordered bit-coordinate pairs; access-width validation is performed with the owning state fact.
+/// @errors Returns invalid_argument when an interval is empty or source and memory widths differ.
+[[nodiscard]] Result<std::vector<SemanticMemoryValueBitMapping>> decode_memory_bit_mappings(
+    const Json& encoded) {
+    if (!encoded.is_array())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic memory source-bit mappings are not an array"));
+    std::vector<SemanticMemoryValueBitMapping> mappings;
+    mappings.reserve(encoded.size());
+    for (const auto& row : encoded) {
+        const auto source_begin = row.at("source_value_bits").at("begin").get<std::uint32_t>();
+        const auto source_end = row.at("source_value_bits").at("end").get<std::uint32_t>();
+        const auto memory_begin = row.at("memory_bits").at("begin").get<std::uint32_t>();
+        const auto memory_end = row.at("memory_bits").at("end").get<std::uint32_t>();
+        if (source_begin >= source_end || memory_begin >= memory_end ||
+            source_end - source_begin != memory_end - memory_begin)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic memory source-bit mapping is empty or width-changing"));
+        mappings.push_back(SemanticMemoryValueBitMapping{
+            SemanticBitRange{source_begin, source_end}, SemanticBitRange{memory_begin, memory_end}});
+    }
+    return mappings;
+}
+
+/// Validates canonical source-to-memory intervals against the queried byte container.
+/// @param mappings Exact mappings emitted by the memory-fragment resolver.
+/// @param access_width_bytes Number of bytes in the memory-state fact's selected container.
+/// @return True when all intervals are ordered, nonoverlapping, equal-width, and in bounds.
+[[nodiscard]] bool valid_memory_bit_mappings(const std::vector<SemanticMemoryValueBitMapping>& mappings,
+                                             std::uint32_t access_width_bytes) {
+    if (mappings.empty())
+        return true;
+    if (access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U ||
+        !std::ranges::is_sorted(mappings, [](const auto& left, const auto& right) {
+            return std::tie(left.source_value_bits.begin_bit, left.source_value_bits.end_bit,
+                            left.memory_bits.begin_bit, left.memory_bits.end_bit) <
+                   std::tie(right.source_value_bits.begin_bit, right.source_value_bits.end_bit,
+                            right.memory_bits.begin_bit, right.memory_bits.end_bit);
+        }))
+        return false;
+    const auto container_bits = access_width_bytes * 8U;
+    std::vector<SemanticBitRange> source_ranges;
+    std::vector<SemanticBitRange> memory_ranges;
+    source_ranges.reserve(mappings.size());
+    memory_ranges.reserve(mappings.size());
+    for (const auto& mapping : mappings) {
+        if (mapping.source_value_bits.begin_bit >= mapping.source_value_bits.end_bit ||
+            mapping.memory_bits.begin_bit >= mapping.memory_bits.end_bit ||
+            mapping.source_value_bits.end_bit - mapping.source_value_bits.begin_bit !=
+                mapping.memory_bits.end_bit - mapping.memory_bits.begin_bit ||
+            mapping.memory_bits.end_bit > container_bits)
+            return false;
+        source_ranges.push_back(mapping.source_value_bits);
+        memory_ranges.push_back(mapping.memory_bits);
+    }
+    const auto overlaps = [](std::vector<SemanticBitRange>& ranges) {
+        std::ranges::sort(ranges, {}, &SemanticBitRange::begin_bit);
+        return std::adjacent_find(ranges.begin(), ranges.end(), [](const auto& left, const auto& right) {
+            return left.end_bit > right.begin_bit;
+        }) != ranges.end();
+    };
+    return !overlaps(source_ranges) && !overlaps(memory_ranges);
+}
+
 /// Decodes coordinate-paired segments without accepting empty or width-changing bit maps.
 /// @param encoded JSON array from a schema-v32 field or observed-layout slot.
 /// @param owner Human-readable row category included in safe diagnostics.
@@ -505,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 34U},
+    Json root{{"schema", 35U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -745,12 +822,16 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         {"guard", alternative.guard},
                                         {"context", alternative.context_id},
                                         {"strength", std::to_underlying(alternative.strength)},
+                                        {"source_bit_mappings",
+                                         encode_memory_bit_mappings(alternative.source_bit_mappings)},
                                         {"invocation_routes", std::move(invocation_routes)},
                                         {"invocation_routes_complete", alternative.invocation_routes_complete}});
         }
         memory_state_facts.push_back(Json{{"owner", fact.owner_group},
                                           {"offset", fact.byte_offset},
                                           {"width", fact.access_width_bytes},
+                                          {"logical_bits", encode_bit_range(fact.logical_bits)},
+                                          {"bit_mappings", encode_bit_mappings(fact.bit_mappings)},
                                           {"access_operation", fact.access_operation_occurrence},
                                           {"context", fact.context_id},
                                           {"alternatives", std::move(alternatives)},
@@ -1629,22 +1710,49 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
     for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
         const auto& fact = model.memory_state_facts[index];
+        const bool packed_field_state = fact.logical_bits.has_value() || !fact.bit_mappings.empty();
         const bool valid_context = fact.context_id == std::numeric_limits<std::uint32_t>::max() ||
                                    fact.context_id < model.contexts.size();
+        const bool logical_range_in_bounds = !fact.logical_bits ||
+            (fact.access_width_bytes <= std::numeric_limits<std::uint32_t>::max() / 8U &&
+             fact.logical_bits->begin_bit < fact.logical_bits->end_bit &&
+             fact.logical_bits->end_bit <= fact.access_width_bytes * 8U);
+        bool has_matching_access_field{};
+        if (fact.owner_group < model.object_groups.size()) {
+            has_matching_access_field = std::ranges::any_of(
+                model.object_groups[fact.owner_group].field_indexes, [&](std::uint32_t field) {
+                    if (field >= model.fields.size())
+                        return false;
+                    const auto& observation = model.fields[field];
+                    if (observation.operation_occurrence != fact.access_operation_occurrence)
+                        return false;
+                    return !packed_field_state ||
+                           (observation.byte_offset == fact.byte_offset &&
+                            observation.access_width_bytes == fact.access_width_bytes &&
+                            observation.logical_bits == fact.logical_bits &&
+                            observation.bit_mappings == fact.bit_mappings);
+                });
+        }
         if (fact.owner_group >= model.object_groups.size() || fact.access_width_bytes == 0U ||
             fact.access_operation_occurrence >= model.occurrences.size() || !valid_context ||
+            !logical_range_in_bounds ||
+            !valid_bit_range_mappings(fact.bit_mappings, fact.logical_bits, fact.access_width_bytes) ||
             model.occurrences[fact.access_operation_occurrence].kind != SemanticNodeKind::operation ||
             std::to_underlying(fact.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
-            fact.alternatives.empty() ||
-            !std::ranges::any_of(model.object_groups[fact.owner_group].field_indexes, [&](std::uint32_t field) {
-                return field < model.fields.size() &&
-                       model.fields[field].operation_occurrence == fact.access_operation_occurrence;
-            }))
+            fact.alternatives.empty() || !has_matching_access_field)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic memory-state fact has an invalid owner, access, or width"));
 
         std::optional<std::uint64_t> common_constant;
         bool all_alternatives_constant = true;
+        bool all_packed_bits_mapped = true;
+        std::vector<SemanticBitRange> selected_memory_ranges;
+        if (!fact.bit_mappings.empty()) {
+            for (const auto& mapping : fact.bit_mappings)
+                selected_memory_ranges.push_back(mapping.memory_bits);
+        } else if (fact.logical_bits) {
+            selected_memory_ranges.push_back(*fact.logical_bits);
+        }
         for (const auto& alternative : fact.alternatives) {
             const auto access_function = fact.access_operation_occurrence < model.occurrences.size()
                                              ? model.occurrences[fact.access_operation_occurrence].function_index
@@ -1786,6 +1894,38 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                       }))))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state invocation route is invalid"));
+            if (!valid_memory_bit_mappings(alternative.source_bit_mappings, fact.access_width_bytes))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic memory-state source-bit route is invalid"));
+            if (packed_field_state) {
+                // A selected field interval can cross several STORE fragments (for example, a big-endian word
+                // assembled from byte stores). Prove coverage over their union so schema validation accepts complete
+                // fragmented routes without requiring one mapping to span the entire field.
+                std::vector<SemanticBitRange> supplied_memory_ranges;
+                supplied_memory_ranges.reserve(alternative.source_bit_mappings.size());
+                for (const auto& mapping : alternative.source_bit_mappings)
+                    supplied_memory_ranges.push_back(mapping.memory_bits);
+                std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
+                                                             const SemanticBitRange& right) {
+                    return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
+                });
+                for (const auto& selected : selected_memory_ranges) {
+                    auto covered_through = selected.begin_bit;
+                    for (const auto& supplied : supplied_memory_ranges) {
+                        if (supplied.end_bit <= covered_through)
+                            continue;
+                        if (supplied.begin_bit > covered_through)
+                            break;
+                        covered_through = std::max(covered_through, supplied.end_bit);
+                        if (covered_through >= selected.end_bit)
+                            break;
+                    }
+                    if (covered_through < selected.end_bit) {
+                        all_packed_bits_mapped = false;
+                        break;
+                    }
+                }
+            }
             if (!alternative.constant_value) {
                 all_alternatives_constant = false;
                 continue;
@@ -1800,10 +1940,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             else
                 common_constant = alternative.constant_value;
         }
-        if (fact.complete &&
-            (!all_alternatives_constant || !common_constant || fact.strength != SemanticEvidenceStrength::must))
+        const bool complete_packed_state_invalid = packed_field_state &&
+            (!all_packed_bits_mapped || fact.strength != SemanticEvidenceStrength::must);
+        const bool complete_byte_state_invalid = !packed_field_state &&
+            (!all_alternatives_constant || !common_constant || fact.strength != SemanticEvidenceStrength::must);
+        if (fact.complete && (complete_packed_state_invalid || complete_byte_state_invalid))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Complete current-state fact does not prove one shared constant"));
+                                               "Complete current-state fact does not prove its selected value range"));
         const auto& group_indexes = model.object_groups[fact.owner_group].memory_state_fact_indexes;
         if (std::ranges::count(group_indexes, static_cast<std::uint32_t>(index)) != 1)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2147,7 +2290,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
                                   root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
-                                  root.value("schema", 0U) != 34U))
+                                  root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2624,6 +2767,23 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 fact.owner_group = row.at("owner").get<std::uint32_t>();
                 fact.byte_offset = row.at("offset").get<std::int64_t>();
                 fact.access_width_bytes = row.at("width").get<std::uint32_t>();
+                if (schema >= 35U) {
+                    std::optional<SemanticBitRange> logical_bits;
+                    if (!row.at("logical_bits").is_null()) {
+                        const auto begin = row.at("logical_bits").at("begin").get<std::uint32_t>();
+                        const auto end = row.at("logical_bits").at("end").get<std::uint32_t>();
+                        if (begin >= end)
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::invalid_argument,
+                                "Semantic memory-state field bit range is empty or reversed"));
+                        logical_bits = SemanticBitRange{begin, end};
+                    }
+                    const auto bit_mappings = decode_bit_mappings(row.at("bit_mappings"), "memory-state field");
+                    if (!bit_mappings)
+                        return std::unexpected(bit_mappings.error());
+                    fact.logical_bits = logical_bits;
+                    fact.bit_mappings = std::move(*bit_mappings);
+                }
                 fact.access_operation_occurrence = row.at("access_operation").get<std::uint32_t>();
                 fact.context_id = row.at("context").get<std::uint32_t>();
                 fact.complete = row.at("complete").get<bool>();
@@ -2651,6 +2811,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         alternative_row.at("guard").get<std::string>(),
                         context_id,
                         static_cast<SemanticEvidenceStrength>(alternative_strength)};
+                    if (schema >= 35U) {
+                        auto source_bit_mappings = decode_memory_bit_mappings(
+                            alternative_row.at("source_bit_mappings"));
+                        if (!source_bit_mappings)
+                            return std::unexpected(source_bit_mappings.error());
+                        alternative.source_bit_mappings = std::move(*source_bit_mappings);
+                    }
                     if (schema >= 34U) {
                         for (const auto& route_row : alternative_row.at("invocation_routes")) {
                             const auto call_occurrence = optional_handle(

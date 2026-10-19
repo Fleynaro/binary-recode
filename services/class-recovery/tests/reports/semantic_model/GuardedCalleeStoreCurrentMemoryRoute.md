@@ -239,7 +239,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 Each route starts at the field access and follows exact call-argument substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Exact argument substitutions | Hop complete | Route complete |
+| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|
 | `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | memory base `register:0x38:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |
 | `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | memory base `register:0x8:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |

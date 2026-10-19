@@ -32,7 +32,7 @@ class CALL_UNKNOWN_F0_C2 unresolvedTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-c28c0863ff9f747df5bf1963dc0b45d7bdc880afd57d378e3474a798ee317d4b` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-a77f60f81d10fb65f546d1bf7a0cc2fe30071abe89dbc0bd135de3430c45ec16` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -890,7 +890,7 @@ F0_O5 -->|value / def-use / must| F0_V19
 F0_O2 -->|value / def-use / must| F0_V20
 F0_O4 -->|value / def-use / must| F0_V21
 F0_V1 -->|value / def-use / must| F0_O1
-F0_O3 -.->|memory contents / may| F0_O2
+F0_O3 -->|memory contents / must| F0_O2
 F0_O5 -.->|memory contents / may| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
 F0_O5 -.->|memory contents / may| F0_O3
@@ -999,7 +999,7 @@ F0_O2 -->|value / def-use / must| F0_V20
 F0_O4 -->|value / def-use / must| F0_V21
 F0_O8 -->|value / def-use / must| F0_V22
 F0_V1 -->|value / def-use / must| F0_O1
-F0_O3 -.->|memory contents / may| F0_O2
+F0_O3 -->|memory contents / must| F0_O2
 F0_O5 -.->|memory contents / may| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
 F0_O5 -.->|memory contents / may| F0_O3
@@ -1092,7 +1092,7 @@ F0_O10 -->|value / def-use / must| F0_V23
 F0_O11 -->|value / def-use / must| F0_V24
 F0_V1 -->|value / def-use / must| F0_O1
 F0_O14 -.->|memory contents / unknown| F0_O10
-F0_O12 -.->|memory contents / may| F0_O11
+F0_O12 -->|memory contents / must| F0_O11
 F0_O14 -.->|memory contents / may| F0_O11
 F0_V8 -->|value / def-use / must| F0_O12
 F0_O14 -.->|memory contents / may| F0_O12
@@ -1208,7 +1208,7 @@ F0_O17 -->|value / def-use / must| F0_V25
 F0_V1 -->|value / def-use / must| F0_O1
 F0_O14 -.->|memory contents / unknown| F0_O10
 F0_O18 -.->|memory contents / unknown| F0_O10
-F0_O12 -.->|memory contents / may| F0_O11
+F0_O12 -->|memory contents / must| F0_O11
 F0_O14 -.->|memory contents / may| F0_O11
 F0_V8 -->|value / def-use / must| F0_O12
 F0_O14 -.->|memory contents / may| F0_O12

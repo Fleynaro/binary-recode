@@ -38,6 +38,7 @@ using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using recode::services::global_dfg::tests::conditional_flow;
+using recode::services::global_dfg::tests::branch_flow;
 using recode::services::global_dfg::tests::function_input;
 using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::memory_space;
@@ -46,6 +47,78 @@ using recode::services::global_dfg::tests::one_operation_instruction;
 using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::storage;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Builds a three-block branch fixture that updates one unaligned three-bit field inside a byte container.
+/// @param entry Unique code entry used to qualify function and temporary identities.
+/// @return Little-endian Low P-code where each branch performs a computed byte read-modify-write before a joined
+///         packed-field LOAD and extraction.
+/// @pre RCX is used as the object base and the provider explicitly establishes little-endian memory coordinates.
+/// @post The joined memory read can have two guarded full-byte STORE sources, while neither source is a direct copy.
+[[nodiscard]] recode::core::contracts::GlobalDfgFunctionInput packed_memory_epoch_fixture(std::uint64_t entry) {
+    const std::string name{"packed_memory_epoch_rmw"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto condition = storage("unique", entry + 0x100U, 1U);
+    // Use RCX directly as the stable object base so branch STOREs and the joined LOAD share one exact memory region.
+    const auto field_address = receiver;
+    const auto false_word = storage("unique", entry + 0x110U, 1U);
+    const auto false_preserved = storage("unique", entry + 0x118U, 1U);
+    const auto false_inserted = storage("unique", entry + 0x120U, 1U);
+    const auto false_updated = storage("unique", entry + 0x128U, 1U);
+    const auto true_word = storage("unique", entry + 0x130U, 1U);
+    const auto true_preserved = storage("unique", entry + 0x138U, 1U);
+    const auto true_inserted = storage("unique", entry + 0x140U, 1U);
+    const auto true_updated = storage("unique", entry + 0x148U, 1U);
+    const auto joined_word = storage("unique", entry + 0x150U, 1U);
+    const auto shifted_field = storage("unique", entry + 0x158U, 1U);
+    const auto packed_field = storage("unique", entry + 0x160U, 1U);
+    const auto consumed_value = storage("unique", entry + 0x168U, 1U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_not_equal, condition,
+                      {storage("register", 0x10U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), condition}),
+        }, conditional_flow("ram", entry + 2U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::load, false_word,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_and, false_preserved,
+                      {false_word, storage("const", 0xC7U, 1U)}),
+            operation(PcodeOpcode::int_left, false_inserted,
+                      {storage("const", 5U, 1U), storage("const", 3U, 1U)}),
+            operation(PcodeOpcode::int_or, false_updated, {false_preserved, false_inserted}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, false_updated}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 3U, 8U)}),
+        }, branch_flow("ram", entry + 3U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::load, true_word,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_and, true_preserved,
+                      {true_word, storage("const", 0xC7U, 1U)}),
+            operation(PcodeOpcode::int_left, true_inserted,
+                      {storage("const", 2U, 1U), storage("const", 3U, 1U)}),
+            operation(PcodeOpcode::int_or, true_updated, {true_preserved, true_inserted}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, true_updated}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 3U, 8U)}),
+        }, branch_flow("ram", entry + 3U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::load, joined_word,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_right, shifted_field,
+                      {joined_word, storage("const", 3U, 1U)}),
+            operation(PcodeOpcode::int_and, packed_field,
+                      {shifted_field, storage("const", 7U, 1U)}),
+            operation(PcodeOpcode::int_add, consumed_value,
+                      {packed_field, storage("const", 1U, 1U)}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 1U), {consumed_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 1U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    return input;
+}
 
 /// Builds a tag-mutation fixture whose address, byte width, path guard, and access annotations are explicit.
 /// @param entry Unique code entry used to qualify function and temporary identities.
@@ -132,6 +205,253 @@ namespace telemetry = recode::runtime::telemetry;
                model.occurrences[field.operation_occurrence].function_index == function_index &&
                field.byte_offset == offset && !field.is_write;
     });
+}
+
+/// Verifies current packed-byte alternatives preserve bit coordinates across a branch join and a computed RMW.
+/// The field projection selects bits [3,6), while each guarded STORE supplies an exactly mapped full byte whose
+/// value was computed from the previous memory read and a different inserted constant.
+TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0xA21100U;
+    const auto input = packed_memory_epoch_fixture(entry);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_FALSE(graph->cfg_incomplete);
+    ASSERT_EQ(graph->memory_big_endian, std::optional<bool>{false});
+
+    const auto joined_load = std::ranges::find_if(graph->operations, [&](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load && candidate.output &&
+               std::ranges::any_of(graph->values, [&](const GlobalDfgValue& value) {
+                   return value.id == *candidate.output &&
+                          value.storage == storage("unique", entry + 0x150U, 1U);
+               });
+    });
+    ASSERT_NE(joined_load, graph->operations.end());
+
+    const auto model_result = semantic_service->build(*global_dfg, "packed-current-memory-rmw-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto function = std::ranges::find(model.functions, input.function.key,
+                                            &SemanticFunctionManifest::function);
+    ASSERT_NE(function, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(std::ranges::distance(model.functions.begin(), function));
+    const auto joined_load_occurrence = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::operation &&
+                   occurrence.local_id == joined_load->id;
+        });
+    ASSERT_NE(joined_load_occurrence, model.occurrences.end());
+    const auto joined_load_occurrence_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.occurrences.begin(), joined_load_occurrence));
+    const auto packed_read = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == joined_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0 && field.access_width_bytes == 1U &&
+               field.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
+    });
+    std::string observed_join_fields;
+    for (const auto& field : model.fields) {
+        if (field.operation_occurrence != joined_load_occurrence_index)
+            continue;
+        observed_join_fields += std::format("offset=0x{:x}, width={}, logical_bits={}, scatter_count={}; ",
+                                            field.byte_offset, field.access_width_bytes,
+                                            field.logical_bits
+                                                ? std::format("[{}, {})", field.logical_bits->begin_bit,
+                                                              field.logical_bits->end_bit)
+                                                : std::string{"none"},
+                                            field.bit_mappings.size());
+    }
+    ASSERT_NE(packed_read, model.fields.end())
+        << "The joined LOAD must retain the exact three-bit physical field projection. Observed: "
+        << observed_join_fields;
+    const auto state_fact = std::ranges::find_if(
+        model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            // The fixture's explicit RCX+8 address expression becomes the owner anchor, so the access is byte 0
+            // within that anchor even though its Low P-code address is eight bytes from RCX.
+            return fact.owner_group == packed_read->owner_group && fact.byte_offset == 0 &&
+                   fact.access_width_bytes == 1U && fact.access_operation_occurrence ==
+                       joined_load_occurrence_index && fact.logical_bits == packed_read->logical_bits;
+        });
+    std::string memory_state_diagnostics;
+    for (const auto& fact : model.memory_state_facts)
+        memory_state_diagnostics += std::format(
+            "fact offset=0x{:x}, width={}, logical_bits={}, access_occurrence={}, alternatives={}, complete={}; ",
+            fact.byte_offset, fact.access_width_bytes,
+            fact.logical_bits ? std::format("[{}, {})", fact.logical_bits->begin_bit, fact.logical_bits->end_bit)
+                              : std::string{"none"},
+            fact.access_operation_occurrence, fact.alternatives.size(), fact.complete);
+    for (const auto& frontier : model.frontiers)
+        if (frontier.occurrence && *frontier.occurrence == joined_load_occurrence_index)
+            memory_state_diagnostics += std::format("frontier {}: {}; ", frontier.reason, frontier.explanation);
+    const auto join_access = std::ranges::find(graph->memory_accesses, joined_load->id,
+                                               &GlobalDfgMemoryAccess::operation);
+    if (join_access != graph->memory_accesses.end()) {
+        memory_state_diagnostics += std::format(
+            "join memory access width={}, space={}, base={}, offset={}; ", join_access->size_bytes,
+            join_access->memory_space ? join_access->memory_space->name() : std::string{"none"},
+            join_access->normalized_base
+                ? std::format("{}:0x{:x}:{}", join_access->normalized_base->space.name(),
+                              join_access->normalized_base->offset, join_access->normalized_base->size)
+                : std::string{"none"},
+            join_access->normalized_offset ? std::to_string(*join_access->normalized_offset) : std::string{"none"});
+    }
+    for (const auto& access : graph->memory_accesses) {
+        if (!access.is_write)
+            continue;
+        memory_state_diagnostics += std::format(
+            "store op={} width={}, space={}, base={}, offset={}; ", access.operation, access.size_bytes,
+            access.memory_space ? access.memory_space->name() : std::string{"none"},
+            access.normalized_base
+                ? std::format("{}:0x{:x}:{}", access.normalized_base->space.name(),
+                              access.normalized_base->offset, access.normalized_base->size)
+                : std::string{"none"},
+            access.normalized_offset ? std::to_string(*access.normalized_offset) : std::string{"none"});
+    }
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << "The current-memory query must be projected onto the same selected packed field bits. Observed: "
+        << memory_state_diagnostics;
+    ASSERT_TRUE(state_fact->complete)
+        << "Both branch routes end in an exact full-width STORE; no entry or unknown memory path remains.";
+    ASSERT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(state_fact->alternatives.size(), 2U);
+
+    std::set<std::uint32_t> reaching_store_occurrences;
+    for (const auto& alternative : state_fact->alternatives) {
+        reaching_store_occurrences.insert(alternative.source_operation_occurrence);
+        ASSERT_FALSE(alternative.guard.empty());
+        ASSERT_NE(alternative.guard, "unknown");
+        ASSERT_EQ(alternative.source_bit_mappings,
+                  (std::vector<SemanticMemoryValueBitMapping>{{{0U, 8U}, {0U, 8U}}}));
+        ASSERT_LT(alternative.value_occurrence, model.occurrences.size());
+        const auto& stored_value_occurrence = model.occurrences[alternative.value_occurrence];
+        ASSERT_EQ(stored_value_occurrence.function_index, function_index);
+        const auto stored_value = std::ranges::find(graph->values, stored_value_occurrence.local_id,
+                                                    &GlobalDfgValue::id);
+        ASSERT_NE(stored_value, graph->values.end());
+        ASSERT_TRUE(stored_value->defining_operation);
+        const auto stored_value_definition = std::ranges::find(
+            graph->operations, *stored_value->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(stored_value_definition, graph->operations.end());
+        EXPECT_EQ(stored_value_definition->low_pcode.opcode, PcodeOpcode::int_or)
+            << "The exact STORE-to-memory byte mapping must not turn the computed RMW producer into a copy.";
+
+        const auto producer_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+            input.function.key, stored_value->id, graph->graph_version, {{0U, 8U}}});
+        std::string producer_transitions;
+        for (const auto& transition : producer_flow.transitions)
+            producer_transitions += std::format(
+                "op={}, semantics={}, precision={}, role={}, detail={}; ",
+                static_cast<unsigned>(transition.operation), static_cast<unsigned>(transition.semantics),
+                static_cast<unsigned>(transition.precision), static_cast<unsigned>(transition.role), transition.detail);
+        EXPECT_TRUE(std::ranges::any_of(producer_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+            return transition.operation == PcodeOpcode::int_or &&
+                   transition.semantics == GlobalDfgValueFlowSemantics::exact_identity &&
+                   transition.precision == GlobalDfgValueFlowPrecision::exact_mapping;
+        })) << "The preserve-mask branch of INT_OR must retain only the bit intervals it copies exactly. Observed: "
+             << producer_transitions;
+        EXPECT_TRUE(std::ranges::any_of(producer_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+            return transition.operation == PcodeOpcode::int_or &&
+                   transition.semantics == GlobalDfgValueFlowSemantics::constant_fill &&
+                   transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+                   transition.constant_bit_value.has_value();
+        })) << "Constant inserted bits must remain explicit fills, never an invented computed copy.";
+        EXPECT_TRUE(std::ranges::any_of(producer_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+            return transition.operation == PcodeOpcode::int_and || transition.operation == PcodeOpcode::int_left;
+        })) << "The producer route must expose the preserve-mask or inserted-field calculation.";
+    }
+    EXPECT_EQ(reaching_store_occurrences.size(), 2U)
+        << "Mutually exclusive CFG arms must remain separate reaching STORE alternatives.";
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if(
+        (*decoded)->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == joined_load_occurrence_index &&
+                   fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_EQ(*decoded_fact, *state_fact)
+        << "Schema-v35 must round-trip selected packed bits, guarded source alternatives, and source mappings.";
+    auto split_source_mapping = model;
+    auto split_fact = std::ranges::find_if(
+        split_source_mapping.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == joined_load_occurrence_index &&
+                   fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
+        });
+    ASSERT_NE(split_fact, split_source_mapping.memory_state_facts.end());
+    for (auto& alternative : split_fact->alternatives)
+        alternative.source_bit_mappings = {{{0U, 4U}, {0U, 4U}}, {{4U, 8U}, {4U, 8U}}};
+    const auto split_snapshot = semantic_service->encode_snapshot(split_source_mapping);
+    ASSERT_TRUE(split_snapshot) << split_snapshot.error().message;
+    EXPECT_TRUE(semantic_service->decode_snapshot(*split_snapshot))
+        << "Selected field bits [3,6) may be completely covered by adjacent exact STORE fragments.";
+    auto invalid_packed_range = model;
+    auto invalid_range_fact = std::ranges::find_if(
+        invalid_packed_range.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == joined_load_occurrence_index &&
+                   fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
+        });
+    ASSERT_NE(invalid_range_fact, invalid_packed_range.memory_state_facts.end());
+    invalid_range_fact->logical_bits = SemanticBitRange{6U, 9U};
+    EXPECT_FALSE(semantic_service->encode_snapshot(invalid_packed_range))
+        << "The durable contract must reject a selected packed range beyond its one-byte memory container.";
+    auto missing_source_mapping = model;
+    auto unmapped_fact = std::ranges::find_if(
+        missing_source_mapping.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == joined_load_occurrence_index &&
+                   fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
+        });
+    ASSERT_NE(unmapped_fact, missing_source_mapping.memory_state_facts.end());
+    unmapped_fact->alternatives.front().source_bit_mappings.clear();
+    EXPECT_FALSE(semantic_service->encode_snapshot(missing_source_mapping))
+        << "A complete packed memory-state route must cover every selected destination bit.";
+
+    const auto packed_memory_span = std::ranges::find(
+        spans.spans(), "class_recovery.packed_memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(packed_memory_span, spans.spans().end());
+    const auto fact_count = std::ranges::find(packed_memory_span->attributes,
+                                             "class_recovery.packed_memory_state_fact_count",
+                                             &telemetry::Field::key);
+    ASSERT_NE(fact_count, packed_memory_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(fact_count->value));
+    EXPECT_GE(std::get<std::int64_t>(fact_count->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Packed current-memory bit routes projected" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "fact_count" && std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) > 0;
+               });
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {input, graph,
+         "struct PackedFlagByte { unsigned char reserved_low : 3; unsigned char state : 3; "
+         "unsigned char reserved_high : 2; };\n"
+         "unsigned char update_and_read(PackedFlagByte *p, bool choose) {\n"
+         "    if (choose) { p->state = 2; } else { p->state = 5; }\n"
+         "    return (unsigned char)(p->state + 1);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S3_10PackedCurrentMemoryAlternativesRetainBitRanges",
+        "Two CFG branches each load, mask, insert a different three-bit constant into byte bits [3,6), and store "
+        "the computed byte. A joined LOAD extracts the packed field. The semantic report separates the exact "
+        "STORE-value-to-container mapping from the computed producer, and the raw report shows both guarded paths.",
+        report_functions, model,
+        {"The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.",
+         "The packed state fact selects container bits [3,6) and survives schema-v35 round-trip.",
+         "Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits."},
+        {"Each branch's STORE operand is the computed INT_OR output, not a copy of the prior LOAD."},
+        {"The selected three-bit range is widened into an unsupported whole-byte semantic field.",
+         "The two mutually exclusive STORE routes are collapsed into one unconditional exact value."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies unaligned one-, two-, and four-byte writes all invalidate a unique four-byte current discriminator.

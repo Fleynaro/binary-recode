@@ -101,10 +101,13 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v34 value-only model
-  generations and reads schemas v2-v34 independently of source graph residency. Schema v34 persists ordered
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v35 value-only model
+  generations and reads schemas v2-v35 independently of source graph residency. Schema v35 persists selected packed
+  bit ranges on current-memory facts and exact STORE-value-to-byte-container bit mappings for each reaching route.
+  Schema v34 persists ordered
   interprocedural current-memory routes with exact call occurrences, canonical argument-relation indexes, and
-  full-width caller/callee memory-base substitutions for transit-only ABI ports; schema v33 persists typed source
+  full-width caller/callee memory-base substitutions for transit-only ABI ports, or a proven direct leaf callee with
+  no memory writes where no object-pointer substitution is required; schema v33 persists typed source
   guard-context handles for reaching STORE alternatives; schema v32 persists exact packed
   value-to-memory mappings
   when the coordinate systems differ; schema v31 persists pointer read/write
@@ -131,7 +134,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v34 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v35 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

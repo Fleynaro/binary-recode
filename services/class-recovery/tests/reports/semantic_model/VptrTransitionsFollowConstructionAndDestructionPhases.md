@@ -7,7 +7,7 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v20-e4e4a4cb5fb192938a2b9d89f732556e0b3edb2be98ade73a524c3b1858dd9f6` |
+| Model identity | `psm-model-sha256-v20-2e38afcd49e072bdc1070ef40c826fcacf51c389a8bdb984b72fa93bac4d76ca` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -138,7 +138,7 @@ flowchart LR
   STATIC_CALL_0(["CALLIND F7/O6"])
   STATIC_FLOW_0_65["construct_destroy_reuse_image/O1 / STORE"]
   STATIC_FLOW_0_66["construct_destroy_reuse_image/O2 / LOAD"]
-  STATIC_FLOW_0_65 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_66
+  STATIC_FLOW_0_65 -->|reaching STORE to LOAD / must| STATIC_FLOW_0_66
   STATIC_FLOW_0_66["construct_destroy_reuse_image/O2 / LOAD"]
   STATIC_FLOW_0_67["construct_destroy_reuse_image/O3 / INT_ADD"]
   STATIC_FLOW_0_66 -->|SSA dependency / must| STATIC_FLOW_0_67
@@ -157,7 +157,7 @@ flowchart LR
   STATIC_CALL_1(["CALLIND F7/O13"])
   STATIC_FLOW_1_71["construct_destroy_reuse_image/O7 / STORE"]
   STATIC_FLOW_1_73["construct_destroy_reuse_image/O9 / LOAD"]
-  STATIC_FLOW_1_71 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_73
+  STATIC_FLOW_1_71 -->|reaching STORE to LOAD / must| STATIC_FLOW_1_73
   STATIC_FLOW_1_73["construct_destroy_reuse_image/O9 / LOAD"]
   STATIC_FLOW_1_74["construct_destroy_reuse_image/O10 / INT_ADD"]
   STATIC_FLOW_1_73 -->|SSA dependency / must| STATIC_FLOW_1_74
@@ -176,7 +176,7 @@ flowchart LR
   STATIC_CALL_2(["CALLIND F7/O19"])
   STATIC_FLOW_2_78["construct_destroy_reuse_image/O14 / STORE"]
   STATIC_FLOW_2_79["construct_destroy_reuse_image/O15 / LOAD"]
-  STATIC_FLOW_2_78 -.->|reaching STORE to LOAD / may| STATIC_FLOW_2_79
+  STATIC_FLOW_2_78 -->|reaching STORE to LOAD / must| STATIC_FLOW_2_79
   STATIC_FLOW_2_79["construct_destroy_reuse_image/O15 / LOAD"]
   STATIC_FLOW_2_80["construct_destroy_reuse_image/O16 / INT_ADD"]
   STATIC_FLOW_2_79 -->|SSA dependency / must| STATIC_FLOW_2_80
@@ -195,7 +195,7 @@ flowchart LR
   STATIC_CALL_3(["CALLIND F7/O25"])
   STATIC_FLOW_3_84["construct_destroy_reuse_image/O20 / STORE"]
   STATIC_FLOW_3_85["construct_destroy_reuse_image/O21 / LOAD"]
-  STATIC_FLOW_3_84 -.->|reaching STORE to LOAD / may| STATIC_FLOW_3_85
+  STATIC_FLOW_3_84 -->|reaching STORE to LOAD / must| STATIC_FLOW_3_85
   STATIC_FLOW_3_85["construct_destroy_reuse_image/O21 / LOAD"]
   STATIC_FLOW_3_86["construct_destroy_reuse_image/O22 / INT_ADD"]
   STATIC_FLOW_3_85 -->|SSA dependency / must| STATIC_FLOW_3_86
@@ -214,7 +214,7 @@ flowchart LR
   STATIC_CALL_4(["CALLIND F7/O37"])
   STATIC_FLOW_4_94["construct_destroy_reuse_image/O30 / STORE"]
   STATIC_FLOW_4_97["construct_destroy_reuse_image/O33 / LOAD"]
-  STATIC_FLOW_4_94 -.->|reaching STORE to LOAD / may| STATIC_FLOW_4_97
+  STATIC_FLOW_4_94 -->|reaching STORE to LOAD / must| STATIC_FLOW_4_97
   STATIC_FLOW_4_97["construct_destroy_reuse_image/O33 / LOAD"]
   STATIC_FLOW_4_98["construct_destroy_reuse_image/O34 / INT_ADD"]
   STATIC_FLOW_4_97 -->|SSA dependency / must| STATIC_FLOW_4_98

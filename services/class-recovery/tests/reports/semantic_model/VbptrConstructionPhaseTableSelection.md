@@ -7,7 +7,7 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v20-e50f0e88244a0a345b49cfd01caa73f15af169d0a6c2b56bac04242e7172d879` |
+| Model identity | `psm-model-sha256-v20-508dc9b0773e62b6e0f9ddd144bee141b1c77c19d6f94cae832ff19b5d01900f` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -99,7 +99,7 @@ flowchart LR
   STATIC_FLOW_0_10 -->|SSA dependency / must| STATIC_FLOW_0_11
   STATIC_FLOW_0_12["vbptr_construction_phase_dispatch/O4 / STORE"]
   STATIC_FLOW_0_13["vbptr_construction_phase_dispatch/O5 / LOAD"]
-  STATIC_FLOW_0_12 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_13
+  STATIC_FLOW_0_12 -->|reaching STORE to LOAD / must| STATIC_FLOW_0_13
   STATIC_FLOW_0_13["vbptr_construction_phase_dispatch/O5 / LOAD"]
   STATIC_FLOW_0_14["vbptr_construction_phase_dispatch/O6 / INT_ADD"]
   STATIC_FLOW_0_13 -->|SSA dependency / must| STATIC_FLOW_0_14
@@ -120,7 +120,7 @@ flowchart LR
   STATIC_FLOW_0_17 -->|SSA dependency / must| STATIC_FLOW_0_19
   STATIC_FLOW_0_18["vbptr_construction_phase_dispatch/O10 / STORE"]
   STATIC_FLOW_0_19["vbptr_construction_phase_dispatch/O11 / LOAD"]
-  STATIC_FLOW_0_18 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_19
+  STATIC_FLOW_0_18 -->|reaching STORE to LOAD / must| STATIC_FLOW_0_19
   STATIC_FLOW_0_19["vbptr_construction_phase_dispatch/O11 / LOAD"]
   STATIC_FLOW_0_20["vbptr_construction_phase_dispatch/O12 / INT_ADD"]
   STATIC_FLOW_0_19 -->|SSA dependency / must| STATIC_FLOW_0_20
@@ -150,7 +150,7 @@ flowchart LR
   STATIC_FLOW_1_10 -->|SSA dependency / must| STATIC_FLOW_1_11
   STATIC_FLOW_1_24["vbptr_construction_phase_dispatch/O16 / STORE"]
   STATIC_FLOW_1_25["vbptr_construction_phase_dispatch/O17 / LOAD"]
-  STATIC_FLOW_1_24 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_25
+  STATIC_FLOW_1_24 -->|reaching STORE to LOAD / must| STATIC_FLOW_1_25
   STATIC_FLOW_1_25["vbptr_construction_phase_dispatch/O17 / LOAD"]
   STATIC_FLOW_1_26["vbptr_construction_phase_dispatch/O18 / INT_ADD"]
   STATIC_FLOW_1_25 -->|SSA dependency / must| STATIC_FLOW_1_26
@@ -171,7 +171,7 @@ flowchart LR
   STATIC_FLOW_1_29 -->|SSA dependency / must| STATIC_FLOW_1_31
   STATIC_FLOW_1_30["vbptr_construction_phase_dispatch/O22 / STORE"]
   STATIC_FLOW_1_31["vbptr_construction_phase_dispatch/O23 / LOAD"]
-  STATIC_FLOW_1_30 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_31
+  STATIC_FLOW_1_30 -->|reaching STORE to LOAD / must| STATIC_FLOW_1_31
   STATIC_FLOW_1_31["vbptr_construction_phase_dispatch/O23 / LOAD"]
   STATIC_FLOW_1_32["vbptr_construction_phase_dispatch/O24 / INT_ADD"]
   STATIC_FLOW_1_31 -->|SSA dependency / must| STATIC_FLOW_1_32

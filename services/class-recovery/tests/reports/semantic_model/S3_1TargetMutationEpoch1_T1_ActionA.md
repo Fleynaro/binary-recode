@@ -7,7 +7,7 @@ S3.1 stage T1_ActionA: T1 adds action_A; only its +0x10 field is projected throu
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-28bce7f402c524e5d7e72071dc037c247fbfef677e5fc1ae84dd5c2aadb183a7` |
+| Model identity | `psm-model-sha256-v20-f4a932cd5475be2ac3f7071f3052e90bcdc868a17cf4cd3a57d74b9aa987190d` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -359,7 +359,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O23 (fx_dynamic_action_dispatch / op1)` |
 | `O5 (fx_action_A / V3)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | `O30 (fx_dynamic_action_dispatch / op8)` |
 | `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
-| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O30 (fx_dynamic_action_dispatch / op8)` |
+| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O30 (fx_dynamic_action_dispatch / op8)` |
 | `O5 (fx_action_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_action_A / op2)` |
 | `O17 (fx_action_C / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (fx_action_C / op2)` |
 | `O17 (fx_action_C / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (fx_action_C / op4)` |
@@ -367,28 +367,28 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
 | `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
 | `O53 (fx_action_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O49 (fx_action_B / op2)` |
-| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O30 (fx_dynamic_action_dispatch / op8)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O30 (fx_dynamic_action_dispatch / op8)` |
 | `O3 (fx_action_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (fx_action_A / op2)` |
-| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O23 (fx_dynamic_action_dispatch / op1)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O23 (fx_dynamic_action_dispatch / op1)` |
 | `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | `O30 (fx_dynamic_action_dispatch / op8)` |
 | `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O23 (fx_dynamic_action_dispatch / op1)` |
 | `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (fx_dynamic_action_dispatch / op1)` |
-| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O30 (fx_dynamic_action_dispatch / op8)` |
+| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O30 (fx_dynamic_action_dispatch / op8)` |
 | `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | none | may | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |
-| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O23 (fx_dynamic_action_dispatch / op1)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O23 (fx_dynamic_action_dispatch / op1)` |
 | `O3 (fx_action_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | `O0 (fx_action_A / op1)` |
 | `O5 (fx_action_A / V3)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | `O0 (fx_action_A / op1)` |
 | `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | none | must | C12 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | none | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
+| `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | none | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
 | `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | none | must | C12 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | none | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | none | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
 | `O5 (fx_action_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | `O0 (fx_action_A / op1)` |
-| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O24 (fx_dynamic_action_dispatch / op2)` |
+| `O35 (fx_dynamic_action_dispatch / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O24 (fx_dynamic_action_dispatch / op2)` |
 | `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O24 (fx_dynamic_action_dispatch / op2)` |
+| `O34 (fx_dynamic_action_dispatch / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))) && ((true && value:v4[unique:slot1:4] == const:3:4))` | `O31 (fx_dynamic_action_dispatch / op9)` |
+| `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O24 (fx_dynamic_action_dispatch / op2)` |
 | `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | lower alternative | none | may | C12 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O31 (fx_dynamic_action_dispatch / op9)` |
-| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | `O23 (fx_dynamic_action_dispatch / op1)` |
+| `O41 (fx_dynamic_action_dispatch / V8)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | `O23 (fx_dynamic_action_dispatch / op1)` |
 
 ## Invocation-context field views
 
@@ -397,7 +397,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
 | field #0 / local observation / fx_action_A / G0 +0x10 / 8 bytes / operation fx_action_A O2 / constant address / original guard C0 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
-| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` |
 
 ## Typed guard atoms
 
@@ -546,11 +546,11 @@ flowchart LR
 | computed dependency | memory load | O51 | unspecified | O52 | unspecified | - | `true` | may | 49 |
 | call argument | call argument transfer | O41 | [0,64) | O5 | [0,64) | 5 | `value:v4[unique:slot1:4] == const:3:4` | may | 30 |
 | exact bits | call argument transfer | O41 | [0,64) | O5 | [0,64) | 5 | `value:v4[unique:slot1:4] == const:3:4` | may | 30 |
-| call return | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4` | may | 30 |
-| exact bits | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4` | may | 30 |
+| call return | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `(target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | may | 30 |
+| exact bits | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `(target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | may | 30 |
 | same object | exact identity | O41 | [0,64) | O35 | [0,64) | - | `true` | must | 23 |
 | same object | call argument transfer | O41 | [0,64) | O5 | [0,64) | 5 | `value:v4[unique:slot1:4] == const:3:4` | may | 30 |
-| same object | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4` | may | 30 |
+| same object | call return transfer | O35 | [0,64) | O34 | [0,64) | 6 | `(target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | may | 30 |
 | subobject / delta +16 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 1 | `true` | must | 10 |
 | subobject / delta +16 bytes | address calculation | O17 | unspecified | O15 | unspecified | 1 | `true` | must | 12 |
@@ -562,16 +562,16 @@ flowchart LR
 | address expression / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 1 | `true` | must | 9 |
 | address expression / delta +16 bytes | address calculation | O17 | unspecified | O15 | unspecified | 1 | `true` | must | 11 |
 | address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 2 | `true` | must | 24 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 6 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | may | 24 |
+| address expression / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 6 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | may | 24 |
 | address expression / delta +0 bytes | address calculation | O34 | unspecified | O39 | unspecified | 12 | `(true && value:v4[unique:slot1:4] == const:3:4)` | must | 31 |
-| address expression / delta +0 bytes | address calculation | O34 | unspecified | O39 | unspecified | 13 | `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)) && ((true && value:v4[unique:slot1:4] == const:3:4))` | may | 31 |
+| address expression / delta +0 bytes | address calculation | O34 | unspecified | O39 | unspecified | 13 | `(callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))) && ((true && value:v4[unique:slot1:4] == const:3:4))` | may | 31 |
 | address expression / delta +24 bytes | address calculation | O53 | unspecified | O51 | unspecified | 4 | `true` | must | 48 |
 | subobject / delta +16 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +16 bytes | address calculation | O5 | unspecified | O3 | unspecified | 5 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` | may | 0 |
 | subobject / delta +8 bytes | address calculation | O17 | unspecified | O14 | unspecified | 1 | `true` | must | 9 |
 | subobject / delta +16 bytes | address calculation | O17 | unspecified | O15 | unspecified | 1 | `true` | must | 11 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 2 | `true` | must | 24 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 6 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` | may | 24 |
+| subobject / delta +8 bytes | address calculation | O35 | unspecified | O36 | unspecified | 6 | `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | may | 24 |
 | subobject / delta +24 bytes | address calculation | O53 | unspecified | O51 | unspecified | 4 | `true` | must | 48 |
 
 ## Independent machine oracle

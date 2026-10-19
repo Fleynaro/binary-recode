@@ -58,7 +58,7 @@ class CALL_OUTSIDE_F7_C0 externalTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-e4e4a4cb5fb192938a2b9d89f732556e0b3edb2be98ade73a524c3b1858dd9f6` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-2e38afcd49e072bdc1070ef40c826fcacf51c389a8bdb984b72fa93bac4d76ca` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -1619,7 +1619,7 @@ F0_O1 -->|address / must| F0_V28
 F0_O2 -->|address / must| F0_V28
 F0_O1 -->|value / def-use / must| F0_V29
 F0_O3 -->|value / def-use / must| F0_V30
-F0_O2 -.->|memory contents / may| F0_O1
+F0_O2 -->|memory contents / must| F0_O1
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O4 -.->|memory contents / unknown| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
@@ -1725,13 +1725,13 @@ F0_O1 -->|value / def-use / must| F0_V29
 F0_O3 -->|value / def-use / must| F0_V30
 F0_O10 -->|value / def-use / must| F0_V30
 F0_O7 -->|value / def-use / must| F0_V31
-F0_O2 -.->|memory contents / may| F0_O1
+F0_O2 -->|memory contents / must| F0_O1
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O4 -.->|memory contents / unknown| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
 F0_V3 -->|value / def-use / must| F0_O4
 F0_O11 -.->|memory contents / unknown| F0_O6
-F0_O9 -.->|memory contents / may| F0_O7
+F0_O9 -->|memory contents / must| F0_O7
 F0_V6 -->|value / def-use / must| F0_O9
 F0_O11 -.->|memory contents / unknown| F0_O9
 F0_V7 -->|value / def-use / must| F0_O10
@@ -1860,20 +1860,20 @@ F0_O10 -->|value / def-use / must| F0_V30
 F0_O7 -->|value / def-use / must| F0_V31
 F0_O14 -->|value / def-use / must| F0_V31
 F0_O16 -->|value / def-use / must| F0_V32
-F0_O2 -.->|memory contents / may| F0_O1
+F0_O2 -->|memory contents / must| F0_O1
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O4 -.->|memory contents / unknown| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
 F0_V3 -->|value / def-use / must| F0_O4
 F0_O11 -.->|memory contents / unknown| F0_O6
 F0_O17 -.->|memory contents / unknown| F0_O6
-F0_O9 -.->|memory contents / may| F0_O7
+F0_O9 -->|memory contents / must| F0_O7
 F0_V6 -->|value / def-use / must| F0_O9
 F0_O11 -.->|memory contents / unknown| F0_O9
 F0_V7 -->|value / def-use / must| F0_O10
 F0_V8 -->|value / def-use / must| F0_O11
 F0_O17 -.->|memory contents / unknown| F0_O13
-F0_O15 -.->|memory contents / may| F0_O14
+F0_O15 -->|memory contents / must| F0_O14
 F0_V10 -->|value / def-use / must| F0_O15
 F0_O17 -.->|memory contents / unknown| F0_O15
 F0_V11 -->|value / def-use / must| F0_O16
@@ -2023,7 +2023,7 @@ F0_O7 -->|value / def-use / must| F0_V31
 F0_O14 -->|value / def-use / must| F0_V31
 F0_O16 -->|value / def-use / must| F0_V32
 F0_O22 -->|value / def-use / must| F0_V32
-F0_O2 -.->|memory contents / may| F0_O1
+F0_O2 -->|memory contents / must| F0_O1
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O4 -.->|memory contents / unknown| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
@@ -2031,20 +2031,20 @@ F0_V3 -->|value / def-use / must| F0_O4
 F0_O11 -.->|memory contents / unknown| F0_O6
 F0_O17 -.->|memory contents / unknown| F0_O6
 F0_O23 -.->|memory contents / unknown| F0_O6
-F0_O9 -.->|memory contents / may| F0_O7
+F0_O9 -->|memory contents / must| F0_O7
 F0_V6 -->|value / def-use / must| F0_O9
 F0_O11 -.->|memory contents / unknown| F0_O9
 F0_V7 -->|value / def-use / must| F0_O10
 F0_V8 -->|value / def-use / must| F0_O11
 F0_O17 -.->|memory contents / unknown| F0_O13
 F0_O23 -.->|memory contents / unknown| F0_O13
-F0_O15 -.->|memory contents / may| F0_O14
+F0_O15 -->|memory contents / must| F0_O14
 F0_V10 -->|value / def-use / must| F0_O15
 F0_O17 -.->|memory contents / unknown| F0_O15
 F0_V11 -->|value / def-use / must| F0_O16
 F0_V12 -->|value / def-use / must| F0_O17
 F0_O23 -.->|memory contents / unknown| F0_O19
-F0_O21 -.->|memory contents / may| F0_O20
+F0_O21 -->|memory contents / must| F0_O20
 F0_V14 -->|value / def-use / must| F0_O21
 F0_O23 -.->|memory contents / unknown| F0_O21
 F0_V15 -->|value / def-use / must| F0_O22
@@ -2133,7 +2133,7 @@ F0_O34 -->|value / def-use / must| F0_V30
 F0_O29 -->|value / def-use / must| F0_V34
 F0_O30 -->|value / def-use / must| F0_V35
 F0_O35 -.->|memory contents / unknown| F0_O29
-F0_O33 -.->|memory contents / may| F0_O30
+F0_O33 -->|memory contents / must| F0_O30
 F0_V23 -->|value / def-use / must| F0_O33
 F0_O35 -.->|memory contents / unknown| F0_O33
 F0_V24 -->|value / def-use / must| F0_O34
@@ -2299,7 +2299,7 @@ F0_O14 -->|value / def-use / must| F0_V31
 F0_O16 -->|value / def-use / must| F0_V32
 F0_O22 -->|value / def-use / must| F0_V32
 F0_O26 -->|value / def-use / must| F0_V33
-F0_O2 -.->|memory contents / may| F0_O1
+F0_O2 -->|memory contents / must| F0_O1
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O4 -.->|memory contents / unknown| F0_O2
 F0_V2 -->|value / def-use / must| F0_O3
@@ -2308,7 +2308,7 @@ F0_O11 -.->|memory contents / unknown| F0_O6
 F0_O17 -.->|memory contents / unknown| F0_O6
 F0_O23 -.->|memory contents / unknown| F0_O6
 F0_O27 -.->|memory contents / unknown| F0_O6
-F0_O9 -.->|memory contents / may| F0_O7
+F0_O9 -->|memory contents / must| F0_O7
 F0_V5 -->|value / def-use / must| F0_O8
 F0_O27 -.->|memory contents / unknown| F0_O8
 F0_V6 -->|value / def-use / must| F0_O9
@@ -2318,7 +2318,7 @@ F0_V8 -->|value / def-use / must| F0_O11
 F0_O17 -.->|memory contents / unknown| F0_O13
 F0_O23 -.->|memory contents / unknown| F0_O13
 F0_O27 -.->|memory contents / unknown| F0_O13
-F0_O15 -.->|memory contents / may| F0_O14
+F0_O15 -->|memory contents / must| F0_O14
 F0_O27 -.->|memory contents / may| F0_O14
 F0_V10 -->|value / def-use / must| F0_O15
 F0_O17 -.->|memory contents / unknown| F0_O15
@@ -2327,7 +2327,7 @@ F0_V12 -->|value / def-use / must| F0_O17
 F0_O23 -.->|memory contents / unknown| F0_O19
 F0_O27 -.->|memory contents / may| F0_O19
 F0_O27 -.->|memory contents / unknown| F0_O19
-F0_O21 -.->|memory contents / may| F0_O20
+F0_O21 -->|memory contents / must| F0_O20
 F0_O27 -.->|memory contents / may| F0_O20
 F0_V14 -->|value / def-use / must| F0_O21
 F0_O23 -.->|memory contents / unknown| F0_O21

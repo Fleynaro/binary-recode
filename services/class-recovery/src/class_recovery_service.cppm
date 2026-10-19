@@ -306,11 +306,52 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     return {removed_relations, removed_type_evidence};
 }
 
-/// Rebinds retained Global DFG memory-call hops to canonical call rows or exact memory-base substitutions.
+/// Proves that one direct, fully resolved call crosses a leaf body with no memory writes or nested calls.
+/// @param route Invocation hop whose call occurrence must identify the direct call in its caller graph.
+/// @param model Staging model that maps the route's durable call occurrence to its function-local node.
+/// @param work Immutable build-lifetime graphs used to verify the exact target body and its effects.
+/// @return True only when the direct target has one matching graph body that is a write-free leaf.
+/// @pre Model operation occurrences and the deterministic work inventory refer to the same graph revisions.
+[[nodiscard]] bool is_proven_no_write_leaf_hop(
+    const SemanticMemoryInvocationRoute& route, const ProgramSemanticModel& model,
+    std::span<const FunctionWork> work) {
+    if (!route.call_occurrence || *route.call_occurrence >= model.occurrences.size())
+        return false;
+    const auto& call_occurrence = model.occurrences[*route.call_occurrence];
+    if (call_occurrence.kind != SemanticNodeKind::operation || call_occurrence.function_index >= work.size())
+        return false;
+    const auto& caller = work[call_occurrence.function_index];
+    if (!caller.graph)
+        return false;
+    const auto call_boundary = std::ranges::find(caller.graph->call_boundaries, call_occurrence.local_id,
+                                                 &GlobalDfgCallBoundary::operation);
+    if (call_boundary == caller.graph->call_boundaries.end() ||
+        call_boundary->kind != GlobalDfgCallKind::direct || !call_boundary->direct_target)
+        return false;
+    const auto target_count = std::ranges::count_if(work, [&](const FunctionWork& candidate) {
+        return candidate.graph && candidate.graph->function.entry.space == caller.graph->function.entry.space &&
+               candidate.graph->function.entry.offset == *call_boundary->direct_target;
+    });
+    if (target_count != 1U)
+        return false;
+    const auto target = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+        return candidate.graph && candidate.graph->function.entry.space == caller.graph->function.entry.space &&
+               candidate.graph->function.entry.offset == *call_boundary->direct_target;
+    });
+    // A leaf with no writes cannot alter caller memory, so no pointer substitution is needed to carry the same
+    // reaching STORE through this call. Nested or unresolved calls are excluded because they may have hidden effects.
+    return target != work.end() && target->graph->call_boundaries.empty() &&
+           std::ranges::none_of(target->graph->memory_accesses,
+                                [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
+}
+
+/// Rebinds retained Global DFG memory-call hops to canonical call rows, exact bases, or proven no-write hops.
 /// @param model Staging model whose relations have already been canonicalized.
+/// @param work Immutable graph inventory for verifying effect-free direct call targets.
 /// @return Number of STORE alternatives whose complete invocation route could not be rebound.
 /// @sideeffects Stores compact relation indexes or exact ABI storage pairs and publishes frontiers for missing hops.
-[[nodiscard]] std::size_t bind_memory_state_invocation_routes(ProgramSemanticModel& model) {
+[[nodiscard]] std::size_t bind_memory_state_invocation_routes(
+    ProgramSemanticModel& model, std::span<const FunctionWork> work) {
     std::size_t incomplete_alternative_count{};
     for (auto& fact : model.memory_state_facts) {
         if (fact.access_operation_occurrence >= model.occurrences.size())
@@ -343,6 +384,12 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                 const bool exact_memory_base_binding = has_caller_memory_base && has_callee_memory_base &&
                     route.caller_memory_base->size != 0U &&
                     route.caller_memory_base->size == route.callee_memory_base->size;
+                if (!exact_memory_base_binding && is_proven_no_write_leaf_hop(route, model, work)) {
+                    // This hop preserves caller memory by having no memory effect, even if the resolver exposes only
+                    // one side of a base pair or no base pair at all.
+                    route.binding_complete = true;
+                    continue;
+                }
                 if (has_caller_memory_base != has_callee_memory_base) {
                     route_complete = false;
                     continue;
@@ -2216,6 +2263,15 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             identity.integer(mapping.memory_bits.end_bit);
         }
     };
+    const auto append_memory_bit_mappings = [&](const std::vector<SemanticMemoryValueBitMapping>& mappings) {
+        identity.integer(mappings.size());
+        for (const auto& mapping : mappings) {
+            identity.integer(mapping.source_value_bits.begin_bit);
+            identity.integer(mapping.source_value_bits.end_bit);
+            identity.integer(mapping.memory_bits.begin_bit);
+            identity.integer(mapping.memory_bits.end_bit);
+        }
+    };
     const auto append_optional_occurrence = [&](const std::optional<std::uint32_t>& occurrence) {
         identity.integer(occurrence ? static_cast<std::uint64_t>(*occurrence) + 1U : 0U);
     };
@@ -2380,6 +2436,12 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(fact.context_id);
         identity.integer(fact.complete ? 1U : 0U);
         identity.integer(std::to_underlying(fact.strength));
+        if (fact.logical_bits || !fact.bit_mappings.empty()) {
+            // Optional tagged serialization keeps all byte-only v34 model identities stable.
+            identity.component("packed-memory-state-field-ranges.v1");
+            append_range(fact.logical_bits);
+            append_bit_mappings(fact.bit_mappings);
+        }
         identity.integer(fact.alternatives.size());
         for (const auto& alternative : fact.alternatives) {
             identity.integer(alternative.source_operation_occurrence);
@@ -2394,6 +2456,10 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                 identity.integer(alternative.context_id);
             }
             identity.integer(std::to_underlying(alternative.strength));
+            if (!alternative.source_bit_mappings.empty()) {
+                identity.component("memory-state-source-bit-ranges.v1");
+                append_memory_bit_mappings(alternative.source_bit_mappings);
+            }
             if (alternative.invocation_routes_complete || !alternative.invocation_routes.empty()) {
                 identity.component("memory-state-invocation-route.v1");
                 identity.integer(alternative.invocation_routes_complete ? 1U : 0U);
@@ -10977,13 +11043,17 @@ public:
                                 if (state_fact == model->memory_state_facts.end()) {
                                     const auto fact_index = static_cast<std::uint32_t>(
                                         model->memory_state_facts.size());
-                                    model->memory_state_facts.push_back(SemanticMemoryStateFact{
-                                        owner_group.id, *item_evidence.discriminator_offset,
-                                        state_access->size_bytes, field_operation_occurrence, context_id, {},
-                                        item_evidence.state_alternatives_complete,
-                                        item_evidence.state_certainty == GlobalDfgProofState::must
-                                            ? SemanticEvidenceStrength::must
-                                            : SemanticEvidenceStrength::may});
+                                    SemanticMemoryStateFact fact;
+                                    fact.owner_group = owner_group.id;
+                                    fact.byte_offset = *item_evidence.discriminator_offset;
+                                    fact.access_width_bytes = state_access->size_bytes;
+                                    fact.access_operation_occurrence = field_operation_occurrence;
+                                    fact.context_id = context_id;
+                                    fact.complete = item_evidence.state_alternatives_complete;
+                                    fact.strength = item_evidence.state_certainty == GlobalDfgProofState::must
+                                                        ? SemanticEvidenceStrength::must
+                                                        : SemanticEvidenceStrength::may;
+                                    model->memory_state_facts.push_back(std::move(fact));
                                     owner_group.memory_state_fact_indexes.push_back(fact_index);
                                     state_fact = std::prev(model->memory_state_facts.end());
                                 }
@@ -11051,6 +11121,335 @@ public:
                 }
             }
         }
+
+        // Packed field observations describe selected bits of a byte-addressed LOAD. Resolve the memory state before
+        // that LOAD separately from the field's value-flow map, so a client can compose STORE-value-to-memory bits
+        // with the selected field interval without treating the read-modify-write producer as an exact copy.
+        telemetry::Span packed_memory_state_span{"class_recovery.packed_memory_state_projection",
+                                                 telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                 "class_recovery"};
+        std::uint64_t packed_memory_state_candidate_count{};
+        std::uint64_t packed_memory_state_query_count{};
+        std::uint64_t packed_memory_state_fact_count{};
+        std::uint64_t packed_memory_state_unresolved_count{};
+        std::uint64_t packed_memory_state_entry_memory_count{};
+        // Collapse repeated field-view failures that share one access/context/range while retaining disjoint packed
+        // lanes as separately queryable frontiers in the durable model and its report.
+        const auto append_packed_memory_frontier = [&](const SemanticFieldObservation& field,
+                                                       std::string reason, std::string explanation) {
+            auto selected_bits = field.logical_bits;
+            if (!selected_bits && field.bit_mappings.size() == 1U)
+                selected_bits = field.bit_mappings.front().memory_bits;
+            const auto duplicate = std::ranges::find_if(
+                model->frontiers, [&](const SemanticFrontier& frontier) {
+                    return frontier.reason == reason && frontier.occurrence == field.operation_occurrence &&
+                           frontier.object_group == field.owner_group && frontier.context_id == field.context_id &&
+                           frontier.bit_range == selected_bits;
+                });
+            if (duplicate == model->frontiers.end())
+                model->frontiers.push_back(SemanticFrontier{
+                    std::move(reason), field.operation_occurrence, field.owner_group, std::move(explanation),
+                    field.context_id, selected_bits});
+        };
+        // Current-memory projection is only needed when an observed field selects less than its LOAD container.
+        // Whole-container fields already have byte-level evidence and querying them here would manufacture duplicate
+        // unknown-memory frontiers for ordinary entry-memory reads.
+        const auto requires_packed_memory_projection = [](const SemanticFieldObservation& field) {
+            if (field.access_width_bytes == 0U ||
+                field.access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
+                return true;
+            const auto container_bits = static_cast<std::uint32_t>(field.access_width_bytes * 8U);
+            if (field.logical_bits &&
+                (field.logical_bits->begin_bit != 0U || field.logical_bits->end_bit != container_bits))
+                return true;
+            if (field.bit_mappings.empty())
+                return false;
+            std::vector<SemanticBitRange> mapped_memory_ranges;
+            mapped_memory_ranges.reserve(field.bit_mappings.size());
+            for (const auto& mapping : field.bit_mappings)
+                mapped_memory_ranges.push_back(mapping.memory_bits);
+            std::ranges::sort(mapped_memory_ranges, {}, &SemanticBitRange::begin_bit);
+            std::uint64_t covered_bits{};
+            std::uint32_t covered_end{};
+            bool has_covered_range{};
+            for (const auto& range : mapped_memory_ranges) {
+                if (!has_covered_range) {
+                    covered_bits = static_cast<std::uint64_t>(range.end_bit) - range.begin_bit;
+                    covered_end = range.end_bit;
+                    has_covered_range = true;
+                    continue;
+                }
+                if (range.end_bit <= covered_end)
+                    continue;
+                const auto newly_covered_begin = std::max(range.begin_bit, covered_end);
+                covered_bits += static_cast<std::uint64_t>(range.end_bit) - newly_covered_begin;
+                covered_end = range.end_bit;
+            }
+            return covered_bits < container_bits;
+        };
+        for (std::size_t field_index = 0U; field_index < model->fields.size(); ++field_index) {
+            const auto& field = model->fields[field_index];
+            if (field.is_write || (!field.logical_bits && field.bit_mappings.empty()) ||
+                !requires_packed_memory_projection(field) ||
+                field.operation_occurrence >= model->occurrences.size() ||
+                field.owner_group >= model->object_groups.size())
+                continue;
+            ++packed_memory_state_candidate_count;
+            const auto& access_occurrence = model->occurrences[field.operation_occurrence];
+            if (access_occurrence.kind != SemanticNodeKind::operation ||
+                access_occurrence.function_index >= work.size()) {
+                ++packed_memory_state_unresolved_count;
+                model->complete = false;
+                append_packed_memory_frontier(
+                    field, "packed_memory_access_identity_unresolved",
+                    "A packed field read has no valid function-local operation identity for current-memory lookup.");
+                continue;
+            }
+            auto& access_work = work[access_occurrence.function_index];
+            const auto access = std::ranges::find(access_work.graph->memory_accesses,
+                                                  access_occurrence.local_id,
+                                                  &GlobalDfgMemoryAccess::operation);
+            const auto load_operation = std::ranges::find(access_work.graph->operations,
+                                                          access_occurrence.local_id,
+                                                          &GlobalDfgOperation::id);
+            if (access == access_work.graph->memory_accesses.end() || access->is_write ||
+                load_operation == access_work.graph->operations.end() ||
+                load_operation->low_pcode.opcode != PcodeOpcode::load || access->size_bytes == 0U ||
+                access->size_bytes != field.access_width_bytes || !access->normalized_base ||
+                !access->normalized_offset || !access->memory_space) {
+                ++packed_memory_state_unresolved_count;
+                model->complete = false;
+                append_packed_memory_frontier(
+                    field, "packed_memory_address_unresolved",
+                    "The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup.");
+                continue;
+            }
+
+            auto query_policy = policy.query;
+            bind_query_environment(query_policy, access_work.graph->graph_version, query_environment);
+            GlobalDfgLocation memory_location{
+                StorageLocation{"unique", 0U, access->size_bytes}, true, access->memory_space};
+            memory_location.memory_base = access->normalized_base;
+            memory_location.memory_offset = access->normalized_offset;
+            ++packed_memory_state_query_count;
+            const auto resolved = global_dfg.resolve_value_at(
+                access_work.graph->function,
+                GlobalDfgProgramPoint{access->operation, GlobalDfgPointPosition::before,
+                                      access_work.graph->graph_version},
+                memory_location, query_policy);
+            if (!resolved) {
+                ++packed_memory_state_unresolved_count;
+                model->complete = false;
+                append_packed_memory_frontier(
+                    field, "packed_memory_state_resolution_failed",
+                    "Global DFG did not return a current-memory result for this packed LOAD.");
+                continue;
+            }
+
+            std::vector<SemanticMemoryStateAlternative> exact_alternatives;
+            bool every_route_is_exact = !resolved->has_unresolved_remainder && !resolved->alternatives.empty();
+            std::string unresolved_reason = resolved->incomplete_reason;
+            for (const auto& memory_alternative : resolved->alternatives) {
+                const bool one_full_component = memory_alternative.value.memory_components.size() == 1U;
+                const GlobalDfgMemoryComponent* component = one_full_component
+                    ? &memory_alternative.value.memory_components.front() : nullptr;
+                std::optional<GlobalDfgNodeRef> source_store_ref;
+                std::optional<GlobalDfgNodeRef> source_value_ref;
+                bool full_identity_byte_route{};
+                if (component && component->source_store &&
+                    component->source_store->is_operation && !component->source_value.is_operation &&
+                    component->source_store->function == access_work.graph->function &&
+                    component->source_value.function == access_work.graph->function &&
+                    component->source_store->graph_version == access_work.graph->graph_version &&
+                    component->source_value.graph_version == access_work.graph->graph_version &&
+                    component->destination_byte_offset == 0U && component->source_byte_offset == 0U &&
+                    component->size_bytes == access->size_bytes) {
+                    source_store_ref = *component->source_store;
+                    source_value_ref = component->source_value;
+                    full_identity_byte_route = true;
+                } else if (memory_alternative.value.memory_components.empty() &&
+                           memory_alternative.value.kind != GlobalDfgValueKind::unknown &&
+                           memory_alternative.value.function == access_work.graph->function &&
+                           memory_alternative.value.graph_version == access_work.graph->graph_version &&
+                           memory_alternative.value.value_id) {
+                    // A direct local STORE alternative is already an exact memory resolution, but its resolver shape
+                    // carries the STORE in provenance rather than expanding a one-fragment memory component.
+                    // Reconstruct the durable pair only when that provenance names one STORE whose third input is
+                    // exactly the resolved SSA value; arithmetic that produced the input remains untouched.
+                    std::vector<GlobalDfgNodeRef> matching_stores;
+                    for (const auto& provenance : memory_alternative.provenance) {
+                        if (!provenance.is_operation ||
+                            provenance.function != access_work.graph->function ||
+                            provenance.graph_version != access_work.graph->graph_version)
+                            continue;
+                        const auto candidate = std::ranges::find(access_work.graph->operations, provenance.id,
+                                                                 &GlobalDfgOperation::id);
+                        if (candidate != access_work.graph->operations.end() &&
+                            candidate->low_pcode.opcode == PcodeOpcode::store && candidate->inputs.size() >= 3U &&
+                            candidate->inputs[2] == *memory_alternative.value.value_id)
+                            matching_stores.push_back(provenance);
+                    }
+                    if (matching_stores.size() == 1U) {
+                        source_store_ref = matching_stores.front();
+                        source_value_ref = GlobalDfgNodeRef{
+                            access_work.graph->function, access_work.graph->graph_version,
+                            *memory_alternative.value.value_id, false};
+                        full_identity_byte_route = true;
+                    }
+                }
+                if (!full_identity_byte_route || !source_store_ref || !source_value_ref ||
+                    access->size_bytes > std::numeric_limits<std::uint32_t>::max() / 8U ||
+                    !access_work.graph->memory_big_endian) {
+                    every_route_is_exact = false;
+                    if (unresolved_reason.empty())
+                        unresolved_reason = !access_work.graph->memory_big_endian
+                            ? "unknown_memory_endianness"
+                            : component ? "partial_or_composed_store_source" : "store_source_mapping_unresolved";
+                    continue;
+                }
+                const auto store_operation = std::ranges::find(access_work.graph->operations,
+                                                               source_store_ref->id,
+                                                               &GlobalDfgOperation::id);
+                const auto source_value = std::ranges::find(access_work.graph->values,
+                                                            source_value_ref->id,
+                                                            &GlobalDfgValue::id);
+                const auto store_occurrence = access_work.operation_occurrences.find(source_store_ref->id);
+                const auto value_occurrence = access_work.value_occurrences.find(source_value_ref->id);
+                if (store_operation == access_work.graph->operations.end() ||
+                    store_operation->low_pcode.opcode != PcodeOpcode::store ||
+                    store_operation->inputs.size() < 3U || source_value == access_work.graph->values.end() ||
+                    source_value->id != store_operation->inputs[2] || !source_value->storage ||
+                    source_value->storage->size != access->size_bytes ||
+                    store_occurrence == access_work.operation_occurrences.end() ||
+                    value_occurrence == access_work.value_occurrences.end()) {
+                    every_route_is_exact = false;
+                    if (unresolved_reason.empty())
+                        unresolved_reason = "store_source_occurrence_unresolved";
+                    continue;
+                }
+
+                // Endianness changes which source-value byte supplies each address-ordered memory byte. Project the
+                // whole selected store operand; a following client may intersect it with any packed field segment.
+                const auto container_bits = static_cast<std::uint32_t>(access->size_bytes * 8U);
+                const auto source_to_memory = project_memory_bit_mappings(
+                    GlobalDfgBitRange{0U, container_bits}, GlobalDfgBitRange{0U, container_bits},
+                    container_bits, access_work.graph->memory_big_endian);
+                if (!source_to_memory || source_to_memory->empty()) {
+                    every_route_is_exact = false;
+                    if (unresolved_reason.empty())
+                        unresolved_reason = "store_to_memory_bit_mapping_unresolved";
+                    continue;
+                }
+                std::vector<SemanticMemoryValueBitMapping> source_bit_mappings;
+                source_bit_mappings.reserve(source_to_memory->size());
+                for (const auto& mapping : *source_to_memory)
+                    source_bit_mappings.push_back(
+                        SemanticMemoryValueBitMapping{mapping.value_bits, mapping.memory_bits});
+                std::vector<std::uint32_t> source_contexts{
+                    std::numeric_limits<std::uint32_t>::max()};
+                if (const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
+                    store_contexts != store_contexts_by_operation.end() && !store_contexts->second.empty())
+                    source_contexts = store_contexts->second;
+                for (const auto source_context : source_contexts) {
+                    SemanticMemoryStateAlternative state_alternative;
+                    state_alternative.source_operation_occurrence = store_occurrence->second;
+                    state_alternative.value_occurrence = value_occurrence->second;
+                    state_alternative.constant_value = memory_alternative.value.constant_value;
+                    state_alternative.guard = memory_alternative.guard.empty() ? "unknown"
+                                                                                : memory_alternative.guard;
+                    state_alternative.context_id = source_context;
+                    state_alternative.strength = memory_alternative.certainty == GlobalDfgProofState::must
+                        ? SemanticEvidenceStrength::must
+                        : memory_alternative.certainty == GlobalDfgProofState::may
+                              ? SemanticEvidenceStrength::may : SemanticEvidenceStrength::unknown;
+                    state_alternative.source_bit_mappings = source_bit_mappings;
+                    exact_alternatives.push_back(std::move(state_alternative));
+                }
+                every_route_is_exact = every_route_is_exact &&
+                    memory_alternative.certainty != GlobalDfgProofState::unknown;
+            }
+
+            if (exact_alternatives.empty()) {
+                // A fully analyzed function may read an object that entered through its memory boundary without an
+                // earlier local STORE. That is a normal external value source, not a lost CFG route; the field
+                // observation already records the LOAD, so do not downgrade model completeness with a duplicate
+                // memory-state frontier. Mixed known/unknown routes still keep their exact facts and frontier below.
+                if (unresolved_reason == "no_dominating_exact_store") {
+                    ++packed_memory_state_entry_memory_count;
+                    continue;
+                }
+                ++packed_memory_state_unresolved_count;
+                model->complete = false;
+                append_packed_memory_frontier(
+                    field, unresolved_reason.empty() ? "packed_memory_state_has_no_exact_store" : unresolved_reason,
+                    "No single full-width local STORE source could be mapped exactly to the packed LOAD container.");
+                continue;
+            }
+            SemanticMemoryStateFact state_fact;
+            state_fact.owner_group = field.owner_group;
+            state_fact.byte_offset = field.byte_offset;
+            state_fact.access_width_bytes = field.access_width_bytes;
+            state_fact.logical_bits = field.logical_bits;
+            state_fact.bit_mappings = field.bit_mappings;
+            state_fact.access_operation_occurrence = field.operation_occurrence;
+            state_fact.context_id = field.context_id;
+            state_fact.alternatives = std::move(exact_alternatives);
+            state_fact.complete = every_route_is_exact;
+            state_fact.strength = every_route_is_exact ? SemanticEvidenceStrength::must
+                                                        : SemanticEvidenceStrength::may;
+            auto existing_fact = std::ranges::find_if(
+                model->memory_state_facts, [&](const SemanticMemoryStateFact& current) {
+                    return current.owner_group == state_fact.owner_group &&
+                           current.byte_offset == state_fact.byte_offset &&
+                           current.access_width_bytes == state_fact.access_width_bytes &&
+                           current.logical_bits == state_fact.logical_bits &&
+                           current.bit_mappings == state_fact.bit_mappings &&
+                           current.access_operation_occurrence == state_fact.access_operation_occurrence &&
+                           current.context_id == state_fact.context_id;
+                });
+            if (existing_fact == model->memory_state_facts.end()) {
+                const auto fact_index = static_cast<std::uint32_t>(model->memory_state_facts.size());
+                model->memory_state_facts.push_back(std::move(state_fact));
+                model->object_groups[field.owner_group].memory_state_fact_indexes.push_back(fact_index);
+                ++packed_memory_state_fact_count;
+            } else {
+                existing_fact->alternatives.insert(existing_fact->alternatives.end(),
+                                                   state_fact.alternatives.begin(),
+                                                   state_fact.alternatives.end());
+                existing_fact->complete = existing_fact->complete && state_fact.complete;
+                existing_fact->strength = existing_fact->complete ? SemanticEvidenceStrength::must
+                                                                   : SemanticEvidenceStrength::may;
+            }
+            if (!every_route_is_exact) {
+                ++packed_memory_state_unresolved_count;
+                model->complete = false;
+                append_packed_memory_frontier(
+                    field, unresolved_reason.empty() ? "packed_memory_state_has_unresolved_routes" : unresolved_reason,
+                    "Some memory paths or STORE-to-container mappings remain unresolved; retained routes are exact "
+                    "only for the listed source bit intervals.");
+            }
+        }
+        packed_memory_state_span.attribute("class_recovery.packed_memory_state_candidate_count",
+                                           static_cast<std::int64_t>(packed_memory_state_candidate_count));
+        packed_memory_state_span.attribute("class_recovery.packed_memory_state_query_count",
+                                           static_cast<std::int64_t>(packed_memory_state_query_count));
+        packed_memory_state_span.attribute("class_recovery.packed_memory_state_fact_count",
+                                           static_cast<std::int64_t>(packed_memory_state_fact_count));
+        packed_memory_state_span.attribute("class_recovery.packed_memory_state_entry_memory_count",
+                                           static_cast<std::int64_t>(packed_memory_state_entry_memory_count));
+        packed_memory_state_span.attribute("class_recovery.packed_memory_state_unresolved_count",
+                                           static_cast<std::int64_t>(packed_memory_state_unresolved_count));
+        packed_memory_state_span.result(packed_memory_state_unresolved_count == 0U ? "complete" : "partial");
+        telemetry::log_required(
+            packed_memory_state_unresolved_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", "Packed current-memory bit routes projected",
+            std::array{telemetry::Field{"candidate_count", static_cast<std::int64_t>(packed_memory_state_candidate_count)},
+                       telemetry::Field{"query_count", static_cast<std::int64_t>(packed_memory_state_query_count)},
+                       telemetry::Field{"fact_count", static_cast<std::int64_t>(packed_memory_state_fact_count)},
+                       telemetry::Field{"entry_memory_count",
+                                        static_cast<std::int64_t>(packed_memory_state_entry_memory_count)},
+                       telemetry::Field{"unresolved_count",
+                                        static_cast<std::int64_t>(packed_memory_state_unresolved_count)}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];
@@ -11657,7 +12056,7 @@ public:
         // Relation indexes are assigned only after canonicalization so these durable route links cannot point at
         // duplicate rows that were removed during semantic fact coalescing.
         const auto incomplete_memory_state_invocation_route_count =
-            bind_memory_state_invocation_routes(*model);
+            bind_memory_state_invocation_routes(*model, work);
         // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
         // relation-table indexes that must remain stable in snapshots and offline client queries.
         const auto use_observation_budget_exhausted = derive_semantic_use_observations(

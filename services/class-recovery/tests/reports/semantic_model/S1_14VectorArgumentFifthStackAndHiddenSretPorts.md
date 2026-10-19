@@ -7,7 +7,7 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v20-dc7a6752c9d7a411608e8e8b1339fd8cf1f5c1ac0905341179acaf393598ecdf` |
+| Model identity | `psm-model-sha256-v20-5075f4b768ee1af9860297c67d1af53045cecb6872974b2e1a5fc508b845b09b` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
@@ -435,9 +435,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G3 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C5: callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)) | `true` | must | machine observation |
+| G3 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C5: callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)) | `true` | must | machine observation |
 | G4 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G11 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #4 / original machine field #4 / source guard context C3 `true` via call O4 / actual O1 / delta 0 |
+| G11 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | prior row #4 / original machine field #4 / source guard context C3 `true` via call O4 / actual O1 / delta 0 |
 | G17 | -24 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O6 / actual O6 / delta -32 |
 | G18 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O6 / actual O5 / delta 0 |
 
@@ -537,7 +537,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O18 (s1_14_hidden_sret_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O13 (s1_14_hidden_sret_callee / op5)` |
 | `O66 (s1_14_hidden_sret_and_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O65 (s1_14_hidden_sret_and_receiver_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
-| `O45 (s1_14_fifth_stack_caller / V1)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O43 (s1_14_fifth_stack_caller / op4)` |
+| `O45 (s1_14_fifth_stack_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O43 (s1_14_fifth_stack_caller / op4)` |
 | `O5 (s1_14_unassigned_register_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_14_unassigned_register_callee / op2)` |
 | `O19 (s1_14_hidden_sret_callee / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (s1_14_hidden_sret_callee / op2)` |
 | `O23 (s1_14_hidden_sret_callee / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (s1_14_hidden_sret_callee / op4)` |
@@ -545,15 +545,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O97 (s1_14_fifth_stack_callee / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O94 (s1_14_fifth_stack_callee / op4)` |
 | `O63 (s1_14_hidden_sret_and_receiver_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O57 (s1_14_hidden_sret_and_receiver_caller / op5)` |
 | `O64 (s1_14_hidden_sret_and_receiver_caller / V4)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O56 (s1_14_hidden_sret_and_receiver_caller / op4)` |
-| `O47 (s1_14_fifth_stack_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O40 (s1_14_fifth_stack_caller / op1)` |
+| `O47 (s1_14_fifth_stack_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O40 (s1_14_fifth_stack_caller / op1)` |
 | `O66 (s1_14_hidden_sret_and_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O65 (s1_14_hidden_sret_and_receiver_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
-| `O45 (s1_14_fifth_stack_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O43 (s1_14_fifth_stack_caller / op4)` |
+| `O45 (s1_14_fifth_stack_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O43 (s1_14_fifth_stack_caller / op4)` |
 | `O62 (s1_14_hidden_sret_and_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O71 (s1_14_hidden_sret_and_receiver_caller / V11)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O55 (s1_14_hidden_sret_and_receiver_caller / op3)` |
 | `O63 (s1_14_hidden_sret_and_receiver_caller / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O57 (s1_14_hidden_sret_and_receiver_caller / op5)` |
 | `O64 (s1_14_hidden_sret_and_receiver_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O56 (s1_14_hidden_sret_and_receiver_caller / op4)` |
-| `O47 (s1_14_fifth_stack_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O40 (s1_14_fifth_stack_caller / op1)` |
+| `O47 (s1_14_fifth_stack_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O40 (s1_14_fifth_stack_caller / op1)` |
 | `O68 (s1_14_hidden_sret_and_receiver_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O62 (s1_14_hidden_sret_and_receiver_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O71 (s1_14_hidden_sret_and_receiver_caller / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O55 (s1_14_hidden_sret_and_receiver_caller / op3)` |
@@ -574,7 +574,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 |---|---|---|---|
 | field #1 / local observation / s1_14_hidden_sret_callee / G1 +0x8 / 4 bytes / operation s1_14_hidden_sret_callee O2 / constant address / original guard C1 `true` | field #5 / s1_14_hidden_sret_and_receiver_caller / G17 -0x18 / 4 bytes (delta -0x20, may; constant address) | s1_14_hidden_sret_and_receiver_caller O6 -> s1_14_hidden_sret_callee O5 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
 | field #2 / local observation / s1_14_hidden_sret_callee / G2 +0x20 / 4 bytes / operation s1_14_hidden_sret_callee O4 / constant address / original guard C1 `true` | field #6 / s1_14_hidden_sret_and_receiver_caller / G18 +0x20 / 4 bytes (delta +0x0, may; constant address) | s1_14_hidden_sret_and_receiver_caller O5 -> s1_14_hidden_sret_callee O9 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
-| field #4 / local observation / s1_14_fifth_stack_callee / G4 +0x10 / 4 bytes / operation s1_14_fifth_stack_callee O4 / constant address / original guard C3 `true` | field #7 / s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, may; constant address) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
+| field #4 / local observation / s1_14_fifth_stack_callee / G4 +0x10 / 4 bytes / operation s1_14_fifth_stack_callee O4 / constant address / original guard C3 `true` | field #7 / s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, must; constant address) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -697,7 +697,7 @@ flowchart LR
   O29 -.->|call argument / call argument transfer / 0..128 to 0..128 / c4 / boundary O27| O85
   O29 -.->|exact bits / call argument transfer / 0..128 to 0..128 / c4 / boundary O27| O85
   O45 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5 / boundary O43| O97
-  O45 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O43| O97
+  O45 -->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O43| O97
   O66 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6 / boundary O58| O19
   O66 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6 / boundary O58| O19
   O68 -.->|address expression / delta -64 bytes / address calculation / unspecified to unspecified / c6 / boundary O58| O62
@@ -792,8 +792,8 @@ flowchart LR
 | computed dependency | memory load | O98 | unspecified | O99 | unspecified | - | `true` | may | 94 |
 | call argument | call argument transfer | O29 | [0,128) | O85 | [0,128) | 4 | `true` | may | 27 |
 | exact bits | call argument transfer | O29 | [0,128) | O85 | [0,128) | 4 | `true` | may | 27 |
-| call argument | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | may | 43 |
-| exact bits | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | may | 43 |
+| call argument | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | must | 43 |
+| exact bits | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | must | 43 |
 | call argument | call argument transfer | O66 | [0,64) | O19 | [0,64) | 6 | `true` | may | 58 |
 | exact bits | call argument transfer | O66 | [0,64) | O19 | [0,64) | 6 | `true` | may | 58 |
 | address expression / delta -64 bytes | address calculation | O68 | unspecified | O62 | unspecified | 6 | `true` | may | 58 |
@@ -807,7 +807,7 @@ flowchart LR
 | same object | exact identity | O71 | [0,64) | O64 | [0,64) | - | `true` | must | 55 |
 | same object | exact identity | O64 | [0,64) | O65 | [0,64) | - | `true` | must | 56 |
 | same object | exact identity | O63 | [0,64) | O66 | [0,64) | - | `true` | must | 57 |
-| same object | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | may | 43 |
+| same object | call argument transfer | O45 | [0,64) | O97 | [0,64) | 5 | `true` | must | 43 |
 | same object | call argument transfer | O66 | [0,64) | O19 | [0,64) | 6 | `true` | may | 58 |
 | same object | call argument transfer | O65 | [0,64) | O23 | [0,64) | 6 | `true` | may | 58 |
 | subobject / delta +16 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |

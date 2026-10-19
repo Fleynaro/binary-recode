@@ -647,6 +647,17 @@ struct SemanticBitRangeMapping final {
     friend bool operator==(const SemanticBitRangeMapping&, const SemanticBitRangeMapping&) = default;
 };
 
+/// Maps one reaching STORE value interval to the physical memory-container bits supplied by that value.
+struct SemanticMemoryValueBitMapping final {
+    /// Bit interval in the SSA value consumed by the reaching STORE.
+    SemanticBitRange source_value_bits;
+    /// Corresponding address-container bit interval at the later memory access.
+    SemanticBitRange memory_bits;
+
+    /// Compares the exact source and memory coordinate pair, including identity mappings.
+    friend bool operator==(const SemanticMemoryValueBitMapping&, const SemanticMemoryValueBitMapping&) = default;
+};
+
 /// Binds one source graph node to dense model relations and an optional selected bit range.
 struct SemanticOccurrence final {
     /// Index into the model's deduplicated function manifest.
@@ -1233,7 +1244,7 @@ struct SemanticMemoryInvocationRoute final {
     std::optional<recode::core::StorageLocation> callee_memory_base;
     /// Exact call-argument relation rows that bind this hop to the next function in the memory route.
     std::vector<std::uint32_t> argument_relation_indexes;
-    /// True only when this hop carries a nonempty exact full-width substitution for the memory object's base.
+    /// True when an exact full-width base substitution exists or a direct leaf callee is proven to perform no writes.
     bool binding_complete{};
 
     /// Compares the call identity, path predicate, binding rows, and their completeness as one route hop.
@@ -1254,16 +1265,20 @@ struct SemanticMemoryStateAlternative final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Certainty of this alternative after alias and path effects were considered.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Exact mapping from STORE-value bits to the byte-addressed memory container, when all queried bytes share
+    /// one same-width value source. Clients can intersect this with the fact's selected bit mappings to traverse
+    /// packed field contents without treating the STORE's computed producer as an exact copy.
+    std::vector<SemanticMemoryValueBitMapping> source_bit_mappings;
     /// Caller-to-callee route from the queried access toward this STORE, outermost call first.
     std::vector<SemanticMemoryInvocationRoute> invocation_routes;
-    /// False when any invocation guard or exact argument substitution could not be durably rebound.
+    /// False when a guard, base substitution, or no-write callee proof could not be durably rebound.
     bool invocation_routes_complete{};
 
     /// Compares the stored-value route, invocation substitutions, and their certainty.
     friend bool operator==(const SemanticMemoryStateAlternative&, const SemanticMemoryStateAlternative&) = default;
 };
 
-/// Describes the current discriminator bytes immediately before a guarded object-field access.
+/// Describes the current bytes or selected packed bits immediately before an object-field access.
 struct SemanticMemoryStateFact final {
     /// Candidate object view whose relative memory is described by this state observation.
     std::uint32_t owner_group{};
@@ -1271,13 +1286,19 @@ struct SemanticMemoryStateFact final {
     std::int64_t byte_offset{};
     /// Exact byte width requested from Global DFG for the state value.
     std::uint32_t access_width_bytes{};
+    /// Selected field bits within the byte-addressed access container, absent for a whole-container state query.
+    std::optional<SemanticBitRange> logical_bits;
+    /// Exact extracted-value to memory-container mappings for a packed/scattered field read at this access.
+    std::vector<SemanticBitRangeMapping> bit_mappings;
     /// Field access operation occurrence whose pre-operation memory state is being described.
     std::uint32_t access_operation_occurrence{};
     /// Context retaining the historical branch route and any caller binding for this access.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Known reaching STORE alternatives; each keeps its source guard context separate from this access context.
     std::vector<SemanticMemoryStateAlternative> alternatives;
-    /// False when a memory path, alias, call, or resolver budget can still provide another value.
+    /// False when a memory path, alias, call, or resolver budget can still provide another value. For a packed fact,
+    /// true means every path has a retained exact source-to-container mapping for the selected field bits; for a
+    /// byte fact it retains the legacy requirement that all paths agree on one known constant.
     bool complete{};
     /// Strength of the current value set as a whole, separate from each reaching STORE route.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};

@@ -7,7 +7,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v20-58e608001e1a525940af0268eff402fbd575a198bee4cfe5c98b686437ccae04` |
+| Model identity | `psm-model-sha256-v20-a11a8816bf6df7d35d00faec067c7d584f9ccced0bfe231e14a0256861c276c6` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Memory accesses / transparent queries | 8 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 49 / 8 / 34 / 11 |
+| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 11 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -411,8 +411,6 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C10 | 1 | partial | F2 | O39 | - | - | No typed atoms | - | - | - | - |
 | C11 | 0 | partial | F2 | O39 | B1 | e2 | `==` | O39 (32) | O55 (32) | O17 | unknown |
 | C11 | 1 | partial | F2 | O39 | - | - | No typed atoms | - | - | - | - |
-| C12 | 0 | partial | F2 | O39 | B1 | e2 | `==` | O39 (32) | O55 (32) | O17 | unknown |
-| C12 | 1 | partial | F2 | O39 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
@@ -491,10 +489,6 @@ flowchart LR
   O47 -.->|exact bits / call return transfer / 0..64 to 0..64 / c11 / boundary O26| O37
   O43 -.->|call return / call return transfer / 0..64 to 0..64 / c11 / boundary O26| O37
   O43 -.->|exact bits / call return transfer / 0..64 to 0..64 / c11 / boundary O26| O37
-  O47 -.->|call return / call return transfer / 0..64 to 0..64 / c12 / boundary O26| O37
-  O47 -.->|exact bits / call return transfer / 0..64 to 0..64 / c12 / boundary O26| O37
-  O43 -.->|call return / call return transfer / 0..64 to 0..64 / c12 / boundary O26| O37
-  O43 -.->|exact bits / call return transfer / 0..64 to 0..64 / c12 / boundary O26| O37
   O52 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O22| O42
   O4 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
   O52 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c2 / boundary O14| O38
@@ -540,14 +534,10 @@ flowchart LR
 | PHI alternative | PHI alternative | O51 | unspecified | O61 | unspecified | 9 | `true` | may | 61 |
 | call argument | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
 | exact bits | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `unknown(call_context_guard)` | unknown | 26 |
+| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `unknown(call_context_guard)` | unknown | 26 |
+| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `unknown(call_context_guard)` | unknown | 26 |
+| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `unknown(call_context_guard)` | unknown | 26 |
 | same object | exact identity | O52 | [0,64) | O42 | [0,64) | - | `true` | must | 22 |
 | address expression / delta +0 bytes | address calculation | O4 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
 | address expression / delta +0 bytes | address calculation | O52 | unspecified | O38 | unspecified | 2 | `true` | must | 14 |
@@ -585,4 +575,4 @@ flowchart LR
 - **residual_call_target** at `late_may_target_driver/O8` / context C3: Shared absolute-memory routes were retained, but their execution order or alias set is open.
 - **static_dispatch_runtime_memory_incomplete** at `late_may_target_driver/O13`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `late_may_target_driver/O13`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **residual_unknown_call_target** at `late_may_target_driver/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **residual_unknown_call_target** at `late_may_target_driver/V1` / context C11 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.

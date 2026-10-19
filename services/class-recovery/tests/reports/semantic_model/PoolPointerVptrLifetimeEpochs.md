@@ -7,7 +7,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-c28c0863ff9f747df5bf1963dc0b45d7bdc880afd57d378e3474a798ee317d4b` |
+| Model identity | `psm-model-sha256-v20-a77f60f81d10fb65f546d1bf7a0cc2fe30071abe89dbc0bd135de3430c45ec16` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -105,7 +105,7 @@ flowchart LR
   STATIC_FLOW_0_11 -->|SSA dependency / must| STATIC_FLOW_0_13
   STATIC_FLOW_0_12["pool_slot_lifetime_dispatcher/O2 / STORE"]
   STATIC_FLOW_0_13["pool_slot_lifetime_dispatcher/O3 / LOAD"]
-  STATIC_FLOW_0_12 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_13
+  STATIC_FLOW_0_12 -->|reaching STORE to LOAD / must| STATIC_FLOW_0_13
   STATIC_FLOW_0_13["pool_slot_lifetime_dispatcher/O3 / LOAD"]
   STATIC_FLOW_0_14["pool_slot_lifetime_dispatcher/O4 / INT_ADD"]
   STATIC_FLOW_0_13 -->|SSA dependency / must| STATIC_FLOW_0_14
@@ -130,7 +130,7 @@ flowchart LR
   STATIC_FLOW_1_11 -->|SSA dependency / must| STATIC_FLOW_1_22
   STATIC_FLOW_1_21["pool_slot_lifetime_dispatcher/O11 / STORE"]
   STATIC_FLOW_1_22["pool_slot_lifetime_dispatcher/O12 / LOAD"]
-  STATIC_FLOW_1_21 -.->|reaching STORE to LOAD / may| STATIC_FLOW_1_22
+  STATIC_FLOW_1_21 -->|reaching STORE to LOAD / must| STATIC_FLOW_1_22
   STATIC_FLOW_1_22["pool_slot_lifetime_dispatcher/O12 / LOAD"]
   STATIC_FLOW_1_23["pool_slot_lifetime_dispatcher/O13 / INT_ADD"]
   STATIC_FLOW_1_22 -->|SSA dependency / must| STATIC_FLOW_1_23

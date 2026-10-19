@@ -7,7 +7,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-949c1209552c271b5b589f4eaf6069b8f5b59cb163ca475689a9b4fe4971565c` |
+| Model identity | `psm-model-sha256-v20-4f98e58dc5b59c33a5ad9d54008bf13ee197bbf830d99043360d6d0d18acfd75` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -91,7 +91,7 @@ flowchart LR
   STATIC_FLOW_0_18 -->|SSA dependency / must| STATIC_FLOW_0_20
   STATIC_FLOW_0_19["constructor_dispatch_caller/O2 / STORE"]
   STATIC_FLOW_0_20["constructor_dispatch_caller/O3 / LOAD"]
-  STATIC_FLOW_0_19 -.->|reaching STORE to LOAD / may| STATIC_FLOW_0_20
+  STATIC_FLOW_0_19 -->|reaching STORE to LOAD / must| STATIC_FLOW_0_20
   STATIC_FLOW_0_20["constructor_dispatch_caller/O3 / LOAD"]
   STATIC_FLOW_0_21["constructor_dispatch_caller/O4 / INT_ADD"]
   STATIC_FLOW_0_20 -->|SSA dependency / must| STATIC_FLOW_0_21
