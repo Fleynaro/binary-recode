@@ -69,6 +69,18 @@ Markdown golden snapshot comparison.
   update. Its raw [bit-range report](global_dfg/bitfields/PackedBigEndianScatteredReadAndWriteRanges.md) shows the
   exact extraction and composition routes, marks arithmetic as computed influence, and includes backward/forward
   traversal diagrams with their remaining memory and dependency frontiers.
+- [Pure lane recomposition](semantic_model/PureSubpiecePieceStoreNeedsNoArtificialSink.md) shows one eight-byte LOAD
+  split by SUBPIECE, recomposed by PIECE, and written by one real eight-byte STORE without a data-arithmetic use or
+  synthetic COPY. Its raw [traversal report](global_dfg/bitfields/PureSubpiecePieceStoreNeedsNoArtificialSink.md)
+  shows both lanes converging on the physical write.
+- [Runtime-selected shift](semantic_model/PackedDynamicShiftKeepsWholeWordAndSelectorDependencyConservative.md)
+  separates conservative payload influence from the shift-count selector and preserves the whole-word layout when no
+  fixed lane is justified. The paired raw [value-flow report](global_dfg/bitfields/PackedDynamicShiftKeepsWholeWordAndSelectorDependencyConservative.md)
+  labels the selector edge and its conservative precision.
+- [Sign-extension source projection](semantic_model/PackedSignExtensionProjectsToSourceSignBit.md) maps a consumed
+  widened lane back to the original one-bit sign source while keeping the sign-replication edge conservative. The raw
+  [bit-range report](global_dfg/bitfields/PackedSignExtensionProjectsToSourceSignBit.md) traces the source sign bit
+  through INT_SEXT, the selected widened range, and the later computed use.
 - [Tagged-pointer report](semantic_model/TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate.md) preserves the
   `[3,64)` exact range map from `INT_AND`, rejects full pointer identity, and keeps the pointee view behind an explicit
   opaque-address frontier. [Signed-relative-pointer report](semantic_model/RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate.md)

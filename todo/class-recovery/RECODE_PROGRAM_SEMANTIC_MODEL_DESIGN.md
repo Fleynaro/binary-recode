@@ -1547,10 +1547,12 @@ remain open.
 ### P6 — Packed/SIMD logical fields
 
 - [x] Integrate transparent range cursors and multi-consumer demand propagation.
-- [ ] Preserve byte overlap, endian projection, logical-use evidence, computed updates and store coverage.
+- [x] Preserve byte overlap, endian projection, logical-use evidence, computed updates and store coverage.
 - [x] Add packed and wide-copy semantic reports.
 
-**Gate:** full observable packed layouts recovered; no computed exact-copy claim, artificial sink requirement, erased overlap or unrelated-lane tag propagation.
+**Gate (passed 2026-10-19):** exercised packed layouts preserve source/use ranges, byte overlap, endian projection, and
+physical read/write coverage; computed dependencies remain non-exact; no synthetic sink is required; and independent
+lanes and overlapping interpretations remain separate.
 
 2026-10-18 continuation: packed-read selection now discovers range-sensitive consumer demand across a whole local graph,
 then propagates it backward through only width-preserving COPY/CAST and source-preserving zero/sign extensions before
@@ -1587,6 +1589,19 @@ forward through `INT_ADD`/`INSERT` to STORE. Schema-v31 migration drops only una
 shape summaries; it does not invent a contiguous range. Full-Class-Recovery REWRITE and VERIFY plus the Mermaid
 validator passed. This closes endian scatter coverage for the exercised read-modify-write path, not comprehensive
 overlap/store-coverage or no-artificial-sink acceptance; the P6 gate remains open.
+
+2026-10-19 continuation: the final P6 acceptance cases now include a pure `LOAD -> SUBPIECE x2 -> PIECE -> STORE`
+copy with no data arithmetic or synthetic consumer, a runtime-selected `INT_RIGHT` whose payload and selector edges
+remain conservative and distinct, and a signed one-byte field whose consumed replicated high bits project back only
+to source bit `[7,8)`. The sign-extension projector requires a real downstream payload range use before recording the
+source bit; the raw `INT_SEXT` relation stays `sign_replication / conservative_support` and is never upgraded to exact
+copy. A span/log counter records these source-bit projections. Existing S1.14 ABI cases cover explicit AL/EAX
+partial-register write rules; the packed matrix separately covers scatter/recomposition, byte overlap and
+alternative interpretations, computed read-modify-write, and endian-aware STORE coverage. The paired semantic/raw
+reports live under `tests/reports/semantic_model/` and `tests/reports/global_dfg/bitfields/`. Full
+`build.bat class_recovery --test --snapshot-mode=rewrite` and
+`build.bat class_recovery --test --snapshot-mode=verify` passed 142 GoogleTests and Mermaid validation of 4,148
+diagrams across 578 reports. The P6 gate is closed; continue with P7.
 
 ### P7 — Dispatch feedback and hierarchy evidence
 

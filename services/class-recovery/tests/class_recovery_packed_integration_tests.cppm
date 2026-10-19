@@ -629,6 +629,422 @@ TEST(ClassRecoveryPackedIntegration, PreservesWideWordCopyAndReportsSubpieceFiel
                             flow_origins);
 }
 
+/// Verifies a packed word can be decomposed and recomposed as a pure bit-range transfer without an artificial scalar
+/// consumer. The sole downstream use is a real memory STORE, so read/write field evidence must come from PIECE and
+/// SUBPIECE mappings rather than a fabricated COPY, arithmetic sink, or source-level declaration.
+TEST(ClassRecoveryPackedIntegration, RecoversPureSubpiecePieceStoreWithoutArtificialSink) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x821800U;
+    const std::string function_name{"pure_subpiece_piece_memory_copy"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto source_address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_word = storage("unique", entry + 0x108U, 8U);
+    const auto low_lane = storage("unique", entry + 0x110U, 4U);
+    const auto high_lane = storage("unique", entry + 0x118U, 4U);
+    const auto recomposed_word = storage("unique", entry + 0x120U, 8U);
+    const auto destination_address = storage("unique", entry + 0x128U, 8U);
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, source_address,
+                      {receiver, storage("const", 0x18U, 8U)}),
+            operation(PcodeOpcode::load, loaded_word,
+                      {storage("const", 1U, 8U), source_address}, memory_space("ram")),
+            operation(PcodeOpcode::subpiece, low_lane,
+                      {loaded_word, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::subpiece, high_lane,
+                      {loaded_word, storage("const", 4U, 4U)}),
+            operation(PcodeOpcode::piece, recomposed_word, {high_lane, low_lane}),
+            operation(PcodeOpcode::int_add, destination_address,
+                      {receiver, storage("const", 0x28U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), destination_address, recomposed_word}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->memory_accesses.size(), 2U)
+        << "The fixture contains one eight-byte LOAD and one eight-byte STORE, without synthetic memory effects.";
+    const auto load = find_local_graph_operation(
+        *graph, PcodeOpcode::load, StorageLocation{"unique", entry + 0x108U, 8U});
+    const auto low_extract = find_local_graph_operation(
+        *graph, PcodeOpcode::subpiece, StorageLocation{"unique", entry + 0x110U, 4U});
+    const auto high_extract = find_local_graph_operation(
+        *graph, PcodeOpcode::subpiece, StorageLocation{"unique", entry + 0x118U, 4U});
+    const auto piece = find_local_graph_operation(
+        *graph, PcodeOpcode::piece, StorageLocation{"unique", entry + 0x120U, 8U});
+    const auto store = find_local_graph_operation(*graph, PcodeOpcode::store);
+    ASSERT_NE(load, nullptr);
+    ASSERT_NE(low_extract, nullptr);
+    ASSERT_NE(high_extract, nullptr);
+    ASSERT_NE(piece, nullptr);
+    ASSERT_NE(store, nullptr);
+    const auto loaded_value = find_local_operation_output(*graph, load->id);
+    const auto low_value = find_local_operation_output(*graph, low_extract->id);
+    const auto high_value = find_local_operation_output(*graph, high_extract->id);
+    const auto recomposed_value = find_local_operation_output(*graph, piece->id);
+    ASSERT_TRUE(loaded_value);
+    ASSERT_TRUE(low_value);
+    ASSERT_TRUE(high_value);
+    ASSERT_TRUE(recomposed_value);
+    EXPECT_TRUE(std::ranges::none_of(graph->operations, [&](const GlobalDfgOperation& candidate) {
+        const bool payload_arithmetic =
+            candidate.low_pcode.opcode == PcodeOpcode::int_add ||
+            candidate.low_pcode.opcode == PcodeOpcode::int_sub ||
+            candidate.low_pcode.opcode == PcodeOpcode::float_add ||
+            candidate.low_pcode.opcode == PcodeOpcode::float_sub ||
+            candidate.low_pcode.opcode == PcodeOpcode::float_mult;
+        const bool consumes_payload = std::ranges::any_of(candidate.inputs, [&](GlobalDfgId value) {
+            return value == *loaded_value || value == *low_value || value == *high_value ||
+                   value == *recomposed_value;
+        });
+        return candidate.low_pcode.opcode == PcodeOpcode::copy || (payload_arithmetic && consumes_payload);
+    })) << "No data COPY or arithmetic operation is inserted to make the lane transfer observable.";
+
+    const auto model_result = class_recovery->build(*global_dfg, "pure-subpiece-piece-store-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    /// Checks a recovered source or destination word for the requested physical lane observation.
+    /// @param is_write True selects STORE evidence; false selects LOAD evidence.
+    /// @param bits Exact half-open physical bit interval expected in the eight-byte access.
+    /// @return True when an observation retains the access width and exact contiguous memory range.
+    const auto has_lane = [&](bool is_write, SemanticBitRange bits) {
+        return std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.is_write == is_write && field.access_width_bytes == 8U &&
+                   field.byte_offset == (is_write ? 0x28 : 0x18) && field.logical_bits == bits;
+        });
+    };
+    EXPECT_TRUE(has_lane(false, {0U, 32U}))
+        << "The low SUBPIECE maps to source memory bits [0,32) without needing a later scalar use.";
+    EXPECT_TRUE(has_lane(false, {32U, 64U}))
+        << "The high SUBPIECE maps to source memory bits [32,64) as a separate lane.";
+    EXPECT_TRUE(has_lane(true, {0U, 32U}))
+        << "The low PIECE input remains visible in the destination STORE's physical write coverage.";
+    EXPECT_TRUE(has_lane(true, {32U, 64U}))
+        << "The high PIECE input remains visible in the destination STORE's physical write coverage.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x18 && field.access_width_bytes == 8U &&
+               !field.logical_bits;
+    })) << "The exact eight-byte LOAD remains represented alongside its two logical lane views.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return field.is_write && field.byte_offset == 0x28 && field.access_width_bytes == 8U &&
+               !field.logical_bits;
+    })) << "PIECE reconstruction remains one physical eight-byte STORE, not two invented stores.";
+
+    const auto forward = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, *loaded_value, graph->graph_version, {{0U, 64U}}});
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source && !transition.source->is_operation && transition.source->id == *loaded_value &&
+               !transition.destination.is_operation && transition.destination.id == *low_value &&
+               transition.operation == PcodeOpcode::subpiece && transition.source_ranges ==
+                   std::vector<GlobalDfgBitRange>{{0U, 32U}} && transition.destination_ranges ==
+                   std::vector<GlobalDfgBitRange>{{0U, 32U}};
+    })) << "The low lane route comes directly from the exact source word interval.";
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source && !transition.source->is_operation && transition.source->id == *high_value &&
+               !transition.destination.is_operation && transition.destination.id == *recomposed_value &&
+               transition.operation == PcodeOpcode::piece && transition.source_ranges ==
+                   std::vector<GlobalDfgBitRange>{{0U, 32U}} && transition.destination_ranges ==
+                   std::vector<GlobalDfgBitRange>{{32U, 64U}};
+    })) << "PIECE places the high lane in destination bits [32,64) while preserving the low lane in parallel.";
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.destination.is_operation && transition.destination.id == store->id &&
+               transition.operation == PcodeOpcode::store && transition.source &&
+               transition.source->id == *recomposed_value;
+    })) << "Both exact lane paths converge on the real memory STORE.";
+    EXPECT_FALSE(forward.incomplete) << "The finite load-to-store transfer should be completely traversable.";
+    EXPECT_GT(model.statistics.value_flow_queries, 0U);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" || span.name == "class_recovery.packed_value_flow";
+    })) << "The fixture still exercises the instrumented semantic-model operation.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct PackedCopy { unsigned char reserved[0x18]; unsigned long long source; "
+        "unsigned char reserved_20[8]; unsigned long long destination; };\n"
+        "void copy_by_lanes(PackedCopy *p) {\n"
+        "    unsigned long long word = *(unsigned long long *)((char *)p + 0x18);\n"
+        "    unsigned int low = (unsigned int)word;\n"
+        "    unsigned int high = (unsigned int)(word >> 32);\n"
+        "    unsigned long long rebuilt = ((unsigned long long)high << 32) | low;\n"
+        "    *(unsigned long long *)((char *)p + 0x28) = rebuilt;\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "PureSubpiecePieceStoreNeedsNoArtificialSink",
+        "A word is split into exact four-byte lanes, recomposed with PIECE, and written as one word. The fixture "
+        "contains no data arithmetic or artificial scalar sink; its real STORE is the only downstream use.",
+        report_functions, model,
+        {"One physical eight-byte LOAD and one physical eight-byte STORE remain visible.",
+         "SUBPIECE and PIECE expose both exact lane mappings in both read and write observations.",
+         "The backward and forward routes reach the original LOAD and real destination STORE."},
+        {"The two lane views are retained as exact subranges of their respective eight-byte accesses."},
+        {"The fixture requires a synthetic COPY or arithmetic consumer to discover either lane.",
+         "The two lanes are rendered as unrelated physical accesses or as a computed dependency."},
+        {GlobalDfgValueFlowOrigin{input.function.key, *loaded_value, graph->graph_version, {{0U, 64U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, *recomposed_value, graph->graph_version, {{0U, 64U}}}},
+        {GlobalDfgSliceOrigin{input.function.key, *loaded_value, false, graph->graph_version}});
+}
+
+/// Verifies a runtime-selected shift remains a conservative dependency on both payload and selector instead of
+/// becoming a fabricated fixed bitfield. The returned mask is a real use, but it cannot reveal a stable source lane.
+TEST(ClassRecoveryPackedIntegration, PackedDynamicShiftKeepsWholeWordAndSelectorDependencyConservative) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x821a00U;
+    const std::string function_name{"dynamic_shift_packed_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto selector = storage("register", 0x10U, 8U);
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_word = storage("unique", entry + 0x108U, 8U);
+    const auto shifted_word = storage("unique", entry + 0x110U, 8U);
+    const auto masked_value = storage("unique", entry + 0x118U, 8U);
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, address,
+                      {receiver, storage("const", 0x30U, 8U)}),
+            operation(PcodeOpcode::load, loaded_word,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::int_right, shifted_word, {loaded_word, selector}),
+            operation(PcodeOpcode::int_and, masked_value,
+                      {shifted_word, storage("const", 0x1fU, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U), {masked_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    const auto shift = find_local_graph_operation(
+        *graph, PcodeOpcode::int_right, StorageLocation{"unique", entry + 0x110U, 8U});
+    const auto load = find_local_graph_operation(
+        *graph, PcodeOpcode::load, StorageLocation{"unique", entry + 0x108U, 8U});
+    ASSERT_NE(shift, nullptr);
+    ASSERT_NE(load, nullptr);
+    ASSERT_EQ(shift->inputs.size(), 2U);
+    const auto loaded_value = find_local_operation_output(*graph, load->id);
+    const auto shifted_value = find_local_operation_output(*graph, shift->id);
+    ASSERT_TRUE(loaded_value);
+    ASSERT_TRUE(shifted_value);
+    const auto selector_value = shift->inputs[1U];
+
+    const auto model_result = class_recovery->build(*global_dfg, "dynamic-shift-packed-reader-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x30 && field.access_width_bytes == 8U &&
+               !field.logical_bits && field.bit_mappings.empty();
+    })) << "The physical eight-byte LOAD remains a whole-word observation.";
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x30 && field.access_width_bytes == 8U &&
+               (field.logical_bits || !field.bit_mappings.empty());
+    })) << "A runtime shift amount cannot justify one fixed SUBPIECE-style lane or packed bitfield.";
+
+    GlobalDfgValueFlowPolicy selector_policy;
+    selector_policy.include_selector_dependencies = true;
+    const auto payload_flow = global_dfg->forward_value_flow(
+        GlobalDfgValueFlowOrigin{input.function.key, *loaded_value, graph->graph_version, {{0U, 64U}}},
+        selector_policy);
+    EXPECT_TRUE(std::ranges::any_of(payload_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source && !transition.source->is_operation && transition.source->id == *loaded_value &&
+               !transition.destination.is_operation && transition.destination.id == *shifted_value &&
+               transition.operation == PcodeOpcode::int_right &&
+               transition.role == GlobalDfgValueFlowRole::payload &&
+               transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{0U, 64U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 64U}};
+    })) << "Every data bit may affect the result at a runtime-selected shift, but the mapping is conservative.";
+    const auto selector_flow = global_dfg->forward_value_flow(
+        GlobalDfgValueFlowOrigin{input.function.key, selector_value, graph->graph_version, {{0U, 64U}}},
+        selector_policy);
+    EXPECT_TRUE(std::ranges::any_of(selector_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source && !transition.source->is_operation && transition.source->id == selector_value &&
+               !transition.destination.is_operation && transition.destination.id == *shifted_value &&
+               transition.operation == PcodeOpcode::int_right &&
+               transition.role == GlobalDfgValueFlowRole::selector &&
+               transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support;
+    })) << "The runtime shift count is exposed as a selector dependency, never as a payload field.";
+    EXPECT_FALSE(payload_flow.incomplete);
+    EXPECT_FALSE(selector_flow.incomplete);
+    EXPECT_GT(model.statistics.value_flow_queries, 0U);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    })) << "Conservative packed projection remains inside the instrumented model build.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "unsigned long long read_selected_bits(const unsigned long long *p, unsigned long long shift) {\n"
+        "    unsigned long long raw = *(const unsigned long long *)((const char *)p + 0x30);\n"
+        "    return (raw >> shift) & 0x1f;\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "PackedDynamicShiftKeepsWholeWordAndSelectorDependencyConservative",
+        "A runtime shift selector can choose different source bits on different executions. The model retains the "
+        "whole physical word and displays separate conservative payload and selector routes, without inventing a "
+        "fixed packed-member boundary.",
+        report_functions, model,
+        {"The data operand and the runtime selector both reach the INT_RIGHT result.",
+         "The dynamic-shift value flow is conservative support, not an exact range mapping.",
+         "The semantic model retains one whole-word read and no fixed subrange projection."},
+        {"The masked result remains an integer use of the dynamic-shift result."},
+        {"The runtime selector is classified as memory payload.",
+         "A dynamic shift is rendered as an exact source-to-destination bit copy."},
+        {GlobalDfgValueFlowOrigin{input.function.key, *loaded_value, graph->graph_version, {{0U, 64U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, selector_value, graph->graph_version, {{0U, 64U}}}},
+        {}, {}, std::numeric_limits<std::size_t>::max(), selector_policy);
+}
+
+/// Verifies a selected sign-extended lane points back to the actual source sign bit without claiming that the
+/// widened value is a bitwise copy. The report preserves the one-to-many sign relationship as separate evidence.
+TEST(ClassRecoveryPackedIntegration, ProjectsUsedSignExtensionBackToItsSourceSignBit) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x821c00U;
+    const std::string function_name{"packed_sign_extension_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_byte = storage("unique", entry + 0x108U, 1U);
+    const auto sign_extended = storage("unique", entry + 0x110U, 4U);
+    const auto upper_lane = storage("unique", entry + 0x118U, 4U);
+    const auto selected_bits = storage("unique", entry + 0x120U, 4U);
+    const auto incremented = storage("unique", entry + 0x128U, 4U);
+    const auto widened_result = storage("unique", entry + 0x130U, 8U);
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, address,
+                      {receiver, storage("const", 0x38U, 8U)}),
+            operation(PcodeOpcode::load, loaded_byte,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, sign_extended, {loaded_byte}),
+            operation(PcodeOpcode::int_right, upper_lane,
+                      {sign_extended, storage("const", 8U, 4U)}),
+            operation(PcodeOpcode::int_and, selected_bits,
+                      {upper_lane, storage("const", 0xffU, 4U)}),
+            operation(PcodeOpcode::int_add, incremented,
+                      {selected_bits, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::int_zext, widened_result, {incremented}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U), {widened_result}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    const auto load = find_local_graph_operation(
+        *graph, PcodeOpcode::load, StorageLocation{"unique", entry + 0x108U, 1U});
+    const auto sign_extension = find_local_graph_operation(
+        *graph, PcodeOpcode::int_sext, StorageLocation{"unique", entry + 0x110U, 4U});
+    ASSERT_NE(load, nullptr);
+    ASSERT_NE(sign_extension, nullptr);
+    const auto loaded_value = find_local_operation_output(*graph, load->id);
+    const auto sign_extended_value = find_local_operation_output(*graph, sign_extension->id);
+    ASSERT_TRUE(loaded_value);
+    ASSERT_TRUE(sign_extended_value);
+
+    const auto model_result = class_recovery->build(*global_dfg, "packed-sign-extension-reader-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.kind == SemanticNodeKind::operation && occurrence.local_id == load->id &&
+               occurrence.function_index < model.functions.size() &&
+               model.functions[occurrence.function_index].function == input.function.key;
+    });
+    const auto value_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.kind == SemanticNodeKind::value && occurrence.local_id == *loaded_value &&
+               occurrence.function_index < model.functions.size() &&
+               model.functions[occurrence.function_index].function == input.function.key;
+    });
+    ASSERT_NE(load_occurrence, model.occurrences.end());
+    ASSERT_NE(value_occurrence, model.occurrences.end());
+    const auto load_occurrence_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.occurrences.begin(), load_occurrence));
+    const auto value_occurrence_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.occurrences.begin(), value_occurrence));
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.is_write && field.operation_occurrence == load_occurrence_index &&
+               field.byte_offset == 0x38 && field.access_width_bytes == 1U &&
+               field.logical_bits == SemanticBitRange{7U, 8U} &&
+               field.content_occurrence == value_occurrence_index;
+    })) << "The used high sign-extended lane projects back to the source byte's sign bit [7,8).";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x38 && field.access_width_bytes == 1U &&
+               !field.logical_bits;
+    })) << "The exact one-byte physical LOAD remains visible beside the selected sign-bit interpretation.";
+    EXPECT_TRUE(std::ranges::none_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x38 && field.access_width_bytes == 1U &&
+               field.logical_bits == SemanticBitRange{8U, 32U};
+    })) << "Sign-replicated destination bits cannot be mislabeled as source-memory bits beyond the byte.";
+
+    const auto flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, *loaded_value, graph->graph_version, {{0U, 8U}}});
+    EXPECT_TRUE(std::ranges::any_of(flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source && !transition.source->is_operation && transition.source->id == *loaded_value &&
+               !transition.destination.is_operation && transition.destination.id == *sign_extended_value &&
+               transition.operation == PcodeOpcode::int_sext &&
+               transition.semantics == GlobalDfgValueFlowSemantics::sign_replication &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{7U, 8U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{8U, 32U}};
+    })) << "The canonical graph keeps the one-bit-to-many-bit sign replication explicitly conservative.";
+    EXPECT_FALSE(flow.incomplete);
+    const auto projection_span = std::ranges::find(
+        spans.spans(), std::string_view{"class_recovery.packed_value_projection"},
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(projection_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(projection_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.sign_replication_projection_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "The packed projection span counts source ranges recovered through sign replication.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "int read_signed_extension_bits(const unsigned char *p) {\n"
+        "    signed char raw = *(const signed char *)((const char *)p + 0x38);\n"
+        "    unsigned int extended = (unsigned int)(int)raw;\n"
+        "    return (extended >> 8) & 0xff;\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "PackedSignExtensionProjectsToSourceSignBit",
+        "The upper byte selected from a sign-extended one-byte LOAD depends on its original sign bit. The model "
+        "projects the consumed source bit back to physical memory while retaining the one-to-many sign-extension "
+        "relation as conservative support rather than bit equality.",
+        report_functions, model,
+        {"INT_SEXT maps source sign bit [7,8) to the selected widened bits [8,32).",
+         "The semantic field points to source byte bit [7,8), not nonexistent memory bits [8,32).",
+         "The canonical value-flow relation remains sign replication with conservative precision."},
+        {"The remaining low and middle byte lanes remain separate from the sign-bit evidence."},
+        {"The source field is widened to [8,32) bits in the one-byte memory container.",
+         "Sign extension is represented as exact whole-range bit identity."},
+        {GlobalDfgValueFlowOrigin{input.function.key, *loaded_value, graph->graph_version, {{0U, 8U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, *sign_extended_value, graph->graph_version, {{8U, 32U}}}},
+        {GlobalDfgSliceOrigin{input.function.key, *loaded_value, false, graph->graph_version}});
+}
+
 /// Verifies byte-order projection preserves intra-byte bit positions and refuses to guess missing endian metadata.
 /// The paired Low P-code readers share the same two-byte container shape; only the provider's byte-order fact
 /// differs, so any layout difference must be caused by that explicit machine metadata rather than the fixture oracle.

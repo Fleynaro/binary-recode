@@ -106,6 +106,11 @@ documentation-only oracles and are never passed to the analyzer.
   physical field spans, and exact lane mappings in both traversal directions. See the
   [semantic report](reports/semantic_model/S1_13NumericTypeUsesRequireUseEvidence.md) and
   [raw graph report](reports/global_dfg/control_flow/S1_13NumericTypeUsesRequireUseEvidence.md).
+  Three P6 boundary cases complete the packed-transfer matrix: [pure SUBPIECE/PIECE recomposition](reports/semantic_model/PureSubpiecePieceStoreNeedsNoArtificialSink.md)
+  reaches one real eight-byte STORE without arithmetic or a synthetic sink; [dynamic selector flow](reports/semantic_model/PackedDynamicShiftKeepsWholeWordAndSelectorDependencyConservative.md)
+  keeps payload and selector roles separate and refuses a fixed lane; [sign-extension projection](reports/semantic_model/PackedSignExtensionProjectsToSourceSignBit.md)
+  maps consumed extended bits back to their one-bit memory source while retaining conservative sign-replication provenance.
+  Their paired raw traversal reports are in [reports/global_dfg/bitfields/](reports/global_dfg/bitfields/).
 - [class_recovery_abi_integration_tests.cppm](class_recovery_abi_integration_tests.cppm) verifies the S1.14 ABI
   boundaries: AL preservation and EAX zero-extension require explicit machine write rules; a truncated and widened
   pointer remains an opaque object view; a custom machine profile is required to bind a full XMM vector argument;

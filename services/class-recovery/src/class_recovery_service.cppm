@@ -96,18 +96,20 @@ struct ExternalCallbackRelationWork final {
     const GlobalDfgValue* callback_event_entry{};
 };
 
-/// Names one exact subrange observed after composing operations over a memory-backed value.
+/// Names one exact source-memory subrange observed after composing operations over a memory-backed value.
 struct PackedReadProjection final {
-    /// Final extracted SSA value that carries the logical field contents.
+    /// SSA source value whose bits are located in the observed memory range.
     GlobalDfgNodeRef value;
-    /// Selected bit interval in the final value occurrence.
+    /// Selected source bit interval in value; replicated sign bits remain the one source bit, not a widened interval.
     GlobalDfgBitRange value_bits;
-    /// Original LOAD bits that flow exactly into this logical value.
+    /// Original LOAD bits corresponding one-to-one with value_bits.
     GlobalDfgBitRange memory_bits;
     /// Must/may/unknown certainty accumulated along the exact projection path.
     GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
     /// Guard conjunction retained while composing the projection path.
     std::string guard{"true"};
+    /// True when the bit is observed through a one-to-many sign-replication support edge.
+    bool sign_replication_support{};
 };
 
 /// Holds one bounded worklist state while mapping memory bits through exact value-flow transitions.
@@ -2897,14 +2899,14 @@ struct DurableNodeIdentityMaterial final {
     return {std::move(identity), SemanticIdentityStability::local_fallback};
 }
 
-/// Composes exact range mappings so field recovery can see through chains such as shift, mask, and INSERT.
+/// Composes exact range mappings and records source sign bits consumed through sign extension without widening them.
 /// @param origin Full-width LOAD output in forward mode or STORE payload in backward mode.
 /// @param width_bits Physical memory access width in bits; zero disables projection.
 /// @param transitions Transparent Global DFG transitions returned for this memory value.
 /// @param forward True maps LOAD source bits to consumers; false maps STORE bits back to payload values.
 /// @param maximum_states Bound on composed paths so loops and branch fan-out remain resource-limited.
 /// @param budget_exhausted Output flag set when more path states remained after the bound was reached.
-/// @return Exact logical-value projections terminating at a computed consumer or an INSERT/STORE lane boundary.
+/// @return Exact source-memory projections terminating at a consumer or a supported sign-replication use.
 [[nodiscard]] std::vector<PackedReadProjection> compose_packed_value_projections(
     const GlobalDfgNodeRef& origin, std::uint32_t width_bits,
     const std::vector<GlobalDfgValueFlowTransition>& transitions, bool forward,
@@ -2957,6 +2959,28 @@ struct DurableNodeIdentityMaterial final {
                 transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition ||
                 transition.semantics == GlobalDfgValueFlowSemantics::inversion);
     };
+    /// Recognizes one-to-many sign support separately so replicated destination bits never become copied source bits.
+    const auto sign_replication_support = [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.role == GlobalDfgValueFlowRole::payload &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support &&
+               transition.semantics == GlobalDfgValueFlowSemantics::sign_replication &&
+               (transition.operation == PcodeOpcode::int_sext || transition.operation == PcodeOpcode::int_sright);
+    };
+    /// Checks whether a replicated destination bit actually reaches a later payload use in this query result.
+    const auto has_replicated_payload_use = [&](const GlobalDfgNodeRef& destination,
+                                                GlobalDfgBitRange replicated_bits) {
+        const auto destination_uses = outgoing.find(node_key(destination));
+        if (destination_uses == outgoing.end())
+            return false;
+        return std::ranges::any_of(destination_uses->second, [&](const GlobalDfgValueFlowTransition* use) {
+            if (!use || !use->source || use->role != GlobalDfgValueFlowRole::payload)
+                return false;
+            return std::ranges::any_of(use->source_ranges, [&](GlobalDfgBitRange used_bits) {
+                return std::max(used_bits.begin_bit, replicated_bits.begin_bit) <
+                       std::min(used_bits.end_bit, replicated_bits.end_bit);
+            });
+        });
+    };
     /// Serializes every contextual component so loop revisits do not merge distinct source ranges or guards.
     const auto state_key = [&](const PackedReadPath& path) {
         return node_key(path.value) + "/" + std::to_string(path.memory_bits.begin_bit) + "/" +
@@ -2968,17 +2992,23 @@ struct DurableNodeIdentityMaterial final {
     const auto append_projection = [](std::vector<PackedReadProjection>& output,
                                       const GlobalDfgNodeRef& value, GlobalDfgBitRange value_bits,
                                       GlobalDfgBitRange memory_bits,
-                                      GlobalDfgProofState certainty, std::string guard) {
+                                      GlobalDfgProofState certainty, std::string guard,
+                                      bool sign_replication) {
         if (value_bits.begin_bit >= value_bits.end_bit || memory_bits.begin_bit >= memory_bits.end_bit ||
             value_bits.end_bit - value_bits.begin_bit != memory_bits.end_bit - memory_bits.begin_bit)
             return;
-        const auto duplicate = std::ranges::any_of(output, [&](const PackedReadProjection& candidate) {
+        const auto duplicate = std::ranges::find_if(output, [&](const PackedReadProjection& candidate) {
             return candidate.value == value && candidate.value_bits == value_bits &&
                    candidate.memory_bits == memory_bits &&
                    candidate.certainty == certainty && candidate.guard == guard;
         });
-        if (!duplicate)
-            output.push_back(PackedReadProjection{value, value_bits, memory_bits, certainty, std::move(guard)});
+        if (duplicate == output.end()) {
+            output.push_back(PackedReadProjection{value, value_bits, memory_bits, certainty, std::move(guard),
+                                                  sign_replication});
+        } else {
+            // If an exact route and a sign-support route meet, keep the stronger provenance indicator for telemetry.
+            duplicate->sign_replication_support = duplicate->sign_replication_support || sign_replication;
+        }
     };
 
     std::vector<PackedReadProjection> projections;
@@ -3017,7 +3047,7 @@ struct DurableNodeIdentityMaterial final {
                         append_projection(projections, path.value,
                                           {overlap_begin, overlap_end},
                                           {memory_begin, memory_begin + overlap_end - overlap_begin},
-                                          path.certainty, join_guard(path.guard, transition->guard));
+                                          path.certainty, join_guard(path.guard, transition->guard), false);
                     }
                 }
                 continue;
@@ -3026,13 +3056,14 @@ struct DurableNodeIdentityMaterial final {
                 transition->source_ranges.size() != transition->destination_ranges.size())
                 continue;
             const bool exact = exact_range_mapping(*transition);
+            const bool sign_support = forward && sign_replication_support(*transition);
             const bool computed_boundary = transition->semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
                                            transition->role == GlobalDfgValueFlowRole::payload;
             const bool inserted_lane_boundary = transition->operation == PcodeOpcode::insert &&
                                                 transition->input_ordinal == 1U;
             const bool store_boundary = transition->operation == PcodeOpcode::store &&
                                         transition->destination.is_operation;
-            if (!exact && !computed_boundary)
+            if (!exact && !computed_boundary && !sign_support)
                 continue;
             for (std::size_t index = 0; index < transition->source_ranges.size(); ++index) {
                 const auto& source_range = transition->source_ranges[index];
@@ -3040,7 +3071,10 @@ struct DurableNodeIdentityMaterial final {
                 if (source_range.begin_bit >= source_range.end_bit ||
                     destination_range.begin_bit >= destination_range.end_bit ||
                     (exact && source_range.end_bit - source_range.begin_bit !=
-                                  destination_range.end_bit - destination_range.begin_bit))
+                                  destination_range.end_bit - destination_range.begin_bit) ||
+                    (sign_support &&
+                     (source_range.end_bit - source_range.begin_bit != 1U ||
+                      destination_range.end_bit - destination_range.begin_bit <= 1U)))
                     continue;
                 const auto& selected_range = forward ? source_range : destination_range;
                 const auto& mapped_range = forward ? destination_range : source_range;
@@ -3055,6 +3089,15 @@ struct DurableNodeIdentityMaterial final {
                 const auto certainty = join_certainty(path.certainty, transition->certainty);
                 auto guard = join_guard(path.guard, transition->guard);
 
+                if (sign_support) {
+                    // A sign bit can supply many extended output bits, but only when an actual payload consumer
+                    // selects that replicated region. Record the original source bit's memory location and leave
+                    // the one-to-many sign relation itself in canonical DFG provenance.
+                    if (has_replicated_payload_use(transition->destination, destination_range))
+                        append_projection(projections, path.value, {overlap_begin, overlap_end},
+                                          {memory_begin, memory_end}, certainty, std::move(guard), true);
+                    continue;
+                }
                 if (computed_boundary || inserted_lane_boundary || store_boundary) {
                     const auto& projected_value = !forward && inserted_lane_boundary
                                                       ? *transition->source : path.value;
@@ -3063,7 +3106,7 @@ struct DurableNodeIdentityMaterial final {
                                                           : GlobalDfgBitRange{overlap_begin, overlap_end};
                     append_projection(projections, projected_value, projected_value_bits,
                                       {memory_begin, memory_end}, certainty,
-                                      std::move(guard));
+                                      std::move(guard), false);
                     continue;
                 }
                 const auto& next_value = forward ? transition->destination : *transition->source;
@@ -8110,6 +8153,7 @@ public:
         std::uint64_t endian_mapping_frontier_count{};
         std::uint64_t value_memory_mapping_field_count{};
         std::uint64_t scatter_mapping_field_count{};
+        std::uint64_t sign_replication_projection_count{};
 
         for (auto& item : work) {
             const auto& graph = *item.graph;
@@ -8261,6 +8305,8 @@ public:
                         const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
                         model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
                             packed_index);
+                        if (projection.sign_replication_support)
+                            ++sign_replication_projection_count;
                         if (!model->fields[packed_index].bit_mappings.empty())
                             ++value_memory_mapping_field_count;
                         if (bit_mappings->size() > 1U)
@@ -8434,6 +8480,8 @@ public:
                                    static_cast<std::int64_t>(value_memory_mapping_field_count));
         packed_flow_span.attribute("class_recovery.scatter_mapping_field_count",
                                    static_cast<std::int64_t>(scatter_mapping_field_count));
+        packed_flow_span.attribute("class_recovery.sign_replication_projection_count",
+                                   static_cast<std::int64_t>(sign_replication_projection_count));
         packed_flow_span.attribute("class_recovery.query_count_delta",
                                    static_cast<std::int64_t>(
                                        model->statistics.value_flow_queries - packed_flow_query_start));
@@ -8465,6 +8513,8 @@ public:
                                         static_cast<std::int64_t>(value_memory_mapping_field_count)},
                        telemetry::Field{"scatter_mapping_field_count",
                                         static_cast<std::int64_t>(scatter_mapping_field_count)},
+                       telemetry::Field{"sign_replication_projection_count",
+                                        static_cast<std::int64_t>(sign_replication_projection_count)},
                        telemetry::Field{"query_count_delta", static_cast<std::int64_t>(
                                                                 model->statistics.value_flow_queries -
                                                                 packed_flow_query_start)},

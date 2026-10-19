@@ -61,6 +61,9 @@ semantic model.
   ranges and byte-reversed ranges split across physical bytes. No mapping is flattened into an unrelated interval.
   Unknown byte order and malformed ranges remain explicit frontiers. The
   packed-projection span and structured stage log report unresolved endian accesses and fields that need coordinate maps.
+  The projection stage also maps a source sign bit back to its physical bit only when an actual downstream payload use
+  intersects the replicated sign range. The field keeps the original one-bit extent while the canonical DFG relation
+  remains conservative one-to-many sign support; an aggregate span/log counter reports these projections.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
   matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed
