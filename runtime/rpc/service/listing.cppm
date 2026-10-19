@@ -470,7 +470,8 @@ public:
                        {"settings", context_.settings}});
     }
 
-    /// Returns a bounded logical listing range over canonical instructions.
+    /// Returns a bounded logical listing range over canonical instructions. XREF metadata is optional enrichment:
+    /// if its SQLite batch read fails, the visible listing rows still return with empty XREF pages.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) const {
         telemetry::Span span{"rpc.listing.range", telemetry::current_operation_id(), telemetry::SpanKind::server,
@@ -507,19 +508,51 @@ public:
         }
         const std::vector<core::Address> target_addresses(unique_targets.begin(), unique_targets.end());
         auto reference_pages = context_.reference_pages_to(target_addresses, 0U, 8U);
-        if (!reference_pages)
-            throw RpcError{-32001, "Unable to batch-read Listing XREFs: " + reference_pages.error().message};
-        if (reference_pages->size() != target_addresses.size())
-            throw RpcError{-32001, "SQLite reference batch returned an inconsistent number of address pages"};
         std::map<core::Address, core::ReferencePage> prefetched;
-        for (std::size_t index = 0U; index < target_addresses.size(); ++index)
-            prefetched.emplace(target_addresses[index], std::move((*reference_pages)[index]));
+        std::optional<core::Error> reference_error;
+        if (!reference_pages) {
+            reference_error = reference_pages.error();
+        } else if (reference_pages->size() != target_addresses.size()) {
+            reference_error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite reference batch returned an inconsistent number of address pages");
+        }
+        if (reference_error) {
+            // XREF badges are auxiliary to the instruction rows; a transient SQLite snapshot gap must not blank the
+            // Listing page. Seed every target with an empty page so row formatting does not retry the failed lookup.
+            span.attribute("recode.listing.xref.batch_status", "unavailable");
+            span.attribute("recode.error.code",
+                           std::string{core::diagnostic_code_name(reference_error->code)});
+            telemetry::log(telemetry::Severity::warning, "listing",
+                           "Listing rows returned without XREF metadata",
+                           std::array{telemetry::Field{"recode.listing.xref.batch_status", std::string{"unavailable"}},
+                                      telemetry::Field{"recode.listing.xref.batch_address_count",
+                                                       static_cast<std::int64_t>(target_addresses.size())},
+                                      telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(reference_error->code)}}});
+            for (const auto& address : target_addresses)
+                prefetched.emplace(address, core::ReferencePage{});
+        } else {
+            span.attribute("recode.listing.xref.batch_status", "available");
+            for (std::size_t index = 0U; index < target_addresses.size(); ++index)
+                prefetched.emplace(target_addresses[index], std::move((*reference_pages)[index]));
+        }
         span.attribute("recode.listing.xref.batch_address_count", static_cast<std::int64_t>(target_addresses.size()));
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
-            entries.push_back(listing_row_value(context_.listing_rows[position], position, &prefetched));
+            auto entry = listing_row_value(context_.listing_rows[position], position, &prefetched);
+            if (reference_error) {
+                // Omit unavailable counts so callers can distinguish a failed preview from a true zero-reference row.
+                auto& fields = entry.object();
+                fields.erase("xrefCount");
+                fields.erase("xrefsTruncated");
+                if (auto* function = entry.find("function"); function != nullptr && function->is_object())
+                    function->object().erase("xrefCount");
+            }
+            entries.push_back(std::move(entry));
         }
-        span.result(end < context_.listing_rows.size() ? "page_returned_more_rows" : "page_reached_end");
+        const auto page_result = end < context_.listing_rows.size() ? "page_returned_more_rows" : "page_reached_end";
+        span.result(reference_error ? std::string{page_result} + "_without_xrefs" : page_result);
         return object({{"imageId", context_.image_id},
                        {"startPosition", static_cast<std::int64_t>(begin)},
                        {"endPosition", static_cast<std::int64_t>(end)},

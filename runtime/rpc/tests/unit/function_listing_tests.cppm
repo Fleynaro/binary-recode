@@ -8,6 +8,8 @@ export module recode.runtime.rpc.tests.function_listing;
 
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.listing;
+import recode.runtime.rpc.service.listing_row;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -29,6 +31,77 @@ TEST(RuntimeRpcListing, PresentationFieldsUseSpacedBytesAndOperands) {
     EXPECT_EQ(body.at("bytes").string(), "48 8B 41 10");
     EXPECT_EQ(body.at("operands").string(), "RAX, [RCX+10h]");
     EXPECT_EQ(body.at("kind").string(), "instruction");
+}
+
+/// Verifies a temporary SQLite XREF batch failure leaves the canonical Listing rows available to the frontend.
+TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
+    const core::Address function_address{core::AddressSpaceId{"ram"}, 0x1000U};
+    core::FunctionSnapshot function{
+        .key = core::FunctionKey{core::EntityId{"function.fixture"}, function_address},
+        .name = "fixture_function",
+    };
+    std::vector<core::FunctionSnapshot> functions{function};
+    std::vector<core::Instruction> instructions;
+    std::vector<core::Symbol> symbols;
+    std::vector<rpc_service::ListingRow> rows{{.function_header = true, .function_index = 0U}};
+    std::vector<std::size_t> instruction_positions;
+    std::map<core::Address, std::size_t> instruction_index_by_address;
+    const std::string image_id{"image.fixture"};
+    std::uint64_t listing_version{1U};
+    JsonValue::Array bookmarks;
+    JsonValue::Array breakpoints;
+    JsonValue settings{rpc_service::ListingRpcService::default_settings()};
+    std::uint64_t marker_sequence{};
+    std::uint64_t service_timestamp{};
+
+    /// Returns a deterministic projection error for the transient unavailable-XREF condition exercised by this test.
+    const auto failed_reference_batch = [](std::span<const core::Address>, std::size_t,
+                                           std::size_t) -> core::Result<std::vector<core::ReferencePage>> {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "fixture reference snapshot is temporarily unavailable"));
+    };
+    /// Supplies the minimum valid function-header presentation data required by the real Listing range endpoint.
+    const auto format_function = [](const core::FunctionSnapshot& value) {
+        return object({{"id", value.key.entity.value()}, {"name", value.name}});
+    };
+    rpc_service::ListingRpcService endpoint{rpc_service::ListingRpcContext{
+        functions,
+        instructions,
+        symbols,
+        rows,
+        instruction_positions,
+        instruction_index_by_address,
+        image_id,
+        listing_version,
+        bookmarks,
+        breakpoints,
+        settings,
+        marker_sequence,
+        service_timestamp,
+        [](const JsonValue&) {},
+        [](std::string_view) { return core::Address{core::AddressSpaceId{"ram"}, 0x1000U}; },
+        [](const core::Address&) { return std::string{"ram:0x1000"}; },
+        format_function,
+        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        {},
+        {},
+        {},
+        {},
+        {},
+        failed_reference_batch,
+        {},
+        {},
+    }};
+
+    const auto response = endpoint.listing_range(
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{1}}}));
+
+    ASSERT_EQ(response.at("entries").array().size(), 1U);
+    const auto& entry = response.at("entries").array().front();
+    EXPECT_EQ(entry.at("kind").string(), "function-header");
+    EXPECT_TRUE(entry.at("function").at("xrefs").array().empty());
+    EXPECT_EQ(entry.at("function").find("xrefCount"), nullptr)
+        << "an unavailable reference count must not masquerade as a legitimate zero";
 }
 
 /// Verifies native High CFG slots and phi input ordinals survive the RPC graph projection and simplification.
