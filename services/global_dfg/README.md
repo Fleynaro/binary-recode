@@ -336,7 +336,8 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   after a recursive call, open or indirect targets, local loops, and other general output SCCs remain on bounded
   fallback. Other recursive call-summary expansion retains its stack-safe ceiling of 256. Explicit slices can follow
   deeper parent-linked routes. Backward and forward slices pair call frames, but this is not yet a universal
-  matched-return engine for every query family.
+  matched-return engine for every query family. A same-service source-revision regression verifies that replacing one
+  recursive component member discards its old return producer from the next fixed point and traversal.
 - Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
   general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.
 - Snapshot reload and a one-million combined-node query benchmark are covered. The benchmark also exercises a

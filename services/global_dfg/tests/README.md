@@ -196,6 +196,11 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   [report](reports/interprocedural/GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn.md) shows the
   merged CFG, fixed-point outcome, and traversal from the caller's RAX effect. Computed transforms after recursive
   calls, indirect/open component edges, local loops, and more complex recursive SCCs remain on the bounded reference path.
+  `ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer` queries a grounded A/B component, replaces B in the
+  same service under a new graph revision, and checks that the fixed-point span, result, recursive-reference result,
+  and caller-rooted traversal all use the replacement producer. Its
+  [report](reports/interprocedural/ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer.md) shows the current
+  call graph and terminal paths; assertions compare the pre/post producer identities and reject the stale revision.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

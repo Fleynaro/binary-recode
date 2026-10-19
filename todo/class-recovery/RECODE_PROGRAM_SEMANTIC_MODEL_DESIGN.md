@@ -1797,6 +1797,15 @@ ungrounded cycle fixtures cover those conservative cases. MSVC `/bigobj` is enab
 growth crossed the default COFF section limit. This remains a constant-base identity equation, not the shared recursive
 value/MemorySSA lattice, computed recursive equations, widening, or certification invalidation; G06 and P8 remain open.
 
+2026-10-19 P8 continuation: `ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer` exercises invalidation
+after a completed multi-function return summary. The test queries an A <-> B SCC, republishes B's body at the same
+function identity with a different constant base, and checks that the next fixed point uses the new B graph revision
+and retains A's unchanged base. The summary span must still report a complete two-edge component; the
+`recursive_reference` result and caller-rooted backward/forward traversals must agree with the installed revision, and
+no old B producer may appear in the result or traversal. The report renders the post-replacement graph and paths.
+This verifies graph-revision/index refresh for this bounded constant-base solver, not general may-fact epochs or
+certification invalidation when new target/alias alternatives appear; deterministic widening and full G06 remain open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections
