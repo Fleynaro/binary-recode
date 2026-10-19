@@ -1783,16 +1783,19 @@ so this does not close G06 or P8.
 
 2026-10-19 P8 continuation: the grounded identity-return solver now supports multi-function SCCs with branching
 recursive-call topology. Each member's reachable direct call sites must target exactly one member of the same pinned
-SCC, and every call must have an exclusive acyclic post-call continuation consisting only of branch routing and
-RETURN. A deterministic bounded BFS finds one root-to-terminal-member witness path for provenance; all internal
-recursive call edges are cut simultaneously during exit enumeration and checked as possible cycle frontiers. The
-positive A -> B/C -> A fixture verifies four exact recursive edges and all three independently grounded base
-producers against `recursive_reference`; its graph report traverses from the caller RAX effect to every terminal.
-The paired merged-continuation fixture confirms that joining sibling call results at one RETURN still declines the
-summary and keeps A's grounded base beside Unknown. MSVC `/bigobj` is enabled for the Global DFG library and its
-aggregate tests after this growth crossed the default COFF section limit. This remains a constant-base identity
-equation, not the shared recursive value/MemorySSA lattice, computed recursive equations, widening, or certification
-invalidation; G06 and P8 remain open.
+SCC, and every call must have an acyclic post-call continuation consisting only of branch routing and RETURN. These
+continuations may converge: the local exit resolver walks backward over every incoming CFG edge separately, so an
+identity-only join is a union of path alternatives rather than an unmodeled computed PHI. Grounding is proven by a
+separate entry-to-return walk that avoids every recursive-call block, so a base constant may share the final RETURN
+block with recursive results without falsely appearing cyclic. A deterministic bounded BFS finds one
+root-to-terminal-member witness path for provenance; all internal recursive call edges are cut simultaneously during
+exit enumeration and checked as possible cycle frontiers. The positive A -> B/C -> A fixture verifies four exact
+recursive edges and all three independently grounded base producers against `recursive_reference`; a second positive
+fixture joins sibling call results and a base value at one RETURN, verifying the complete summary and bounded traversal.
+Computed operations after a recursive call still decline the structural proof; the existing transform fallback and
+ungrounded cycle fixtures cover those conservative cases. MSVC `/bigobj` is enabled for the Global DFG library and its aggregate tests after this
+growth crossed the default COFF section limit. This remains a constant-base identity equation, not the shared recursive
+value/MemorySSA lattice, computed recursive equations, widening, or certification invalidation; G06 and P8 remain open.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 

@@ -331,11 +331,12 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   value/effect queries return explicit Unknown at their depth/cycle boundary. Exact direct CALL/RETURN register relays
   use the iterative matched-continuation summary and are tested at 10,000 functions. Grounded self-recursive and
   multi-function return summaries solve a bounded constant-base identity equation. Multi-function SCC members can
-  have several mutually exclusive direct calls when each call's post-call route is disjoint through RETURN; shared
-  post-call merges, transformations, open or indirect targets, local loops, and other general output SCCs remain on
-  bounded fallback. Other recursive call-summary expansion retains its
-  stack-safe ceiling of 256. Explicit slices can follow deeper parent-linked routes. Backward
-  and forward slices pair call frames, but this is not yet a universal matched-return engine for every query family.
+  have several direct calls, including identity-return paths that converge at a shared RETURN; the path-sensitive exit
+  resolver enumerates each incoming route before the component solver unions grounded alternatives. Computed operations
+  after a recursive call, open or indirect targets, local loops, and other general output SCCs remain on bounded
+  fallback. Other recursive call-summary expansion retains its stack-safe ceiling of 256. Explicit slices can follow
+  deeper parent-linked routes. Backward and forward slices pair call frames, but this is not yet a universal
+  matched-return engine for every query family.
 - Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
   general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.
 - Snapshot reload and a one-million combined-node query benchmark are covered. The benchmark also exercises a

@@ -1,6 +1,6 @@
-# Global DFG Integration Report: BranchingMutualRecursiveReturnMergeRemainsConservative
+# Global DFG Integration Report: GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn
 
-A chooses between B and C, then both call results merge at one shared RETURN. A has its own constant base case. Since this currently requires a PHI equation across recursive call sites, the summary solver must decline and leave the cycle unresolved.
+A chooses among a grounded base, B, and C, then all three RAX alternatives merge at one shared RETURN. The path-sensitive exit resolver must preserve each incoming alternative and the grounded component summary must resolve the shared join without treating it as a computed value.
 
 ## Call graph
 
@@ -52,10 +52,11 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ## Query observations
 
-- A branches to B or C, and both call results enter the same RETURN block.
-- The component proof identifies the shared continuation as an ambiguous merge and reports member_shape_unproven.
-- The ordinary resolver retains A's exact grounded base value and an Unknown recursive frontier.
-- This fixture keeps the fixed-point proof conservative until it can model the merged call-result PHI.
+- A branches to B, C, or its grounded base; all three paths enter the same RETURN block.
+- The exit resolver walks backward over every incoming CFG edge, so the shared join contributes each path alternative without inventing an exact copy.
+- The bounded component fixed point cuts all four exact SCC call edges and returns A's grounded base as a May value.
+- The summary result is complete; bounded graph traversal reaches the grounded producer and reports its cycle limit separately.
+- Computed operations after a recursive CALL remain outside this identity-only proof and are covered by the transform fallback report.
 
 ## Function merged_branching_return_A
 
@@ -79,15 +80,15 @@ uint64_t return_A(uint64_t value) {
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
 | ram:0x2f6000 | 0 | INT_EQUAL | u_20:1 | RCX, 0x0:8 |
-| ram:0x2f6001 | 0 | CBRANCH | — | 0x2f6009:8, u_20:1 |
+| ram:0x2f6001 | 0 | CBRANCH | — | 0x2f6008:8, u_20:1 |
 | ram:0x2f6002 | 0 | INT_EQUAL | u_20:1 | RCX, 0x1:8 |
 | ram:0x2f6003 | 0 | CBRANCH | — | 0x2f6006:8, u_20:1 |
 | ram:0x2f6004 | 0 | CALL | — | 0x2f6100:8 |
-| ram:0x2f6005 | 0 | BRANCH | — | 0x2f6008:8 |
+| ram:0x2f6005 | 0 | BRANCH | — | 0x2f600a:8 |
 | ram:0x2f6006 | 0 | CALL | — | 0x2f6200:8 |
-| ram:0x2f6007 | 0 | BRANCH | — | 0x2f6008:8 |
-| ram:0x2f6008 | 0 | RETURN | — | 0x0:8 |
-| ram:0x2f6009 | 0 | COPY | RAX | 0xd4:8 |
+| ram:0x2f6007 | 0 | BRANCH | — | 0x2f600a:8 |
+| ram:0x2f6008 | 0 | COPY | RAX | 0xd4:8 |
+| ram:0x2f6009 | 0 | BRANCH | — | 0x2f600a:8 |
 | ram:0x2f600a | 0 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
@@ -101,17 +102,18 @@ F0_B3["B3\nram:0x2f6004 … ram:0x2f6004\nops=1"]
 F0_B4["B4\nram:0x2f6005 … ram:0x2f6005\nops=1"]
 F0_B5["B5\nram:0x2f6006 … ram:0x2f6006\nops=1"]
 F0_B6["B6\nram:0x2f6007 … ram:0x2f6007\nops=1"]
-F0_B7["B7\nram:0x2f6008 … ram:0x2f6008\nops=1"]
-F0_B8["B8\nram:0x2f6009 … ram:0x2f600a\nops=2"]
+F0_B7["B7\nram:0x2f6008 … ram:0x2f6009\nops=2"]
+F0_B8["B8\nram:0x2f600a … ram:0x2f600a\nops=1"]
 F0_ENTRY -->|entry e1| F0_B1
-F0_B1 -->|e2 taken / in-slot 0| F0_B8
+F0_B1 -->|e2 taken / in-slot 0| F0_B7
 F0_B1 -->|e3 fallthrough / in-slot 0| F0_B2
 F0_B2 -->|e4 taken / in-slot 0| F0_B5
 F0_B2 -->|e5 fallthrough / in-slot 0| F0_B3
 F0_B3 -->|e6 unconditional / in-slot 0| F0_B4
-F0_B4 -->|e7 unconditional / in-slot 0| F0_B7
+F0_B4 -->|e7 unconditional / in-slot 0| F0_B8
 F0_B5 -->|e8 unconditional / in-slot 0| F0_B6
-F0_B6 -->|e9 unconditional / in-slot 1| F0_B7
+F0_B6 -->|e9 unconditional / in-slot 1| F0_B8
+F0_B7 -->|e10 unconditional / in-slot 2| F0_B8
 class F0_ENTRY entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
@@ -122,14 +124,15 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B8 | 0 | taken | RCX == 0x0:8 | no |
+| e2 | B1 | 0 | B7 | 0 | taken | RCX == 0x0:8 | no |
 | e3 | B1 | 1 | B2 | 0 | fallthrough | RCX != 0x0:8 | no |
 | e4 | B2 | 0 | B5 | 0 | taken | RCX == 0x1:8 | no |
 | e5 | B2 | 1 | B3 | 0 | fallthrough | RCX != 0x1:8 | no |
 | e6 | B3 | 0 | B4 | 0 | unconditional | true | no |
-| e7 | B4 | 0 | B7 | 0 | unconditional | true | no |
+| e7 | B4 | 0 | B8 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 0 | unconditional | true | no |
-| e9 | B6 | 0 | B7 | 1 | unconditional | true | no |
+| e9 | B6 | 0 | B8 | 1 | unconditional | true | no |
+| e10 | B7 | 0 | B8 | 2 | unconditional | true | no |
 </details>
 
 ### Local DFG
@@ -141,7 +144,7 @@ F0_V4["V4 local entry\nRCX"]
 class F0_V4 entryPoint;
 F0_V5["V5 constant\n0x0:8\n0x0"]
 class F0_V5 constantValue;
-F0_V6["V6 constant\n0x2f6009:8\n0x2f6009"]
+F0_V6["V6 constant\n0x2f6008:8\n0x2f6008"]
 class F0_V6 constantValue;
 F0_V7["V7 constant\n0x1:8\n0x1"]
 class F0_V7 constantValue;
@@ -149,7 +152,7 @@ F0_V8["V8 constant\n0x2f6006:8\n0x2f6006"]
 class F0_V8 constantValue;
 F0_V9["V9 constant\n0x2f6100:8\n0x2f6100"]
 class F0_V9 constantValue;
-F0_V10["V10 constant\n0x2f6008:8\n0x2f6008"]
+F0_V10["V10 constant\n0x2f600a:8\n0x2f600a"]
 class F0_V10 constantValue;
 F0_V11["V11 constant\n0x2f6200:8\n0x2f6200"]
 class F0_V11 constantValue;
@@ -163,8 +166,8 @@ F0_O5["O5 CALL\nB3"]
 F0_O6["O6 BRANCH\nB4"]
 F0_O7["O7 CALL\nB5"]
 F0_O8["O8 BRANCH\nB6"]
-F0_O9["O9 RETURN\nB7"]
-F0_O10["O10 COPY\nB8"]
+F0_O9["O9 COPY\nB7"]
+F0_O10["O10 BRANCH\nB7"]
 F0_O11["O11 RETURN\nB8"]
 F0_V4 -->|input 0| F0_O1
 F0_V5 -->|input 1| F0_O1
@@ -178,9 +181,9 @@ F0_V9 -->|input 0| F0_O5
 F0_V10 -->|input 0| F0_O6
 F0_V11 -->|input 0| F0_O7
 F0_V10 -->|input 0| F0_O8
-F0_V5 -->|input 0| F0_O9
-F0_V12 -->|input 0| F0_O10
-F0_O10 -->|writes RAX| F0_V3
+F0_V12 -->|input 0| F0_O9
+F0_O9 -->|writes RAX| F0_V3
+F0_V10 -->|input 0| F0_O10
 F0_V5 -->|input 0| F0_O11
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -199,9 +202,9 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 | O6 | B4 | ram:0x2f6005 + 0 | BRANCH | V10 | — | ((true && RCX != 0x0:8) && RCX != 0x1:8) | exact under CFG |
 | O7 | B5 | ram:0x2f6006 + 0 | CALL | V11 | — | ((true && RCX != 0x0:8) && RCX == 0x1:8) | exact under CFG |
 | O8 | B6 | ram:0x2f6007 + 0 | BRANCH | V10 | — | ((true && RCX != 0x0:8) && RCX == 0x1:8) | exact under CFG |
-| O9 | B7 | ram:0x2f6008 + 0 | RETURN | V5 | — | (((true && RCX != 0x0:8) && RCX != 0x1:8) \|\| ((true && RCX != 0x0:8) && RCX == 0x1:8)) | exact under CFG |
-| O10 | B8 | ram:0x2f6009 + 0 | COPY | V12 | V3 | (true && RCX == 0x0:8) | exact under CFG |
-| O11 | B8 | ram:0x2f600a + 0 | RETURN | V5 | — | (true && RCX == 0x0:8) | exact under CFG |
+| O9 | B7 | ram:0x2f6008 + 0 | COPY | V12 | V3 | (true && RCX == 0x0:8) | exact under CFG |
+| O10 | B7 | ram:0x2f6009 + 0 | BRANCH | V10 | — | (true && RCX == 0x0:8) | exact under CFG |
+| O11 | B8 | ram:0x2f600a + 0 | RETURN | V5 | — | (((true && RCX != 0x0:8) && RCX != 0x1:8) \|\| ((true && RCX != 0x0:8) && RCX == 0x1:8) \|\| (true && RCX == 0x0:8)) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -213,14 +216,14 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | u_20:1 | O1 | — |  | yes |
 | V2 | SSA output | u_20:1 | O3 | — |  | yes |
-| V3 | SSA output | RAX | O10 | — |  | yes |
+| V3 | SSA output | RAX | O9 | — |  | yes |
 | V4 | local entry | RCX | — | — |  | yes |
 | V5 | constant | 0x0:8 | — | 0x0 |  | yes |
-| V6 | constant | 0x2f6009:8 | — | 0x2f6009 |  | yes |
+| V6 | constant | 0x2f6008:8 | — | 0x2f6008 |  | yes |
 | V7 | constant | 0x1:8 | — | 0x1 |  | yes |
 | V8 | constant | 0x2f6006:8 | — | 0x2f6006 |  | yes |
 | V9 | constant | 0x2f6100:8 | — | 0x2f6100 |  | yes |
-| V10 | constant | 0x2f6008:8 | — | 0x2f6008 |  | yes |
+| V10 | constant | 0x2f600a:8 | — | 0x2f600a |  | yes |
 | V11 | constant | 0x2f6200:8 | — | 0x2f6200 |  | yes |
 | V12 | constant | 0xd4:8 | — | 0xd4 |  | yes |
 </details>
@@ -586,23 +589,23 @@ Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **10
 
 ```mermaid
 graph LR
-F0_V3(["merged_branching_return_A / V3 SSA output<br/>RAX<br/>def O10"])
+F0_V3(["merged_branching_return_A / V3 SSA output<br/>RAX<br/>def O9"])
 F0_V12(["merged_branching_return_A / V12 constant<br/>0xd4:8<br/>0xd4"])
 class F0_V12 constantValue;
-F0_O10["merged_branching_return_A / O10 COPY<br/>ram:0x2f6009<br/>writes RAX<br/>inputs 0xd4:8"]
+F0_O9["merged_branching_return_A / O9 COPY<br/>ram:0x2f6008<br/>writes RAX<br/>inputs 0xd4:8"]
 F3_V1(("merged_branching_return_caller / V1 call effect<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
 class F3_V1 traversalOrigin;
 F1_O1["merged_branching_return_B / O1 CALL<br/>ram:0x2f6100<br/>inputs 0x2f6000:8"]
 F2_O1["merged_branching_return_C / O1 CALL<br/>ram:0x2f6200<br/>inputs 0x2f6000:8"]
-F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
-F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
-F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
-F0_O10 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
-F0_O10 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
-F0_O10 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
-F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O10
-F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O10
-F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O10
+F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
+F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
+F3_V1 -.->|call effect / return state / may / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V3
+F0_O9 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
+F0_O9 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
+F0_O9 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_V12
+F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_B@ram:3105024&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O9
+F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;merged_branching_return_C@ram:3105280&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O9
+F0_V3 -->|value / def-use / must / &#40;target&#40;merged_branching_return_A@ram:3104768&#41; &amp;&amp; &#40;&#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 != 0x1:8&#41; &#124;&#124; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &amp;&amp; register:8:8 == 0x1:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41; / call chain merged_branching_return_caller@ram:3105536/g:4/call:3105536:0| F0_O9
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F3_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: merged_branching_return_B / O1 CALL<br/>ram:0x2f6100<br/>inputs 0x2f6000:8<br/>guard: unknown<br/>call chain: merged_branching_return_caller@ram:3105536/g:4/call:3105536:0<br/>certainty: unknown"}}

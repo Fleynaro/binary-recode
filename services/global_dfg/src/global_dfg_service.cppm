@@ -9606,11 +9606,11 @@ private:
             /// Exact component member reached by this call under the pinned target snapshot.
             std::string callee_key;
         };
-        /// Mutually exclusive recursive routes proven for this function; may contain more than one call site.
+        /// Exact recursive call routes whose unchanged return values are enumerated independently by exit queries.
         std::vector<RecursiveCall> recursive_calls;
         /// Bounded graph rows inspected by the structural proof and reserved from the query work budget.
         std::size_t proof_work_item_count{};
-        /// True when this member has a RETURN route that does not depend on its recursive call result.
+        /// True when some RETURN is reachable without executing any recursive component call in this member.
         bool has_independent_return{};
     };
 
@@ -9620,7 +9620,8 @@ private:
     /// @param policy Pinned call-target view used to reject residual or retargeted recursion edges.
     /// @param component_member_keys Exact function identities allowed as recursive targets for this component.
     /// @return A proof record only when the local CFG is complete, acyclic, and every component call is an exact
-    ///         exclusive return route that relays that call's value unchanged.
+    ///         return route that relays that call's value unchanged. Routes may converge at a shared RETURN because
+    ///         the path-sensitive exit resolver enumerates each predecessor route separately.
     /// @post Every recursive continuation returns the call's same register state; base exits remain independently
     ///       resolvable when present, so a component solver can reject cycles without grounded values.
     [[nodiscard]] std::optional<ProvenGroundedRecursiveReturn> proven_grounded_recursive_return_locked(
@@ -9750,6 +9751,7 @@ private:
 
         std::vector<ProvenGroundedRecursiveReturn::RecursiveCall> recursive_calls;
         recursive_calls.reserve(graph.call_boundaries.size());
+        std::unordered_set<GlobalDfgId> recursive_call_blocks;
         std::unordered_set<GlobalDfgId> recursive_continuation_blocks;
         for (const auto& boundary : graph.call_boundaries) {
             const auto call_operation = operations_by_id.find(boundary.operation);
@@ -9768,8 +9770,9 @@ private:
                 !component_member_keys.contains(recursive_targets.front()))
                 return std::nullopt;
 
-            // Prove this call's suffix is exclusive to this call. If a base or sibling-call route can enter the same
-            // suffix, its return value would require a PHI equation that this bounded fixed point does not model.
+            // Keep the post-call suffix so its operations can be checked below. Sibling calls and ordinary base paths
+            // may share a suffix: resolve_function_exit_locked walks backward over each incoming CFG edge separately,
+            // so an identity-only merge becomes a conservative union of path alternatives without a synthetic PHI.
             std::unordered_set<GlobalDfgId> this_continuation_blocks;
             std::deque<GlobalDfgId> continuation_worklist;
             const auto first_successors = successors.find(boundary.block);
@@ -9791,33 +9794,34 @@ private:
                 }))
                 return std::nullopt;
 
-            std::deque<GlobalDfgId> without_call_worklist{*entry_block};
-            std::unordered_set<GlobalDfgId> reachable_without_call;
-            while (!without_call_worklist.empty()) {
-                const auto block_id = without_call_worklist.front();
-                without_call_worklist.pop_front();
-                if (block_id == boundary.block || !reachable_without_call.insert(block_id).second)
-                    continue;
-                if (!add_work(1U))
-                    return std::nullopt;
-                if (const auto next = successors.find(block_id); next != successors.end())
-                    without_call_worklist.insert(without_call_worklist.end(), next->second.begin(), next->second.end());
-            }
-            if (std::ranges::any_of(this_continuation_blocks, [&](GlobalDfgId block_id) {
-                    return reachable_without_call.contains(block_id);
-                }))
-                return std::nullopt;
-
+            recursive_call_blocks.insert(boundary.block);
             recursive_continuation_blocks.insert(this_continuation_blocks.begin(), this_continuation_blocks.end());
             recursive_calls.push_back(ProvenGroundedRecursiveReturn::RecursiveCall{
                 &boundary, recursive_targets.front()});
+        }
+
+        // A base path can share the same final RETURN block as recursive call paths. Prove grounding by asking
+        // whether entry can reach any return after deleting all recursive-call blocks, rather than by comparing
+        // return-block IDs against the union of call suffixes.
+        std::deque<GlobalDfgId> independent_worklist{*entry_block};
+        std::unordered_set<GlobalDfgId> independently_reachable_blocks;
+        while (!independent_worklist.empty()) {
+            const auto block_id = independent_worklist.front();
+            independent_worklist.pop_front();
+            if (recursive_call_blocks.contains(block_id) ||
+                !independently_reachable_blocks.insert(block_id).second)
+                continue;
+            if (!add_work(1U))
+                return std::nullopt;
+            if (const auto next = successors.find(block_id); next != successors.end())
+                independent_worklist.insert(independent_worklist.end(), next->second.begin(), next->second.end());
         }
 
         const bool has_recursive_return = std::ranges::any_of(return_blocks, [&](GlobalDfgId block_id) {
             return recursive_continuation_blocks.contains(block_id);
         });
         const bool has_independent_return = std::ranges::any_of(return_blocks, [&](GlobalDfgId block_id) {
-            return !recursive_continuation_blocks.contains(block_id);
+            return independently_reachable_blocks.contains(block_id);
         });
         if (!has_recursive_return)
             return std::nullopt;

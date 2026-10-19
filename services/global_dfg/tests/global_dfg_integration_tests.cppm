@@ -3121,11 +3121,11 @@ TEST(GlobalDfgLowPcodeReports, GroundedBranchingMutualRecursiveReturnComponentUs
 
     std::vector<std::string> query_observations{
         "The SCC is not one successor cycle: A has separate branches to B and C, while both B and C call back to A.",
-        "A's two recursive call sites have disjoint local return continuations, so each CALL result reaches RETURN unchanged without a PHI merge.",
+        "A's two recursive call sites use disjoint return paths, while B and C each relay their result through an unchanged direct call.",
         "The fixed point retains the grounded A, B, and C base producers as May values and preserves the caller's exact target selector.",
         "The recursive-reference evaluator contains all three base producers plus its explicit cycle frontier.",
         "Backward traversal from the caller's RAX effect reaches each terminal producer; forward traversal reaches the local consumer.",
-        "A shared post-call merge, indirect/open SCC target, arithmetic after CALL, and ungrounded component remain conservative."};
+        "Shared identity-only return merges are also supported; computed transforms, indirect/open SCC targets, and ungrounded components remain conservative."};
     report::verify_function_report(
         service, "GroundedBranchingMutualRecursiveReturnComponentUsesEveryBaseValue",
         "A has a base return and two mutually exclusive recursive routes: one calls B and one calls C. B and C each have a base return and recurse to A. Each recursive CALL result is returned unchanged on a disjoint CFG continuation, so the SCC fixed point should collect all three grounded constants.",
@@ -3156,10 +3156,10 @@ uint64_t return_C(uint64_t value) {
         std::move(query_observations), false, {}, {}, {traversal_origin}, true);
 }
 
-/// Verifies a branching SCC with merged post-call routes falls back instead of inventing an exact relay equation.
-/// A's B and C calls join at one RETURN block; because that merge needs an unmodeled PHI equation, the solver must
-/// retain the recursive Unknown frontier even though A has an independent grounded base return.
-TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConservative) {
+/// Verifies a branching SCC whose recursive identity results merge at one shared RETURN block.
+/// Backward exit resolution enumerates each predecessor path, so the fixed point can retain A's grounded base value
+/// while cutting only exact recursive frontiers instead of rejecting a harmless PHI join.
+TEST(GlobalDfgLowPcodeReports, GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn) {
     constexpr std::uint64_t function_a_entry = 0x2f6000U;
     constexpr std::uint64_t function_b_entry = 0x2f6100U;
     constexpr std::uint64_t function_c_entry = 0x2f6200U;
@@ -3168,7 +3168,7 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     const auto rax = storage("register", 0x00U, 8U);
     const auto condition = storage("unique", 0x20U, 1U);
 
-    // The two recursive call outputs join at one RETURN, deliberately requiring a PHI that this solver does not model.
+    // Both recursive results and the base constant join at one RETURN; no instruction changes RAX on either call path.
     LowPcodeFixture function_a_fixture{"merged_branching_return_A", function_a_entry};
     function_a_fixture.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
     function_a_fixture.cbranch("base_case", condition);
@@ -3179,11 +3179,11 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     function_a_fixture.label("call_C");
     function_a_fixture.call(function_c_entry);
     function_a_fixture.branch("shared_return");
-    function_a_fixture.label("shared_return");
-    function_a_fixture.return_from_function();
     function_a_fixture.label("base_case");
     const auto terminal_copy_address =
         function_a_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", 0xd4U, 8U)}));
+    function_a_fixture.branch("shared_return");
+    function_a_fixture.label("shared_return");
     function_a_fixture.return_from_function();
     const auto function_a = function_a_fixture.finish();
 
@@ -3214,7 +3214,11 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     ASSERT_TRUE(graph_b);
     ASSERT_TRUE(graph_c);
     ASSERT_TRUE(caller_graph);
+    const auto* call_b_to_a = find_direct_call(**graph_b, function_a_entry);
+    const auto* call_c_to_a = find_direct_call(**graph_c, function_a_entry);
     const auto* caller_call = find_direct_call(**caller_graph, function_a_entry);
+    ASSERT_NE(call_b_to_a, nullptr);
+    ASSERT_NE(call_c_to_a, nullptr);
     ASSERT_NE(caller_call, nullptr);
     const auto caller_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
         return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
@@ -3228,10 +3232,8 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     const auto result = service.resolve_call_output(caller_call->id,
                                                     GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(result);
-    ASSERT_TRUE(result->has_unresolved_remainder);
-    EXPECT_TRUE(std::ranges::any_of(result->alternatives, [](const auto& alternative) {
-        return alternative.value.kind == GlobalDfgValueKind::unknown;
-    }));
+    ASSERT_FALSE(result->has_unresolved_remainder) << result->incomplete_reason;
+    ASSERT_EQ(result->alternatives.size(), 1U);
     const auto component_span = std::ranges::find_if(summary_spans.spans(), [](const auto& captured) {
         return captured.name == "global_dfg.solve_grounded_recursive_return_component";
     });
@@ -3239,7 +3241,12 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const auto& attribute) {
         return attribute.key == "recode.global_dfg.recursive_return.outcome" &&
                std::holds_alternative<std::string>(attribute.value) &&
-               std::get<std::string>(attribute.value) == "member_shape_unproven";
+               std::get<std::string>(attribute.value) == "complete";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recursive_return.recursive_edge_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 4;
     }));
 
     const auto terminal_operation = std::ranges::find_if((*graph_a)->operations, [&](const auto& candidate) {
@@ -3254,8 +3261,27 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     EXPECT_TRUE(std::ranges::any_of(result->alternatives, [&](const auto& alternative) {
         return alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
                alternative.value.graph_version == (*graph_a)->graph_version &&
+               alternative.value.value_id == std::optional<GlobalDfgId>{terminal_value->id} &&
+               alternative.certainty == GlobalDfgProofState::may;
+    })) << "The recursive join must resolve to A's real finite base value.";
+
+    // Recursive-reference mode is the differential oracle and must preserve its explicit cycle frontier.
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    reference_policy.maximum_call_depth = 12U;
+    reference_policy.maximum_visited_states = 4096U;
+    const auto reference = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}},
+                                                       reference_policy);
+    ASSERT_TRUE(reference);
+    ASSERT_TRUE(reference->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
+               alternative.value.graph_version == (*graph_a)->graph_version &&
                alternative.value.value_id == std::optional<GlobalDfgId>{terminal_value->id};
-    })) << "The conservative fallback must retain A's real finite base value beside the unresolved cycle.";
+    }));
 
     const GlobalDfgSliceOrigin traversal_origin{caller_input.function.key, caller_call_effect->id, false,
                                                 (*caller_graph)->graph_version};
@@ -3264,23 +3290,42 @@ TEST(GlobalDfgLowPcodeReports, BranchingMutualRecursiveReturnMergeRemainsConserv
     traversal_policy.maximum_visited_states = 256U;
     const auto backward = service.backward_slice(traversal_origin, traversal_policy);
     const auto forward = service.forward_slice(traversal_origin, traversal_policy);
-    EXPECT_TRUE(backward.incomplete) << backward.incomplete_reason;
+    // The output resolver closes the return equation, but ordinary graph traversal remains bounded and renders the
+    // recursive B/C call sites as frontiers rather than pretending to enumerate an infinite call expansion.
+    EXPECT_TRUE(backward.incomplete);
+    EXPECT_EQ(backward.incomplete_reason, "call_depth_or_cycle");
+    EXPECT_FALSE(backward.frontiers_truncated);
     EXPECT_TRUE(std::ranges::find(backward.nodes,
                                   GlobalDfgNodeRef{function_a.function.key, (*graph_a)->graph_version,
                                                    terminal_value->id, false}) != backward.nodes.end())
-        << "The bounded reference traversal should reach A's finite base before exposing its recursive frontier.";
+        << "The bounded traversal must reach A's finite base before exposing recursive-call frontiers.";
+    EXPECT_EQ(backward.frontiers.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(backward.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "call_depth_or_cycle" && frontier.node &&
+               frontier.node->function == function_b.function.key &&
+               frontier.node->graph_version == (*graph_b)->graph_version &&
+               frontier.node->id == call_b_to_a->operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "call_depth_or_cycle" && frontier.node &&
+               frontier.node->function == function_c.function.key &&
+               frontier.node->graph_version == (*graph_c)->graph_version &&
+               frontier.node->id == call_c_to_a->operation;
+    }));
     EXPECT_TRUE(std::ranges::find(forward.nodes,
                                   GlobalDfgNodeRef{caller_input.function.key, (*caller_graph)->graph_version,
                                                    caller_observer->id, true}) != forward.nodes.end());
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
 
     const std::vector<std::string> query_observations{
-        "A branches to B or C, and both call results enter the same RETURN block.",
-        "The component proof identifies the shared continuation as an ambiguous merge and reports member_shape_unproven.",
-        "The ordinary resolver retains A's exact grounded base value and an Unknown recursive frontier.",
-        "This fixture keeps the fixed-point proof conservative until it can model the merged call-result PHI."};
+        "A branches to B, C, or its grounded base; all three paths enter the same RETURN block.",
+        "The exit resolver walks backward over every incoming CFG edge, so the shared join contributes each path alternative without inventing an exact copy.",
+        "The bounded component fixed point cuts all four exact SCC call edges and returns A's grounded base as a May value.",
+        "The summary result is complete; bounded graph traversal reaches the grounded producer and reports its cycle limit separately.",
+        "Computed operations after a recursive CALL remain outside this identity-only proof and are covered by the transform fallback report."};
     report::verify_function_report(
-        service, "BranchingMutualRecursiveReturnMergeRemainsConservative",
-        "A chooses between B and C, then both call results merge at one shared RETURN. A has its own constant base case. Since this currently requires a PHI equation across recursive call sites, the summary solver must decline and leave the cycle unresolved.",
+        service, "GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn",
+        "A chooses among a grounded base, B, and C, then all three RAX alternatives merge at one shared RETURN. The path-sensitive exit resolver must preserve each incoming alternative and the grounded component summary must resolve the shared join without treating it as a computed value.",
         {{function_a, *graph_a, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
           R"c(uint64_t return_B(uint64_t value);
 uint64_t return_C(uint64_t value);

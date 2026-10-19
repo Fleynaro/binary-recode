@@ -53,11 +53,11 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 ## Query observations
 
 - The SCC is not one successor cycle: A has separate branches to B and C, while both B and C call back to A.
-- A's two recursive call sites have disjoint local return continuations, so each CALL result reaches RETURN unchanged without a PHI merge.
+- A's two recursive call sites use disjoint return paths, while B and C each relay their result through an unchanged direct call.
 - The fixed point retains the grounded A, B, and C base producers as May values and preserves the caller's exact target selector.
 - The recursive-reference evaluator contains all three base producers plus its explicit cycle frontier.
 - Backward traversal from the caller's RAX effect reaches each terminal producer; forward traversal reaches the local consumer.
-- A shared post-call merge, indirect/open SCC target, arithmetic after CALL, and ungrounded component remain conservative.
+- Shared identity-only return merges are also supported; computed transforms, indirect/open SCC targets, and ungrounded components remain conservative.
 
 ## Function grounded_branching_return_A
 
