@@ -1562,7 +1562,17 @@ consumer evidence; the raw report is under
 [`global_dfg/bitfields/`](../../services/class-recovery/tests/reports/global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
 The focused fixture also checks shared multi-consumer demand, demand-state budget exhaustion, stage telemetry, and
 transparent traversal. This is an incremental demand-discovery fix, not completion of P6: wide STORE coverage,
-endian/overlap variants, arithmetic update composition, and the no-artificial-sink acceptance gate remain open.
+comprehensive overlap variants, arithmetic update composition, and the no-artificial-sink acceptance gate remain open.
+
+2026-10-19 continuation: partial-range layout projection now consumes optional byte-order metadata rather than
+defaulting missing metadata to little-endian. Complete-container mappings remain valid without byte order; explicit
+big-endian byte lanes reverse byte positions while preserving bit positions within each byte. A range whose byte
+reversal is discontiguous cannot be flattened into the current single-interval field contract, so the raw transparent
+relations remain and a frontier records the withheld layout interpretation. The paired packed integration report
+[`PackedBigEndianAndUnknownEndianProjection`](../../services/class-recovery/tests/reports/semantic_model/PackedBigEndianAndUnknownEndianProjection.md)
+locks down byte-lane and `[1,4) -> [9,12)` behavior alongside unknown-endian uncertainty. This closes only one part of
+the endian gate. Comprehensive discontiguous scatter/gather mappings, endian-aware STORE coverage, overlap variants,
+arithmetic update composition, and artificial-sink independence still require acceptance coverage.
 
 ### P7 — Dispatch feedback and hierarchy evidence
 

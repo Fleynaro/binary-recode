@@ -5158,18 +5158,44 @@ struct OperationTypeEvidenceKinds final {
     return SemanticTransformationKind::unresolved;
 }
 
-/// Converts a value-bit interval into its physical memory-bit interval under the graph's byte order.
+/// Converts a value-bit interval into a single physical memory-bit interval without guessing byte order.
 /// @param range LSB-oriented interval emitted by Global DFG transparent value flow.
 /// @param container_bits Physical access width in bits.
-/// @param memory_big_endian True when the memory representation reverses byte order within the access.
-/// @return Checked half-open memory interval, or no value when the range exceeds the access container.
+/// @param memory_big_endian Known memory byte order, or empty when the provider did not establish one.
+/// @return Checked half-open memory interval when the mapping is unique and contiguous; otherwise no value.
 [[nodiscard]] std::optional<SemanticBitRange> memory_layout_range(
-    GlobalDfgBitRange range, std::uint32_t container_bits, bool memory_big_endian) {
+    GlobalDfgBitRange range, std::uint32_t container_bits, std::optional<bool> memory_big_endian) {
     if (range.begin_bit >= range.end_bit || range.end_bit > container_bits)
         return std::nullopt;
-    if (memory_big_endian)
-        return SemanticBitRange{container_bits - range.end_bit, container_bits - range.begin_bit};
-    return SemanticBitRange{range.begin_bit, range.end_bit};
+    // A complete container maps to itself regardless of byte order, so even incomplete architecture metadata
+    // cannot make this observation ambiguous.
+    if (range.begin_bit == 0U && range.end_bit == container_bits)
+        return SemanticBitRange{0U, container_bits};
+    if (!memory_big_endian)
+        return std::nullopt;
+    if (!*memory_big_endian)
+        return SemanticBitRange{range.begin_bit, range.end_bit};
+
+    // Big-endian order reverses byte positions, not bit positions within each byte. A partial interval confined
+    // to one source byte therefore keeps its intra-byte coordinates after that byte is moved.
+    const auto byte_count = container_bits / 8U;
+    if (container_bits % 8U != 0U || byte_count == 0U)
+        return std::nullopt;
+    const auto first_byte = range.begin_bit / 8U;
+    const auto last_byte = (range.end_bit - 1U) / 8U;
+    if (first_byte == last_byte) {
+        const auto destination_byte = byte_count - 1U - first_byte;
+        const auto begin_in_byte = range.begin_bit % 8U;
+        const auto end_in_byte = ((range.end_bit - 1U) % 8U) + 1U;
+        return SemanticBitRange{destination_byte * 8U + begin_in_byte,
+                                destination_byte * 8U + end_in_byte};
+    }
+
+    // A range spanning partial bytes can become discontiguous after byte reversal. The current field contract
+    // stores one interval, so retain raw value-flow evidence and refuse to flatten that mapping into a false span.
+    if (range.begin_bit % 8U != 0U || range.end_bit % 8U != 0U)
+        return std::nullopt;
+    return SemanticBitRange{container_bits - range.end_bit, container_bits - range.begin_bit};
 }
 
 /// Propagates pointer interpretations only across full-width value transfers and preserves each call context.
@@ -8082,6 +8108,7 @@ public:
         std::uint64_t packed_demand_value_count{};
         std::uint64_t packed_read_candidate_count{};
         std::uint64_t packed_read_query_count{};
+        std::uint64_t endian_mapping_frontier_count{};
 
         for (auto& item : work) {
             const auto& graph = *item.graph;
@@ -8160,6 +8187,7 @@ public:
                         "packed_read_projection_budget", load_occurrence->second, std::nullopt,
                         "Exact packed-read range composition reached its configured path-state budget."});
                 }
+                bool endian_mapping_frontier_added{};
                 for (const auto& transition : flow.transitions)
                     append_flow_relations(transition);
                 const auto field_index = item.field_indexes.find(access.id);
@@ -8171,8 +8199,29 @@ public:
                             continue;
                         const auto content_occurrence = find_occurrence(projection.value);
                         const auto logical_bits = memory_layout_range(
-                            projection.memory_bits, container_bits, graph.memory_big_endian.value_or(false));
-                        if (!content_occurrence || !logical_bits)
+                            projection.memory_bits, container_bits, graph.memory_big_endian);
+                        if (!logical_bits) {
+                            if (!endian_mapping_frontier_added) {
+                                model->complete = false;
+                                model->frontiers.push_back(SemanticFrontier{
+                                    graph.memory_big_endian ? "noncontiguous_memory_bit_projection"
+                                                            : "unknown_memory_endianness",
+                                    load_occurrence->second,
+                                    model->fields[field_index->second].owner_group,
+                                    graph.memory_big_endian
+                                        ? "A demanded packed read maps to multiple physical bit intervals after byte "
+                                          "order projection; the single-range field view was withheld."
+                                        : "The provider did not establish memory byte order, so a partial value-bit "
+                                          "range cannot be assigned one physical field interval."});
+                                ++endian_mapping_frontier_count;
+                                const auto owner_group = model->fields[field_index->second].owner_group;
+                                if (owner_group < model->object_groups.size())
+                                    model->object_groups[owner_group].incomplete = true;
+                                endian_mapping_frontier_added = true;
+                            }
+                            continue;
+                        }
+                        if (!content_occurrence)
                             continue;
                         if (model->fields.size() >= policy.maximum_field_observations) {
                             model->complete = false;
@@ -8264,6 +8313,7 @@ public:
                                                         std::numeric_limits<std::uint32_t>::max() / 8U
                                                     ? static_cast<std::uint32_t>(access.size_bytes * 8U)
                                                     : 0U;
+                bool endian_mapping_frontier_added{};
                 for (const auto& projection : packed_projections) {
                     if (logical_width_bits == 0U || projection.memory_bits.end_bit > logical_width_bits ||
                         (projection.memory_bits.begin_bit == 0U &&
@@ -8271,8 +8321,29 @@ public:
                         continue;
                     const auto content_occurrence = find_occurrence(projection.value);
                     const auto logical_bits = memory_layout_range(
-                        projection.memory_bits, logical_width_bits, graph.memory_big_endian.value_or(false));
-                    if (!content_occurrence || !logical_bits)
+                        projection.memory_bits, logical_width_bits, graph.memory_big_endian);
+                    if (!logical_bits) {
+                        if (!endian_mapping_frontier_added) {
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                graph.memory_big_endian ? "noncontiguous_memory_bit_projection"
+                                                        : "unknown_memory_endianness",
+                                store_occurrence->second,
+                                model->fields[store_field->second].owner_group,
+                                graph.memory_big_endian
+                                    ? "A demanded packed STORE value maps to multiple physical bit intervals after "
+                                      "byte order projection; the single-range field view was withheld."
+                                    : "The provider did not establish memory byte order, so a partial value-bit range "
+                                      "cannot be assigned one physical field interval."});
+                            ++endian_mapping_frontier_count;
+                            const auto owner_group = model->fields[store_field->second].owner_group;
+                            if (owner_group < model->object_groups.size())
+                                model->object_groups[owner_group].incomplete = true;
+                            endian_mapping_frontier_added = true;
+                        }
+                        continue;
+                    }
+                    if (!content_occurrence)
                         continue;
                     if (model->fields.size() >= policy.maximum_field_observations) {
                         model->complete = false;
@@ -8326,6 +8397,8 @@ public:
                                    static_cast<std::int64_t>(packed_read_candidate_count));
         packed_flow_span.attribute("class_recovery.read_query_count",
                                    static_cast<std::int64_t>(packed_read_query_count));
+        packed_flow_span.attribute("class_recovery.endian_mapping_frontier_count",
+                                   static_cast<std::int64_t>(endian_mapping_frontier_count));
         packed_flow_span.attribute("class_recovery.query_count_delta",
                                    static_cast<std::int64_t>(
                                        model->statistics.value_flow_queries - packed_flow_query_start));
@@ -8351,6 +8424,8 @@ public:
                        telemetry::Field{"read_candidate_count",
                                         static_cast<std::int64_t>(packed_read_candidate_count)},
                        telemetry::Field{"read_query_count", static_cast<std::int64_t>(packed_read_query_count)},
+                       telemetry::Field{"endian_mapping_frontier_count",
+                                        static_cast<std::int64_t>(endian_mapping_frontier_count)},
                        telemetry::Field{"query_count_delta", static_cast<std::int64_t>(
                                                                 model->statistics.value_flow_queries -
                                                                 packed_flow_query_start)},

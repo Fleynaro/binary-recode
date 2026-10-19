@@ -7,7 +7,7 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v20-8b283b09e1f2ea9ccbeb9835291c22f7d7638b6191875c3c097ab8b30258b6d7` |
+| Model identity | `psm-model-sha256-v20-a26ba89f0370f81dbe683dd7c001636187c238506d371ab4cf507095b6e286b8` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -27,6 +27,14 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 | Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
 |---|---:|---:|---|---|---:|
 | `unaligned_bit_fields` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+
+## Captured per-function machine profiles
+
+These are the exact ABI, call-effect, and byte-order facts retained from each source graph. They are machine inputs, not inferred source-language prototypes. Storage labels use `space:offset:size` in bytes.
+
+| Function | Memory byte order | ABI calling convention | Machine call effects |
+|---|---|---|---|
+| `unaligned_bit_fields` at `ram:0x9b0000` | little-endian | unknown | unknown |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

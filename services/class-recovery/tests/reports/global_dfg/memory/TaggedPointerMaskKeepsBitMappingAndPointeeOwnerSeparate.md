@@ -17,7 +17,7 @@ class CALL_F0 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-12f412551fbba269a905e3070dd6cfa8f5edd5ea368493f09c94a8ee8fd49f22` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-e0040ee2636d2f28f9c63a3601338ef2e53e693cd2a1c2a9c962eea69ff47a95` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -51,7 +51,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 ## Function tagged_pointer_reader
 
-Entry: ram:0xa42000; local graph revision: 1; incomplete CFG: no.
+Entry: ram:0xa42000; local graph revision: 1; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 

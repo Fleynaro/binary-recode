@@ -37,6 +37,7 @@ using recode::services::global_dfg::tests::function_input;
 using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::conditional_flow;
 using recode::services::global_dfg::tests::memory_space;
+using recode::services::global_dfg::tests::microsoft_x64_test_profile;
 using recode::services::global_dfg::tests::operation;
 using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::storage;
@@ -67,6 +68,48 @@ using recode::services::global_dfg::tests::storage;
     if (found == graph.values.end())
         return std::nullopt;
     return found->id;
+}
+
+/// Builds a two-byte packed reader whose consumers exercise byte lanes and a masked sub-byte field.
+/// @param name Stable function name used to keep the paired endian cases distinct.
+/// @param entry Stable function entry used for operation and temporary-space identities.
+/// @param memory_big_endian Provider byte-order metadata, or empty to model an unknown target mapping.
+/// @return Machine-only Low P-code input with two SUBPIECE lanes and a masked field crossing bit logic.
+/// @pre The fixture uses RCX as its object pointer under the test Microsoft x64 calling convention.
+/// @post All partial consumers originate from one physical two-byte LOAD; no source-level field is supplied.
+[[nodiscard]] GlobalDfgFunctionInput endian_sensitive_packed_reader_fixture(
+    std::string name, std::uint64_t entry, std::optional<bool> memory_big_endian) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto word = storage("unique", entry + 0x108U, 2U);
+    const auto low_byte = storage("unique", entry + 0x110U, 1U);
+    const auto high_byte = storage("unique", entry + 0x118U, 1U);
+    const auto shifted = storage("unique", entry + 0x120U, 2U);
+    const auto masked = storage("unique", entry + 0x128U, 2U);
+    const auto low_consumer = storage("unique", entry + 0x130U, 1U);
+    const auto high_consumer = storage("unique", entry + 0x138U, 1U);
+    const auto bit_consumer = storage("unique", entry + 0x140U, 2U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, address, {receiver, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, word,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::subpiece, low_byte, {word, storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::subpiece, high_byte, {word, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::int_right, shifted, {word, storage("const", 1U, 2U)}),
+            operation(PcodeOpcode::int_and, masked, {shifted, storage("const", 7U, 2U)}),
+            operation(PcodeOpcode::int_add, low_consumer, {low_byte, storage("const", 1U, 1U)}),
+            operation(PcodeOpcode::int_add, high_consumer, {high_byte, storage("const", 1U, 1U)}),
+            operation(PcodeOpcode::int_add, bit_consumer, {masked, storage("const", 1U, 2U)}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 2U), {bit_consumer}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 2U)}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = memory_big_endian;
+    const auto profile = microsoft_x64_test_profile();
+    if (profile && *profile)
+        input.calling_convention_profile = **profile;
+    return input;
 }
 
 /// Builds a little-endian packed-wire reader with several physical spans over the same eight-byte prefix.
@@ -544,6 +587,213 @@ TEST(ClassRecoveryPackedIntegration, PreservesWideWordCopyAndReportsSubpieceFiel
                             {"Neither arithmetic result is an exact copy of its input lane.",
                              "The wide STORE is not split into two fictional four-byte writes."},
                             flow_origins);
+}
+
+/// Verifies byte-order projection preserves intra-byte bit positions and refuses to guess missing endian metadata.
+/// The paired Low P-code readers share the same two-byte container shape; only the provider's byte-order fact
+/// differs, so any layout difference must be caused by that explicit machine metadata rather than the fixture oracle.
+TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndianUnresolved) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t big_endian_entry = 0x822000U;
+    constexpr std::uint64_t unknown_endian_entry = 0x823000U;
+    auto big_endian_input = endian_sensitive_packed_reader_fixture(
+        "big_endian_packed_reader", big_endian_entry, true);
+    auto unknown_endian_input = endian_sensitive_packed_reader_fixture(
+        "unknown_endian_packed_reader", unknown_endian_entry, std::nullopt);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto class_recovery = recode::services::class_recovery::make_class_recovery_service();
+    const auto big_endian_graph_result = global_dfg->build_function(big_endian_input);
+    ASSERT_TRUE(big_endian_graph_result) << big_endian_graph_result.error().message;
+    const auto big_endian_graph = *big_endian_graph_result;
+    const auto unknown_endian_graph_result = global_dfg->build_function(unknown_endian_input);
+    ASSERT_TRUE(unknown_endian_graph_result) << unknown_endian_graph_result.error().message;
+    const auto unknown_endian_graph = *unknown_endian_graph_result;
+    ASSERT_EQ(big_endian_graph->memory_big_endian, std::optional<bool>{true});
+    ASSERT_FALSE(unknown_endian_graph->memory_big_endian.has_value());
+
+    const auto big_endian_load = find_local_graph_operation(
+        *big_endian_graph, PcodeOpcode::load,
+        StorageLocation{"unique", big_endian_entry + 0x108U, 2U});
+    const auto big_endian_shift = find_local_graph_operation(
+        *big_endian_graph, PcodeOpcode::int_right,
+        StorageLocation{"unique", big_endian_entry + 0x120U, 2U});
+    const auto big_endian_mask = find_local_graph_operation(
+        *big_endian_graph, PcodeOpcode::int_and,
+        StorageLocation{"unique", big_endian_entry + 0x128U, 2U});
+    const auto unknown_endian_load = find_local_graph_operation(
+        *unknown_endian_graph, PcodeOpcode::load,
+        StorageLocation{"unique", unknown_endian_entry + 0x108U, 2U});
+    ASSERT_NE(big_endian_load, nullptr);
+    ASSERT_NE(big_endian_shift, nullptr);
+    ASSERT_NE(big_endian_mask, nullptr);
+    ASSERT_NE(unknown_endian_load, nullptr);
+    const auto big_endian_value = find_local_operation_output(*big_endian_graph, big_endian_load->id);
+    const auto big_endian_shifted_value = find_local_operation_output(*big_endian_graph, big_endian_shift->id);
+    const auto big_endian_masked_value = find_local_operation_output(*big_endian_graph, big_endian_mask->id);
+    const auto unknown_endian_value = find_local_operation_output(*unknown_endian_graph, unknown_endian_load->id);
+    ASSERT_TRUE(big_endian_value);
+    ASSERT_TRUE(big_endian_shifted_value);
+    ASSERT_TRUE(big_endian_masked_value);
+    ASSERT_TRUE(unknown_endian_value);
+
+    const auto model_result = class_recovery->build(*global_dfg, "packed-endian-projection-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    // Resolve function scope first because graph-local operation/value IDs may repeat across functions.
+    const auto function_index_for = [&](const auto& function_key) {
+        const auto function = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& candidate) {
+            return candidate.function == function_key;
+        });
+        EXPECT_NE(function, model.functions.end());
+        return function == model.functions.end()
+                   ? std::numeric_limits<std::uint32_t>::max()
+                   : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    // Match semantic occurrences by both local identity and function scope to avoid cross-graph collisions.
+    const auto occurrence_for = [&](std::uint32_t function_index, GlobalDfgId local_id,
+                                    SemanticNodeKind kind) {
+        return std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == function_index && occurrence.local_id == local_id &&
+                   occurrence.kind == kind;
+        });
+    };
+    const auto big_function_index = function_index_for(big_endian_input.function.key);
+    const auto unknown_function_index = function_index_for(unknown_endian_input.function.key);
+    ASSERT_NE(big_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(unknown_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto big_load_occurrence = occurrence_for(
+        big_function_index, big_endian_load->id, SemanticNodeKind::operation);
+    const auto unknown_load_occurrence = occurrence_for(
+        unknown_function_index, unknown_endian_load->id, SemanticNodeKind::operation);
+    const auto unknown_value_occurrence = occurrence_for(
+        unknown_function_index, *unknown_endian_value, SemanticNodeKind::value);
+    ASSERT_NE(big_load_occurrence, model.occurrences.end());
+    ASSERT_NE(unknown_load_occurrence, model.occurrences.end());
+    ASSERT_NE(unknown_value_occurrence, model.occurrences.end());
+    const auto big_load_occurrence_index = static_cast<std::uint32_t>(
+        big_load_occurrence - model.occurrences.begin());
+    const auto unknown_load_occurrence_index = static_cast<std::uint32_t>(
+        unknown_load_occurrence - model.occurrences.begin());
+    const auto unknown_value_occurrence_index = static_cast<std::uint32_t>(
+        unknown_value_occurrence - model.occurrences.begin());
+
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{8U, 16U};
+    })) << "The low value byte is stored in the high-address byte of this big-endian word.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{0U, 8U};
+    })) << "The high value byte is stored in the low-address byte of this big-endian word.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{9U, 12U};
+    })) << "Byte reversal must keep bit positions 1 through 3 unchanged within the moved byte.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == unknown_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U && !field.logical_bits;
+    })) << "The physical two-byte word access stays visible even when partial layout coordinates are unresolved.";
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == unknown_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U && field.logical_bits.has_value();
+    })) << "Unknown endian metadata must never be silently interpreted as little-endian.";
+    const auto unknown_physical_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == unknown_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 2U && !field.logical_bits;
+    });
+    ASSERT_NE(unknown_physical_field, model.fields.end());
+    ASSERT_LT(unknown_physical_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(model.object_groups[unknown_physical_field->owner_group].incomplete)
+        << "The affected shape must carry the unresolved endian frontier into its completeness summary.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "unknown_memory_endianness" &&
+               frontier.occurrence == unknown_value_occurrence_index;
+    })) << "The report must make the withheld physical bit placement actionable.";
+    const auto packed_span = std::ranges::find(spans.spans(), "class_recovery.packed_value_projection",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(packed_span, spans.spans().end());
+    const auto endian_frontier_attribute = std::ranges::find(
+        packed_span->attributes, "class_recovery.endian_mapping_frontier_count", &telemetry::Field::key);
+    ASSERT_NE(endian_frontier_attribute, packed_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(endian_frontier_attribute->value));
+    EXPECT_EQ(std::get<std::int64_t>(endian_frontier_attribute->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Packed value-flow projection retained unresolved frontiers" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "endian_mapping_frontier_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    })) << "The stage log reports the number of accesses whose logical bit placement was withheld.";
+
+    const auto big_endian_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        big_endian_input.function.key, *big_endian_value, big_endian_graph->graph_version, {{0U, 16U}}});
+    EXPECT_FALSE(big_endian_flow.incomplete) << big_endian_flow.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(big_endian_flow.transitions, [&](const auto& transition) {
+        return transition.operation == PcodeOpcode::int_right &&
+               transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{1U, 16U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 15U}};
+    })) << "Raw value-flow keeps value-bit coordinates; byte order is applied only by layout projection.";
+    EXPECT_TRUE(std::ranges::any_of(big_endian_flow.transitions, [&](const auto& transition) {
+        return transition.source && !transition.source->is_operation &&
+               transition.source->id == *big_endian_shifted_value && !transition.destination.is_operation &&
+               transition.destination.id == *big_endian_masked_value &&
+               transition.operation == PcodeOpcode::int_and &&
+               transition.semantics == GlobalDfgValueFlowSemantics::exact_identity &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{0U, 3U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 3U}};
+    })) << "The exact mask identity range composes with INT_RIGHT to the projected physical [9,12) bits.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {big_endian_input, big_endian_graph,
+         "struct BigEndianPacked16 { unsigned short bits; };\n"
+         "unsigned short read_big_endian(BigEndianPacked16 *p) {\n"
+         "    unsigned short raw = *(unsigned short *)((char *)p + 0x10);\n"
+         "    unsigned char low_value_byte = (unsigned char)raw;\n"
+         "    unsigned short packed = (raw >> 1) & 7;\n"
+         "    return (unsigned short)(low_value_byte + packed);\n"
+         "}"},
+        {unknown_endian_input, unknown_endian_graph,
+         "struct UnknownEndianPacked16 { unsigned short bits; };\n"
+         "unsigned short read_unknown_endian(UnknownEndianPacked16 *p) {\n"
+         "    unsigned short raw = *(unsigned short *)((char *)p + 0x10);\n"
+         "    unsigned short packed = (raw >> 1) & 7;\n"
+         "    return packed;\n"
+         "}"},
+    };
+    const std::vector<GlobalDfgValueFlowOrigin> flow_origins{
+        GlobalDfgValueFlowOrigin{big_endian_input.function.key, *big_endian_value,
+                                 big_endian_graph->graph_version, {{0U, 16U}}},
+        GlobalDfgValueFlowOrigin{unknown_endian_input.function.key, *unknown_endian_value,
+                                 unknown_endian_graph->graph_version, {{0U, 16U}}},
+    };
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{big_endian_input.function.key, *big_endian_value, false,
+                             big_endian_graph->graph_version},
+        GlobalDfgSliceOrigin{unknown_endian_input.function.key, *unknown_endian_value, false,
+                             unknown_endian_graph->graph_version},
+    };
+    verify_semantic_reports(*global_dfg, "PackedBigEndianAndUnknownEndianProjection",
+                            "The same two-byte packed reader is analyzed once with explicit big-endian metadata "
+                            "and once with unknown byte order. Reports retain physical access width and raw value "
+                            "flow while distinguishing justified field coordinates from withheld mappings.",
+                            report_functions, model,
+                            {"Big-endian byte lanes reverse byte position while retaining bit position within a byte.",
+                             "The masked value bits [1,4) map to physical container bits [9,12) for the big-endian "
+                             "two-byte word.",
+                             "Unknown byte order keeps the two-byte LOAD but emits no guessed partial field range."},
+                            {"Raw Global DFG value-flow remains independent of the semantic memory-layout projection."},
+                            {"A missing endianness fact defaults to little-endian.",
+                             "Big-endian mapping reverses bit numbering inside each byte."},
+                            flow_origins, traversal_origins, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies unaligned byte spans, masked sub-byte uses, and guarded alternative widths remain independently visible.

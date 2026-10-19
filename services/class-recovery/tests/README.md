@@ -176,6 +176,11 @@ documentation-only oracles and are never passed to the analyzer.
   integer SUBPIECE lanes, with paired semantic and raw value-flow reports at
   [PackedDemandAcrossExactCopyBeforeSubpiece](reports/semantic_model/PackedDemandAcrossExactCopyBeforeSubpiece.md)
   and [the bitfield Global DFG report](reports/global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
+- [class_recovery_packed_integration_tests.cppm](class_recovery_packed_integration_tests.cppm) also verifies endian-
+  aware packed ranges: big-endian byte lanes reverse physical byte position but preserve bit numbering inside each
+  byte, while missing endian metadata keeps the physical LOAD and withholds a guessed logical field range. Paired
+  reports are [here](reports/semantic_model/PackedBigEndianAndUnknownEndianProjection.md) and
+  [here](reports/global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

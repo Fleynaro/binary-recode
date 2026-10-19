@@ -566,7 +566,7 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
     const auto pointee_address = storage("unique", entry + 0x118U, 8U);
     const auto pointee_value = storage("unique", entry + 0x120U, 4U);
     const auto pointer_mask = std::numeric_limits<std::uint64_t>::max() ^ std::uint64_t{0x7U};
-    return function_input(name, "ram", entry, {
+    auto input = function_input(name, "ram", entry, {
         instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
             operation(PcodeOpcode::int_add, tag_slot,
                       {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
@@ -582,6 +582,9 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
+    // Clearing a tag selects payload bits within a pointer loaded from a little-endian target word.
+    input.memory_big_endian = false;
+    return input;
 }
 
 /// Creates a signed relative-pointer access whose pointee is based on the address of the displacement field.
@@ -881,7 +884,7 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
     const auto flags_address = storage("unique", entry + 0x230U, 8U);
     const auto flags_before = storage("unique", entry + 0x238U, 4U);
     const auto flags_after = storage("unique", entry + 0x240U, 4U);
-    return function_input(name, "ram", entry, {
+    auto input = function_input(name, "ram", entry, {
         instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
             operation(PcodeOpcode::int_add, count_address, {batch, storage("const", 0U, 8U)}),
             operation(PcodeOpcode::load, count,
@@ -916,6 +919,9 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
+    // The fixture's x64 layout is explicitly little-endian so packed flag projections have a justified memory map.
+    input.memory_big_endian = false;
+    return input;
 }
 
 /// Creates a bounded byte-array access whose record stride is strength-reduced as `(i * 5) * 4`.
@@ -6734,6 +6740,8 @@ TEST(ClassRecoveryStress, UnalignedBitFieldsKeepReadComputeAndWriteRanges) {
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
+    // This packed-container fixture is intended to model little-endian memory, not an unspecified byte order.
+    input.memory_big_endian = false;
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service();

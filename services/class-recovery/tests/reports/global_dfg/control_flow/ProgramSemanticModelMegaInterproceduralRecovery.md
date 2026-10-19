@@ -52,7 +52,7 @@ class CALL_F13 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-6ac2e43bd116797b88464b8c6ce19fe29ddd524e8e99cd670535b5612a427902` (epoch 1) pinned to Global DFG target revision 14. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-5fbfde597e2ba5c9cd457a2d3abc4391e8dfb23159fff4ef6eb8b28497ac3478` (epoch 1) pinned to Global DFG target revision 14. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -2318,7 +2318,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 ## Function psm_packed_lane_transform
 
-Entry: ram:0x918000; local graph revision: 14; incomplete CFG: no.
+Entry: ram:0x918000; local graph revision: 14; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 

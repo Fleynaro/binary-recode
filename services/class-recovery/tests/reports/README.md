@@ -58,6 +58,11 @@ Markdown golden snapshot comparison.
   eight-byte LOAD whose low and high lanes are only consumed after a same-width COPY. The semantic report keeps the
   physical word separate from its two logical four-byte ranges; the paired raw value-flow report is under
   [global_dfg/bitfields/](global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
+- [Big-endian and unknown-endian projection](semantic_model/PackedBigEndianAndUnknownEndianProjection.md) compares the
+  same two-byte packed reader with explicit big-endian metadata and with no byte-order fact. It shows byte-lane
+  reversal, a masked `[1,4)` value-bit range mapped to physical `[9,12)` without reversing intra-byte positions, and
+  an unresolved frontier that prevents unknown endianness from being displayed as little-endian. Its raw value-flow
+  companion is under [global_dfg/bitfields/](global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
 - [Tagged-pointer report](semantic_model/TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate.md) preserves the
   `[3,64)` exact range map from `INT_AND`, rejects full pointer identity, and keeps the pointee view behind an explicit
   opaque-address frontier. [Signed-relative-pointer report](semantic_model/RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate.md)

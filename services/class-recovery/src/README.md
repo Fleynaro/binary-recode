@@ -55,6 +55,11 @@ semantic model.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a
   physical LOAD reaches SUBPIECE or bit operations through an intermediate exact copy. Arithmetic remains a boundary;
   the module selects which transparent Global DFG queries to issue and never creates value-flow or exact-copy facts.
+  Packed read/write projection maps value bits to memory only when byte-order metadata determines one contiguous
+  physical interval. Full-container ranges remain invariant without endian metadata; partial ranges under unknown
+  byte order and big-endian ranges that become discontiguous remain raw flow evidence with an explicit frontier.
+  The packed-projection span and structured stage log report the aggregate number of accesses whose layout mapping
+  was withheld for these reasons.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
   matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed

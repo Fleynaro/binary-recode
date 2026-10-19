@@ -17,7 +17,7 @@ class CALL_F0 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-8b283b09e1f2ea9ccbeb9835291c22f7d7638b6191875c3c097ab8b30258b6d7` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-a26ba89f0370f81dbe683dd7c001636187c238506d371ab4cf507095b6e286b8` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -44,7 +44,7 @@ No interprocedural query was required for this report.
 
 ## Function unaligned_bit_fields
 
-Entry: ram:0x9b0000; local graph revision: 1; incomplete CFG: no.
+Entry: ram:0x9b0000; local graph revision: 1; incomplete CFG: no; data byte order: little endian.
 
 ### C source sketch (fixture explanation)
 

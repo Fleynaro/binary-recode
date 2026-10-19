@@ -349,7 +349,7 @@ using recode::services::global_dfg::tests::storage;
     const auto computed_lane = storage("unique", entry + 0x114U, 4U);
     const auto composed = storage("register", 0x108U, 16U);
     const auto destination_address = storage("unique", entry + 0x120U, 8U);
-    return function_input(name, "ram", entry, {
+    auto input = function_input(name, "ram", entry, {
         instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
             operation(PcodeOpcode::int_add, source_address,
                       {receiver, storage("const", 0x60U, 8U)}),
@@ -369,6 +369,9 @@ using recode::services::global_dfg::tests::storage;
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
         }, return_flow()),
     });
+    // The composed Low P-code fixture models an x64 little-endian image and must state that layout explicitly.
+    input.memory_big_endian = false;
+    return input;
 }
 
 /// Installs the composed machine-only corpus, checks its strongest observable semantic routes, and snapshots both
