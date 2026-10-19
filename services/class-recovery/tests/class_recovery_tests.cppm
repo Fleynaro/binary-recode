@@ -5988,6 +5988,15 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
         return binding.occurrence == *output_occurrence &&
                binding.propagation_relation == SemanticRelationKind::semantic_quantity;
     }));
+    const std::array ammo_seed{SemanticTagSeed{"Ammo", *entry_occurrence,
+                                               std::numeric_limits<std::uint32_t>::max()}};
+    const auto ammo_overlay = service->build_tag_overlay(model, ammo_seed, quantity_policy);
+    ASSERT_TRUE(ammo_overlay);
+    EXPECT_TRUE(std::ranges::any_of(ammo_overlay->bindings, [&](const SemanticTagBinding& binding) {
+        return binding.tag == "Ammo" && binding.occurrence == *output_occurrence &&
+               binding.propagation_relation == SemanticRelationKind::semantic_quantity &&
+               binding.strength == SemanticEvidenceStrength::hypothesis;
+    })) << "A domain tag such as Ammo can cross an increment only under its explicit quantity policy.";
 
     const auto stable = stable_node_reference(model, *output_occurrence);
     ASSERT_TRUE(stable);
@@ -6252,6 +6261,115 @@ TEST(ClassRecoveryTagIntegration, StrongerAlternativeProofReachesDownstreamBindi
     ASSERT_NE(downstream, overlay->bindings.end());
     EXPECT_EQ(downstream->strength, SemanticEvidenceStrength::must)
         << "A shorter MAY route must not suppress a later MUST proof for the same scoped binding.";
+}
+
+/// Verifies client tags follow only the selected discriminator alternative through nested same-object call views.
+/// The shared callee value has Vehicle and Ped caller routes, so propagation must preserve each route context and
+/// must not merge their tags merely because they meet at one static occurrence.
+TEST(ClassRecoveryTagIntegration, KeepsNestedVariantTagsInsideTheirCallerContexts) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = arithmetic_fixture(0x81b100U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto built = service->build(*global_dfg, "scoped-variant-tag-overlay-v1");
+    ASSERT_TRUE(built) << built.error().message;
+    auto model = **built;
+    ASSERT_GE(model.occurrences.size(), 4U)
+        << "The fixture must provide four durable semantic occurrences for a two-route relay chain.";
+
+    const auto add_context = [&](std::string predicate, std::uint32_t subject) {
+        SemanticContextFact context;
+        context.id = static_cast<std::uint32_t>(model.contexts.size());
+        context.subject_occurrence = subject;
+        context.predicate = std::move(predicate);
+        context.strength = SemanticEvidenceStrength::must;
+        model.contexts.push_back(std::move(context));
+        return static_cast<std::uint32_t>(model.contexts.size() - 1U);
+    };
+    const auto vehicle_context = add_context("object.type == 1", 0U);
+    const auto ped_context = add_context("object.type == 2", 0U);
+    const auto add_same_object = [&](std::uint32_t left, std::uint32_t right, std::uint32_t context) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::same_object;
+        relation.source_occurrence = left;
+        relation.destination_occurrence = right;
+        relation.context_id = context;
+        relation.strength = SemanticEvidenceStrength::must;
+        relation.guard = model.contexts[context].predicate;
+        model.relations.push_back(std::move(relation));
+    };
+
+    // Occurrence 0 is the shared callee value. Vehicle and Ped callers bind it under separate contexts;
+    // occurrence 3 is a nested helper reached only from the Vehicle route.
+    add_same_object(0U, 1U, vehicle_context);
+    add_same_object(0U, 2U, ped_context);
+    add_same_object(1U, 3U, vehicle_context);
+    rebuild_semantic_query_index(model);
+
+    const std::array seeds{
+        SemanticTagSeed{"Vehicle", 1U, vehicle_context},
+        SemanticTagSeed{"Ped", 2U, ped_context},
+    };
+    SemanticTagPropagationPolicy policy;
+    policy.through_exact_bits = false;
+    policy.through_same_object = true;
+    const auto overlay = service->build_tag_overlay(model, seeds, policy);
+    ASSERT_TRUE(overlay);
+
+    const auto has_binding = [&](std::string_view tag, std::uint32_t occurrence, std::uint32_t context) {
+        return std::ranges::any_of(overlay->bindings, [&](const SemanticTagBinding& binding) {
+            return binding.tag == tag && binding.occurrence == occurrence && binding.context_id == context &&
+                   binding.strength == SemanticEvidenceStrength::must;
+        });
+    };
+    EXPECT_TRUE(has_binding("Vehicle", 0U, vehicle_context));
+    EXPECT_TRUE(has_binding("Vehicle", 3U, vehicle_context))
+        << "The nested helper inherits the tag only through the Vehicle-qualified same-object route.";
+    EXPECT_TRUE(has_binding("Ped", 0U, ped_context));
+    EXPECT_FALSE(has_binding("Vehicle", 2U, ped_context));
+    EXPECT_FALSE(has_binding("Ped", 1U, vehicle_context));
+    EXPECT_FALSE(has_binding("Ped", 3U, vehicle_context));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build_tag_overlay" && span.outcome == "ok";
+    })) << "The scoped client projection remains observable at its service boundary.";
+}
+
+/// Verifies explain returns an explicit empty result for a syntactically valid but stale stable-node reference.
+/// Clients need to distinguish absent provenance from malformed queries without receiving fabricated evidence.
+TEST(ClassRecoveryExplainIntegration, ReportsStaleStableNodeAsMissingWithoutEvidence) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = arithmetic_fixture(0x81b200U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto built = service->build(*global_dfg, "stale-node-explanation-v1");
+    ASSERT_TRUE(built) << built.error().message;
+    ASSERT_FALSE((*built)->occurrences.empty());
+
+    const auto stable = stable_node_reference(**built, 0U);
+    ASSERT_TRUE(stable);
+    auto stale = *stable;
+    stale.function_content_id += "-stale";
+    const auto explanation = service->explain(**built, stale);
+    ASSERT_TRUE(explanation) << explanation.error().message;
+    EXPECT_FALSE(explanation->source_present);
+    EXPECT_TRUE(explanation->views.empty());
+    EXPECT_EQ(explanation->relations.total_count, 0U);
+    EXPECT_EQ(explanation->fields.total_count, 0U);
+    EXPECT_EQ(explanation->type_evidence.total_count, 0U);
+    EXPECT_EQ(explanation->frontiers.total_count, 0U)
+        << "A stale anchor is a supported absence result, not a reason to attach unrelated model rows.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        if (span.name != "class_recovery.explain")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+            return attribute.key == "recode.result" && std::get_if<std::string>(&attribute.value) &&
+                   *std::get_if<std::string>(&attribute.value) == "source_missing";
+        });
+    })) << "Telemetry distinguishes a missing stable node from malformed query input.";
 }
 
 /// Verifies typed discriminator guards retain SSA operands and edge polarity without merging equal text across functions.

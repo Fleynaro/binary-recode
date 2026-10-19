@@ -1705,10 +1705,21 @@ coverage and snapshot invalidation evidence; it does not implement the shared SC
 ### P9 — Layout and semantic tag projections
 
 - [ ] Produce field/type/hierarchy candidate views with complete supports and unknown extents.
-- [ ] Add scoped semantic assignments and reviewed arithmetic/tag policies.
-- [ ] Implement explain for included and missing results.
+- [x] Add scoped semantic assignments and reviewed arithmetic/tag policies.
+- [x] Implement explain for included and missing results.
 
 **Gate:** Ammo and nested/variant tag tests pass; hierarchy assertions have evidence tiers rather than source-name matching.
+
+2026-10-19 P9 continuation: The quantity-policy regression now assigns an explicit `Ammo` tag and requires it to
+cross an integer increment only as hypothesis-strength semantic-quantity evidence; the existing default-policy check
+still rejects treating the arithmetic result as exact bits. A scoped Vehicle/Ped overlay test places a shared callee
+value under two distinct MUST contexts, follows the Vehicle branch into a nested helper, and rejects cross-variant
+bindings. `explain` now has direct coverage for a present node (including its use facts and snapshot reload) and a
+syntactically valid stale stable reference, which returns `source_present == false`, empty evidence pages, and a
+`recode.result=source_missing` span attribute. These tests close the scoped-tag and included/missing-explain items.
+The remaining candidate-view item is intentionally open: the model currently exposes field/type/observed-shape and
+hierarchy-related relation evidence through separate query projections, but a reviewed, evidence-tiered hierarchy
+candidate projection with explicit unknown extent still needs an end-to-end contract and fixture.
 
 ### P10 — Compact persistence and graph eviction
 
