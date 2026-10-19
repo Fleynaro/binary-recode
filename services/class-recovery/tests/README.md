@@ -144,7 +144,7 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_type_capability_tests.cppm](class_recovery_type_capability_tests.cppm) verifies that pointee read
   and write requirements originate at real LOAD/STORE operations, propagate backward through pointer address
   arithmetic and matched Win64 call arguments, and remain isolated by callsite context. It checks schema-v32 pointer
-  capability and scatter-map persistence plus schema-v31 migration without losing directional type bounds, captures aggregate
+  capability and value-to-memory map persistence plus schema-v31 migration without losing directional type bounds, captures aggregate
   propagation spans/logs, and writes a paired semantic-model/Global DFG report under
   [reports/semantic_model/](reports/semantic_model/) and [reports/global_dfg/](reports/global_dfg/).
 - [class_recovery_regular_type_graph_tests.cppm](class_recovery_regular_type_graph_tests.cppm) verifies the public
@@ -178,7 +178,9 @@ documentation-only oracles and are never passed to the analyzer.
   and [the bitfield Global DFG report](reports/global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
 - [class_recovery_packed_integration_tests.cppm](class_recovery_packed_integration_tests.cppm) also verifies endian-
   aware packed ranges: big-endian byte lanes reverse physical byte position but preserve bit numbering inside each
-  byte, while missing endian metadata keeps the physical LOAD and withholds a guessed logical field range. Paired
+  byte, while missing endian metadata keeps the physical LOAD and withholds a guessed logical field range. Fields
+  retain paired coordinates even when one logical lane maps to one different physical interval, and schema-v31
+  migration drops those unavailable mappings. Paired
   reports are [here](reports/semantic_model/PackedBigEndianAndUnknownEndianProjection.md) and
   [here](reports/global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
   Its scatter/gather update fixture increments a field extracted from value bits [4,12), then uses INSERT and STORE

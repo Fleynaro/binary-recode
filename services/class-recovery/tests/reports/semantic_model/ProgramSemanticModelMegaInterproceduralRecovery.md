@@ -7,7 +7,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-d331b4b23c291d7f0ceb65eaff3413669ddc616e908b3b7f2ec9abdb930abb68` |
+| Model identity | `psm-model-sha256-v20-1bbbb625415b62eda33a256dcaf25820ee305b0b6951e9ab56f4e0bae883ceaf` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
@@ -767,7 +767,7 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
@@ -802,11 +802,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G12 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #5 / original machine field #5 / source guard context C3 `true` via call O3 / actual O5 / delta 0 |
 | G13 | 96 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G13 | 96 | 16 bytes | memory[0,32) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 96 | 16 bytes | memory[32,64) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
+| G13 | 96 | 16 bytes | value[0,32) -> memory[32,64) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
 | G13 | 96 | 16 bytes | memory[64,128) |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G13 | 112 | 16 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G13 | 112 | 16 bytes | memory[0,32) |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 112 | 16 bytes | memory[32,64) |  | write | floating point (32 logical bits, must) | `true` | must | machine observation |
+| G13 | 112 | 16 bytes | value[0,32) -> memory[32,64) |  | write | floating point (32 logical bits, must) | `true` | must | machine observation |
 | G13 | 112 | 16 bytes | memory[64,128) |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G14 | 0 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G14 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
@@ -842,7 +842,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S7 | G8 | 1 | yes | +0x58/4B / R / integer | F9 |
 | S8 | G9 | 1 | yes | +0x20/8B / W / data pointer | F10 |
 | S9 | G10, G19 | 4 | yes | +0x10/8B / R / data pointer<br>+0x18/8B / R<br>+0x38/4B / R<br>+0x40/4B strides{4} / R | F11, F12, F14, F15, F38, F41, F44, F47 |
-| S10 | G13 | 8 | yes | +0x60/16B / R<br>+0x60/16B memory[0,32) / R<br>+0x60/16B memory[32,64) / R / floating point<br>+0x60/16B memory[64,128) / R<br>+0x70/16B / W<br>+0x70/16B memory[0,32) / W<br>+0x70/16B memory[32,64) / W / floating point<br>+0x70/16B memory[64,128) / W | F17, F18, F25, F26, F27, F28, F29, F30 |
+| S10 | G13 | 8 | yes | +0x60/16B / R<br>+0x60/16B memory[0,32) / R<br>+0x60/16B map{V[0,32)->M[32,64)} / R / floating point<br>+0x60/16B memory[64,128) / R<br>+0x70/16B / W<br>+0x70/16B memory[0,32) / W<br>+0x70/16B map{V[0,32)->M[32,64)} / W / floating point<br>+0x70/16B memory[64,128) / W | F17, F18, F25, F26, F27, F28, F29, F30 |
 | S11 | G14 | 2 | yes | +0x0/4B / R<br>+0x8/8B / W | F19, F20 |
 | S12 | G16 | 1 | yes | +0x50/8B / R / integer | F22 |
 | S13 | G18 | 1 | yes | +0x24/4B / R / floating point | F24 |

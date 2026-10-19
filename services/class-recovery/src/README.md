@@ -56,10 +56,11 @@ semantic model.
   physical LOAD reaches SUBPIECE or bit operations through an intermediate exact copy. Arithmetic remains a boundary;
   the module selects which transparent Global DFG queries to issue and never creates value-flow or exact-copy facts.
 - [semantic_bit_mapping.cppm](semantic_bit_mapping.cppm) maps exact logical value intervals to physical memory
-  coordinates after Global DFG range composition. Little-endian and contiguous big-endian projections use the
-  legacy interval field; byte-reversed ranges that split across physical bytes retain ordered source-to-memory
-  segments instead of being flattened. Unknown byte order and malformed ranges remain explicit frontiers. The
-  packed-projection span and structured stage log report unresolved endian accesses and fields that need scatter maps.
+  coordinates after Global DFG range composition. Identity mappings use the legacy interval field; any byte-order
+  projection that changes coordinates retains paired source-to-memory segments, including one-segment big-endian
+  ranges and byte-reversed ranges split across physical bytes. No mapping is flattened into an unrelated interval.
+  Unknown byte order and malformed ranges remain explicit frontiers. The
+  packed-projection span and structured stage log report unresolved endian accesses and fields that need coordinate maps.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
   matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed
@@ -94,8 +95,8 @@ semantic model.
   relocation, byte, and coverage counts.
 - [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v32 value-only model
   generations and reads schemas v2-v32 independently of source graph residency. Schema v32 persists exact packed
-  value-to-memory segments; schema v31 persists pointer read/write capabilities; schema v30 persists lower/upper
-  type-bound polarity; v2-v29 rows migrate as legacy
+  value-to-memory mappings when the coordinate systems differ; schema v31 persists pointer read/write
+  capabilities; schema v30 persists lower/upper type-bound polarity; v2-v29 rows migrate as legacy
   symmetric observations. Schema v29 persists region-relative
   pointer coordinates and escape coordinates; schema v28 rows migrate with their unavailable byte offsets left unknown.
   Schema v27 persists explicit machine-use roles with range/context/certainty provenance and relation indexes; schemas

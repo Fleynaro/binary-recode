@@ -7,7 +7,7 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-scatter-v1` |
-| Model identity | `psm-model-sha256-v20-d150947b689336af86591a95707c166859e987860f4c602d61052a6fe9858825` |
+| Model identity | `psm-model-sha256-v20-4466b542ab2b1833a1f5fdbb4a68e9d1de7b03ab716eacb8fee419a26e003394` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -106,18 +106,18 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | read | integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | memory[4,8) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | memory[8,12) |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | write | integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | memory[4,8) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | memory[8,12) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -125,7 +125,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 4 | yes | +0x20/2B / RW / integer<br>+0x20/2B scatter{V[0,4)->M[12,16);V[4,8)->M[0,4)} / RW / integer<br>+0x20/2B memory[4,8) / RW / integer<br>+0x20/2B memory[8,12) / RW / integer | F0, F1, F2, F3, F4, F5, F6, F7 |
+| S0 | G0 | 4 | yes | +0x20/2B / RW / integer<br>+0x20/2B scatter{V[0,4)->M[12,16);V[4,8)->M[0,4)} / RW / integer<br>+0x20/2B map{V[12,16)->M[4,8)} / RW / integer<br>+0x20/2B map{V[0,4)->M[8,12)} / RW / integer | F0, F1, F2, F3, F4, F5, F6, F7 |
 
 ## Object origin evidence
 

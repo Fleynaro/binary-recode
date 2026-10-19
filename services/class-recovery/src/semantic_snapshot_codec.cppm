@@ -406,18 +406,17 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     return mappings;
 }
 
-/// Checks the canonical shape required for a scatter field mapping.
-/// @param mappings Value-ordered exact source and memory interval pairs.
-/// @param logical_bits Legacy contiguous physical range, if the observation has one.
+/// Checks the canonical shape required for an explicit logical-to-physical bit-coordinate mapping.
+/// @param mappings Value-ordered exact source and memory interval pairs; one pair can preserve changed coordinates.
+/// @param logical_bits Legacy contiguous physical range, which can coexist with one non-identity coordinate pair.
 /// @param access_width_bytes Physical container size in bytes.
-/// @return True for no scatter mapping or for a non-overlapping, adjacent-value, multi-segment mapping in bounds.
-[[nodiscard]] bool valid_scattered_bit_mappings(const std::vector<SemanticBitRangeMapping>& mappings,
-                                                const std::optional<SemanticBitRange>& logical_bits,
-                                                std::uint32_t access_width_bytes) {
+/// @return True for no mapping or a canonical, in-bounds mapping consistent with the legacy physical interval.
+[[nodiscard]] bool valid_bit_range_mappings(const std::vector<SemanticBitRangeMapping>& mappings,
+                                            const std::optional<SemanticBitRange>& logical_bits,
+                                            std::uint32_t access_width_bytes) {
     if (mappings.empty())
         return true;
-    if (logical_bits || mappings.size() < 2U ||
-        access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
+    if (access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
         return false;
     const auto container_bits = access_width_bytes * 8U;
     if (!std::ranges::is_sorted(mappings, [](const auto& left, const auto& right) {
@@ -437,6 +436,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return false;
         physical_ranges.push_back(mapping.memory_bits);
     }
+    if (mappings.size() == 1U) {
+        // The legacy field remains the physical-range API. The paired mapping adds information only when coordinates
+        // differ, and it must describe that same contiguous physical interval.
+        return logical_bits && mappings.front().value_bits != mappings.front().memory_bits &&
+               *logical_bits == mappings.front().memory_bits;
+    }
+    if (logical_bits)
+        return false;
     std::ranges::sort(physical_ranges, {}, &SemanticBitRange::begin_bit);
     return std::adjacent_find(physical_ranges.begin(), physical_ranges.end(), [](const auto& left, const auto& right) {
         return left.end_bit > right.begin_bit;
@@ -1518,8 +1525,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             const auto& field = shape.fields[field_index];
             if (field.access_width_bytes == 0U ||
                 (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
-                !valid_scattered_bit_mappings(field.bit_mappings, field.logical_bits,
-                                              field.access_width_bytes) ||
+                !valid_bit_range_mappings(field.bit_mappings, field.logical_bits,
+                                          field.access_width_bytes) ||
                 !std::ranges::is_sorted(field.index_strides) ||
                 !std::ranges::is_sorted(field.value_kinds) ||
                 std::ranges::adjacent_find(field.value_kinds) != field.value_kinds.end() ||
@@ -1541,8 +1548,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             field.operation_occurrence >= model.occurrences.size() ||
             (field.content_occurrence && *field.content_occurrence >= model.occurrences.size()) ||
             (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
-            !valid_scattered_bit_mappings(field.bit_mappings, field.logical_bits,
-                                          field.access_width_bytes) ||
+            !valid_bit_range_mappings(field.bit_mappings, field.logical_bits,
+                                      field.access_width_bytes) ||
             field.user_hypothesis_id.size() > 256U ||
             (!field.user_hypothesis_id.empty() && field.strength != SemanticEvidenceStrength::hypothesis) ||
             (field.context_id != std::numeric_limits<std::uint32_t>::max() &&

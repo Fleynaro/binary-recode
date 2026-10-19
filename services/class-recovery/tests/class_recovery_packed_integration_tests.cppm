@@ -721,18 +721,44 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndia
     EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
         return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
                field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
-               field.logical_bits == SemanticBitRange{8U, 16U};
-    })) << "The low value byte is stored in the high-address byte of this big-endian word.";
+               field.logical_bits == SemanticBitRange{8U, 16U} &&
+               field.bit_mappings == std::vector<SemanticBitRangeMapping>{
+                   SemanticBitRangeMapping{SemanticBitRange{0U, 8U}, SemanticBitRange{8U, 16U}}};
+    })) << "The low value byte maps to the high-address byte of this big-endian word.";
     EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
         return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
                field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
-               field.logical_bits == SemanticBitRange{0U, 8U};
-    })) << "The high value byte is stored in the low-address byte of this big-endian word.";
+               field.logical_bits == SemanticBitRange{0U, 8U} && field.bit_mappings.empty();
+    })) << "Identity value-to-memory coordinates keep their compact contiguous range representation.";
     EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
         return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
                field.byte_offset == 0x10 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{9U, 12U} &&
+               field.bit_mappings == std::vector<SemanticBitRangeMapping>{
+                   SemanticBitRangeMapping{SemanticBitRange{0U, 3U}, SemanticBitRange{9U, 12U}}};
+    })) << "The masked value's three bits map to word bits [9,12), preserving intra-byte positions.";
+    const auto encoded_big_endian_model = class_recovery->encode_snapshot(model);
+    ASSERT_TRUE(encoded_big_endian_model) << encoded_big_endian_model.error().message;
+    const auto decoded_big_endian_model = class_recovery->decode_snapshot(*encoded_big_endian_model);
+    ASSERT_TRUE(decoded_big_endian_model) << decoded_big_endian_model.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*decoded_big_endian_model)->fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
+               field.byte_offset == 0x10 && field.logical_bits == SemanticBitRange{8U, 16U} &&
+               field.bit_mappings == std::vector<SemanticBitRangeMapping>{
+                   SemanticBitRangeMapping{SemanticBitRange{0U, 8U}, SemanticBitRange{8U, 16U}}};
+    })) << "The portable snapshot preserves both logical and physical coordinates for one contiguous mapped byte.";
+    const auto schema_v31 = recode::services::class_recovery::tests::schema_v31_snapshot_from_v32(
+        *encoded_big_endian_model);
+    ASSERT_TRUE(schema_v31) << "The legacy schema adapter must explicitly discard new coordinate mappings.";
+    const auto decoded_v31 = class_recovery->decode_snapshot(*schema_v31);
+    ASSERT_TRUE(decoded_v31) << decoded_v31.error().message;
+    EXPECT_TRUE(std::ranges::none_of((*decoded_v31)->fields, [](const SemanticFieldObservation& field) {
+        return !field.bit_mappings.empty();
+    })) << "Schema v31 keeps its physical interval but cannot retain the logical source coordinates.";
+    EXPECT_TRUE(std::ranges::any_of((*decoded_v31)->fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == big_load_occurrence_index && !field.is_write &&
                field.logical_bits == SemanticBitRange{9U, 12U};
-    })) << "Byte reversal must keep bit positions 1 through 3 unchanged within the moved byte.";
+    })) << "Dropping the paired mapping does not erase a physical span schema v31 already represented.";
     EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
         return field.operation_occurrence == unknown_load_occurrence_index && !field.is_write &&
                field.byte_offset == 0x10 && field.access_width_bytes == 2U && !field.logical_bits;
@@ -761,6 +787,11 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndia
     ASSERT_NE(endian_frontier_attribute, packed_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(endian_frontier_attribute->value));
     EXPECT_EQ(std::get<std::int64_t>(endian_frontier_attribute->value), 1);
+    const auto mapped_field_attribute = std::ranges::find(
+        packed_span->attributes, "class_recovery.value_memory_mapping_field_count", &telemetry::Field::key);
+    ASSERT_NE(mapped_field_attribute, packed_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(mapped_field_attribute->value));
+    EXPECT_EQ(std::get<std::int64_t>(mapped_field_attribute->value), 2);
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
                log.message == "Packed value-flow projection retained unresolved frontiers" &&
@@ -827,8 +858,8 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndia
                             "flow while distinguishing justified field coordinates from withheld mappings.",
                             report_functions, model,
                             {"Big-endian byte lanes reverse byte position while retaining bit position within a byte.",
-                             "The masked value bits [1,4) map to physical container bits [9,12) for the big-endian "
-                             "two-byte word.",
+                             "The masked logical bits [0,3) map to physical container bits [9,12), sourced from "
+                             "word bits [1,4), for the big-endian two-byte word.",
                              "Unknown byte order keeps the two-byte LOAD but emits no guessed partial field range."},
                             {"Raw Global DFG value-flow remains independent of the semantic memory-layout projection."},
                             {"A missing endianness fact defaults to little-endian.",

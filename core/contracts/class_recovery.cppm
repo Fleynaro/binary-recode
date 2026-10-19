@@ -953,9 +953,9 @@ struct SemanticObservedLayoutField final {
     std::int64_t byte_offset{};
     /// Physical byte width accessed by the contributing LOAD or STORE operations.
     std::uint32_t access_width_bytes{};
-    /// Physical bit range for a contiguous packed lane; absent for whole accesses and scattered lanes.
+    /// One contiguous physical memory range; absent for whole accesses and physically scattered lanes.
     std::optional<SemanticBitRange> logical_bits;
-    /// Source-to-memory coordinate pieces when byte-order projection scatters one logical field across intervals.
+    /// Paired value/memory coordinates when the logical value range differs from its physical interval or scatters.
     std::vector<SemanticBitRangeMapping> bit_mappings;
     /// Canonically ordered affine index strides; the index values remain in field provenance rows.
     std::vector<std::int64_t> index_strides;
@@ -1137,9 +1137,9 @@ struct SemanticFieldObservation final {
     std::int64_t byte_offset{};
     /// Physical memory access width, in bytes.
     std::uint32_t access_width_bytes{};
-    /// Physical bit range for a contiguous packed observation; absent for whole-byte and scattered observations.
+    /// One contiguous physical memory range; absent for whole accesses and physically scattered observations.
     std::optional<SemanticBitRange> logical_bits;
-    /// Coordinate-paired segments for a packed logical field whose physical projection is not contiguous.
+    /// Coordinate-paired ranges when a packed field's value range differs from its physical memory interval.
     std::vector<SemanticBitRangeMapping> bit_mappings;
     /// Byte stride for an affine indexed field observation, when proven.
     std::optional<std::int64_t> array_stride_bytes;

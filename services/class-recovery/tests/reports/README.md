@@ -60,9 +60,10 @@ Markdown golden snapshot comparison.
   [global_dfg/bitfields/](global_dfg/bitfields/PackedDemandAcrossExactCopyBeforeSubpiece.md).
 - [Big-endian and unknown-endian projection](semantic_model/PackedBigEndianAndUnknownEndianProjection.md) compares the
   same two-byte packed reader with explicit big-endian metadata and with no byte-order fact. It shows byte-lane
-  reversal, a masked `[1,4)` value-bit range mapped to physical `[9,12)` without reversing intra-byte positions, and
-  an unresolved frontier that prevents unknown endianness from being displayed as little-endian. Its raw value-flow
-  companion is under [global_dfg/bitfields/](global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
+  reversal, the masked logical value range `[0,3)` mapped to physical memory `[9,12)` from source word bits `[1,4)`
+  without reversing intra-byte positions, and an unresolved frontier that prevents unknown endianness from being
+  displayed as little-endian. Its raw value-flow companion is under
+  [global_dfg/bitfields/](global_dfg/bitfields/PackedBigEndianAndUnknownEndianProjection.md).
 - [Big-endian scattered packed update](semantic_model/PackedBigEndianScatteredReadAndWriteRanges.md) keeps one
   eight-bit logical field as two paired value-to-memory bit segments through both a LOAD projection and an INSERT/STORE
   update. Its raw [bit-range report](global_dfg/bitfields/PackedBigEndianScatteredReadAndWriteRanges.md) shows the

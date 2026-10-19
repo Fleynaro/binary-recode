@@ -1570,15 +1570,16 @@ big-endian byte lanes reverse byte positions while preserving bit positions with
 reversal is discontiguous cannot be flattened into the current single-interval field contract, so the raw transparent
 relations remain and a frontier records the withheld layout interpretation. The paired packed integration report
 [`PackedBigEndianAndUnknownEndianProjection`](../../services/class-recovery/tests/reports/semantic_model/PackedBigEndianAndUnknownEndianProjection.md)
-locks down byte-lane and `[1,4) -> [9,12)` behavior alongside unknown-endian uncertainty. This closes only one part of
-the endian gate. Comprehensive discontiguous scatter/gather mappings, endian-aware STORE coverage, overlap variants,
+locks down byte-lane and `value[0,3) -> memory[9,12)` behavior (from source word bits `[1,4)`) alongside unknown-endian
+uncertainty. This closes only one part of the endian gate. Comprehensive discontiguous scatter/gather mappings, endian-aware STORE coverage, overlap variants,
 arithmetic update composition, and artificial-sink independence still require acceptance coverage.
 
-2026-10-19 continuation: schema v32 adds canonical value-to-memory segment mappings for packed lanes whose known
-big-endian projection crosses byte boundaries. The range projector splits at source-byte boundaries, reverses byte
-positions while preserving intra-byte offsets, and never flattens discontiguous pieces into a false physical interval.
-Both LOAD projection and reverse INSERT/STORE projection use the same contract; identity, observed-layout shape,
-snapshot validation, and report rendering include both coordinate spaces. The paired
+2026-10-19 continuation: schema v32 adds canonical value-to-memory mappings whenever a packed lane's known big-endian
+projection changes coordinates, whether the result is one interval or crosses byte boundaries. The range projector
+splits at source-byte boundaries, reverses byte positions while preserving intra-byte offsets, and never flattens
+discontiguous pieces into a false physical interval. Both LOAD projection and reverse INSERT/STORE projection use the
+same contract; identity, observed-layout shape, snapshot validation, and report rendering include both coordinate
+spaces. The paired
 [`PackedBigEndianScatteredReadAndWriteRanges`](../../services/class-recovery/tests/reports/semantic_model/PackedBigEndianScatteredReadAndWriteRanges.md)
 fixture extracts value bits `[4,12)`, increments them as computed influence, reinserts them, and checks matching
 physical segments on read and write. Its raw report traverses backward through `INT_RIGHT`/`INT_AND` to LOAD and

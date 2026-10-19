@@ -1390,8 +1390,9 @@ export [[nodiscard]] std::string render_semantic_model_report(
     output << "\n## Recovered field observations\n\n"
               "Content interpretations are machine-use candidates attached to the field's logical value. They do not "
               "claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges "
-              "through extraction and insertion operations. Single intervals name physical access-container bits; "
-              "scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing "
+              "through extraction and insertion operations. The physical contiguous interval remains available for "
+              "existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. "
+              "Projected rows are contextual index views of an existing "
               "memory observation, not additional LOAD or STORE instructions.\n\n"
               "| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |\n"
               "|---:|---:|---:|---|---|---|---|---|---|---|\n";
@@ -1416,9 +1417,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         const auto& field = *field_pointer;
         output << "| G" << field.owner_group << " | " << field.byte_offset << " | " << field.access_width_bytes
                << " bytes | ";
-        if (field.logical_bits)
-            output << "memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
-        else if (!field.bit_mappings.empty()) {
+        if (!field.bit_mappings.empty()) {
             for (std::size_t mapping_index = 0U; mapping_index < field.bit_mappings.size(); ++mapping_index) {
                 if (mapping_index != 0U)
                     output << "; ";
@@ -1427,7 +1426,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                        << ") -> memory[" << mapping.memory_bits.begin_bit << ","
                        << mapping.memory_bits.end_bit << ")";
             }
-        }
+        } else if (field.logical_bits)
+            output << "memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
         else
             output << "whole access";
         output << " | ";
@@ -1501,10 +1501,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                        : static_cast<std::uint64_t>(field.byte_offset);
             output << (field.byte_offset < 0 ? "-0x" : "+0x") << std::format("{:x}", magnitude) << "/"
                    << field.access_width_bytes << "B";
-            if (field.logical_bits)
-                output << " memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
-            else if (!field.bit_mappings.empty()) {
-                output << " scatter{";
+            if (!field.bit_mappings.empty()) {
+                output << (field.bit_mappings.size() == 1U ? " map{" : " scatter{");
                 for (std::size_t mapping_index = 0U; mapping_index < field.bit_mappings.size(); ++mapping_index) {
                     if (mapping_index != 0U)
                         output << ";";
@@ -1514,7 +1512,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                            << ")";
                 }
                 output << "}";
-            }
+            } else if (field.logical_bits)
+                output << " memory[" << field.logical_bits->begin_bit << "," << field.logical_bits->end_bit << ")";
             if (!field.index_strides.empty()) {
                 output << " strides{";
                 for (std::size_t stride_index = 0U; stride_index < field.index_strides.size(); ++stride_index) {
@@ -3053,7 +3052,7 @@ export void verify_semantic_reports(
     return false;
 }
 
-/// Clears optional observed-layout shape handles when a newer snapshot is downgraded to a schema without scatter maps.
+/// Clears optional observed-layout shape handles when a newer snapshot is downgraded to a schema without coordinate maps.
 /// @param document Compact JSON snapshot with object-group shape references.
 /// @param property_name Exact scalar/null property name, without JSON quotes.
 /// @return True when no shape references exist or every matching scalar/null value was replaced safely.
@@ -3078,10 +3077,10 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Removes schema-v32 scatter mappings to recreate the schema-v31 compatibility boundary.
+/// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
 /// @param snapshot Deterministic schema-v32 JSON emitted by the current semantic snapshot encoder, or an older
 ///        snapshot passed through by a chained migration helper.
-/// @return Schema-v31 bytes without fabricated scatter mappings, or no value for malformed current metadata.
+/// @return Schema-v31 bytes without fabricated bit-coordinate mappings, or no value for malformed current metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
     constexpr std::string_view schema_marker{"\"schema\":32"};
     if (snapshot.find(schema_marker) == std::string::npos)

@@ -7,7 +7,7 @@ One eight-byte LOAD reaches two independent SUBPIECE consumers only after a widt
 | Item | Value |
 |---|---|
 | Program identity | `packed-copy-demand-v1` |
-| Model identity | `psm-model-sha256-v20-9a6253d8376bb8bca1da7e6d370f93e7c46508059f95a4b8b8a0204b935e0eab` |
+| Model identity | `psm-model-sha256-v20-3aaef1c0d2702e037651fb8a460e067ed6973ffbc9bd09f700d3ff811a861721` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -106,13 +106,13 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 16 | 8 bytes | memory[0,32) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 8 bytes | memory[32,64) |  | read | integer (32 logical bits, must) | `true` | must | machine observation |
+| G0 | 16 | 8 bytes | value[0,32) -> memory[32,64) |  | read | integer (32 logical bits, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -120,7 +120,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 3 | yes | +0x10/8B / R<br>+0x10/8B memory[0,32) / R / floating point<br>+0x10/8B memory[32,64) / R / integer | F0, F1, F2 |
+| S0 | G0 | 3 | yes | +0x10/8B / R<br>+0x10/8B memory[0,32) / R / floating point<br>+0x10/8B map{V[0,32)->M[32,64)} / R / integer | F0, F1, F2 |
 
 ## Object origin evidence
 

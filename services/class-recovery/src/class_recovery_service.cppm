@@ -8108,6 +8108,7 @@ public:
         std::uint64_t packed_read_candidate_count{};
         std::uint64_t packed_read_query_count{};
         std::uint64_t endian_mapping_frontier_count{};
+        std::uint64_t value_memory_mapping_field_count{};
         std::uint64_t scatter_mapping_field_count{};
 
         for (auto& item : work) {
@@ -8235,9 +8236,13 @@ public:
                         auto packed = model->fields[field_index->second];
                         packed.logical_bits.reset();
                         packed.bit_mappings.clear();
-                        if (bit_mappings->size() == 1U)
+                        if (bit_mappings->size() == 1U) {
                             packed.logical_bits = bit_mappings->front().memory_bits;
-                        else
+                            // Keep the legacy physical interval while adding the source coordinates only when they
+                            // differ; older clients can still consume the exact contiguous memory span.
+                            if (bit_mappings->front().value_bits != bit_mappings->front().memory_bits)
+                                packed.bit_mappings = *bit_mappings;
+                        } else
                             packed.bit_mappings = *bit_mappings;
                         packed.content_occurrence = *content_occurrence;
                         packed.strength = proof_strength(projection.certainty);
@@ -8256,6 +8261,8 @@ public:
                         const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
                         model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
                             packed_index);
+                        if (!model->fields[packed_index].bit_mappings.empty())
+                            ++value_memory_mapping_field_count;
                         if (bit_mappings->size() > 1U)
                             ++scatter_mapping_field_count;
                     }
@@ -8366,9 +8373,13 @@ public:
                     auto packed = model->fields[store_field->second];
                     packed.logical_bits.reset();
                     packed.bit_mappings.clear();
-                    if (bit_mappings->size() == 1U)
+                    if (bit_mappings->size() == 1U) {
                         packed.logical_bits = bit_mappings->front().memory_bits;
-                    else
+                        // Preserve the legacy physical STORE interval and attach the logical source range when
+                        // byte order moves it elsewhere inside that same access container.
+                        if (bit_mappings->front().value_bits != bit_mappings->front().memory_bits)
+                            packed.bit_mappings = *bit_mappings;
+                    } else
                         packed.bit_mappings = *bit_mappings;
                     packed.content_occurrence = *content_occurrence;
                     packed.strength = proof_strength(projection.certainty);
@@ -8386,6 +8397,8 @@ public:
                     const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
                     model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
                         packed_index);
+                    if (!model->fields[packed_index].bit_mappings.empty())
+                        ++value_memory_mapping_field_count;
                     if (bit_mappings->size() > 1U)
                         ++scatter_mapping_field_count;
                 }
@@ -8417,6 +8430,8 @@ public:
                                    static_cast<std::int64_t>(packed_read_query_count));
         packed_flow_span.attribute("class_recovery.endian_mapping_frontier_count",
                                    static_cast<std::int64_t>(endian_mapping_frontier_count));
+        packed_flow_span.attribute("class_recovery.value_memory_mapping_field_count",
+                                   static_cast<std::int64_t>(value_memory_mapping_field_count));
         packed_flow_span.attribute("class_recovery.scatter_mapping_field_count",
                                    static_cast<std::int64_t>(scatter_mapping_field_count));
         packed_flow_span.attribute("class_recovery.query_count_delta",
@@ -8446,6 +8461,8 @@ public:
                        telemetry::Field{"read_query_count", static_cast<std::int64_t>(packed_read_query_count)},
                        telemetry::Field{"endian_mapping_frontier_count",
                                         static_cast<std::int64_t>(endian_mapping_frontier_count)},
+                       telemetry::Field{"value_memory_mapping_field_count",
+                                        static_cast<std::int64_t>(value_memory_mapping_field_count)},
                        telemetry::Field{"scatter_mapping_field_count",
                                         static_cast<std::int64_t>(scatter_mapping_field_count)},
                        telemetry::Field{"query_count_delta", static_cast<std::int64_t>(

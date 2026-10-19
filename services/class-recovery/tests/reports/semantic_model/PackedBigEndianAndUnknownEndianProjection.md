@@ -7,7 +7,7 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Item | Value |
 |---|---|
 | Program identity | `packed-endian-projection-v1` |
-| Model identity | `psm-model-sha256-v20-62d4bc5375d9e4ad62c0e90a02a807e92dd2c1dbb1805e03fe4fa7207e089e92` |
+| Model identity | `psm-model-sha256-v20-1ca8c2fb6ad099cf25a85006445389c241feea0beacc79df53462e7161bbc68c` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -163,14 +163,14 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 
 ## Recovered field observations
 
-Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Single intervals name physical access-container bits; scattered mappings pair logical source-value intervals with their physical memory intervals. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. The physical contiguous interval remains available for existing consumers; an explicit mapping adds the logical value coordinates whenever they differ. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 | G0 | 16 | 2 bytes | memory[0,8) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | memory[8,16) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
-| G0 | 16 | 2 bytes | memory[9,12) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | value[0,8) -> memory[8,16) |  | read | integer (8 logical bits, must) | `true` | must | machine observation |
+| G0 | 16 | 2 bytes | value[0,3) -> memory[9,12) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G1 | 16 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -179,7 +179,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 4 | yes | +0x10/2B / R / integer<br>+0x10/2B memory[0,8) / R / integer<br>+0x10/2B memory[8,16) / R / integer<br>+0x10/2B memory[9,12) / R / integer | F0, F2, F3, F4 |
+| S0 | G0 | 4 | yes | +0x10/2B / R / integer<br>+0x10/2B memory[0,8) / R / integer<br>+0x10/2B map{V[0,8)->M[8,16)} / R / integer<br>+0x10/2B map{V[0,3)->M[9,12)} / R / integer | F0, F2, F3, F4 |
 | S1 | G1 | 1 | no | +0x10/2B / R / integer | F1 |
 
 ## Object origin evidence
@@ -434,7 +434,7 @@ flowchart LR
 ### MUST
 
 - Big-endian byte lanes reverse byte position while retaining bit position within a byte.
-- The masked value bits [1,4) map to physical container bits [9,12) for the big-endian two-byte word.
+- The masked logical bits [0,3) map to physical container bits [9,12), sourced from word bits [1,4), for the big-endian two-byte word.
 - Unknown byte order keeps the two-byte LOAD but emits no guessed partial field range.
 
 ### MAY
