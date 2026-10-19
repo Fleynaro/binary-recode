@@ -2578,6 +2578,21 @@ template <typename Field, typename IsDynamicIndexed>
     return std::span<const SemanticOccurrencePosting>{postings}.subspan(first_offset, count);
 }
 
+/// Finds the contiguous call-binding posting range for one guard/invocation context.
+/// @param postings Canonically sorted context-to-relation postings from the immutable model index.
+/// @param context_id Dense semantic context whose imported guard qualifies its call bindings.
+/// @return Non-owning relation-index range valid for the lifetime of the model query index.
+[[nodiscard]] std::span<const SemanticContextRelationPosting> postings_for_context(
+    const std::vector<SemanticContextRelationPosting>& postings, std::uint32_t context_id) {
+    const auto first = std::ranges::lower_bound(postings, context_id, {},
+                                                &SemanticContextRelationPosting::context_id);
+    const auto last = std::ranges::upper_bound(postings, context_id, {},
+                                               &SemanticContextRelationPosting::context_id);
+    const auto first_offset = static_cast<std::size_t>(std::distance(postings.begin(), first));
+    const auto count = static_cast<std::size_t>(std::distance(first, last));
+    return std::span<const SemanticContextRelationPosting>{postings}.subspan(first_offset, count);
+}
+
 /// Ensures transient postings were built from the exact model generation being queried.
 /// @param model Immutable semantic generation supplied by the client.
 /// @return True only when the derived posting manifest names the current model ID.
@@ -12996,6 +13011,43 @@ public:
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.relation_match_count", static_cast<std::int64_t>(result.total_count));
         span.attribute("class_recovery.relation_page_count", static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Returns call-binding relations directly from the posting keyed by their caller guard context.
+    /// @param model Immutable semantic generation whose typed context and call-boundary facts are queried.
+    /// @param context_id Dense caller-context identity selected by a field, relation, or type-use row.
+    /// @param page Offset and maximum result count for the matching primary bindings.
+    /// @return Bounded argument/return substitution relations and their complete match count.
+    /// @errors Returns invalid_argument for an invalid page, context handle, or stale model query index.
+    [[nodiscard]] Result<SemanticFactPage<SemanticRelationFact>> query_context_call_bindings(
+        const ProgramSemanticModel& model, std::uint32_t context_id,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_context_call_bindings", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            context_id >= model.contexts.size()) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Context call-binding query has an invalid page or context handle");
+            span.fail(error, "validate_context_call_binding_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticRelationFact> matches;
+        for (const auto& posting : postings_for_context(model.query_index.call_bindings_by_context, context_id)) {
+            if (posting.relation_index >= model.relations.size())
+                continue;
+            const auto& relation = model.relations[posting.relation_index];
+            if (relation.context_id == context_id &&
+                (relation.kind == SemanticRelationKind::call_argument ||
+                 relation.kind == SemanticRelationKind::call_return))
+                matches.push_back(relation);
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.context_call_binding_match_count",
+                       static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.context_call_binding_page_count",
+                       static_cast<std::int64_t>(result.rows.size()));
         span.result("ok");
         return result;
     }

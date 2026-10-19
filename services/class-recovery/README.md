@@ -10,6 +10,9 @@ conversion source and destination interpretations separate. Packed field observa
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
 LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
 callsite alternatives context-qualified and declining to infer nominal type equality.
+Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
+`query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
+client can project a guard through the matched actual/formal edge without scanning or conflating shared-callee calls.
 Exact constant-address call projections include zero-adjustment routes and guarded callee fields. Bounded transitive
 projection preserves one callsite-qualified provenance row per hop and cuts repeated circulation inside recursive
 call components. A normalized affine actual such as `base + index * stride` can also rebase a callee field while

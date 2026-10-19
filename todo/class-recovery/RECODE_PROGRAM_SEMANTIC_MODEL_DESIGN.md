@@ -1557,6 +1557,18 @@ counts. This closes invocation-guard retention at the Global DFG call-output bou
 substitution, general memory epochs/lifetime, alias-driven strong/weak updates, and opaque clobber coverage remain open;
 P4/G07 is not complete.
 
+2026-10-19 continuation: The semantic query index now builds a sorted, derived context-to-relation posting for primary
+`call_argument` and `call_return` rows. `query_context_call_bindings` returns the bounded exact substitutions associated
+with one typed invocation context without scanning the full relation table; the context's predicate facts and the
+boundary relation's actual/formal occurrences stay independently represented. Snapshot loading rebuilds this posting
+from canonical relations, so the durable schema and model identity are unchanged. The mega integration verifies exact
+guarded RCX-to-formal binding, exclusion of unrelated relation kinds, invalid context/page rejection, terminal posting
+range behavior, identical results after snapshot round-trip, and aggregate OpenTelemetry attributes. Reviewed and
+refreshed semantic and raw Global DFG reports now show the complete fifth Win64 stack-argument route. This makes
+typed context-to-binding projection directly queryable; it does not automatically propagate caller predicates into
+callee body facts, and does not close
+general memory epochs, alias-driven strong/weak updates, lifetime, or opaque-call clobbers. P4/G07 remains open.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.

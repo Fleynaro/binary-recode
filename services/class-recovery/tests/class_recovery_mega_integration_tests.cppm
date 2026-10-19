@@ -911,6 +911,55 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     const auto decoded_model = service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model);
     EXPECT_EQ((*decoded_model)->model_id, model.model_id);
+    const auto guarded_call_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.context_id < model.contexts.size() &&
+               !model.contexts[relation.context_id].typed_predicates.empty();
+    });
+    ASSERT_NE(guarded_call_binding, model.relations.end())
+        << "The composed fixture must contain a typed caller guard attached to an argument substitution.";
+    const auto invalid_context_bindings = service->query_context_call_bindings(
+        model, static_cast<std::uint32_t>(model.contexts.size()), SemanticQueryPage{0U, 1U});
+    ASSERT_FALSE(invalid_context_bindings)
+        << "A context handle beyond this immutable model must not silently return an empty binding set.";
+    EXPECT_EQ(invalid_context_bindings.error().code, recode::core::DiagnosticCode::invalid_argument);
+    const auto invalid_page_bindings = service->query_context_call_bindings(
+        model, guarded_call_binding->context_id, SemanticQueryPage{0U, 0U});
+    ASSERT_FALSE(invalid_page_bindings)
+        << "A zero-sized page is invalid rather than a request for an unbounded relation scan.";
+    EXPECT_EQ(invalid_page_bindings.error().code, recode::core::DiagnosticCode::invalid_argument);
+    const auto original_context_bindings = service->query_context_call_bindings(
+        model, guarded_call_binding->context_id, SemanticQueryPage{0U, 64U});
+    const auto restored_context_bindings = service->query_context_call_bindings(
+        **decoded_model, guarded_call_binding->context_id, SemanticQueryPage{0U, 64U});
+    ASSERT_TRUE(original_context_bindings) << original_context_bindings.error().message;
+    ASSERT_TRUE(restored_context_bindings) << restored_context_bindings.error().message;
+    EXPECT_EQ(restored_context_bindings->total_count, original_context_bindings->total_count)
+        << "Snapshot loading must rebuild the compact context-to-substitution posting.";
+    ASSERT_EQ(restored_context_bindings->rows.size(), original_context_bindings->rows.size());
+    for (std::size_t index = 0U; index < original_context_bindings->rows.size(); ++index) {
+        EXPECT_EQ(restored_context_bindings->rows[index].kind, original_context_bindings->rows[index].kind);
+        EXPECT_EQ(restored_context_bindings->rows[index].source_occurrence,
+                  original_context_bindings->rows[index].source_occurrence);
+        EXPECT_EQ(restored_context_bindings->rows[index].destination_occurrence,
+                  original_context_bindings->rows[index].destination_occurrence);
+        EXPECT_EQ(restored_context_bindings->rows[index].boundary_occurrence,
+                  original_context_bindings->rows[index].boundary_occurrence);
+    }
+    ASSERT_FALSE(model.query_index.call_bindings_by_context.empty());
+    // Query the posting's final key so the upper-bound range is exercised at the backing vector's end.
+    const auto final_binding_context = model.query_index.call_bindings_by_context.back().context_id;
+    const auto final_context_bindings = service->query_context_call_bindings(
+        model, final_binding_context, SemanticQueryPage{0U, 64U});
+    ASSERT_TRUE(final_context_bindings) << final_context_bindings.error().message;
+    const auto expected_final_context_binding_count = std::ranges::count_if(
+        model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.context_id == final_binding_context &&
+                   (relation.kind == SemanticRelationKind::call_argument ||
+                    relation.kind == SemanticRelationKind::call_return);
+        });
+    EXPECT_EQ(final_context_bindings->total_count, expected_final_context_binding_count)
+        << "The final context key must return only its own argument and return substitutions.";
     ASSERT_LT(entity_child_shape_id, (*decoded_model)->observed_layout_shapes.size());
     EXPECT_EQ((*decoded_model)->observed_layout_shapes[entity_child_shape_id].object_groups,
               nested_shape.object_groups);
@@ -1079,6 +1128,21 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
                    relation.source_occurrence == *caller_receiver_occurrence &&
                    relation.destination_occurrence == *reader_receiver_occurrence;
         })) << "The invocation context must bind the exact caller RCX entry to the reader's RCX formal.";
+        const auto context_bindings = service->query_context_call_bindings(
+            model, context_id, SemanticQueryPage{0U, 16U});
+        ASSERT_TRUE(context_bindings) << context_bindings.error().message;
+        EXPECT_GE(context_bindings->total_count, 1U);
+        EXPECT_TRUE(std::ranges::any_of(context_bindings->rows, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument &&
+                   relation.source_occurrence == *caller_receiver_occurrence &&
+                   relation.destination_occurrence == *reader_receiver_occurrence &&
+                   relation.boundary_occurrence.has_value();
+        })) << "A client must obtain the guard's exact actual-to-formal substitution from the context posting.";
+        EXPECT_TRUE(std::ranges::all_of(context_bindings->rows, [&](const SemanticRelationFact& relation) {
+            return relation.context_id == context_id &&
+                   (relation.kind == SemanticRelationKind::call_argument ||
+                    relation.kind == SemanticRelationKind::call_return);
+        })) << "The context query exposes only its primary boundary substitutions, not unrelated local facts.";
 
         if (context.typed_predicates.empty()) {
             EXPECT_EQ(caller->input.function.name, "psm_unknown_guard_caller")
@@ -1313,6 +1377,14 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "global_dfg.query.forward_value_flow";
     }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.query_context_call_bindings" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const recode::runtime::telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.context_call_binding_match_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) > 0;
+               });
+    })) << "The indexed substitution query reports its bounded aggregate result through OpenTelemetry.";
     EXPECT_FALSE(logs.logs().empty())
         << "The composed whole-program build should emit structured lifecycle diagnostics.";
 }

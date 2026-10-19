@@ -1560,12 +1560,22 @@ struct SemanticGroupPosting final {
     std::uint32_t row_index{};
 };
 
+/// Compact posting from one imported call context to a primary argument or return substitution relation.
+struct SemanticContextRelationPosting final {
+    /// Context whose typed local guard qualifies this exact boundary binding.
+    std::uint32_t context_id{};
+    /// Primary call_argument or call_return relation row that maps the bound values.
+    std::uint32_t relation_index{};
+};
+
 /// Derived sorted postings used to answer client queries without rescanning every semantic fact.
 struct SemanticModelQueryIndex final {
     /// Model generation whose authoritative fact tables produced these transient postings.
     std::string model_id;
     /// Relation rows grouped by source, destination, or boundary occurrence.
     std::vector<SemanticOccurrencePosting> relations_by_occurrence;
+    /// Primary call argument and return substitutions grouped by their imported caller context.
+    std::vector<SemanticContextRelationPosting> call_bindings_by_context;
     /// Field rows grouped by access operation or data-content occurrence.
     std::vector<SemanticOccurrencePosting> fields_by_occurrence;
     /// Field rows grouped by candidate owner view for bounded recursive-type graph expansion.
@@ -1833,6 +1843,11 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
 
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
         const auto& relation = model.relations[relation_index];
+        if (relation.context_id < model.contexts.size() &&
+            (relation.kind == SemanticRelationKind::call_argument ||
+             relation.kind == SemanticRelationKind::call_return))
+            index.call_bindings_by_context.push_back(
+                SemanticContextRelationPosting{relation.context_id, relation_index});
         std::array<std::uint32_t, 3U> occurrences{
             relation.source_occurrence, relation.destination_occurrence,
             relation.boundary_occurrence.value_or(std::numeric_limits<std::uint32_t>::max())};
@@ -1909,6 +1924,12 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         });
     };
     order_postings(index.relations_by_occurrence);
+    std::ranges::sort(index.call_bindings_by_context,
+                      [](const SemanticContextRelationPosting& left,
+                         const SemanticContextRelationPosting& right) {
+        return std::tie(left.context_id, left.relation_index) <
+               std::tie(right.context_id, right.relation_index);
+    });
     order_postings(index.fields_by_occurrence);
     order_postings(index.memory_state_facts_by_occurrence);
     order_postings(index.points_to_facts_by_occurrence);
@@ -2530,6 +2551,16 @@ public:
     [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>> query_relations(
         const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
         std::optional<SemanticRelationKind> kind = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries the exact call argument and return substitutions qualified by one imported caller context.
+    /// @param model Immutable semantic generation owning the context, relation rows, and compact query postings.
+    /// @param context_id Dense typed guard/invocation context used by the binding relation rows.
+    /// @param page Offset and maximum result count for the deterministic context-local binding sequence.
+    /// @return Bounded primary call-binding relations and their complete matching-row count.
+    /// @errors Returns invalid_argument for an invalid page, context handle, or stale model query index.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>> query_context_call_bindings(
+        const ProgramSemanticModel& model, std::uint32_t context_id,
         SemanticQueryPage page = {}) const = 0;
 
     /// Produces a bounded explanation of one durable node, including positive facts and unresolved frontiers.

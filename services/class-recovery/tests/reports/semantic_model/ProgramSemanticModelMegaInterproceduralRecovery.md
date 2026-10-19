@@ -7,7 +7,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-1bbbb625415b62eda33a256dcaf25820ee305b0b6951e9ab56f4e0bae883ceaf` |
+| Model identity | `psm-model-sha256-v20-986dd6fea067fb0ff2c28eec2a2b2e087b84b04492294d4cf1878d9e2cd80a22` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
@@ -791,7 +791,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G7 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #15 / original machine field #15 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
 | G7 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #14 / original machine field #14 / source guard context C9 `true` via call O6 / actual O8 / delta 0 |
 | G8 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | machine observation |
-| G9 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C23: callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)) | `true` | must | machine observation |
+| G9 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C23: callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)) | `true` | must | machine observation |
 | G10 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C62: (true && value:v3[unique:9507080:4] == const:1:4)) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
 | G10 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
 | G10 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
@@ -824,7 +824,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G19 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #11 / original machine field #11 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
 | G19 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #15 / original machine field #15 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
 | G19 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `true` | may | prior row #14 / original machine field #14 / source guard context C9 `true` via call O2 / actual O2 / delta 0 |
-| G33 | 48 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
+| G33 | 48 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -1079,7 +1079,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
 | `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
 | `O280 (psm_tool_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O262 (psm_tool_guarded_caller / op6)` |
-| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | none | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
+| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
 | `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | lower alternative | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
 | `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
 | `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
@@ -1120,7 +1120,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
 | `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
 | `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
+| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
 | `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C10 / `true` | `O182 (psm_recursive_B / op2)` |
 | `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O24 (psm_recursive_A / op2)` |
 | `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
@@ -1130,7 +1130,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
 | `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
 | `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
+| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
 | `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
 | `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
 | `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
@@ -1140,7 +1140,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
 | `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
 | `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
+| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
 | `O210 (psm_packed_lane_transform / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O202 (psm_packed_lane_transform / op8)` |
 | `O18 (psm_stack_pointer_callee / V6)` | data pointer | 64 bits | upper requirement | none | must | C28 / `true` | `O7 (psm_stack_pointer_callee / op1)` |
 | `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O23 (psm_recursive_A / op1)` |
@@ -1211,7 +1211,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / psm_stack_pointer_callee / G0 +0x30 / 8 bytes / operation psm_stack_pointer_callee O4 / constant address / original guard C0 `true` | field #31 / psm_stack_pointer_caller / G33 +0x30 / 8 bytes (delta +0x0, may; constant address) | psm_stack_pointer_caller O1 -> psm_stack_pointer_callee O2 | C23 / psm_stack_pointer_caller / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` |
+| field #0 / local observation / psm_stack_pointer_callee / G0 +0x30 / 8 bytes / operation psm_stack_pointer_callee O4 / constant address / original guard C0 `true` | field #31 / psm_stack_pointer_caller / G33 +0x30 / 8 bytes (delta +0x0, must; constant address) | psm_stack_pointer_caller O1 -> psm_stack_pointer_callee O2 | C23 / psm_stack_pointer_caller / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` |
 | field #1 / local observation / psm_recursive_A / G1 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C1 `true` | field #32 / psm_recursive_C / G4 +0x8 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C19 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
 | field #2 / local observation / psm_shared_device_reader / G2 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #33 / psm_weapon_guarded_caller / G5 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
 | field #2 / local observation / psm_shared_device_reader / G2 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #34 / psm_tool_guarded_caller / G17 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
@@ -1615,7 +1615,7 @@ flowchart LR
   O119 -.->|call argument / call argument transfer / 0..64 to 0..64 / c22 / boundary O107| O170
   O119 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c22 / boundary O107| O170
   O133 -.->|call argument / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
-  O133 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
+  O133 -->|exact bits / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
   O190 -.->|call argument / call argument transfer / 0..64 to 0..64 / c24 / boundary O183| O72
   O190 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c24 / boundary O183| O72
   O34 -.->|call return / call return transfer / 0..64 to 0..64 / c25 / boundary O183| O186
@@ -1953,8 +1953,8 @@ flowchart LR
 | exact bits | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
 | call argument | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
 | exact bits | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
-| call argument | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
-| exact bits | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
+| call argument | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
+| exact bits | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
 | call argument | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
 | exact bits | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
 | call return | call return transfer | O34 | [0,64) | O186 | [0,64) | 25 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 183 |
@@ -1969,7 +1969,7 @@ flowchart LR
 | same object | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
 | same object | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
 | same object | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
-| same object | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
+| same object | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
 | same object | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
 | same object | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
 | same object | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
