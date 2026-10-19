@@ -1605,11 +1605,24 @@ diagrams across 578 reports. The P6 gate is closed; continue with P7.
 
 ### P7 — Dispatch feedback and hierarchy evidence
 
-- [ ] Implement table/slot target discovery, context-qualified target proofs and productive overlay rounds.
-- [ ] Add construction/destruction lifecycle and multiple/virtual base/covariant-return relations.
-- [ ] Implement ABI-specific optional table metadata schemas; preserve callback/union alternatives.
+- [x] Implement table/slot target discovery, context-qualified target proofs and productive overlay rounds.
+- [x] Add construction/destruction lifecycle and multiple/virtual base/covariant-return relations.
+- [x] Implement ABI-specific optional table metadata schemas; preserve callback/union alternatives.
 
-**Gate:** all S2 and relevant S3 virtual cases pass, including automatic two-step target discovery and data-only vbtable revision.
+**Gate (passed 2026-10-19):** S2 and relevant S3 virtual-dispatch cases pass, including automatic two-step target
+discovery, context-qualified MAY/MUST invalidation, and a table-only vbtable revision with unchanged Low P-code.
+
+2026-10-19 verification: the focused `class_recovery` filter passed for automatic target discovery and later target
+mutation, construction/destruction vfptr phases, covariant secondary-base return, signed/shared virtual-base routes,
+data-only vbtable mutation, returned receiver matching, optional Itanium/MSVC table metadata, callback-table decoys,
+shared implementation identities, and table-slot/instance-field separation. The full 142-case Class Recovery suite and
+all 4,148 Mermaid diagrams across 578 reports had already passed P6 VERIFY. P7 closes without additional code changes:
+the implementation and scenario fixtures were already present, and this continuation supplied focused revalidation.
+Relevant test anchors include `VtableDiscoveryUnlocksMoreDiscovery`, `NewMayTargetInvalidatesGuarantee`,
+`ResolvesTwoVbtableRoutesToOneVirtualBaseView`, `TracksVbptrTableSelectionAcrossConstructionPhases`,
+`SeparatesVptrPhasesAcrossDestructionAndAddressReuse`, `PreservesNullOnCovariantSecondaryBaseReturn`,
+`ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`, and
+`FunctionPointerTableDispatchDoesNotProveCxxVtable`.
 
 ### P8 — Recursive boundary solver and acceleration
 
