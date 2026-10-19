@@ -119,10 +119,11 @@ transit body may use CALL or CALLIND; indirect candidate sets remain pinned to t
 the general resolver unless one exhaustive candidate itself proves another relay.
 The query policy retains a recursive reference mode for differential checks. A 10,000-function relay test verifies
 stack-safe return resolution and distinct continuations for two root call sites; an ungrounded relay cycle remains
-Unknown. This is a conservative subset, not completion of G06: general value-producing recursive SCCs, branch- and
-branch return summaries, general multi-target/open-target indirect summaries, shared value/memory SCC lattices,
-certification invalidation, and broader differential coverage remain open. P8 must not be marked complete until those
-cases and the exception/tail-transfer negatives pass.
+Unknown. This is a conservative subset, not completion of G06: general value-producing recursive SCCs, post-call and
+branch-specific return summaries, general multi-target/open-target indirect summaries, shared value/memory SCC
+lattices, certification invalidation, and broader differential coverage remain open. A bounded pre-call branch-diamond
+subset is covered by the later P8 continuation below. P8 must not be marked complete until the general cases and the
+exception/tail-transfer negatives pass.
 
 The return-relay fast path accepts a structurally exact `CALLIND; RETURN` body but leaves candidate selection to the
 pinned target overlay and general resolver. Coverage changes the overlay from one closed candidate to two, then to two
@@ -1699,6 +1700,20 @@ from A and `0x66` from C remain beside recursive and residual Unknown alternativ
 recursive-reference modes. Backward and forward return traversal anchor the residual target to A's `O5 CALLIND`, and
 the report call graph distinguishes B and C's listed edges from the residual edge. This is multi-target recursive
 coverage and snapshot invalidation evidence; it does not implement the shared SCC output lattice.
+
+2026-10-19 P8 continuation: the iterative return-relay proof now accepts a small acyclic pre-call branch diamond when
+all blocks are reachable from one synthetic entry, every entry-to-return route necessarily executes the same single
+call, all routes converge at the sole RETURN, and all other operations are branch control or full-width copies into
+unique space. Its proof rejects cycles, unresolved/external/exceptional edges, post-call branches, alternative return
+sites, architecture-visible writes, and memory effects. The per-function structural scan is limited to 256 combined
+block/edge/operation rows, while the relay route remains separately bounded by query-state and call-depth policies;
+summary spans/logs expose the branch and proof-row counts.
+`PreservesGuardedBranchReturnsThroughTransitRelay` differentially checks that only the exhaustive pre-call guard is
+eliminated while the child's two guarded RAX values and matched provenance remain intact. Its reviewed report renders
+the relay CFG diamond and both leaf-return routes. `PreservesPostCallDiamondGuardsOnReferencePath` is the negative
+companion: it requires the post-call branch predicates and exact recursive-reference alternatives to remain on the
+general resolver path. This adds a narrow nonrecursive branch-summary case; it does not implement branch-specific
+returns, the shared recursive value/memory SCC lattice, widening, or certification invalidation, so P8 remains open.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 

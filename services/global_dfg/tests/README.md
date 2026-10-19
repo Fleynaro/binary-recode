@@ -145,7 +145,12 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   with an explicit exceptional handler removes its normal continuation but preserves both typed exceptional and
   terminal no-return edges across portable snapshot reload. A guarded branch-return
   leaf behind a transit relay keeps both constant alternatives tied to their distinct RCX == 0 / RCX != 0 paths, and
-  its `GuardedBranchReturnsThroughTransitRelay` report visualizes each branch-specific return route.
+  its `GuardedBranchReturnsThroughTransitRelay` report visualizes each branch-specific return route. The relay may
+  contain a bounded, acyclic pre-call diamond when all paths necessarily reconverge at one nested call and one return;
+  differential coverage checks that the summary removes only that exhaustive pre-call guard and retains the leaf's
+  value-selection guards. A companion post-call-diamond test requires the reference path to preserve both relay
+  predicates and checks exact alternatives against recursive-reference mode. Branch count and inspected local proof
+  rows are exposed as bounded summary span/log attributes.
   `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` checks a recursive RAM writer with a concrete base
   exit: call-output resolution retains the caller's 0x77 seed and the returning recursive 0x99 store under separate
   guards, while the result remains partial for the unbounded self-call. Its graph-only memory traversal connects

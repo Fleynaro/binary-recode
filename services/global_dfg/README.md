@@ -209,7 +209,13 @@ remain `Unknown`. Register-preservation summaries use a finite descending workli
 recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
 effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice,
-except for the proven single-call/single-return relay route described above and the iterative no-write memory closure.
+except for the proven one-call/one-return relay route described above and the iterative no-write memory closure. Relay
+proofs also accept small acyclic branch diamonds only when every modeled entry-to-return route reaches the same call,
+all branches reconverge before it, and local operations are limited to branches and full-width copies into unique
+space. The sole return remains after that call; loops, post-call branches, register writes, memory effects, unresolved
+edges, and exceptional transfers stay on the general resolver path so their value guards and incomplete routes remain
+visible. Local relay proof inspection is capped at 256 combined block, edge, and operation rows, independently of
+the route-state budget; the summary span and log report its branch and proof-work counts.
 The iterative return relay route obeys the query's call-depth and visited-state budgets; an incomplete frontier is
 not cached as a completed summary, and a later query with a larger budget can still resolve the exact leaf value.
 For a requested non-preserved register, call-output resolution inspects the callee's modeled exit states and can
