@@ -567,6 +567,22 @@ TEST(SleighRuntime, DecodesEndbr64WithoutPcode) {
     EXPECT_TRUE(result->pcode.empty());
 }
 
+/// Verifies x86 INT3 retains computed-call p-code but terminates sequential disassembly like Ghidra.
+TEST(SleighRuntime, DecodesInt3AsComputedCallTerminator) {
+    auto decoder = make_decoder();
+    const std::array<std::uint8_t, 1> bytes{0xcc};
+    const auto result = decoder.decode(0x140100000ULL, bytes, x86_64_context());
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    EXPECT_EQ(result->mnemonic, "INT3");
+    ASSERT_EQ(result->pcode.size(), 3U);
+    EXPECT_EQ(result->pcode[0].opcode, sleigh_runtime::PcodeOpcode::call_other);
+    EXPECT_EQ(result->pcode[1].opcode, sleigh_runtime::PcodeOpcode::call_ind);
+    EXPECT_EQ(result->pcode[2].opcode, sleigh_runtime::PcodeOpcode::return_op);
+    EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::indirect_call);
+    EXPECT_FALSE(result->flow.has_fallthrough);
+    EXPECT_TRUE(result->flow.terminal);
+}
+
 /// Verifies ARM indirect return flow through BX LR and its condition normalization.
 TEST(SleighRuntime, DecodesArmBxLr) {
     sleigh_runtime::Decoder decoder("ARM8_le.sla");

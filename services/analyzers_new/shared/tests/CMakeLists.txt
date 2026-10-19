@@ -1,0 +1,11 @@
+find_package(GTest CONFIG REQUIRED)
+add_executable(analyzers_new_java_hash_set_tests)
+target_sources(analyzers_new_java_hash_set_tests PRIVATE
+    FILE_SET java_hash_set_test_modules TYPE CXX_MODULES FILES JavaHashSetTests.cppm
+)
+target_link_libraries(analyzers_new_java_hash_set_tests PRIVATE
+    ReCode::AnalyzersNewShared GTest::gtest_main
+)
+target_compile_features(analyzers_new_java_hash_set_tests PRIVATE cxx_std_23)
+add_test(NAME analyzers_new_java_hash_set_tests COMMAND analyzers_new_java_hash_set_tests)
+set_tests_properties(analyzers_new_java_hash_set_tests PROPERTIES TIMEOUT 30)

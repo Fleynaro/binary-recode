@@ -208,10 +208,13 @@ private:
 }
 
 /// Maps p-code operations to the first control-flow effect in emission order.
+/// @param operations Ordered raw p-code emitted for one instruction.
+/// @return Effective flow, preserving call/return terminal combinations such as x86 INT3.
 [[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations) {
     std::optional<Varnode> conditional_target;
     bool has_conditional_branch = false;
-    for (const PcodeOp& operation : operations) {
+    for (std::size_t index = 0; index < operations.size(); ++index) {
+        const PcodeOp& operation = operations[index];
         FlowKind kind = FlowKind::none;
         switch (operation.opcode) {
             case PcodeOpcode::branch:
@@ -256,6 +259,13 @@ private:
                                    kind == FlowKind::call || kind == FlowKind::indirect_call;
             flow.terminal =
                 kind == FlowKind::branch || kind == FlowKind::indirect_branch || kind == FlowKind::return_op;
+            if (kind == FlowKind::indirect_call && index + 1U < operations.size() &&
+                operations[index + 1U].opcode == PcodeOpcode::return_op) {
+                // x86 INT3 emits CALLIND followed by RETURN. Preserve computed-call identity without following
+                // unreachable sequential bytes, matching Ghidra's COMPUTED_CALL_TERMINATOR classification.
+                flow.has_fallthrough = false;
+                flow.terminal = true;
+            }
             return flow;
         }
     }

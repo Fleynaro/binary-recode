@@ -39,6 +39,8 @@ The native `LoadedPeImage::read_memory_window` API provides a checked borrowed s
 
 ## AMD64 chained unwind rows
 
+File-based [loader](src/pe_loader.cppm) loads retain a normalized origin as native metadata for adjacent-artifact resolution; byte-span loads retain no path. This adds no parsing or analysis behavior, no file reopening, and no raw path telemetry. [Parser tests](tests/pe_loader_tests.cpp) cover both origin cases.
+
 **Status: partial, with chained-entry ownership implemented.** The original Ghidra sources studied for this behavior are `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImageRuntimeFunctionEntries_X86.java` and `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/PEx64UnwindInfo.java`. The PE directory dispatch is in `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ExceptionDataDirectory.java`.
 
 Ghidra reads each AMD64 `RUNTIME_FUNCTION`, parses its `UNWIND_INFO`, and follows `UNW_FLAG_CHAININFO` recursively with cycle protection. During markup it creates a function only for a row without chained unwind information. The native parser now retains the referenced parent tuple (`begin_rva`, `end_rva`, and `unwind_info_rva`) as [`ChainedRuntimeFunction`](src/pe_loader.cppm); it reads the aligned fixed tuple but does not decode unwind opcodes, exception handlers, or language-specific handler data. Invalid or unmapped chain tuples remain unclassified instead of making an otherwise loadable image fail.

@@ -1,0 +1,2 @@
+# Optional local source-navigation junction. Never commit a machine-local Ghidra path.
+/ghidra-source/

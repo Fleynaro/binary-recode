@@ -322,6 +322,15 @@ TEST(PeLoaderFixture, LoadsHeaders) {
     EXPECT_EQ(image.optional_header().address_of_entry_point, 0x2eebU);
 }
 
+/// Verifies file loads retain the normalized origin without retaining an open file or inventing a different path.
+TEST(PeLoaderFixture, RetainsNormalizedSourcePathForSiblingDebugArtifacts) {
+    const auto image = load_fixture();
+    std::error_code path_error;
+    const auto expected_path = std::filesystem::absolute(std::filesystem::path{PE_LOADER_TEST_FIXTURE}, path_error);
+    ASSERT_FALSE(path_error);
+    EXPECT_EQ(image.source_path(), expected_path.lexically_normal());
+}
+
 /// Verifies the checked entry-point translation and indexed region ownership used by analysis hot paths.
 TEST(PeLoaderFixture, ResolvesEntryPointAndExecutableRanges) {
     const auto image = load_fixture();
@@ -828,6 +837,14 @@ TEST(PeLoaderSynthetic, ParsesPe32AndVirtualTail) {
     EXPECT_EQ(tail_file_offset.error().code, pe::AddressErrorCode::not_file_backed);
     const auto gap = image->read_byte(0x401000ULL - 1);
     EXPECT_FALSE(gap.has_value());
+}
+
+/// Verifies byte-span loads carry no synthetic filesystem origin.
+TEST(PeLoaderSynthetic, LeavesSourcePathEmptyForByteSpanLoads) {
+    const auto bytes = make_minimal_pe(true);
+    const auto image = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    EXPECT_TRUE(image->source_path().empty());
 }
 
 /// Verifies Ghidra-compatible truncation of a declared raw section tail with zero-filled mapping.

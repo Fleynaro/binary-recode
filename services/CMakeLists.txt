@@ -6,6 +6,7 @@ add_subdirectory(function_id)
 add_subdirectory(decompiler)
 add_subdirectory(bsim)
 add_subdirectory(analyzers)
+add_subdirectory(analyzers_new)
 add_subdirectory(debugger)
 add_subdirectory(test_snapshots)
 

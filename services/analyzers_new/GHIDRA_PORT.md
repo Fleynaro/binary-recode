@@ -1,0 +1,29 @@
+# Ghidra Port Evidence
+
+## Reference and scope
+
+Reference Git revision: `04c4a202939a2686c95731dc9ffde9ae4233cccf`, Ghidra **12.3 DEV**. The refreshed [source lock](SOURCE_LOCK.json) records 230 discovered original Java files and 4,467 declared methods, including constructors and nested/anonymous methods. The dependency graph remains open. The instrumented oracle source is a different revision, `bcb56e4743a95d54693172d5a8482767c06fb4bd`; the default installed Ghidra identifies itself as **12.1.3 PUBLIC**. Neither version substitution nor compiled JAR provenance may be assumed harmless. Its `AnalyzerTelemetry.java` helper is instrumentation-only and is tracked separately from the designated source revision.
+
+All ten analyzer source directories now **compile, link and execute** through the independent PE/Sleigh-backed CLI. The completed core-PE fixture run dispatched every selected analyzer (81 tasks, empty queue) and exported 44 functions, 460 instructions, 477 references, 106 data units and 105 symbols. This is execution evidence, not exact-port equivalence: commands/runtime/propagation still have documented behavioral gaps, entity export records explicit omissions, and the instrumented Ghidra oracle lacks a complete launch tree. See the [compile/run execution report](../../tasks/2026-10-19_16-50-20_compile-run-analyzers.md), [plan](PLAN.md), [build configuration](CMakeLists.txt), and [CLI](tests/cli/README.md).
+
+## Source behavior already studied
+
+- [EntryPointAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/EntryPointAnalyzer.java): complete 18-method class inspected; executable filtering, code-map precedence, dummy body repair, suspect/pointer paths and deferred one-shot identity branch recorded.
+- [FunctionAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/FunctionAnalyzer.java): complete four-method class inspected; source-reference range filtering, call fallthrough suppression, placeholder repair and optional thunk filtering recorded.
+- [SharedReturnAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/SharedReturnAnalyzer.java) and [DataOperandReferenceAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/DataOperandReferenceAnalyzer.java): complete wrapper sources inspected; their substantial command/base dependencies remain pending.
+- [AnalysisScheduler](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisScheduler.java), [AnalysisTaskList](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisTaskList.java), [AnalysisTask](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisTask.java), [OneShotAnalysisCommand](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/OneShotAnalysisCommand.java) and the [priority queue](ghidra-source/Ghidra/Framework/Generic/src/main/java/ghidra/util/datastruct/PriorityQueue.java): full sources inspected. Name ordering belongs to registration lists; equal-priority commands use FIFO. Scheduler clears its scheduled flag before invoking added/removed so callbacks can reschedule themselves.
+- [ConstantPropagationAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ConstantPropagationAnalyzer.java), [X86Analyzer](ghidra-source/Ghidra/Processors/x86/src/main/java/ghidra/app/plugin/core/analysis/X86Analyzer.java), [StringsAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/string/StringsAnalyzer.java), [OperandReferenceAnalyzer](ghidra-source/Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/OperandReferenceAnalyzer.java) and Function Start require continued body/dependency study.
+
+## Compatibility decisions and risks
+
+- Preserve Java priority object identity, not only integer values: `EntryPointAnalyzer.processDoLaterSet` compares against the `BLOCK_ANALYSIS` singleton by reference.
+- Preserve Java signed 32-bit wrapping through explicit unsigned arithmetic; C++ signed overflow is undefined.
+- Preserve `SourceType.AI` as a distinct identity at equal precedence to ANALYSIS; the older installed release may have different source vocabulary.
+- Constant propagation's display name is processor-prefixed (`x86 Constant Reference Analyzer` for x86). A profile labelled only `Constant Propagation` is not automatically the exact Java enabled-name set.
+- Function Start companions have distinct registrations and triggers. The selected set must be explicit; do not assume enabling the main class enables every companion phase.
+- The Java constant-propagation default uses two worker threads. Literal cross-run event ordering can be nondeterministic even within Java. For sequence diagnosis, both engines must use the same explicitly recorded deterministic configuration; final entity equality still requires complete inventories.
+- Java HashSet iteration must be audited before replacing it with a C++ hash container if runtime mutation ordering is to match.
+
+## Pending acceptance evidence
+
+All-source compilation and a completed ten-analyzer fixture execution are verified; a lossless Program model and complete dependency parity are not. The CLI exports real initial/final entities and marks unsupported categories/fields explicitly. Instrumented oracle launch recovery, matched import snapshots, fresh GTA V execution and zero-difference entity/process reports remain pending. Native task logs and spans are visible in Grafana, but the instrumented Java telemetry helper comes from a different designated revision and cannot prove matched semantics until both engines run with verified artifacts/options. No prior analyzer algorithms, oracle entities or application database persistence are used by the new engine.

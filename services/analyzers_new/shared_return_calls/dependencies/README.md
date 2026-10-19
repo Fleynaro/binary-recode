@@ -1,0 +1,7 @@
+# Shared Return Calls Dependencies
+
+This directory contains the analyzer-local direct dependencies needed to preserve source behavior without importing unrelated framework implementations. [GoRttiMapper.cppm](GoRttiMapper.cppm) implements the exact Go-program eligibility predicate called by [SharedReturnAnalyzer](../src/SharedReturnAnalyzer.cppm). It deliberately does not implement Go build-info parsing or Go RTTI mapping.
+
+The dependency module is registered by [CMakeLists.txt](CMakeLists.txt), included from the parent [Shared Return Calls CMake configuration](../CMakeLists.txt), and linked into `analyzers_new_shared`. Its contracts use the shared [Program and compiler model](../../shared/model/README.md); no new `Program` API is introduced. Port details, exact original behavior, omissions, and validation status are recorded in the local [GHIDRA_PORT.md](GHIDRA_PORT.md) and the [Shared Return Calls port ledger](../GHIDRA_PORT.md).
+
+The parent [analyzer module](../README.md) and [source directory](../src/README.md) describe the caller and its broader algorithm; the [shared model](../../shared/model/README.md) owns the compiler metadata contracts. Build configuration is local in [CMakeLists.txt](CMakeLists.txt), included by [the parent CMake file](../CMakeLists.txt), and compiled as part of the root [`analyzers_new` build](../../../../build.bat). There are no dependency-local tests; the contract CLI and parent runtime-validation procedure are documented in [the CLI test guide](../../tests/cli/README.md).

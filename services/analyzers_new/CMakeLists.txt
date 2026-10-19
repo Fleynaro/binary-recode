@@ -1,0 +1,26 @@
+# The new port is independent of the existing analyzer implementation and its Program adapter.
+add_library(analyzers_new_shared STATIC)
+add_library(ReCode::AnalyzersNewShared ALIAS analyzers_new_shared)
+target_compile_features(analyzers_new_shared PUBLIC cxx_std_23)
+target_link_libraries(analyzers_new_shared PUBLIC ReCode::Std ReCode::Observability
+    recode_pe_loader_service recode_sleigh_service)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+add_subdirectory(shared)
+add_subdirectory(shared/disassembly)
+add_subdirectory(shared/compiler_injections)
+add_subdirectory(shared/runtime)
+add_subdirectory(shared/commands)
+add_subdirectory(shared/analysis)
+add_subdirectory(disassemble_entry_points)
+add_subdirectory(subroutine_references)
+add_subdirectory(function_start_search)
+add_subdirectory(create_address_tables)
+add_subdirectory(reference)
+add_subdirectory(data_reference)
+add_subdirectory(constant_propagation)
+add_subdirectory(ascii_strings)
+add_subdirectory(call_fixup_installer)
+add_subdirectory(shared_return_calls)
+
+# Source/contract validation tooling is opt-in and does not join the normal backend executable.
+add_subdirectory(tests)

@@ -1,0 +1,3 @@
+# ASCII Strings Source Directory
+
+[StringsAnalyzer](StringsAnalyzer.cppm), [StringSearcher](StringSearcher.cppm), [MultiByteCharMatcher](MultiByteCharMatcher.cppm), [FoundString](FoundString.cppm), [StringAndScores](StringAndScores.cppm), [NGramUtils](NGramUtils.cppm), and [StringDataTypes](StringDataTypes.cppm) contain the analyzer and its source-backed local matching/scoring dependencies, including the bounded `TerminatedCString` dynamic-length resolver. This follow-up has not been compiled or run because root owns build execution. See the [module README](../README.md), [port evidence](../GHIDRA_PORT.md), [build configuration](../CMakeLists.txt), [semantic dependencies](../../shared/semantics/README.md), and [integration CLI](../../tests/cli/README.md).

@@ -1,0 +1,5 @@
+# Shared Runtime Dependency Tests
+
+This directory owns focused GoogleTest coverage for shared analyzer runtime dependencies whose observable behavior controls real analyzer output. Its current target is [JavaHashSetTests.cppm](JavaHashSetTests.cppm), which validates Java `HashMap` tree-bin iteration, insertion, tree splitting, removal, untreeification, iterator removal, and the explicit non-comparable tie limitation. Expected collision-bin orders were verified against the JAVA_HOME OpenJDK 26 runtime and source-reviewed against OpenJDK 19 `java.util.HashMap`.
+
+The parent [shared module](../README.md) exports [JavaHashSet.cppm](../src/JavaHashSet.cppm). The test target is configured by [CMakeLists.txt](CMakeLists.txt), added by the [parent shared CMake file](../CMakeLists.txt), and links `ReCode::AnalyzersNewShared` plus `GTest::gtest_main`. No extra runtime or source dependency is introduced. The focused root build wrapper is [build.bat](../../build.bat); the analyzer's broader CLI/oracle workflow is documented in the [integration test guide](../../tests/README.md).

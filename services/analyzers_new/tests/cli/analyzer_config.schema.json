@@ -1,0 +1,945 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "title":  "Independent Analyzer CLI configuration",
+    "description":  "Configuration for services/analyzers_new/tests/cli. Run paths may be supplied here or with explicit CLI arguments; only the ten translated analyzer registrations execute.",
+    "type":  "object",
+    "properties":  {
+                       "$schema":  {
+                                       "type":  "string",
+                                       "format":  "uri-reference",
+                                       "description":  "Path or URI of the JSON Schema used by an editor."
+                                   },
+                        "profile":  {
+                                       "type":  "string",
+                                       "enum":  [
+                                                    "all",
+                                                    "default",
+                                                    "minimal"
+                                                ],
+                                       "default":  "default",
+                                        "description":  "Starting profile whose values are then overridden by analyzer and option fields."
+                                    },
+                        "input":  {
+                                         "type":  "string",
+                                         "minLength":  1,
+                                         "description":  "Optional PE input path; an explicit --input argument takes precedence."
+                                     },
+                        "sla":  {
+                                       "type":  "string",
+                                       "minLength":  1,
+                                       "description":  "Optional compiled Sleigh SLA path; an explicit --sla argument takes precedence."
+                                   },
+                        "output":  {
+                                          "type":  "string",
+                                          "minLength":  1,
+                                          "description":  "Optional fresh build-artifact directory; an explicit --output argument takes precedence."
+                                      },
+                        "maximum_tasks":  {
+                                              "type":  "integer",
+                                              "minimum":  0,
+                                              "default":  0,
+                                              "description":  "Maximum number of queued analysis callbacks and commands; zero drains the queue without a task limit."
+                                          },
+                        "constant_threads":  {
+                                                "type":  "integer",
+                                                "minimum":  1,
+                                                "maximum":  64,
+                                                "default":  2,
+                                                "description":  "Worker count supplied to the translated x86 constant-reference analyzer."
+                                            },
+                       "description":  {
+                                           "type":  "string",
+                                           "description":  "Human-readable note for the configuration. The CLI ignores this field."
+                                       },
+                       "repeat_count":  {
+                                            "type":  "integer",
+                                            "minimum":  1,
+                                            "maximum":  1000,
+                                            "default":  1,
+                                             "description":  "Retained from the earlier benchmark profile format; the native runner performs one fresh pass and reports this field as ignored."
+                                        },
+                       "allowed_oracle_errors":  {
+                                                     "type":  "integer",
+                                                     "minimum":  0,
+                                                     "maximum":  18446744073709551615,
+                                                     "default":  0,
+                                                      "description":  "Retained oracle-comparison setting; the native runner does not consume oracle records and reports this field as ignored."
+                                                 },
+                       "require_all_functions":  {
+                                                     "type":  "boolean",
+                                                     "default":  true,
+                                                      "description":  "Retained oracle-comparison setting; this native CLI does not perform function-oracle acceptance and reports this field as ignored."
+                                                 },
+                       "oracle_path":  {
+                                           "type":  "string",
+                                            "description":  "Retained oracle-comparison path; the native runner never loads oracle entities and reports this field as ignored."
+                                       },
+                       "progress_json":  {
+                                             "type":  "string",
+                                             "default":  "analyzer_progress.json",
+                                              "description":  "Retained profile field; native progress is written to output/progress.json and this field is reported as ignored."
+                                         },
+                       "summary_json":  {
+                                            "type":  "string",
+                                            "default":  "summary.json",
+                                             "description":  "Retained profile field; the native manifest is written to output/manifest.json and this field is reported as ignored."
+                                        },
+                       "trace_addresses":  {
+                                                 "type":  "array",
+                                                 "uniqueItems":  true,
+                                                 "items":  {
+                                                               "type":  "string",
+                                                               "pattern":  "^(0[xX])?[0-9a-fA-F]{1,16}$"
+                                                           },
+                                                  "description":  "Retained benchmark trace filter; the native runner reports this field as ignored."
+                                             },
+                       "analyzers":  {
+                                         "oneOf":  [
+                                                       {
+                                                           "type":  "array",
+                                                           "description":  "List the analyzers to enable. Array form disables all selectable analyzers first.",
+                                                           "items":  {
+                                                                         "type":  "string",
+                                                                         "enum":  [
+                                                                                      "aggressive_instruction_finder",
+                                                                                      "apply_data_archives",
+                                                                                      "ascii_strings",
+                                                                                      "call_convention_id",
+                                                                                      "call_fixup_installer",
+                                                                                      "condense_filler_bytes",
+                                                                                      "constant_propagation",
+                                                                                      "create_address_tables",
+                                                                                      "data_reference",
+                                                                                      "decompiler_parameter_id",
+                                                                                      "decompiler_switch_analysis",
+                                                                                      "demangler_microsoft",
+                                                                                      "disassemble_entry_points",
+                                                                                      "embedded_media",
+                                                                                      "external_entry_references",
+                                                                                      "function_id",
+                                                                                      "function_start_search",
+                                                                                      "function_start_after_code",
+                                                                                      "function_start_after_data",
+                                                                                      "non_returning_functions",
+                                                                                      "non_returning_functions_known",
+                                                                                      "non_returning_functions_discovered",
+                                                                                      "pdb_msdia",
+                                                                                      "pdb_universal",
+                                                                                      "reference",
+                                                                                      "scalar_operand_references",
+                                                                                      "shared_return_calls",
+                                                                                      "stack",
+                                                                                      "subroutine_references",
+                                                                                      "variadic_function_signature_override",
+                                                                                      "windows_pe_x86_propagate_external_parameters",
+                                                                                      "windows_resource_reference",
+                                                                                      "x86_constant_reference"
+                                                                                  ]
+                                                                     }
+                                                       },
+                                                       {
+                                                           "type":  "object",
+                                                           "description":  "Map analyzer names to true or false. The all property sets every analyzer before individual entries.",
+                                                           "properties":  {
+                                                                              "all":  {
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Enable or disable all selectable analyzers before applying individual selections."
+                                                                                      },
+                                                                              "aggressive_instruction_finder":  {
+                                                                                                                    "type":  "boolean",
+                                                                                                                    "description":  "Whether Aggressive Instruction Finder is enabled for the analysis."
+                                                                                                                },
+                                                                              "apply_data_archives":  {
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Whether Apply Data Archives is enabled for the analysis."
+                                                                                                      },
+                                                                              "ascii_strings":  {
+                                                                                                    "type":  "boolean",
+                                                                                                    "description":  "Whether Ascii Strings is enabled for the analysis."
+                                                                                                },
+                                                                              "call_convention_id":  {
+                                                                                                         "type":  "boolean",
+                                                                                                         "description":  "Whether Call Convention Id is enabled for the analysis."
+                                                                                                     },
+                                                                              "call_fixup_installer":  {
+                                                                                                           "type":  "boolean",
+                                                                                                           "description":  "Whether Call Fixup Installer is enabled for the analysis."
+                                                                                                       },
+                                                                              "condense_filler_bytes":  {
+                                                                                                            "type":  "boolean",
+                                                                                                            "description":  "Whether Condense Filler Bytes is enabled for the analysis."
+                                                                                                        },
+                                                                              "constant_propagation":  {
+                                                                                                           "type":  "boolean",
+                                                                                                           "description":  "Whether Constant Propagation is enabled for the analysis."
+                                                                                                       },
+                                                                              "create_address_tables":  {
+                                                                                                            "type":  "boolean",
+                                                                                                            "description":  "Whether Create Address Tables is enabled for the analysis."
+                                                                                                        },
+                                                                              "data_reference":  {
+                                                                                                     "type":  "boolean",
+                                                                                                     "description":  "Whether Data Reference is enabled for the analysis."
+                                                                                                 },
+                                                                              "decompiler_parameter_id":  {
+                                                                                                              "type":  "boolean",
+                                                                                                              "description":  "Whether Decompiler Parameter Id is enabled for the analysis."
+                                                                                                          },
+                                                                              "decompiler_switch_analysis":  {
+                                                                                                                 "type":  "boolean",
+                                                                                                                 "description":  "Whether Decompiler Switch Analysis is enabled for the analysis."
+                                                                                                             },
+                                                                              "demangler_microsoft":  {
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Whether Demangler Microsoft is enabled for the analysis."
+                                                                                                      },
+                                                                              "disassemble_entry_points":  {
+                                                                                                               "type":  "boolean",
+                                                                                                               "description":  "Whether Disassemble Entry Points is enabled for the analysis."
+                                                                                                           },
+                                                                              "embedded_media":  {
+                                                                                                     "type":  "boolean",
+                                                                                                     "description":  "Whether Embedded Media is enabled for the analysis."
+                                                                                                 },
+                                                                              "external_entry_references":  {
+                                                                                                                "type":  "boolean",
+                                                                                                                "description":  "Whether External Entry References is enabled for the analysis."
+                                                                                                            },
+                                                                              "function_id":  {
+                                                                                                  "type":  "boolean",
+                                                                                                  "description":  "Whether Function Id is enabled for the analysis."
+                                                                                              },
+                                                                              "function_start_search":  {
+                                                                                                            "type":  "boolean",
+                                                                                                            "description":  "Whether Function Start Search is enabled for the analysis."
+                                                                                                        },
+                                                                              "function_start_after_code":  {
+                                                                                                                "type":  "boolean",
+                                                                                                                "description":  "Whether Function Start After Code is enabled for the analysis."
+                                                                                                            },
+                                                                              "function_start_after_data":  {
+                                                                                                                "type":  "boolean",
+                                                                                                                "description":  "Whether Function Start After Data is enabled for the analysis."
+                                                                                                            },
+                                                                              "non_returning_functions":  {
+                                                                                                              "type":  "boolean",
+                                                                                                              "description":  "Whether Non Returning Functions is enabled for the analysis."
+                                                                                                          },
+                                                                              "non_returning_functions_known":  {
+                                                                                                                    "type":  "boolean",
+                                                                                                                    "description":  "Whether Non Returning Functions Known is enabled for the analysis."
+                                                                                                                },
+                                                                              "non_returning_functions_discovered":  {
+                                                                                                                         "type":  "boolean",
+                                                                                                                         "description":  "Whether Non Returning Functions Discovered is enabled for the analysis."
+                                                                                                                     },
+                                                                              "pdb_msdia":  {
+                                                                                                "type":  "boolean",
+                                                                                                "description":  "Whether Pdb Msdia is enabled for the analysis."
+                                                                                            },
+                                                                              "pdb_universal":  {
+                                                                                                    "type":  "boolean",
+                                                                                                    "description":  "Whether Pdb Universal is enabled for the analysis."
+                                                                                                },
+                                                                              "reference":  {
+                                                                                                "type":  "boolean",
+                                                                                                "description":  "Whether Reference is enabled for the analysis."
+                                                                                            },
+                                                                              "scalar_operand_references":  {
+                                                                                                                "type":  "boolean",
+                                                                                                                "description":  "Whether Scalar Operand References is enabled for the analysis."
+                                                                                                            },
+                                                                              "shared_return_calls":  {
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Whether Shared Return Calls is enabled for the analysis."
+                                                                                                      },
+                                                                              "stack":  {
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Whether Stack is enabled for the analysis."
+                                                                                        },
+                                                                              "subroutine_references":  {
+                                                                                                            "type":  "boolean",
+                                                                                                            "description":  "Whether Subroutine References is enabled for the analysis."
+                                                                                                        },
+                                                                              "variadic_function_signature_override":  {
+                                                                                                                           "type":  "boolean",
+                                                                                                                           "description":  "Whether Variadic Function Signature Override is enabled for the analysis."
+                                                                                                                       },
+                                                                              "windows_pe_x86_propagate_external_parameters":  {
+                                                                                                                                   "type":  "boolean",
+                                                                                                                                   "description":  "Whether Windows Pe X86 Propagate External Parameters is enabled for the analysis."
+                                                                                                                               },
+                                                                              "windows_resource_reference":  {
+                                                                                                                 "type":  "boolean",
+                                                                                                                 "description":  "Whether Windows Resource Reference is enabled for the analysis."
+                                                                                                             },
+                                                                              "x86_constant_reference":  {
+                                                                                                             "type":  "boolean",
+                                                                                                             "description":  "Whether X86 Constant Reference is enabled for the analysis."
+                                                                                                         }
+                                                                          },
+                                                           "additionalProperties":  false
+                                                       }
+                                                   ]
+                                     },
+                       "options":  {
+                                       "type":  "object",
+                                       "description":  "AnalysisOptions values. Analyzer selection belongs in analyzers; if a selection boolean is repeated here, options is applied afterward and takes precedence.",
+                                       "properties":  {
+                                                          "respect_execute_flag":  {
+                                                                                       "title":  "Respect Execute Flag",
+                                                                                       "default":  true,
+                                                                                       "type":  "boolean",
+                                                                                       "description":  "EntryPointAnalyzer option controlling executable-memory validation for suspect and delayed entry seeds."
+                                                                                   },
+                                                          "restrict_disassembly_to_execute_memory":  {
+                                                                                                          "title":  "Restrict Disassembly to Execute Memory",
+                                                                                                          "default":  false,
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Program Disassembler option. When true, decoded instruction flow is limited to executable regions; Ghidra defaults this to false."
+                                                                                                      },
+                                                          "retain_decoded_pcode":  {
+                                                                                         "title":  "Retain Decoded P-code",
+                                                                                         "default":  true,
+                                                                                         "type":  "boolean",
+                                                                                         "description":  "Keep each instruction's full p-code in the listing. Set false only for memory-bounded CLI profiles whose selected analyzers support on-demand decoding; Reference and thunk checks do."
+                                                                                     },
+                                                          "disassemble_entry_points":  {
+                                                                                           "title":  "Disassemble Entry Points",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "Boolean AnalysisOptions setting for Disassemble Entry Points. true enables this setting; false disables it."
+                                                                                       },
+                                                          "function_start_search":  {
+                                                                                        "title":  "Function Start Search",
+                                                                                        "default":  true,
+                                                                                        "type":  "boolean",
+                                                                                        "description":  "Boolean AnalysisOptions setting for Function Start Search. true enables this setting; false disables it."
+                                                                                    },
+                                                          "function_start_after_code":  {
+                                                                                            "title":  "Function Start After Code",
+                                                                                            "default":  false,
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Boolean AnalysisOptions setting for Function Start After Code. true enables this setting; false disables it."
+                                                                                        },
+                                                          "function_start_after_data":  {
+                                                                                            "title":  "Function Start After Data",
+                                                                                            "default":  false,
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Boolean AnalysisOptions setting for Function Start After Data. true enables this setting; false disables it."
+                                                                                        },
+                                                          "subroutine_references":  {
+                                                                                        "title":  "Subroutine References",
+                                                                                        "default":  true,
+                                                                                        "type":  "boolean",
+                                                                                        "description":  "Boolean AnalysisOptions setting for Subroutine References. true enables this setting; false disables it."
+                                                                                    },
+                                                          "reference":  {
+                                                                            "title":  "Reference",
+                                                                            "default":  true,
+                                                                            "type":  "boolean",
+                                                                            "description":  "Boolean AnalysisOptions setting for Reference. true enables this setting; false disables it."
+                                                                        },
+                                                          "reference_ascii_strings":  {
+                                                                                           "title":  "Reference ASCII Strings",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "OperandReferenceAnalyzer option for creating ASCII string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                       },
+                                                          "reference_unicode_strings":  {
+                                                                                             "title":  "Reference Unicode Strings",
+                                                                                             "default":  true,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "OperandReferenceAnalyzer option for creating Unicode string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                         },
+                                                          "reference_pointer_references":  {
+                                                                                                 "title":  "Reference Pointer References",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Ghidra Reference option for creating pointer data at referenced pointer cells; independent from the separate Data Reference analyzer."
+                                                                                             },
+                                                          "reference_relocation_guide":  {
+                                                                                              "title":  "Reference Relocation Guide",
+                                                                                              "default":  true,
+                                                                                              "type":  "boolean",
+                                                                                              "description":  "When enabled, restricts pointer creation to PE relocation cells if the image contains relocations, matching Ghidra's Reference option."
+                                                                                          },
+                                                          "reference_align_strings":  {
+                                                                                          "title":  "Reference Align Strings",
+                                                                                          "default":  false,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Ghidra Reference option to align ASCII string extents to processor alignment; defaults to false."
+                                                                                      },
+                                                          "data_reference":  {
+                                                                                 "title":  "Data Reference",
+                                                                                 "default":  true,
+                                                                                 "type":  "boolean",
+                                                                                 "description":  "Boolean AnalysisOptions setting for Data Reference. true enables this setting; false disables it."
+                                                                             },
+                                                          "scalar_operand_references":  {
+                                                                                            "title":  "Scalar Operand References",
+                                                                                            "default":  true,
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Boolean AnalysisOptions setting for Scalar Operand References. true enables this setting; false disables it."
+                                                                                        },
+                                                          "stack":  {
+                                                                        "title":  "Stack",
+                                                                        "default":  true,
+                                                                        "type":  "boolean",
+                                                                        "description":  "Boolean AnalysisOptions setting for Stack. true enables this setting; false disables it."
+                                                                    },
+                                                          "constant_propagation":  {
+                                                                                       "title":  "Constant Propagation",
+                                                                                       "default":  true,
+                                                                                       "type":  "boolean",
+                                                                                       "description":  "Boolean AnalysisOptions setting for Constant Propagation. true enables this setting; false disables it."
+                                                                                   },
+                                                          "non_returning_functions":  {
+                                                                                          "title":  "Non Returning Functions",
+                                                                                          "default":  true,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Boolean AnalysisOptions setting for Non Returning Functions. true enables this setting; false disables it."
+                                                                                      },
+                                                          "known_non_returning_functions":  {
+                                                                                                "title":  "Known Non Returning Functions",
+                                                                                                "default":  true,
+                                                                                                "type":  "boolean",
+                                                                                                "description":  "Boolean AnalysisOptions setting for Known Non Returning Functions. true enables this setting; false disables it."
+                                                                                            },
+                                                          "discovered_non_returning_functions":  {
+                                                                                                     "title":  "Discovered Non Returning Functions",
+                                                                                                     "default":  true,
+                                                                                                     "type":  "boolean",
+                                                                                                     "description":  "Boolean AnalysisOptions setting for Discovered Non Returning Functions. true enables this setting; false disables it."
+                                                                                                 },
+                                                          "create_analysis_bookmarks":  {
+                                                                                            "title":  "Create Analysis Bookmarks",
+                                                                                            "default":  true,
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Boolean AnalysisOptions setting for Create Analysis Bookmarks. true enables this setting; false disables it."
+                                                                                        },
+                                                          "seed_provider_functions":  {
+                                                                                          "title":  "Seed Provider Functions",
+                                                                                          "default":  true,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Boolean AnalysisOptions setting for Seed Provider Functions. true enables this setting; false disables it."
+                                                                                      },
+                                                          "allow_shared_function_body":  {
+                                                                                             "title":  "Allow Shared Function Body",
+                                                                                             "default":  false,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "Boolean AnalysisOptions setting for Allow Shared Function Body. true enables this setting; false disables it."
+                                                                                         },
+                                                          "create_only_thunks":  {
+                                                                                     "title":  "Create Only Thunks",
+                                                                                     "default":  false,
+                                                                                     "type":  "boolean",
+                                                                                     "description":  "Boolean AnalysisOptions setting for Create Only Thunks. true enables this setting; false disables it."
+                                                                                 },
+                                                          "create_stack_parameters":  {
+                                                                                          "title":  "Create Stack Parameters",
+                                                                                          "default":  false,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Boolean AnalysisOptions setting for Create Stack Parameters. true enables this setting; false disables it."
+                                                                                      },
+                                                          "non_return_threshold":  {
+                                                                                       "title":  "Non Return Threshold",
+                                                                                       "default":  3,
+                                                                                       "type":  "integer",
+                                                                                       "minimum":  0,
+                                                                                       "maximum":  4294967295,
+                                                                                       "description":  "Non-negative integer value for Non Return Threshold, limited by the corresponding AnalysisOptions storage type."
+                                                                                   },
+                                                          "non_returning_evidence_workers":  {
+                                                                                                   "title":  "Non-Returning Evidence Workers",
+                                                                                                   "default":  1,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  1,
+                                                                                                   "maximum":  64,
+                                                                                                   "description":  "Number of workers for the read-only discovered no-return evidence scan. Use 1 for the deterministic serial baseline; values above 1 enable parallel scanning and are capped by hardware concurrency."
+                                                                                               },
+                                                          "maximum_disassembly_instructions":  {
+                                                                                                   "title":  "Maximum Disassembly Instructions",
+                                                                                                   "default":  100000,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  0,
+                                                                                                   "maximum":  18446744073709551615,
+                                                                                                   "description":  "Non-negative integer value for Maximum Disassembly Instructions, limited by the corresponding AnalysisOptions storage type."
+                                                                                               },
+                                                          "maximum_events":  {
+                                                                                 "title":  "Maximum Events",
+                                                                                 "default":  1000000,
+                                                                                 "type":  "integer",
+                                                                                 "minimum":  0,
+                                                                                 "maximum":  18446744073709551615,
+                                                                                 "description":  "Non-negative integer value for Maximum Events, limited by the corresponding AnalysisOptions storage type."
+                                                                             },
+                                                          "pattern_root":  {
+                                                                               "title":  "Pattern Root",
+                                                                               "default":  "",
+                                                                               "type":  "string",
+                                                                               "description":  "Filesystem path value for Pattern Root."
+                                                                           },
+                                                          "no_return_names_file":  {
+                                                                                       "title":  "No Return Names File",
+                                                                                       "default":  "",
+                                                                                       "type":  "string",
+                                                                                       "description":  "Filesystem path value for No Return Names File."
+                                                                                   },
+                                                          "aggressive_instruction_finder":  {
+                                                                                                "title":  "Aggressive Instruction Finder",
+                                                                                                "default":  false,
+                                                                                                "type":  "boolean",
+                                                                                                "description":  "Boolean AnalysisOptions setting for Aggressive Instruction Finder. true enables this setting; false disables it."
+                                                                                            },
+                                                          "apply_data_archives":  {
+                                                                                      "title":  "Apply Data Archives",
+                                                                                      "default":  false,
+                                                                                      "type":  "boolean",
+                                                                                      "description":  "Boolean AnalysisOptions setting for Apply Data Archives. true enables this setting; false disables it."
+                                                                                  },
+                                                          "ascii_strings":  {
+                                                                                "title":  "Ascii Strings",
+                                                                                "default":  true,
+                                                                                "type":  "boolean",
+                                                                                "description":  "Boolean AnalysisOptions setting for Ascii Strings. true enables this setting; false disables it."
+                                                                            },
+                                                          "call_convention_id":  {
+                                                                                     "title":  "Call Convention Id",
+                                                                                     "default":  false,
+                                                                                     "type":  "boolean",
+                                                                                     "description":  "Boolean AnalysisOptions setting for Call Convention Id. true enables this setting; false disables it."
+                                                                                 },
+                                                          "call_fixup_installer":  {
+                                                                                       "title":  "Call Fixup Installer",
+                                                                                       "default":  true,
+                                                                                       "type":  "boolean",
+                                                                                       "description":  "Boolean AnalysisOptions setting for Call Fixup Installer. true enables this setting; false disables it."
+                                                                                   },
+                                                          "call_fixup_rules":  {
+                                                                                   "title":  "Call Fixup Rules",
+                                                                                   "default":  [],
+                                                                                   "type":  "array",
+                                                                                   "description":  "Explicit compiler-spec target-to-payload mappings supplied to Call-Fixup Installer.",
+                                                                                   "items":  {
+                                                                                                 "type":  "object",
+                                                                                                 "properties":  {
+                                                                                                                    "target_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "fixup_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "no_return":  {"type":  "boolean"},
+                                                                                                                    "fallthrough":  {"type":  "boolean"}
+                                                                                                                },
+                                                                                                 "required":  ["target_name", "fixup_name", "no_return", "fallthrough"],
+                                                                                                 "additionalProperties":  false
+                                                                                             }
+                                                                               },
+                                                          "condense_filler_bytes":  {
+                                                                                        "title":  "Condense Filler Bytes",
+                                                                                        "default":  true,
+                                                                                        "type":  "boolean",
+                                                                                        "description":  "Boolean AnalysisOptions setting for Condense Filler Bytes. true enables this setting; false disables it."
+                                                                                    },
+                                                          "create_address_tables":  {
+                                                                                        "title":  "Create Address Tables",
+                                                                                        "default":  false,
+                                                                                        "type":  "boolean",
+                                                                                        "description":  "Boolean AnalysisOptions setting for Create Address Tables. true enables this setting; false disables it."
+                                                                                    },
+                                                          "decompiler_parameter_id":  {
+                                                                                          "title":  "Decompiler Parameter Id",
+                                                                                          "default":  false,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Boolean AnalysisOptions setting for Decompiler Parameter Id. true enables this setting; false disables it."
+                                                                                      },
+                                                          "decompiler_switch_analysis":  {
+                                                                                             "title":  "Decompiler Switch Analysis",
+                                                                                             "default":  false,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "Boolean AnalysisOptions setting for Decompiler Switch Analysis. true enables this setting; false disables it."
+                                                                                         },
+                                                          "demangler_microsoft":  {
+                                                                                      "title":  "Demangler Microsoft",
+                                                                                      "default":  true,
+                                                                                      "type":  "boolean",
+                                                                                      "description":  "Boolean AnalysisOptions setting for Demangler Microsoft. true enables this setting; false disables it."
+                                                                                  },
+                                                          "embedded_media":  {
+                                                                                 "title":  "Embedded Media",
+                                                                                 "default":  true,
+                                                                                 "type":  "boolean",
+                                                                                 "description":  "Boolean AnalysisOptions setting for Embedded Media. true enables this setting; false disables it."
+                                                                             },
+                                                          "external_entry_references":  {
+                                                                                            "title":  "External Entry References",
+                                                                                            "default":  true,
+                                                                                            "type":  "boolean",
+                                                                                            "description":  "Boolean AnalysisOptions setting for External Entry References. true enables this setting; false disables it."
+                                                                                        },
+                                                          "function_id":  {
+                                                                              "title":  "Function Id",
+                                                                              "default":  true,
+                                                                              "type":  "boolean",
+                                                                              "description":  "Boolean AnalysisOptions setting for Function Id. true enables this setting; false disables it."
+                                                                          },
+                                                          "pdb_msdia":  {
+                                                                            "title":  "Pdb Msdia",
+                                                                            "default":  false,
+                                                                            "type":  "boolean",
+                                                                            "description":  "Boolean AnalysisOptions setting for Pdb Msdia. true enables this setting; false disables it."
+                                                                        },
+                                                          "pdb_universal":  {
+                                                                                "title":  "Pdb Universal",
+                                                                                "default":  true,
+                                                                                "type":  "boolean",
+                                                                                "description":  "Enables identity-checked PDB loading by default; an empty pdb_path searches for a matching adjacent PDB."
+                                                                            },
+                                                          "shared_return_calls":  {
+                                                                                      "title":  "Shared Return Calls",
+                                                                                      "default":  true,
+                                                                                      "type":  "boolean",
+                                                                                      "description":  "Boolean AnalysisOptions setting for Shared Return Calls. true enables this setting; false disables it."
+                                                                                  },
+                                                          "shared_return_assume_contiguous_functions_only":  {
+                                                                                                                 "title":  "Shared Return Assume Contiguous Functions Only",
+                                                                                                                 "default":  true,
+                                                                                                                 "type":  "boolean",
+                                                                                                                 "description":  "Boolean AnalysisOptions setting for Shared Return Assume Contiguous Functions Only. true enables this setting; false disables it."
+                                                                                                             },
+                                                          "shared_return_allow_conditional_jumps":  {
+                                                                                                        "title":  "Shared Return Allow Conditional Jumps",
+                                                                                                        "default":  false,
+                                                                                                        "type":  "boolean",
+                                                                                                        "description":  "Boolean AnalysisOptions setting for Shared Return Allow Conditional Jumps. true enables this setting; false disables it."
+                                                                                                    },
+                                                          "variadic_function_signature_override":  {
+                                                                                                       "title":  "Variadic Function Signature Override",
+                                                                                                       "default":  false,
+                                                                                                       "type":  "boolean",
+                                                                                                       "description":  "Boolean AnalysisOptions setting for Variadic Function Signature Override. true enables this setting; false disables it."
+                                                                                                   },
+                                                          "windows_pe_x86_propagate_external_parameters":  {
+                                                                                                               "title":  "Windows Pe X86 Propagate External Parameters",
+                                                                                                               "default":  true,
+                                                                                                               "type":  "boolean",
+                                                                                                               "description":  "Boolean AnalysisOptions setting for Windows Pe X86 Propagate External Parameters. true enables this setting; false disables it."
+                                                                                                           },
+                                                          "windows_resource_reference":  {
+                                                                                             "title":  "Windows Resource Reference",
+                                                                                             "default":  true,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "Boolean AnalysisOptions setting for Windows Resource Reference. true enables this setting; false disables it."
+                                                                                         },
+                                                          "x86_constant_reference":  {
+                                                                                         "title":  "X86 Constant Reference",
+                                                                                         "default":  true,
+                                                                                         "type":  "boolean",
+                                                                                         "description":  "Boolean AnalysisOptions setting for X86 Constant Reference. true enables this setting; false disables it."
+                                                                                     },
+                                                          "aggressive_minimum_functions":  {
+                                                                                               "title":  "Aggressive Minimum Functions",
+                                                                                               "default":  20,
+                                                                                               "type":  "integer",
+                                                                                               "minimum":  0,
+                                                                                               "maximum":  4294967295,
+                                                                                               "description":  "Non-negative integer value for Aggressive Minimum Functions, limited by the corresponding AnalysisOptions storage type."
+                                                                                           },
+                                                          "ascii_minimum_length":  {
+                                                                                       "title":  "Ascii Minimum Length",
+                                                                                       "default":  5,
+                                                                                       "type":  "integer",
+                                                                                       "minimum":  0,
+                                                                                       "maximum":  4294967295,
+                                                                                       "description":  "Non-negative integer value for Ascii Minimum Length, limited by the corresponding AnalysisOptions storage type."
+                                                                                   },
+                                                          "ascii_alignment":  {
+                                                                                  "title":  "Ascii Alignment",
+                                                                                  "default":  1,
+                                                                                  "type":  "integer",
+                                                                                  "minimum":  0,
+                                                                                  "maximum":  4294967295,
+                                                                                  "description":  "Non-negative integer value for Ascii Alignment, limited by the corresponding AnalysisOptions storage type."
+                                                                              },
+                                                          "ascii_end_alignment":  {
+                                                                                      "title":  "Ascii End Alignment",
+                                                                                      "default":  4,
+                                                                                      "type":  "integer",
+                                                                                      "minimum":  0,
+                                                                                      "maximum":  4294967295,
+                                                                                      "description":  "Non-negative integer value for Ascii End Alignment, limited by the corresponding AnalysisOptions storage type."
+                                                                                  },
+                                                          "reference_minimum_string_length":  {
+                                                                                                   "title":  "Reference Minimum String Length",
+                                                                                                   "default":  5,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  0,
+                                                                                                   "maximum":  4294967295,
+                                                          "description":  "Minimum visible character count for ASCII strings inferred from Reference operands; Ghidra defaults to five. The Unicode probe follows Ghidra's fixed requirement of more than three visible code units."
+                                                                                               },
+                                                          "ascii_require_null_termination":  {
+                                                                                                 "title":  "Ascii Require Null Termination",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Boolean AnalysisOptions setting for Ascii Require Null Termination. true enables this setting; false disables it."
+                                                                                             },
+                                                          "ascii_allow_middle_references":  {
+                                                                                                "title":  "Ascii Allow Middle References",
+                                                                                                "default":  true,
+                                                                                                "type":  "boolean",
+                                                                                                "description":  "Boolean AnalysisOptions setting for Ascii Allow Middle References. true enables this setting; false disables it."
+                                                                                            },
+                                                          "ascii_allow_existing_substrings":  {
+                                                                                                  "title":  "Ascii Allow Existing Substrings",
+                                                                                                  "default":  true,
+                                                                                                  "type":  "boolean",
+                                                                                                  "description":  "Boolean AnalysisOptions setting for Ascii Allow Existing Substrings. true enables this setting; false disables it."
+                                                                                              },
+                                                          "reference_pointer_alignment":  {
+                                                                                                 "title":  "Reference Pointer Alignment",
+                                                                                                 "default":  1,
+                                                                                                 "type":  "integer",
+                                                                                                 "minimum":  1,
+                                                                                                 "maximum":  4294967295,
+                                                                                                 "description":  "Positive byte alignment required for pointer values checked by Reference; Ghidra defaults to one and this is separate from Create Address Tables table-start alignment."
+                                                                                             },
+                                                          "ascii_search_accessible_memory":  {
+                                                                                                 "title":  "Ascii Search Accessible Memory",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Boolean AnalysisOptions setting for Ascii Search Accessible Memory. true enables this setting; false disables it."
+                                                                                             },
+                                                          "ascii_force_model_reload":  {
+                                                                                           "title":  "Ascii Force Model Reload",
+                                                                                           "default":  false,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "Boolean AnalysisOptions setting for Ascii Force Model Reload. true enables this setting; false disables it."
+                                                                                       },
+                                                          "ascii_model_file":  {
+                                                                                   "title":  "Ascii Model File",
+                                                                                   "default":  "StringModel.sng",
+                                                                                   "type":  "string",
+                                                                                   "description":  "Filesystem path value for Ascii Model File."
+                                                                               },
+                                                          "ascii_create_one_time":  {
+                                                                                        "title":  "Ascii Create One Time",
+                                                                                        "default":  true,
+                                                                                        "type":  "boolean",
+                                                                                        "description":  "Boolean AnalysisOptions setting for Ascii Create One Time. true enables this setting; false disables it."
+                                                                                    },
+                                                          "filler_minimum_length":  {
+                                                                                        "title":  "Filler Minimum Length",
+                                                                                        "default":  1,
+                                                                                        "type":  "integer",
+                                                                                        "minimum":  0,
+                                                                                        "maximum":  4294967295,
+                                                                                        "description":  "Non-negative integer value for Filler Minimum Length, limited by the corresponding AnalysisOptions storage type."
+                                                                                    },
+                                                          "filler_byte":  {
+                                                                              "title":  "Filler Byte",
+                                                                              "default":  0,
+                                                                              "type":  "integer",
+                                                                              "minimum":  0,
+                                                                              "maximum":  255,
+                                                                              "description":  "Non-negative integer value for Filler Byte, limited by the corresponding AnalysisOptions storage type."
+                                                                          },
+                                                          "filler_auto_detect":  {
+                                                                                     "title":  "Filler Auto Detect",
+                                                                                     "default":  true,
+                                                                                     "type":  "boolean",
+                                                                                     "description":  "Boolean AnalysisOptions setting for Filler Auto Detect. true enables this setting; false disables it."
+                                                                                 },
+                                                          "address_table_minimum_entries":  {
+                                                                                                "title":  "Address Table Minimum Entries",
+                                                                                                "default":  0,
+                                                                                                "type":  "integer",
+                                                                                                "minimum":  0,
+                                                                                                "maximum":  4294967295,
+                                                                                                "description":  "Non-negative integer value for Address Table Minimum Entries, limited by the corresponding AnalysisOptions storage type."
+                                                                                            },
+                                                          "address_table_alignment":  {
+                                                                                          "title":  "Address Table Alignment",
+                                                                                          "default":  4,
+                                                                                          "type":  "integer",
+                                                                                          "minimum":  0,
+                                                                                          "maximum":  4294967295,
+                                                                                          "description":  "Non-negative integer value for Address Table Alignment, limited by the corresponding AnalysisOptions storage type."
+                                                                                      },
+                                                          "address_table_pointer_alignment":  {
+                                                                                                  "title":  "Address Table Pointer Alignment",
+                                                                                                  "default":  1,
+                                                                                                  "type":  "integer",
+                                                                                                  "minimum":  0,
+                                                                                                  "maximum":  4294967295,
+                                                                                                  "description":  "Non-negative integer value for Address Table Pointer Alignment, limited by the corresponding AnalysisOptions storage type."
+                                                                                              },
+                                                          "address_table_pointer_shift":  {
+                                                                                              "title":  "Address Table Pointer Shift",
+                                                                                              "default":  0,
+                                                                                              "type":  "integer",
+                                                                                              "minimum":  0,
+                                                                                              "maximum":  4294967295,
+                                                                                              "description":  "Non-negative integer value for Address Table Pointer Shift, limited by the corresponding AnalysisOptions storage type."
+                                                                                          },
+                                                          "address_table_minimum_pointer_address":  {
+                                                                                                        "title":  "Address Table Minimum Pointer Address",
+                                                                                                        "default":  4132,
+                                                                                                        "type":  "integer",
+                                                                                                        "minimum":  0,
+                                                                                                        "maximum":  18446744073709551615,
+                                                                                                        "description":  "Non-negative integer value for Address Table Minimum Pointer Address, limited by the corresponding AnalysisOptions storage type."
+                                                                                                    },
+                                                          "address_table_maximum_distance":  {
+                                                                                                 "title":  "Address Table Maximum Distance",
+                                                                                                 "default":  16777215,
+                                                                                                 "type":  "integer",
+                                                                                                 "minimum":  0,
+                                                                                                 "maximum":  4294967295,
+                                                                                                 "description":  "Non-negative integer value for Address Table Maximum Distance, limited by the corresponding AnalysisOptions storage type."
+                                                                                             },
+                                                          "address_table_index_workers":  {
+                                                                                               "title":  "Address Table Index Workers",
+                                                                                               "default":  1,
+                                                                                               "type":  "integer",
+                                                                                               "minimum":  1,
+                                                                                               "maximum":  2,
+                                                                                               "description":  "Worker limit for independent read-only reference and listing snapshot indexes. One keeps the serial baseline; two builds those snapshots concurrently before ordered table processing."
+                                                                                           },
+                                                          "address_table_create_bookmarks":  {
+                                                                                                 "title":  "Address Table Create Bookmarks",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Boolean AnalysisOptions setting for Address Table Create Bookmarks. true enables this setting; false disables it."
+                                                                                             },
+                                                          "address_table_auto_label":  {
+                                                                                           "title":  "Address Table Auto Label",
+                                                                                           "default":  false,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "Boolean AnalysisOptions setting for Address Table Auto Label. true enables this setting; false disables it."
+                                                                                       },
+                                                          "address_table_relocation_guide":  {
+                                                                                                 "title":  "Address Table Relocation Guide",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Boolean AnalysisOptions setting for Address Table Relocation Guide. true enables this setting; false disables it."
+                                                                                             },
+                                                          "address_table_allow_offcuts":  {
+                                                                                              "title":  "Address Table Allow Offcuts",
+                                                                                              "default":  false,
+                                                                                              "type":  "boolean",
+                                                                                              "description":  "Boolean AnalysisOptions setting for Address Table Allow Offcuts. true enables this setting; false disables it."
+                                                                                          },
+                                                          "function_id_minimum_instructions":  {
+                                                                                                   "title":  "Function Id Minimum Instructions",
+                                                                                                   "default":  10,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  0,
+                                                                                                   "maximum":  4294967295,
+                                                                                                   "description":  "Non-negative integer value for Function Id Minimum Instructions, limited by the corresponding AnalysisOptions storage type."
+                                                                                               },
+                                                          "function_id_maximum_matches":  {
+                                                                                              "title":  "Function Id Maximum Matches",
+                                                                                              "default":  3,
+                                                                                              "type":  "integer",
+                                                                                              "minimum":  0,
+                                                                                              "maximum":  4294967295,
+                                                                                              "description":  "Non-negative integer value for Function Id Maximum Matches, limited by the corresponding AnalysisOptions storage type."
+                                                                                          },
+                                                          "decompiler_timeout_ms":  {
+                                                                                        "title":  "Decompiler Timeout Ms",
+                                                                                        "default":  30000,
+                                                                                        "type":  "integer",
+                                                                                        "minimum":  0,
+                                                                                        "maximum":  9223372036854775807,
+                                                                                        "description":  "Non-negative integer value for Decompiler Timeout Ms, limited by the corresponding AnalysisOptions storage type."
+                                                                                    },
+                                                          "data_archive_paths":  {
+                                                                                     "title":  "Data Archive Paths",
+                                                                                     "default":  [
+
+                                                                                                 ],
+                                                                                     "type":  "array",
+                                                                                     "items":  {
+                                                                                                   "type":  "string",
+                                                                                                   "description":  "Filesystem path."
+                                                                                               },
+                                                                                     "description":  "List of filesystem paths for Data Archive Paths. An empty list disables these optional inputs."
+                                                                                 },
+                                                          "fid_database_paths":  {
+                                                                                     "title":  "Fid Database Paths",
+                                                                                     "default":  [
+
+                                                                                                 ],
+                                                                                     "type":  "array",
+                                                                                     "items":  {
+                                                                                                   "type":  "string",
+                                                                                                   "description":  "Filesystem path."
+                                                                                               },
+                                                                                     "description":  "List of filesystem paths for Fid Database Paths. An empty list disables these optional inputs."
+                                                                                 },
+                                                          "pdb_path":  {
+                                                                           "title":  "Pdb Path",
+                                                                           "default":  "",
+                                                                           "type":  "string",
+                                                                           "description":  "Optional explicit PDB path. When empty, a file-loaded PE searches its directory by CodeView basename and then executable basename."
+                                                                       },
+                                                          "pdb_function_rvas":  {
+                                                                                    "title":  "Pdb Function Rvas",
+                                                                                    "default":  [
+
+                                                                                                ],
+                                                                                    "type":  "array",
+                                                                                    "items":  {
+                                                                                                  "type":  "integer",
+                                                                                                  "minimum":  0,
+                                                                                                  "maximum":  18446744073709551615,
+                                                                                                  "description":  "Non-negative 64-bit integer."
+                                                                                              },
+                                                                                    "description":  "PE-relative function start addresses imported by PDB Universal."
+                                                                                },
+                                                          "source_language":  {
+                                                                                  "title":  "Source Language",
+                                                                                  "default":  "",
+                                                                                  "type":  "string",
+                                                                                  "description":  "Text value for Source Language."
+                                                                              },
+                                                          "apply_source_language_archives":  {
+                                                                                                 "title":  "Apply Source Language Archives",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Boolean AnalysisOptions setting for Apply Source Language Archives. true enables this setting; false disables it."
+                                                                                             },
+                                                          "demangler_apply_function_signatures":  {
+                                                                                                      "title":  "Demangler Apply Function Signatures",
+                                                                                                      "default":  true,
+                                                                                                      "type":  "boolean",
+                                                                                                      "description":  "Boolean AnalysisOptions setting for Demangler Apply Function Signatures. true enables this setting; false disables it."
+                                                                                                  },
+                                                          "demangler_apply_namespaces":  {
+                                                                                             "title":  "Demangler Apply Namespaces",
+                                                                                             "default":  true,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "Boolean AnalysisOptions setting for Demangler Apply Namespaces. true enables this setting; false disables it."
+                                                                                         },
+                                                          "demangler_error_on_remaining_chars":  {
+                                                                                                     "title":  "Demangler Error On Remaining Chars",
+                                                                                                     "default":  true,
+                                                                                                     "type":  "boolean",
+                                                                                                     "description":  "Boolean AnalysisOptions setting for Demangler Error On Remaining Chars. true enables this setting; false disables it."
+                                                                                                 },
+                                                          "demangler_use_encoded_anonymous_namespace":  {
+                                                                                                            "title":  "Demangler Use Encoded Anonymous Namespace",
+                                                                                                            "default":  true,
+                                                                                                            "type":  "boolean",
+                                                                                                            "description":  "Boolean AnalysisOptions setting for Demangler Use Encoded Anonymous Namespace. true enables this setting; false disables it."
+                                                                                                        },
+                                                          "demangler_apply_udt_argument_type_tag":  {
+                                                                                                        "title":  "Demangler Apply Udt Argument Type Tag",
+                                                                                                        "default":  false,
+                                                                                                        "type":  "boolean",
+                                                                                                        "description":  "Boolean AnalysisOptions setting for Demangler Apply Udt Argument Type Tag. true enables this setting; false disables it."
+                                                                                                    }
+                                                      },
+                                       "additionalProperties":  false
+                                   }
+                   },
+    "additionalProperties":  false
+}

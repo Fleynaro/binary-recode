@@ -1,0 +1,49 @@
+# ASCII Strings Analyzer Exact Port
+
+## Task Statement
+
+Implement the ASCII strings analyzer in `services/analyzers_new/ascii_strings` and, optionally, direct helper directories beneath it only. Close the missing imports in the current `StringsAnalyzer.cppm`, including `NGramUtils`, `StringAndScores`, `FoundString`, `StringSearcher`, and `DataUtilities` as necessary. `DataUtilities` is being implemented by the structural-dependency agent and must be coordinated through the shared board. Use existing character-matching modules from `shared/semantics` and existing model abstractions; extend only the ASCII strings folder, and request any needed model API additions from the root/runtime peer. Ensure `StringsAnalyzer` compiles against real APIs and implements source-backed string search, scoring, and matching behavior from original Ghidra Java sources obtained through `GHIDRA_SOURCE_DIR`. Preserve minimum/maximum length, alignment, terminator, and overlap semantics, with original-method source paths and meaningful per-method comments. Do not add fake pass/no-op behavior. Add CMake registrations and keep `README.md` and `GHIDRA_PORT.md` current. The root agent owns builds; do not run long builds concurrently. Report the complete module import closure, compile blockers, and runtime resources needed.
+
+## Execution Timeline
+
+- 2026-10-19 16:52:22 UTC: Began task; captured required report timestamp.
+- 2026-10-19 16:52 UTC: Inspected worktree status and analyzer file inventory; noted the repository already has extensive staged and untracked work that must not be disturbed.
+- 2026-10-19 16:52-16:56 UTC: Read original Ghidra `StringSearcher`, `AbstractStringSearcher`, `MultiByteCharMatcher`, `FoundString`, `StringAndScores`, `NGramUtils`, `DataUtilities`, and string datatype source from `GHIDRA_SOURCE_DIR`.
+- 2026-10-19 16:56 UTC: Coordinated exact `DataUtilities` requirements with the structural peer and runtime access needs with the runtime peer; root confirmed shared model contracts and root-owned build/integration boundary.
+- 2026-10-19 16:56-17:00 UTC: Added local string datatype identities/value decoding, FoundString, StringAndScores normalization, full .sng model parsing/smoothing/scoring, multi-width byte matcher, and initialized-memory StringSearcher; registered these modules and reused shared sequence/matcher-state modules in the local CMake file.
+- 2026-10-19 17:00-17:01 UTC: Adapted enum-valued analyzer options to the available integer API without changing effective valid/default values; updated README, GHIDRA port ledger, source README, and performed scoped static checks.
+- 2026-10-19 17:01 UTC: Confirmed the configured Ghidra installation contains `StringModel.sng`; informed root that shared/disassembly is not yet activated from `shared/CMakeLists.txt`, and that other analyzers also need access to the local string datatype module.
+- 2026-10-19 17:02-17:04 UTC: Reviewed cross-module imports and added the direct `CharSetRecognizer` imports required by C++ module visibility; corrected range-alignment overflow/error handling to match Java semantics; reran scoped whitespace, resource, import, and file-scope checks.
+
+## Implementation Details
+
+Implemented source-backed local modules: [StringSearcher](../services/analyzers_new/ascii_strings/src/StringSearcher.cppm), [MultiByteCharMatcher](../services/analyzers_new/ascii_strings/src/MultiByteCharMatcher.cppm), [FoundString](../services/analyzers_new/ascii_strings/src/FoundString.cppm), [StringAndScores](../services/analyzers_new/ascii_strings/src/StringAndScores.cppm), [NGramUtils](../services/analyzers_new/ascii_strings/src/NGramUtils.cppm), and [StringDataTypes](../services/analyzers_new/ascii_strings/src/StringDataTypes.cppm). The existing [StringsAnalyzer](../services/analyzers_new/ascii_strings/src/StringsAnalyzer.cppm) now resolves these imports, uses the available integer option APIs, and retains its existing source-backed overlap, access, null-termination, and alignment behavior. [CMake registration](../services/analyzers_new/ascii_strings/CMakeLists.txt), [README](../services/analyzers_new/ascii_strings/README.md), and [Ghidra port ledger](../services/analyzers_new/ascii_strings/GHIDRA_PORT.md) were updated.
+
+Original behavior was read from `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/program/util/string/{StringSearcher,AbstractStringSearcher,FoundString}.java`, `.../ghidra/util/ascii/MultiByteCharMatcher.java`, `.../ghidra/app/plugin/core/string/{StringsAnalyzer,StringAndScores,NGramUtils}.java`, and `GHIDRA_SOURCE_DIR/Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/{DataUtilities,AbstractStringDataType,StringDataType,UnicodeDataType,Unicode32DataType}.java`. Work remains scoped to the ASCII directory and this report; the structural peer's [DataUtilities module](../services/analyzers_new/shared/disassembly/DataUtilities.cppm) was inspected but not modified.
+
+## Problems and Resolutions
+
+- The PowerShell 5.1 environment does not support `Get-Date -AsUTC`; captured the timestamp using `[DateTime]::UtcNow` instead. The failed command was a tooling-parameter error, not a project failure.
+- The model `Options` contract has no enum registration or `getEnum` APIs although the original analyzer stores alignment/minimum choices as enums. Reused its `registerOption(int)`/`getInt()` API with the exact original numeric values; invalid minimum/alignment values map to the original defaults. Effective analyzer behavior is preserved, but enum-specific GUI representation is not available in the current model API.
+- The structural peer implemented the required `analyzers_new.DataUtilities` overloads, but at the time of final static review `shared/CMakeLists.txt` did not yet add `shared/disassembly`; root was notified to activate it. No local bypass or duplicate implementation was added.
+- `create_address_tables` and `reference` also name `StringDataType` through `analyzers_new.model`, while this task's type module is intentionally local to ASCII. Root was notified to explicitly import/adapt those consumers or expose the types through its shared integration; no shared model file was changed.
+- The runtime peer reported that concrete Listing/Instruction/Function/Symbol/DataType/Language/Options/Context adapters were still being implemented. These are runtime execution prerequisites, not missing APIs in the analyzer's existing model-interface call sites; root owns this integration and no runtime was substituted locally.
+- The worktree contains extensive pre-existing staged and untracked analyzer-port changes. They are being preserved; edits remain in the assigned ASCII folder and this report.
+
+## Validation
+
+Builds and analyzer/runtime tests are intentionally deferred to the root agent, as requested. No compile claim is made.
+
+- `git diff --check -- services/analyzers_new/ascii_strings tasks/2026-10-19_16-52-22_ascii-strings-exact-port.md` ran four times, including after final code/doc edits; no whitespace errors were reported. Git printed line-ending normalization warnings for existing LF working copies only. Each run completed in under one second.
+- `if ([string]::IsNullOrWhiteSpace($env:GHIDRA_INSTALL_DIR)) { 'GHIDRA_INSTALL_DIR is unset' } else { Test-Path -LiteralPath (Join-Path $env:GHIDRA_INSTALL_DIR 'Ghidra\\Features\\Base\\data\\stringngrams\\StringModel.sng') }` ran once and returned `True`; the required model resource is available in the configured installation.
+- Scoped `git status --short` review confirmed changes are limited to `services/analyzers_new/ascii_strings` plus this task report. The broader initial status showed unrelated staged/new task work, which was left untouched.
+- Grep checks reviewed analyzer helper imports, searched the feature for fake/no-op/unimplemented bodies, checked C++ trailing whitespace, and enumerated Markdown references. The only TODO matches are the original source-retained unused instruction/data iterator fields in `StringsAnalyzer.cppm`; none are analyzer pass/no-op behavior.
+- Build/test commands: 0 builds and 0 tests run; root owns the build. Focused runtime/differential checks remain outstanding.
+
+## Performance and Process Reflection
+
+Task wall-clock duration at completion (16:52:22-17:05:45 UTC): approximately 13 minutes 23 seconds. Estimated time split: original-source/API investigation 3m30s; implementation/docs 7m45s; static validation 1m25s; peer coordination/tool wait 43s. Estimates are derived from timestamped milestones, not per-tool instrumentation. The initial invalid timestamp command took under one second and was immediately replaced. Each `git diff --check` and the model resource probe completed in under one second; no build/test duration applies because neither was run. No expensive validation was repeated, no background process/polling was used, and there were no file conflicts or duplicated implementation with other worktrees. Parallel coordination identified the external DataUtilities and shared datatype integration boundaries early. A similar task would be faster if root activates structural CMake before analyzer closure begins and if the model API exposes a source enum-option adapter; no broader validation was appropriate under the root-owned build rule.
+
+## Final Outcome
+
+Implemented the ASCII analyzer's source-backed local search, matcher, candidate/data-type, scoring, and model-resource dependencies; updated local CMake and documentation. Required shared matcher semantics are reused. Remaining work is root-owned activation/build, a concrete runtime run and differential test, shared visibility for StringDataType consumers outside ASCII, and confirmation that `shared/disassembly` is activated in root CMake. The installed `StringModel.sng` resource was confirmed present; no functionality was replaced with a successful fake pass.

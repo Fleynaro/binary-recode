@@ -341,6 +341,12 @@ if /I "%MODE%"=="analyzer_global_integration" (
     set "TEST_FILTER=^analyzer_global_integration_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="analyzers_new" (
+    set "BUILD_TARGET=analyzers_new_shared analyzers_new_cli"
+    set "TEST_FILTER=^(analyzers_new_contracts|analyzers_new_msg_telemetry|analyzers_new_compiler_injection_tests|analyzers_new_java_hash_set_tests|analyzers_new_native_pipeline)$"
+    set "GTEST_FILTER_SUPPORTED=0"
+    goto mode_selected
+)
 if /I "%MODE%"=="analyzer_cli" (
     set "BUILD_TARGET=analyzer_cli"
     set "RUN_TESTS=0"
@@ -360,6 +366,8 @@ if not "%~5"=="" call :parse_build_argument "%~5" "%~6"
 if not "%~6"=="" call :parse_build_argument "%~6" "%~7"
 
 :analyzer_cli_arguments_complete
+rem Test-enabled analyzer helper targets must be selected after --test is parsed, not during initial mode selection.
+if /I "%MODE%"=="analyzers_new" if "%RUN_TESTS%"=="1" set "BUILD_TARGET=analyzers_new_shared analyzers_new_cli analyzers_new_compiler_injection_tests analyzers_new_java_hash_set_tests"
 if defined GTEST_FILTER_PARSE_ERROR (
     echo ERROR: %GTEST_FILTER_PARSE_ERROR%
     exit /b 2
@@ -539,7 +547,8 @@ if "%FULL_BUILD%"=="1" (
 ) else (
     "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% --parallel
 )
-if errorlevel 1 exit /b 1
+rem Native tool crashes/link failures can use negative Windows exit codes; any nonzero build result is a failure.
+if not "%errorlevel%"=="0" exit /b 1
 
 if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     rem Test executables are intentionally opt-in feature targets and must be built before full CTest discovery.
@@ -773,6 +782,7 @@ echo Tests are disabled by default; add --test to run the selected registered te
 echo Markdown snapshots default to verify mode; use --snapshot-mode=rewrite with --test to update reviewed baselines.
 echo Use a module mode to build only that module.
 echo Use analyzer_cli --start followed by analyzer CLI arguments to build and launch the analyzer benchmark tool.
+echo Use analyzers_new for the independent Ghidra analyzer port and its source-contract CLI.
 echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
