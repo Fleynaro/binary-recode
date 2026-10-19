@@ -3870,6 +3870,63 @@ TEST(GlobalDfgLowPcodeReports, IndirectMutualRecursionPreservesGroundedReturnAnd
         return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
     })) << "Forward traversal must expose the interprocedural parameter-binding relation.";
 
+    // Opening the same recursive target set must keep B's known route while adding a separate residual Unknown.
+    ASSERT_TRUE(service.update_call_targets(call_a_b->id, {function_b.function.key}, true));
+    const auto open_targets_a_b = service.get_call_targets(call_a_b->id);
+    ASSERT_TRUE(open_targets_a_b);
+    EXPECT_TRUE(open_targets_a_b->residual_unknown);
+    EXPECT_EQ(open_targets_a_b->functions, (std::vector<FunctionKey>{function_b.function.key}));
+    const auto open_return = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(open_return);
+    EXPECT_GT(open_return->target_snapshot_version, returned->target_snapshot_version);
+    EXPECT_TRUE(open_return->has_unresolved_remainder) << open_return->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(open_return->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
+               alternative.value.graph_version == (*graph_a)->graph_version &&
+               alternative.value.value_id == base_return->id;
+    })) << "Adding a residual target must not retract the independently grounded base return.";
+    EXPECT_TRUE(std::ranges::any_of(open_return->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "An open recursive CALLIND target set must retain its unresolved candidate beside known values.";
+    const auto open_reference = service.resolve_call_output(
+        call_a_b->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(open_reference);
+    EXPECT_EQ(open_return->has_unresolved_remainder, open_reference->has_unresolved_remainder);
+    EXPECT_EQ(open_return->alternatives.size(), open_reference->alternatives.size());
+    EXPECT_TRUE(std::ranges::any_of(open_reference->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
+               alternative.value.graph_version == (*graph_a)->graph_version &&
+               alternative.value.value_id == base_return->id;
+    })) << "The recursive-reference mode must retain the same grounded base case under the expanded target overlay.";
+    for (const auto& actual : open_return->alternatives) {
+        // The open target's Unknown may be cut at a different recursive boundary, but all grounded values stay exact.
+        EXPECT_TRUE(std::ranges::any_of(open_reference->alternatives, [&](const auto& expected) {
+            if (actual.value.kind == GlobalDfgValueKind::unknown)
+                return expected.value.kind == GlobalDfgValueKind::unknown &&
+                       expected.value.storage == actual.value.storage;
+            return actual.value.kind == expected.value.kind && actual.value.function == expected.value.function &&
+                   actual.value.graph_version == expected.value.graph_version &&
+                   actual.value.value_id == expected.value.value_id && actual.value.storage == expected.value.storage &&
+                   actual.value.constant_value == expected.value.constant_value;
+        })) << "Every open-overlay alternative must agree with the recursive-reference result.";
+    }
+    const auto open_backward = service.backward_slice(return_origin);
+    EXPECT_TRUE(std::ranges::any_of(open_backward.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "residual_call_target" && frontier.node && frontier.node->is_operation &&
+               frontier.node->function == function_a.function.key &&
+               frontier.node->graph_version == (*graph_a)->graph_version &&
+               frontier.node->id == call_a_b->operation;
+    })) << "The open target must remain a frontier at its exact CALLIND even while known recursive paths are shown.";
+    const auto open_forward = service.forward_slice(return_origin);
+    EXPECT_TRUE(std::ranges::any_of(open_forward.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "residual_unknown_call_target" && frontier.node && frontier.node->is_operation &&
+               frontier.node->function == function_a.function.key &&
+               frontier.node->graph_version == (*graph_a)->graph_version &&
+               frontier.node->id == call_a_b->operation;
+    })) << "Forward traversal should anchor the omitted call result to the CALLIND that created its call-effect value.";
+
     const std::vector<report::GlobalDfgReportFunction> report_functions{
         {function_a, *graph_a,
          {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
@@ -3881,7 +3938,7 @@ uint64_t mutual_indirect_A(uint64_t value) {
         return UINT64_C(0x55);
     }
     --value;
-    return mutual_indirect_B(value); // closed CALLIND overlay
+    return mutual_indirect_B(value); // known candidate beside a residual target
 })c"},
         {function_b, *graph_b,
          {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
@@ -3890,16 +3947,17 @@ uint64_t mutual_indirect_A(uint64_t value) {
 })c"}};
     report::verify_function_report(
         service, "IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter",
-        "Two distinct functions form a closed query-time indirect-call SCC. A decrements its single RCX parameter, "
-        "calls B through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay "
-        "back to A. The report shows both function CFGs and the argument/return traversals through the cycle.",
+        "Two distinct functions form a query-time indirect-call SCC. A decrements its single RCX parameter, calls B "
+        "through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay back to A. "
+        "The final target overlay retains B as a known candidate beside a residual unknown target. The report shows "
+        "both function CFGs, grounded and unresolved return paths, and the argument/return traversals.",
         report_functions,
-        {"A's indirect target overlay contains exactly B, and B's contains exactly A, with no residual target.",
+        {"The initial closed overlay routes A to B and B back to A; the final A-to-B overlay keeps B plus a residual target.",
          "A passes the exact decrement COPY to B; B's recursive call reads B's own RCX local-entry value.",
-         "Return resolution through B preserves A's exact guarded 0x55 base return and an Unknown recursive frontier.",
-         "The differential recursive-reference query returns the same value identities and unresolved status.",
+         "The expanded overlay preserves A's grounded 0x55 base return beside recursive and residual Unknown alternatives.",
+         "The recursive-reference query retains the grounded base case and unresolved status after target expansion.",
          "B's exact transit body may use the relay summary, while A's guarded branch remains on the general resolver.",
-         "The return traversal reaches A's base producer backward and A's RAX consumer forward; the parameter traversal crosses into B's entry."},
+         "Backward return traversal reaches A's base producer and anchors the open residual frontier to A's CALLIND."},
         false, {}, {}, {parameter_origin, return_origin}, true);
 }
 

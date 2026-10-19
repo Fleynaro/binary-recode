@@ -12145,6 +12145,29 @@ private:
                     continue;
                 }
                 if (forward) {
+                    if (value->kind == GlobalDfgValueKind::call_effect && value->call_site) {
+                        const auto call_boundary = std::ranges::find(
+                            graph.call_boundaries, *value->call_site, &GlobalDfgCallBoundary::id);
+                        if (call_boundary != graph.call_boundaries.end()) {
+                            const auto [call_targets, residual, call_target_revision] =
+                                target_keys_locked(call_boundary->id, *call_boundary, &policy);
+                            static_cast<void>(call_target_revision);
+                            if (call_targets.empty() || residual) {
+                                // A call-effect value is materialized at one exact CALL site, so an open target
+                                // remainder belongs there even when the forward slice has no omitted SSA node.
+                                result.incomplete = true;
+                                const auto reason = residual ? "residual_unknown_call_target" : "missing_call_target";
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = reason;
+                                GlobalDfgTraversalFrontier frontier{
+                                    GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                     call_boundary->operation, true},
+                                    {}, reason, current.guard, {}, GlobalDfgProofState::unknown};
+                                assign_public_call_context(frontier, current.call_context);
+                                append_frontier(result.frontiers, result.frontiers_truncated, std::move(frontier));
+                            }
+                        }
+                    }
                     for (const auto& use : value->uses) {
                         if (use.consumer_is_value) {
                             auto use_guard = current.guard;

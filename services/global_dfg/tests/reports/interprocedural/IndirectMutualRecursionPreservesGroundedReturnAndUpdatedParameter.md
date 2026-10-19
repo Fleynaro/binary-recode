@@ -1,6 +1,6 @@
 # Global DFG Integration Report: IndirectMutualRecursionPreservesGroundedReturnAndUpdatedParameter
 
-Two distinct functions form a closed query-time indirect-call SCC. A decrements its single RCX parameter, calls B through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay back to A. The report shows both function CFGs and the argument/return traversals through the cycle.
+Two distinct functions form a query-time indirect-call SCC. A decrements its single RCX parameter, calls B through CALLIND, and has a guarded 0x55 RAX base return; B is a transit-only CALLIND/RETURN relay back to A. The final target overlay retains B as a known candidate beside a residual unknown target. The report shows both function CFGs, grounded and unresolved return paths, and the argument/return traversals.
 
 ## Call graph
 
@@ -11,12 +11,15 @@ flowchart TD
 CALL_F0(["mutual_indirect_A<br/>ram:0x13500"])
 CALL_F1(["mutual_indirect_B<br/>ram:0x13600"])
 CALL_F0 -->|O5 at ram:0x13504 / listed candidate| CALL_F1
+CALL_UNKNOWN_F0_C0{{"Residual target/effect unknown"}}
+CALL_F0 -.->|O5 at ram:0x13504 / residual unknown| CALL_UNKNOWN_F0_C0
 CALL_F1 -->|O1 at ram:0x13600 / listed candidate| CALL_F0
 classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
 classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
 classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class CALL_F0 reportFunction;
 class CALL_F1 reportFunction;
+class CALL_UNKNOWN_F0_C0 unresolvedTarget;
 ```
 
 ## Analysis boundary
@@ -41,12 +44,12 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ## Query observations
 
-- A's indirect target overlay contains exactly B, and B's contains exactly A, with no residual target.
+- The initial closed overlay routes A to B and B back to A; the final A-to-B overlay keeps B plus a residual target.
 - A passes the exact decrement COPY to B; B's recursive call reads B's own RCX local-entry value.
-- Return resolution through B preserves A's exact guarded 0x55 base return and an Unknown recursive frontier.
-- The differential recursive-reference query returns the same value identities and unresolved status.
+- The expanded overlay preserves A's grounded 0x55 base return beside recursive and residual Unknown alternatives.
+- The recursive-reference query retains the grounded base case and unresolved status after target expansion.
 - B's exact transit body may use the relay summary, while A's guarded branch remains on the general resolver.
-- The return traversal reaches A's base producer backward and A's RAX consumer forward; the parameter traversal crosses into B's entry.
+- Backward return traversal reaches A's base producer and anchors the open residual frontier to A's CALLIND.
 
 ## Function mutual_indirect_A
 
@@ -65,7 +68,7 @@ uint64_t mutual_indirect_A(uint64_t value) {
         return UINT64_C(0x55);
     }
     --value;
-    return mutual_indirect_B(value); // closed CALLIND overlay
+    return mutual_indirect_B(value); // known candidate beside a residual target
 }
 ```
 
@@ -388,7 +391,7 @@ class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **80**; nodes: **9**; edges: **36**; frontiers: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **118**; nodes: **9**; edges: **36**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -442,23 +445,17 @@ F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / 
 F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0| F0_V7
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: &#40;register:8:8 != 0x0:8 &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41; &amp;&amp; target&#40;mutual_indirect_B@ram:79360&#41;&#41;<br/>certainty: unknown"}}
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0<br/>certainty: unknown"}}
 F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
-F0_V4_FORWARD_FRONTIER_1{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_1
-F0_V4_FORWARD_FRONTIER_2{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0 -&gt; mutual_indirect_A@ram:79104/g:1/call:79108:0 -&gt; mutual_indirect_B@ram:79360/g:2/call:79360:0<br/>certainty: unknown"}}
-F0_O5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_2
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
-class F0_V4_FORWARD_FRONTIER_1 traversalFrontier;
-class F0_V4_FORWARD_FRONTIER_2 traversalFrontier;
 ```
 
 ### Traversal 2: mutual_indirect_A / V1 call effect / RAX
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `return_relay_cycle`; traversed states: **4**; nodes: **6**; edges: **5**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_call_target`; traversed states: **4**; nodes: **6**; edges: **5**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -477,7 +474,7 @@ F0_V6 -->|value / def-use / must / &#40;target&#40;mutual_indirect_B@ram:79360&#
 F0_O5 -.->|call effect / return state / may / &#40;target&#40;mutual_indirect_B@ram:79360&#41; &amp;&amp; target&#40;mutual_indirect_A@ram:79104&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F1_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: return_relay_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: target&#40;mutual_indirect_B@ram:79360&#41;<br/>call chain: mutual_indirect_A@ram:79104/g:1/call:79108:0<br/>certainty: unknown"}}
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>certainty: unknown"}}
 F0_O5 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
@@ -485,7 +482,7 @@ class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_unknown_call_target`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -497,7 +494,7 @@ F0_O5["mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8"]
 F0_V1 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_unknown_call_target<br/>node: mutual_indirect_A / O5 CALLIND<br/>ram:0x13504<br/>inputs 0x13600:8<br/>certainty: unknown"}}
 F0_O5 -.->|incomplete frontier| F0_V1_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_FORWARD_FRONTIER_0 traversalFrontier;
