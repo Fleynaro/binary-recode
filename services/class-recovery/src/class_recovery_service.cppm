@@ -2290,6 +2290,11 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             if (alternative.constant_value)
                 identity.integer(*alternative.constant_value);
             identity.component(alternative.guard);
+            // Optional source-side context is hashed only when present, preserving the identity of legacy schemas.
+            if (alternative.context_id != std::numeric_limits<std::uint32_t>::max()) {
+                identity.component("memory-state-store-context.v1");
+                identity.integer(alternative.context_id);
+            }
             identity.integer(std::to_underlying(alternative.strength));
         }
     }
@@ -10694,6 +10699,20 @@ public:
         // Keep object-view roots synchronized with pointer types learned in the second relation pass.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
 
+        // Index original local STORE contexts once; projected copies belong to caller views and must not rewrite the
+        // source alternative's path. This avoids rescanning all field rows for each reaching-memory observation.
+        std::map<std::uint32_t, std::vector<std::uint32_t>> store_contexts_by_operation;
+        for (const auto& field : model->fields) {
+            if (!field.is_write || field.projection_source_field || field.projection_call_occurrence)
+                continue;
+            store_contexts_by_operation[field.operation_occurrence].push_back(field.context_id);
+        }
+        for (auto& [operation_occurrence, context_ids] : store_contexts_by_operation) {
+            static_cast<void>(operation_occurrence);
+            std::ranges::sort(context_ids);
+            context_ids.erase(std::unique(context_ids.begin(), context_ids.end()), context_ids.end());
+        }
+
         for (std::size_t parent_group = 0; parent_group < model->object_groups.size(); ++parent_group) {
             const auto roots = model->object_groups[parent_group].root_occurrences;
             for (const auto root_occurrence : roots) {
@@ -10834,22 +10853,33 @@ public:
                                 }
                                 const auto alternative_guard = item_evidence.state_guard == "unknown"
                                     ? item_evidence.guard : item_evidence.state_guard;
-                                const SemanticMemoryStateAlternative alternative{
-                                    store_occurrence->second, written_value->second,
-                                    item_evidence.discriminator_value, alternative_guard,
-                                    item_evidence.state_alternative_certainty == GlobalDfgProofState::must
-                                        ? SemanticEvidenceStrength::must
-                                        : SemanticEvidenceStrength::may};
-                                const auto existing_alternative = std::ranges::find_if(
-                                    state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
-                                        return current.source_operation_occurrence ==
-                                                   alternative.source_operation_occurrence &&
-                                               current.value_occurrence == alternative.value_occurrence &&
-                                               current.constant_value == alternative.constant_value &&
-                                               current.guard == alternative.guard;
-                                    });
-                                if (existing_alternative == state_fact->alternatives.end())
-                                    state_fact->alternatives.push_back(alternative);
+                                const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
+                                // The memory resolver's path certainty and the local typed STORE context are separate
+                                // evidence dimensions, so retain each source route without replacing access context.
+                                const auto append_state_alternative = [&](std::uint32_t store_context_id) {
+                                    const SemanticMemoryStateAlternative alternative{
+                                        store_occurrence->second, written_value->second,
+                                        item_evidence.discriminator_value, alternative_guard, store_context_id,
+                                        item_evidence.state_alternative_certainty == GlobalDfgProofState::must
+                                            ? SemanticEvidenceStrength::must
+                                            : SemanticEvidenceStrength::may};
+                                    const auto existing_alternative = std::ranges::find_if(
+                                        state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
+                                            return current.source_operation_occurrence ==
+                                                       alternative.source_operation_occurrence &&
+                                                   current.value_occurrence == alternative.value_occurrence &&
+                                                   current.constant_value == alternative.constant_value &&
+                                                   current.guard == alternative.guard &&
+                                                   current.context_id == alternative.context_id;
+                                        });
+                                    if (existing_alternative == state_fact->alternatives.end())
+                                        state_fact->alternatives.push_back(alternative);
+                                };
+                                if (store_contexts == store_contexts_by_operation.end())
+                                    append_state_alternative(std::numeric_limits<std::uint32_t>::max());
+                                else
+                                    for (const auto store_context_id : store_contexts->second)
+                                        append_state_alternative(store_context_id);
                             }
                         }
                     }
@@ -11569,6 +11599,16 @@ public:
         span.attribute("class_recovery.object_group_count", static_cast<std::int64_t>(model->object_groups.size()));
         span.attribute("class_recovery.memory_state_fact_count",
                        static_cast<std::int64_t>(model->memory_state_facts.size()));
+        // Count durable source paths separately so operators can distinguish contextual STORE alternatives from
+        // memory-state rows alone without emitting high-cardinality occurrence or context identifiers.
+        std::size_t memory_state_source_context_alternative_count{};
+        for (const auto& fact : model->memory_state_facts)
+            memory_state_source_context_alternative_count += std::ranges::count_if(
+                fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
+                    return alternative.context_id != std::numeric_limits<std::uint32_t>::max();
+                });
+        span.attribute("class_recovery.memory_state_source_context_alternative_count",
+                       static_cast<std::int64_t>(memory_state_source_context_alternative_count));
         span.attribute("class_recovery.abstract_region_count",
                        static_cast<std::int64_t>(model->abstract_regions.size()));
         span.attribute("class_recovery.points_to_fact_count",
@@ -11640,7 +11680,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 52>{
+            std::array<telemetry::Field, 53>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -11670,6 +11710,8 @@ public:
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
                                  static_cast<std::int64_t>(model->memory_state_facts.size())},
+                telemetry::Field{"memory_state_source_context_alternative_count",
+                                 static_cast<std::int64_t>(memory_state_source_context_alternative_count)},
                 telemetry::Field{"abstract_region_count",
                                  static_cast<std::int64_t>(model->abstract_regions.size())},
                 telemetry::Field{"points_to_fact_count",

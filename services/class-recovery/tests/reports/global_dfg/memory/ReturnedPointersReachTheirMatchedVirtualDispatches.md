@@ -753,10 +753,12 @@ F3_V1(("dispatch_returned_receivers / V1 call effect<br/>RAX<br/>def O2<br/>[TRA
 class F3_V1 traversalOrigin;
 F3_V6(["dispatch_returned_receivers / V6 SSA output<br/>RSI<br/>def O3"])
 F3_O3["dispatch_returned_receivers / O3 COPY<br/>ram:0xd94302<br/>writes RSI<br/>inputs RAX"]
+F3_O18["dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8"]
 F3_V1 -->|value / def-use / must| F3_O3
 F3_O3 -->|value / def-use / must| F3_V6
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F3_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_unknown_call_target<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F3_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_unknown_call_target<br/>node: dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>guard: target&#40;ped_virtual_update@ram:14238208&#41; &amp;&amp; unknown<br/>certainty: unknown"}}
+F3_O18 -.->|incomplete frontier| F3_V1_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F3_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -801,10 +803,12 @@ F3_V2(("dispatch_returned_receivers / V2 call effect<br/>RAX<br/>def O5<br/>[TRA
 class F3_V2 traversalOrigin;
 F3_V8(["dispatch_returned_receivers / V8 SSA output<br/>RDI<br/>def O6"])
 F3_O6["dispatch_returned_receivers / O6 COPY<br/>ram:0xd94305<br/>writes RDI<br/>inputs RAX"]
+F3_O18["dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8"]
 F3_V2 -->|value / def-use / must| F3_O6
 F3_O6 -->|value / def-use / must| F3_V8
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F3_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_unknown_call_target<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F3_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_unknown_call_target<br/>node: dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>guard: target&#40;ped_virtual_update@ram:14238208&#41; &amp;&amp; unknown<br/>certainty: unknown"}}
+F3_O18 -.->|incomplete frontier| F3_V2_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F3_V2_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -845,6 +849,7 @@ Completeness: **partial**; reason: `residual_unknown_call_target`; visited state
 
 ```mermaid
 graph LR
+VF0_F_N9(["dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>selected bits [0,64&#41;"])
 VF0_F_N1(["dispatch_returned_receivers / V1 call effect<br/>RAX<br/>def O2<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_F_N4(["dispatch_returned_receivers / V10 SSA output<br/>u_d94400:8<br/>def O8<br/>selected bits [0,64&#41;"])
 VF0_F_N5(["dispatch_returned_receivers / V11 SSA output<br/>u_d94408:8<br/>def O9<br/>selected bits [0,64&#41;"])
@@ -853,7 +858,7 @@ VF0_F_N7(["dispatch_returned_receivers / V13 SSA output<br/>u_d94418:8<br/>def O
 VF0_F_N3(["dispatch_returned_receivers / V3 call effect<br/>RSI<br/>def O5<br/>selected bits [0,64&#41;"])
 VF0_F_N0(["dispatch_returned_receivers / V6 SSA output<br/>RSI<br/>def O3<br/>selected bits [0,64&#41;"])
 VF0_F_N2(["dispatch_returned_receivers / V9 SSA output<br/>RCX<br/>def O7<br/>selected bits [0,64&#41;"])
-VF0_F_STOP0(["Traversal frontier<br/>reason: residual_unknown_call_target<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_F_STOP0(["Traversal frontier<br/>reason: residual_unknown_call_target<br/>node: dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>selected bits: [0,64&#41;<br/>guard: target&#40;ped_virtual_update@ram:14238208&#41; &amp;&amp; unknown<br/>certainty: unknown"])
 VF0_F_N1 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by dispatch_returned_receivers / O3 COPY<br/>ram:0xd94302<br/>writes RSI<br/>inputs RAX| VF0_F_N0
 VF0_F_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard target&#40;return_virtual_receiver@ram:14237696&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238468:0 / witnessed by dispatch_returned_receivers / O7 COPY<br/>ram:0xd94306<br/>writes RCX<br/>inputs RSI| VF0_F_N2
 VF0_F_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / CALL / role payload / ABI-preserved register state crosses this CALL unchanged / may / guard target&#40;return_virtual_receiver@ram:14237696&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238468:0 / witnessed by dispatch_returned_receivers / O5 CALL<br/>ram:0xd94304<br/>inputs 0xd94000:8| VF0_F_N3
@@ -861,6 +866,7 @@ VF0_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#9
 VF0_F_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / LOAD / role address / LOAD address selects the memory content; address bits are not copied into the loaded value / conservative support / may / guard target&#40;return_virtual_receiver@ram:14237696&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238468:0 / witnessed by dispatch_returned_receivers / O9 LOAD<br/>ram:0xd94308<br/>writes u_d94408:8<br/>inputs 0x1:8, u_d94400:8| VF0_F_N5
 VF0_F_N5 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / guard target&#40;return_virtual_receiver@ram:14237696&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238468:0 / witnessed by dispatch_returned_receivers / O10 INT_ADD<br/>ram:0xd94309<br/>writes u_d94410:8<br/>inputs u_d94408:8, 0x8:8| VF0_F_N6
 VF0_F_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / LOAD / role address / LOAD address selects the memory content; address bits are not copied into the loaded value / conservative support / may / guard target&#40;return_virtual_receiver@ram:14237696&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238468:0 / witnessed by dispatch_returned_receivers / O11 LOAD<br/>ram:0xd9430a<br/>writes u_d94418:8<br/>inputs 0x1:8, u_d94410:8| VF0_F_N7
+VF0_F_N9 -.->|incomplete frontier / residual_unknown_call_target / unknown| VF0_F_STOP0
 class VF0_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -899,7 +905,8 @@ Completeness: **partial**; reason: `residual_unknown_call_target`; visited state
 
 ```mermaid
 graph LR
-VF1_F_N10(["dispatch_returned_receivers / O12 CALLIND<br/>ram:0xd9430b<br/>inputs u_d94418:8<br/>selected bits [0,64&#41;"])
+VF1_F_N9(["dispatch_returned_receivers / O12 CALLIND<br/>ram:0xd9430b<br/>inputs u_d94418:8<br/>selected bits [0,64&#41;"])
+VF1_F_N11(["dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>selected bits [0,64&#41;"])
 VF1_F_N2(["dispatch_returned_receivers / V14 SSA output<br/>RCX<br/>def O13<br/>selected bits [0,64&#41;"])
 VF1_F_N4(["dispatch_returned_receivers / V15 SSA output<br/>u_d94420:8<br/>def O14<br/>selected bits [0,64&#41;"])
 VF1_F_N5(["dispatch_returned_receivers / V16 SSA output<br/>u_d94428:8<br/>def O15<br/>selected bits [0,64&#41;"])
@@ -908,8 +915,8 @@ VF1_F_N7(["dispatch_returned_receivers / V18 SSA output<br/>u_d94438:8<br/>def O
 VF1_F_N1(["dispatch_returned_receivers / V2 call effect<br/>RAX<br/>def O5<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF1_F_N3(["dispatch_returned_receivers / V4 call effect<br/>RDI<br/>def O12<br/>selected bits [0,64&#41;"])
 VF1_F_N0(["dispatch_returned_receivers / V8 SSA output<br/>RDI<br/>def O6<br/>selected bits [0,64&#41;"])
-VF1_F_STOP0(["Traversal frontier<br/>reason: residual_unknown_call_target<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF1_F_STOP1(["Traversal frontier<br/>reason: residual_call_target<br/>node: dispatch_returned_receivers / O12 CALLIND<br/>ram:0xd9430b<br/>inputs u_d94418:8<br/>selected bits: [0,64&#41;<br/>guard: target&#40;unknown&#41;<br/>certainty: unknown"])
+VF1_F_STOP0(["Traversal frontier<br/>reason: residual_call_target<br/>node: dispatch_returned_receivers / O12 CALLIND<br/>ram:0xd9430b<br/>inputs u_d94418:8<br/>selected bits: [0,64&#41;<br/>guard: target&#40;unknown&#41;<br/>certainty: unknown"])
+VF1_F_STOP1(["Traversal frontier<br/>reason: residual_unknown_call_target<br/>node: dispatch_returned_receivers / O18 CALLIND<br/>ram:0xd94311<br/>inputs u_d94438:8<br/>selected bits: [0,64&#41;<br/>guard: target&#40;ped_virtual_update@ram:14238208&#41; &amp;&amp; unknown<br/>certainty: unknown"])
 VF1_F_N1 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by dispatch_returned_receivers / O6 COPY<br/>ram:0xd94305<br/>writes RDI<br/>inputs RAX| VF1_F_N0
 VF1_F_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard target&#40;vehicle_virtual_update@ram:14237952&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238475:0 / witnessed by dispatch_returned_receivers / O13 COPY<br/>ram:0xd9430c<br/>writes RCX<br/>inputs RDI| VF1_F_N2
 VF1_F_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / CALLIND / role payload / ABI-preserved register state crosses this CALL unchanged / may / guard target&#40;vehicle_virtual_update@ram:14237952&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238475:0 / witnessed by dispatch_returned_receivers / O12 CALLIND<br/>ram:0xd9430b<br/>inputs u_d94418:8| VF1_F_N3
@@ -917,7 +924,8 @@ VF1_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#9
 VF1_F_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / LOAD / role address / LOAD address selects the memory content; address bits are not copied into the loaded value / conservative support / may / guard target&#40;vehicle_virtual_update@ram:14237952&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238475:0 / witnessed by dispatch_returned_receivers / O15 LOAD<br/>ram:0xd9430e<br/>writes u_d94428:8<br/>inputs 0x1:8, u_d94420:8| VF1_F_N5
 VF1_F_N5 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / guard target&#40;vehicle_virtual_update@ram:14237952&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238475:0 / witnessed by dispatch_returned_receivers / O16 INT_ADD<br/>ram:0xd9430f<br/>writes u_d94430:8<br/>inputs u_d94428:8, 0x8:8| VF1_F_N6
 VF1_F_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / LOAD / role address / LOAD address selects the memory content; address bits are not copied into the loaded value / conservative support / may / guard target&#40;vehicle_virtual_update@ram:14237952&#41; / calls dispatch_returned_receivers@ram:14238464/g:4/call:14238475:0 / witnessed by dispatch_returned_receivers / O17 LOAD<br/>ram:0xd94310<br/>writes u_d94438:8<br/>inputs 0x1:8, u_d94430:8| VF1_F_N7
-VF1_F_N10 -.->|incomplete frontier / residual_call_target / unknown| VF1_F_STOP1
+VF1_F_N9 -.->|incomplete frontier / residual_call_target / unknown| VF1_F_STOP0
+VF1_F_N11 -.->|incomplete frontier / residual_unknown_call_target / unknown| VF1_F_STOP1
 class VF1_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

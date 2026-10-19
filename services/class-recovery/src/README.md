@@ -101,9 +101,10 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v32 value-only model
-  generations and reads schemas v2-v32 independently of source graph residency. Schema v32 persists exact packed
-  value-to-memory mappings when the coordinate systems differ; schema v31 persists pointer read/write
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v33 value-only model
+  generations and reads schemas v2-v33 independently of source graph residency. Schema v33 persists typed source
+  guard-context handles for reaching STORE alternatives; schema v32 persists exact packed value-to-memory mappings
+  when the coordinate systems differ; schema v31 persists pointer read/write
   capabilities; schema v30 persists lower/upper type-bound polarity; v2-v29 rows migrate as legacy
   symmetric observations. Schema v29 persists region-relative
   pointer coordinates and escape coordinates; schema v28 rows migrate with their unavailable byte offsets left unknown.
@@ -127,7 +128,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v32 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v33 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

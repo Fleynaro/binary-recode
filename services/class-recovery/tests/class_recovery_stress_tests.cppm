@@ -4879,10 +4879,12 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
     };
     const auto initial_occurrence = occurrence_for_access(*initial_access, SemanticNodeKind::value);
     const auto current_occurrence = occurrence_for_access(*current_access, SemanticNodeKind::value);
+    const auto store_operation_occurrence = occurrence_for_access(*write_access, SemanticNodeKind::operation);
     const auto first_payload_operation = occurrence_for_access(*first_payload_access, SemanticNodeKind::operation);
     const auto second_payload_operation = occurrence_for_access(*second_payload_access, SemanticNodeKind::operation);
     ASSERT_TRUE(initial_occurrence);
     ASSERT_TRUE(current_occurrence);
+    ASSERT_TRUE(store_operation_occurrence);
     ASSERT_TRUE(first_payload_operation);
     ASSERT_TRUE(second_payload_operation);
     EXPECT_NE(*initial_occurrence, *current_occurrence)
@@ -4892,8 +4894,13 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
                                                        &SemanticFieldObservation::operation_occurrence);
     const auto second_payload_field = std::ranges::find(model.fields, *second_payload_operation,
                                                         &SemanticFieldObservation::operation_occurrence);
+    const auto store_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *store_operation_occurrence && field.is_write &&
+               !field.projection_source_field && !field.projection_call_occurrence;
+    });
     ASSERT_NE(first_payload_field, model.fields.end());
     ASSERT_NE(second_payload_field, model.fields.end());
+    ASSERT_NE(store_field, model.fields.end());
     EXPECT_EQ(first_payload_field->byte_offset, 8);
     EXPECT_EQ(second_payload_field->byte_offset, 16);
     ASSERT_LT(first_payload_field->context_id, model.contexts.size());
@@ -4941,6 +4948,22 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
     const auto decoded_model = semantic_service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model);
     EXPECT_EQ((*decoded_model)->memory_state_facts, model.memory_state_facts);
+    // The stored source context is a durable handle, so malformed generations cannot silently point it elsewhere.
+    auto malformed_store_context_snapshot = *encoded_model;
+    const auto memory_facts = malformed_store_context_snapshot.find("\"memory_state_facts\":[");
+    ASSERT_NE(memory_facts, std::string::npos);
+    const auto alternatives = malformed_store_context_snapshot.find("\"alternatives\":[", memory_facts);
+    ASSERT_NE(alternatives, std::string::npos);
+    ASSERT_LT(state_before_first_payload->alternatives.front().context_id, model.contexts.size());
+    const auto source_context_id = state_before_first_payload->alternatives.front().context_id;
+    const auto context_marker = "\"context\":" + std::to_string(source_context_id) + ",\"guard\":";
+    const auto encoded_store_context = malformed_store_context_snapshot.find(context_marker, alternatives);
+    ASSERT_NE(encoded_store_context, std::string::npos);
+    malformed_store_context_snapshot.replace(
+        encoded_store_context + std::string_view{"\"context\":"}.size(),
+        std::to_string(source_context_id).size(), std::to_string(model.contexts.size() + 1U));
+    EXPECT_FALSE(semantic_service->decode_snapshot(malformed_store_context_snapshot))
+        << "A STORE context outside the model's context table is rejected during snapshot validation.";
 
     const auto predicate_matches = [&](const SemanticGuardPredicate& predicate, std::uint32_t subject,
                                        std::uint64_t constant) {
@@ -4959,8 +4982,24 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
             });
         });
     };
+    // A memory alternative's source context belongs to the STORE route even when it differs from the later LOAD context.
+    for (const auto* state : {&*state_before_first_payload, &*state_before_second_payload}) {
+        for (const auto& alternative : state->alternatives) {
+            ASSERT_LT(alternative.context_id, model.contexts.size());
+            const auto& source_context = model.contexts[alternative.context_id];
+            ASSERT_LT(alternative.source_operation_occurrence, model.occurrences.size());
+            EXPECT_EQ(source_context.function_index,
+                      model.occurrences[alternative.source_operation_occurrence].function_index);
+            EXPECT_TRUE(contains_predicate(source_context, *initial_occurrence, 1U))
+                << "The typed STORE context retains the historical branch that allowed this write.";
+        }
+    }
     const auto& first_context = model.contexts[first_payload_field->context_id];
     const auto& second_context = model.contexts[second_payload_field->context_id];
+    ASSERT_LT(store_field->context_id, model.contexts.size());
+    const auto& store_context = model.contexts[store_field->context_id];
+    EXPECT_TRUE(contains_predicate(store_context, *initial_occurrence, 1U))
+        << "The STORE alternative retains the historical branch that authorized kind = 2.";
     EXPECT_TRUE(contains_predicate(first_context, *initial_occurrence, 1U))
         << "The first payload access remains qualified by the historical pre-STORE tag value.";
     EXPECT_FALSE(contains_predicate(first_context, *current_occurrence, 2U))
@@ -4983,6 +5022,67 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
         "        if (p->kind == 2) observe64(p->b);\n"
         "    }\n"
         "}"}};
+    // The report links every reaching STORE row to its independent typed source path instead of showing only text.
+    std::ostringstream store_context_report;
+    // Keep this test's report labels self-contained because the shared renderer intentionally remains private to its module.
+    const auto report_occurrence_label = [&](std::uint32_t occurrence_id) {
+        if (occurrence_id >= model.occurrences.size())
+            return "invalid occurrence " + std::to_string(occurrence_id);
+        const auto& occurrence = model.occurrences[occurrence_id];
+        std::string function_name = "F" + std::to_string(occurrence.function_index);
+        if (occurrence.function_index < model.functions.size()) {
+            const auto& function_key = model.functions[occurrence.function_index].function;
+            const auto function = std::ranges::find_if(report_functions, [&](const SemanticReportFunction& item) {
+                return item.input.function.key == function_key;
+            });
+            if (function != report_functions.end())
+                function_name = function->input.function.name;
+        }
+        const auto node_name = occurrence.kind == SemanticNodeKind::operation
+                                   ? "op" + std::to_string(occurrence.local_id)
+                                   : "V" + std::to_string(occurrence.local_id);
+        return "O" + std::to_string(occurrence_id) + " (" + function_name + " / " + node_name + ")";
+    };
+    // Encode table separators and line breaks so arbitrary fixture names or predicates cannot corrupt Markdown columns.
+    const auto report_table_cell = [](std::string_view value) {
+        std::string escaped;
+        escaped.reserve(value.size());
+        for (const char character : value) {
+            if (character == '|')
+                escaped += "&#124;";
+            else if (character == '\r')
+                continue;
+            else if (character == '\n')
+                escaped += "<br>";
+            else
+                escaped.push_back(character);
+        }
+        return escaped;
+    };
+    store_context_report << "\n## Reaching STORE source contexts\n\n"
+                            "The access context records why this LOAD is reachable; each reaching STORE alternative "
+                            "has a separate source-context handle. Match the `C` handles below with the typed guard "
+                            "atom table above to inspect exact SSA operands and CFG edges.\n\n"
+                            "| State access | STORE operation | Source context | Source path |\n"
+                            "|---|---|---:|---|\n";
+    for (const auto* state : {&*state_before_first_payload, &*state_before_second_payload}) {
+        for (const auto& alternative : state->alternatives) {
+            store_context_report << "| `"
+                                 << report_table_cell(report_occurrence_label(state->access_operation_occurrence))
+                                 << "` | `"
+                                 << report_table_cell(report_occurrence_label(alternative.source_operation_occurrence))
+                                 << "` | ";
+            if (alternative.context_id < model.contexts.size()) {
+                const auto& source_context = model.contexts[alternative.context_id];
+                store_context_report << "C" << source_context.id << " | `"
+                                     << report_table_cell(source_context.predicate) << "`";
+            } else {
+                store_context_report << "- | unknown";
+            }
+            store_context_report << " |\n";
+        }
+    }
+
     verify_semantic_reports(
         *global_dfg, "HistoricalAndCurrentDiscriminatorEpochsRemainSeparate",
         "A branch reads kind == 1, writes kind = 2, then accesses one field under historical branch reachability and "
@@ -4996,7 +5096,8 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
          "observation epochs."},
         {"The post-STORE kind value is substituted into the earlier branch-history predicate.",
          "The access after the write is rejected by conjoining kind == 1 and kind == 2 on one value.",
-         "The old tag LOAD is reported as current memory state after an intervening STORE."});
+         "The old tag LOAD is reported as current memory state after an intervening STORE."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false, store_context_report.str());
     const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build";
     });
@@ -5008,6 +5109,20 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
     ASSERT_NE(memory_state_count, build_span->attributes.end());
     EXPECT_EQ(std::get<std::int64_t>(memory_state_count->value),
               static_cast<std::int64_t>(model.memory_state_facts.size()));
+    std::size_t expected_source_context_count{};
+    for (const auto& fact : model.memory_state_facts)
+        expected_source_context_count += std::ranges::count_if(
+            fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
+                return alternative.context_id != std::numeric_limits<std::uint32_t>::max();
+            });
+    const auto source_context_count = std::ranges::find_if(
+        build_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.memory_state_source_context_alternative_count";
+        });
+    ASSERT_NE(source_context_count, build_span->attributes.end());
+    EXPECT_EQ(std::get<std::int64_t>(source_context_count->value),
+              static_cast<std::int64_t>(expected_source_context_count));
+    EXPECT_GT(expected_source_context_count, 0U);
     const auto state_query_span = std::ranges::find_if(
         spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
             return span.name == "class_recovery.query_memory_state_facts";

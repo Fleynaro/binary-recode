@@ -505,7 +505,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 32U},
+    Json root{{"schema", 33U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -732,6 +732,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         {"constant", alternative.constant_value
                                              ? Json(*alternative.constant_value) : Json(nullptr)},
                                         {"guard", alternative.guard},
+                                        {"context", alternative.context_id},
                                         {"strength", std::to_underlying(alternative.strength)}});
         memory_state_facts.push_back(Json{{"owner", fact.owner_group},
                                           {"offset", fact.byte_offset},
@@ -1668,8 +1669,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                            std::ranges::find(selected_targets->candidate_function_indexes, source_function) !=
                                selected_targets->candidate_function_indexes.end();
                 });
+            // Pre-context snapshots carry only text, so the sentinel remains valid without fabricating a route.
+            const bool has_store_context = alternative.context_id != std::numeric_limits<std::uint32_t>::max();
+            const bool valid_store_context = !has_store_context || alternative.context_id < model.contexts.size();
+            const bool store_context_matches_source = !has_store_context ||
+                (valid_store_context && model.contexts[alternative.context_id].function_index == source_function);
             if (alternative.source_operation_occurrence >= model.occurrences.size() ||
                 alternative.value_occurrence >= model.occurrences.size() || alternative.guard.empty() ||
+                !valid_store_context || !store_context_matches_source ||
                 std::to_underlying(alternative.strength) >
                     std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 model.occurrences[alternative.source_operation_occurrence].kind != SemanticNodeKind::operation ||
@@ -2037,7 +2044,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 26U && root.value("schema", 0U) != 27U &&
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
-                                  root.value("schema", 0U) != 32U))
+                                  root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2531,10 +2538,15 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     std::optional<std::uint64_t> constant;
                     if (!alternative_row.at("constant").is_null())
                         constant = alternative_row.at("constant").get<std::uint64_t>();
+                    // Older schemas cannot recover typed STORE-path provenance from their presentation-only guard.
+                    const auto context_id = schema >= 33U
+                        ? alternative_row.at("context").get<std::uint32_t>()
+                        : std::numeric_limits<std::uint32_t>::max();
                     fact.alternatives.push_back(SemanticMemoryStateAlternative{
                         alternative_row.at("source_operation").get<std::uint32_t>(),
                         alternative_row.at("value").get<std::uint32_t>(), constant,
                         alternative_row.at("guard").get<std::string>(),
+                        context_id,
                         static_cast<SemanticEvidenceStrength>(alternative_strength)});
                 }
                 model.memory_state_facts.push_back(std::move(fact));

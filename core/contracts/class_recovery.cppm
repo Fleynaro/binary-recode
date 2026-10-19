@@ -1231,6 +1231,8 @@ struct SemanticMemoryStateAlternative final {
     std::optional<std::uint64_t> constant_value;
     /// Guard returned by the bounded memory resolver for this particular reaching STORE route.
     std::string guard{"unknown"};
+    /// Typed context of the STORE path, or UINT32_MAX when source-side CFG context is unavailable.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Certainty of this alternative after alias and path effects were considered.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
 
@@ -1250,7 +1252,7 @@ struct SemanticMemoryStateFact final {
     std::uint32_t access_operation_occurrence{};
     /// Context retaining the historical branch route and any caller binding for this access.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
-    /// Known reaching STORE alternatives; distinct stores remain alternatives instead of being merged.
+    /// Known reaching STORE alternatives; each keeps its source guard context separate from this access context.
     std::vector<SemanticMemoryStateAlternative> alternatives;
     /// False when a memory path, alias, call, or resolver budget can still provide another value.
     bool complete{};

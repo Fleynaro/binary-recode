@@ -7,7 +7,7 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-0a05e29a68d5538703bb1f15026e38caaf42d98bae274a9fb58374279cfb56d3` |
+| Model identity | `psm-model-sha256-v20-acb755a5c0a859f8a702b39c4849bab0ddd70d10692cf1a9a5082f327ff8fcf7` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -372,3 +372,13 @@ flowchart LR
 ## Unresolved frontiers
 
 No unresolved frontiers were returned.
+
+
+## Reaching STORE source contexts
+
+The access context records why this LOAD is reachable; each reaching STORE alternative has a separate source-context handle. Match the `C` handles below with the typed guard atom table above to inspect exact SSA operands and CFG edges.
+
+| State access | STORE operation | Source context | Source path |
+|---|---|---:|---|
+| `O7 (memory_epoch_guard / op8)` | `O5 (memory_epoch_guard / op6)` | C1 | `(true && value:v2[unique:slot1:4] == const:1:4)` |
+| `O13 (memory_epoch_guard / op14)` | `O5 (memory_epoch_guard / op6)` | C1 | `(true && value:v2[unique:slot1:4] == const:1:4)` |

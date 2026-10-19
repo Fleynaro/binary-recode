@@ -1526,6 +1526,17 @@ TLS/stack bindings remain omitted. This is a partial G07 hook, not a complete me
 reaching-def/use traversal across CFG branches, interprocedural guard-qualified alternatives, volatile/atomic and
 opaque-call clobber coverage, and broader P4 fixture coverage remain open.
 
+2026-10-19 continuation: Reaching memory alternatives now retain a typed, durable source-context handle for the STORE
+path, separate from the context of the later access. Schema 33 serializes the handle; schemas through 32 still decode
+with an explicitly unavailable source context, while invalid handles and contexts from another function are rejected.
+The memory-epoch stress fixture checks that the STORE alternative retains the historical `kind == 1` branch guard,
+that access and source contexts remain independently inspectable in the report, and that the aggregate build span
+counts contextual STORE alternatives without exposing high-cardinality IDs. Existing reports that include the model
+fingerprint or residual CALLIND frontier were regenerated after review; the dispatch report now attaches the known
+ped target and residual unknown alternative to the exact second CALLIND. This advances typed STORE provenance only:
+it does not yet project guards through interprocedural call bindings, implement general byte/bit epoch and lifetime
+state, prove strong updates, or cover opaque-call clobbers. G07 and the P4 gate remain open.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.
