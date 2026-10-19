@@ -130,6 +130,10 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   replaces its body at the same function identity with a local RAX write, and verifies that the unchanged caller
   resolves the new graph revision and no longer emits the stale summary. Its [report](reports/interprocedural/ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition.md)
   shows the post-mutation route and exact producer.
+  `ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults` forces both call-depth and visited-state frontiers on an
+  exact three-relay route, checks the matching incomplete-reason telemetry, then repeats the same query under the
+  default policy and requires the exact leaf output. Its [report](reports/interprocedural/ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults.md)
+  shows the call chain and both traversal directions without presenting either bounded frontier as a completed result.
   Target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
   compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
   CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for

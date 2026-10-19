@@ -207,6 +207,8 @@ recursive components without a clobber converge to preservation while one clobbe
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
 effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice,
 except for the proven single-call/single-return relay route described above and the iterative no-write memory closure.
+The iterative return relay route obeys the query's call-depth and visited-state budgets; an incomplete frontier is
+not cached as a completed summary, and a later query with a larger budget can still resolve the exact leaf value.
 For a requested non-preserved register, call-output resolution inspects the callee's modeled exit states and can
 return a nested call's concrete value even when a transit function has no local read or copy of that register; its
 slice path uses the transit CALL operation instead of inventing an SSA definition. Unwritten or uncertain exit paths

@@ -1504,6 +1504,147 @@ TEST(GlobalDfgReturnRelaySummaries, ResolvesTenThousandRelaysAndKeepsRepeatedCal
     }));
 }
 
+/// Verifies iterative relay summaries honor explicit depth and work budgets without caching partial results.
+/// The same three-relay route is queried with insufficient depth, insufficient visited states, and then the default
+/// policy; the bounded queries must expose their exact frontier reason while the later query still reaches the leaf.
+TEST(GlobalDfgReturnRelaySummaries, ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults) {
+    constexpr std::size_t relay_count = 3U;
+    constexpr std::uint64_t code_base = 0x2f1b00U;
+    constexpr std::uint64_t caller_entry = code_base + 0x500U;
+    constexpr std::uint64_t return_constant = 0x5a17U;
+    const auto rax = storage("register", 0U, 8U);
+    std::vector<GlobalDfgFunctionInput> functions;
+    std::vector<std::uint64_t> relay_entries;
+    functions.reserve(relay_count + 2U);
+    relay_entries.reserve(relay_count);
+
+    // Give each relay a separate entry and one exact CALL/RETURN continuation so every summarized frame is matched.
+    for (std::size_t index = 0U; index < relay_count; ++index) {
+        const auto entry = code_base + static_cast<std::uint64_t>(index) * 0x100U;
+        const auto target = code_base + static_cast<std::uint64_t>(index + 1U) * 0x100U;
+        LowPcodeFixture relay{"budget_return_relay_" + std::to_string(index), entry};
+        relay.call(target);
+        relay.return_from_function();
+        relay_entries.push_back(entry);
+        functions.push_back(relay.finish());
+    }
+    const auto leaf_entry = code_base + static_cast<std::uint64_t>(relay_count) * 0x100U;
+    LowPcodeFixture leaf_fixture{"budget_return_leaf", leaf_entry};
+    leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", return_constant, 8U)}));
+    leaf_fixture.return_from_function();
+    const auto leaf_input = leaf_fixture.finish();
+    functions.push_back(leaf_input);
+
+    LowPcodeFixture caller_fixture{"budget_return_caller", caller_entry};
+    caller_fixture.call(relay_entries.front());
+    caller_fixture.emit(operation(PcodeOpcode::copy, storage("unique", caller_entry + 0x20U, 8U), {rax}));
+    caller_fixture.return_from_function();
+    const auto caller_input = caller_fixture.finish();
+    functions.push_back(caller_input);
+
+    GlobalDataFlowService service;
+    const auto publication = service.build_functions(functions);
+    ASSERT_TRUE(publication);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(caller_graph);
+    const auto* caller_call = find_direct_call(**caller_graph, relay_entries.front());
+    ASSERT_NE(caller_call, nullptr);
+
+    /// Confirms one summary span records a requested bounded incompleteness category.
+    /// @param captured Spans emitted by one isolated call-output query.
+    /// @param reason Stable budget reason expected on the summary span.
+    /// @return True when the iterative solver reported the same reason as its result envelope.
+    const auto has_budget_span = [](const auto& captured, std::string_view reason) {
+        return std::ranges::any_of(captured, [&](const auto& span) {
+            if (span.name != "global_dfg.solve_return_relay_chain" || span.outcome != "partial")
+                return false;
+            return std::ranges::any_of(span.attributes, [&](const auto& attribute) {
+                return attribute.key == "recode.global_dfg.return_relay.incomplete_reason" &&
+                       std::holds_alternative<std::string>(attribute.value) &&
+                       std::get<std::string>(attribute.value) == reason;
+            });
+        });
+    };
+
+    GlobalDfgQueryPolicy depth_limited_policy;
+    depth_limited_policy.maximum_call_depth = relay_count * 2U;
+    telemetry::SpanCaptureScope depth_spans;
+    const auto depth_limited = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, depth_limited_policy);
+    ASSERT_TRUE(depth_limited);
+    EXPECT_TRUE(depth_limited->has_unresolved_remainder);
+    EXPECT_EQ(depth_limited->incomplete_reason, "call_depth_budget");
+    EXPECT_LE(depth_limited->visited_states, depth_limited_policy.maximum_visited_states);
+    EXPECT_TRUE(has_budget_span(depth_spans.spans(), "call_depth_budget"));
+
+    GlobalDfgQueryPolicy state_limited_policy;
+    state_limited_policy.maximum_call_depth = relay_count * 2U + 8U;
+    state_limited_policy.maximum_visited_states = relay_count;
+    telemetry::SpanCaptureScope state_spans;
+    const auto state_limited = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, state_limited_policy);
+    ASSERT_TRUE(state_limited);
+    EXPECT_TRUE(state_limited->has_unresolved_remainder);
+    EXPECT_EQ(state_limited->incomplete_reason, "visited_state_budget");
+    EXPECT_LE(state_limited->visited_states, state_limited_policy.maximum_visited_states);
+    EXPECT_TRUE(has_budget_span(state_spans.spans(), "visited_state_budget"));
+
+    // A complete follow-up on the same static root must solve the full route rather than replaying either frontier.
+    const auto complete = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(complete);
+    EXPECT_FALSE(complete->has_unresolved_remainder) << complete->incomplete_reason;
+    ASSERT_EQ(complete->alternatives.size(), 1U);
+    EXPECT_EQ(complete->alternatives.front().value.function, std::optional<FunctionKey>{leaf_input.function.key});
+    const auto leaf_graph = service.get_local_graph(leaf_input.function.key);
+    ASSERT_TRUE(leaf_graph);
+    const auto leaf_return = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(leaf_return, (*leaf_graph)->values.end());
+    EXPECT_EQ(complete->alternatives.front().value.graph_version, (*leaf_graph)->graph_version);
+    EXPECT_EQ(complete->alternatives.front().value.value_id, std::optional<GlobalDfgId>{leaf_return->id});
+
+    const auto call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == caller_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(call_effect, (*caller_graph)->values.end());
+    const std::array traversal_origins{GlobalDfgSliceOrigin{
+        caller_input.function.key, call_effect->id, false, (*caller_graph)->graph_version}};
+    std::vector<report::GlobalDfgReportFunction> report_functions;
+    report_functions.push_back(report::GlobalDfgReportFunction{
+        caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+        "uint64_t budget_return_caller(void) {\n    return budget_return_relay_0();\n}"});
+    for (std::size_t index = 0U; index < relay_count; ++index) {
+        const auto& relay_input = functions[index];
+        const auto relay_graph = service.get_local_graph(relay_input.function.key);
+        ASSERT_TRUE(relay_graph);
+        const auto next_name = index + 1U == relay_count
+                                   ? std::string{"budget_return_leaf"}
+                                   : "budget_return_relay_" + std::to_string(index + 1U);
+        report_functions.push_back(report::GlobalDfgReportFunction{
+            relay_input, *relay_graph, {{"register:0x0:8", "RAX"}},
+            "uint64_t budget_return_relay_" + std::to_string(index) + "(void) {\n    return " + next_name +
+                "();\n}"});
+    }
+    report_functions.push_back(report::GlobalDfgReportFunction{
+        leaf_input, *leaf_graph, {{"register:0x0:8", "RAX"}},
+        "uint64_t budget_return_leaf(void) { return 0x5a17; }"});
+    report::verify_function_report(
+        service, "ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults",
+        "One exact three-relay route is queried with a call-depth limit and a visited-state limit that stop before "
+        "the leaf. Both results expose their matching budget frontiers. A later default-policy query on the same "
+        "caller reaches the exact leaf return, demonstrating that partial bounded results are query-local.",
+        std::move(report_functions),
+        {"The depth-limited query returns a call_depth_budget frontier without exceeding its configured call depth.",
+         "The state-limited query returns a visited_state_budget frontier without exceeding its state allowance.",
+         "Both partial outcomes are recorded on the iterative relay summary span with the matching reason.",
+         "A subsequent complete query on the same root reaches the exact leaf RAX output.",
+         "Backward traversal reaches the leaf constant through all three matched call continuations; forward "
+         "traversal reaches the caller's post-call observation."},
+        false, {}, {}, std::vector<GlobalDfgSliceOrigin>{traversal_origins.front()}, true);
+}
+
 /// Verifies harmless full-width COPY aliases between a nested call and RETURN remain eligible for iterative summaries.
 /// The accelerated result must match the recursive reference and preserve the leaf definition and caller continuation.
 TEST(GlobalDfgReturnRelaySummaries, SummarizesFullWidthCopyAliasesAroundNestedReturn) {

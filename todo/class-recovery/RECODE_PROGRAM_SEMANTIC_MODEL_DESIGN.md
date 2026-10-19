@@ -1668,6 +1668,15 @@ mutation assertion remains after this source-body mutation, so both sources of S
 This validates invalidation of the current boolean memory-preservation certificate; it does not implement the
 missing shared recursive value/memory output lattice or general recursive-value fixed point.
 
+2026-10-19 P8 continuation: `ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults` queries an exact three-relay
+chain first with insufficient call depth, then with insufficient visited states. Each result stays within the
+configured budget, reports its precise incomplete reason on both the result and iterative-summary span, and remains
+partial. A subsequent default-policy query on the same caller reaches the exact leaf RAX definition, proving the
+bounded frontiers did not poison reusable complete summaries. Its paired
+[`ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults`](../../services/global_dfg/tests/reports/interprocedural/ReturnRelayHonorsBudgetsAndDoesNotCachePartialResults.md)
+report visualizes the complete call chain and the two-way traversal route. This closes one return-relay budget
+regression only; general recursive value/memory SCC solving, widening, and the P8 gate remain open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections
