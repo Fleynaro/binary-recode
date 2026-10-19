@@ -80,6 +80,7 @@ public:
           configuration_path_(configuration.configuration_path.string()),
           profile_name_(configuration.profile_name),
           oracle_path_(configuration.oracle_enabled ? configuration.oracle_path.string() : std::string{}),
+          strings_oracle_path_(configuration.strings_oracle_path.string()),
           oracle_allowed_errors_(configuration.allowed_oracle_errors),
           analysis_time_limit_(configuration.analysis_time_limit),
           maximum_disassembly_instructions_(configuration.analysis_options.maximum_disassembly_instructions),
@@ -121,6 +122,7 @@ public:
             trace_event_history_.clear();
             live_body_candidate_entries_.clear();
             live_no_return_candidate_entries_.clear();
+            live_call_fixup_candidate_entries_.clear();
             errors_.clear();
             dropped_history_count_ = 0U;
             oracle_expected_count_ = 0U;
@@ -128,9 +130,11 @@ public:
             oracle_provisional_count_ = 0U;
             oracle_body_mismatch_count_ = 0U;
             oracle_no_return_mismatch_count_ = 0U;
+            oracle_call_fixup_mismatch_count_ = 0U;
             oracle_missing_count_ = 0U;
             oracle_error_count_ = 0U;
             oracle_reported_errors_ = 0U;
+            strings_oracle_summary_ = nlohmann::json(nullptr);
             append_progress_event_locked("preparing", message_, std::nullopt);
             write_progress_locked();
             render_locked();
@@ -369,6 +373,7 @@ public:
         const auto* function = context.function_at(address);
         const auto body_mismatch = oracle.pending_body_mismatches().find(address);
         const auto no_return_mismatch = oracle.pending_no_return_mismatches().find(address);
+        const auto call_fixup_mismatch = oracle.pending_call_fixup_mismatches().find(address);
         // A later exact or provisional body event closes the earlier candidate without adding a confirmed error.
         const bool resolved_body_mismatch = body_mismatch == oracle.pending_body_mismatches().end() &&
                                             live_body_candidate_entries_.erase(address) > 0U;
@@ -385,8 +390,17 @@ public:
         if (no_return_mismatch != oracle.pending_no_return_mismatches().end()) {
             new_no_return_mismatch_candidate = live_no_return_candidate_entries_.insert(address).second;
         }
+        // Compiler-spec fixups can arrive after a function is created, so retain only the first live discrepancy.
+        const bool resolved_call_fixup_mismatch =
+            call_fixup_mismatch == oracle.pending_call_fixup_mismatches().end() &&
+            live_call_fixup_candidate_entries_.erase(address) > 0U;
+        bool new_call_fixup_mismatch_candidate = false;
+        if (call_fixup_mismatch != oracle.pending_call_fixup_mismatches().end()) {
+            new_call_fixup_mismatch_candidate = live_call_fixup_candidate_entries_.insert(address).second;
+        }
         if (new_oracle_error || new_body_mismatch_candidate || resolved_body_mismatch ||
-            new_no_return_mismatch_candidate || resolved_no_return_mismatch || !accepted) {
+            new_no_return_mismatch_candidate || resolved_no_return_mismatch || new_call_fixup_mismatch_candidate ||
+            resolved_call_fixup_mismatch || !accepted) {
             // The aggregate counters cover every successful check, while the bounded history keeps actionable
             // diagnostics without constructing a timestamped JSON object for each of hundreds of thousands of hits.
             nlohmann::json record{
@@ -403,9 +417,16 @@ public:
                                                                      : no_return_mismatch !=
                                                                                oracle.pending_no_return_mismatches().end()
                                                                            ? "no_return_mismatch_pending_reconciliation"
-                                                                           : resolved_body_mismatch
-                                                                                 ? "body_mismatch_resolved"
-                                                                                 : "no_return_mismatch_resolved"},
+                                                                           : call_fixup_mismatch !=
+                                                                                     oracle.pending_call_fixup_mismatches().end()
+                                                                                 ? "call_fixup_mismatch_pending_reconciliation"
+                                                                                 : resolved_body_mismatch
+                                                                                       ? "body_mismatch_resolved"
+                                                                                       : resolved_no_return_mismatch
+                                                                                             ? "no_return_mismatch_resolved"
+                                                                                             : resolved_call_fixup_mismatch
+                                                                                                   ? "call_fixup_mismatch_resolved"
+                                                                                                   : "verified"},
                 {"error_count", oracle.error_count()},
             };
             if (analyzer_work_progress != nullptr &&
@@ -425,6 +446,11 @@ public:
                 record["no_return_mismatch_candidate"] = no_return_mismatch->second;
             } else if (resolved_no_return_mismatch) {
                 record["no_return_mismatch_resolved"] = true;
+            }
+            if (new_call_fixup_mismatch_candidate) {
+                record["call_fixup_mismatch_candidate"] = call_fixup_mismatch->second;
+            } else if (resolved_call_fixup_mismatch) {
+                record["call_fixup_mismatch_resolved"] = true;
             }
             append_history_locked(function_event_history_, std::move(record));
         }
@@ -451,6 +477,25 @@ public:
         std::scoped_lock lock{mutex_};
         update_oracle_counts_locked(oracle);
         sync_oracle_errors_locked(oracle);
+        write_progress_locked();
+        render_locked();
+    }
+
+    /// Publishes a bounded live string comparison after each string-data mutation.
+    /// @param oracle Ghidra string inventory index already updated for the current native data event.
+    /// @sideeffects Updates the progress JSON and interactive dashboard without retaining native string payloads.
+    void on_string_oracle_event(const StringOracleIndex& oracle) {
+        std::scoped_lock lock{mutex_};
+        strings_oracle_summary_ = oracle.summary();
+        write_progress_throttled_locked(false);
+    }
+
+    /// Publishes final or timeout-incomplete string comparison totals.
+    /// @param oracle Ghidra string inventory index after final reconciliation, or the last live state after timeout.
+    /// @sideeffects Rewrites the progress JSON and refreshes the terminal dashboard.
+    void refresh_string_oracle(const StringOracleIndex& oracle) {
+        std::scoped_lock lock{mutex_};
+        strings_oracle_summary_ = oracle.summary();
         write_progress_locked();
         render_locked();
     }
@@ -718,6 +763,7 @@ private:
         // OracleIndex orders these cached counts as exact, provisional, body mismatch, then unseen.
         oracle_body_mismatch_count_ = counts[2];
         oracle_no_return_mismatch_count_ = oracle.no_return_mismatch_count();
+        oracle_call_fixup_mismatch_count_ = oracle.call_fixup_mismatch_count();
         oracle_missing_count_ = counts[3];
     }
 
@@ -806,7 +852,16 @@ private:
             {"provisional_functions", nullptr},
             {"body_mismatch_functions", nullptr},
             {"no_return_mismatch_functions", nullptr},
+            {"call_fixup_mismatch_functions", nullptr},
             {"missing_or_pending_functions", nullptr},
+        };
+        const nlohmann::json strings_oracle_summary{
+            {"enabled", !strings_oracle_path_.empty()},
+            {"oracle_path", strings_oracle_path_.empty() ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(strings_oracle_path_)},
+            {"comparison_complete", false},
+            {"exact", false},
+            {"mismatch_count", nullptr},
         };
         const nlohmann::json run{
             {"run", run_index_},
@@ -822,6 +877,7 @@ private:
             {"executed_analyzers", nlohmann::json::array()},
             {"artifacts", nullptr},
             {"oracle", oracle_summary},
+            {"strings_oracle", strings_oracle_summary},
             {"disassembly_work", nullptr},
             {"analyzer_work", nullptr},
             {"analyzers", nlohmann::json::array()},
@@ -854,6 +910,7 @@ private:
             {"runs", nlohmann::json::array({run})},
             {"analyzer_averages", nlohmann::json::array()},
             {"average_artifact_counts", nlohmann::json::object()},
+            {"strings_oracle", strings_oracle_summary},
         };
         std::ofstream output(summary_path_, std::ios::binary | std::ios::trunc);
         if (!output) {
@@ -952,11 +1009,13 @@ private:
                     {"provisional_functions", oracle_provisional_count_},
                     {"body_mismatch_functions", oracle_body_mismatch_count_},
                     {"no_return_mismatch_functions", oracle_no_return_mismatch_count_},
+                    {"call_fixup_mismatch_functions", oracle_call_fixup_mismatch_count_},
                     {"missing_or_pending_functions", oracle_missing_count_},
                     {"errors_detected", oracle_error_count_},
                     {"allowed_errors", oracle_allowed_errors_},
                     {"require_all_functions", oracle_required_},
                 }},
+                {"strings_oracle", strings_oracle_summary_},
                 {"errors", std::move(errors)},
                 {"progress_history", std::move(progress_events)},
                 {"function_event_history", std::move(function_events)},
@@ -1114,6 +1173,7 @@ private:
             std::cout << "│ exact " << oracle_exact_count_ << "   provisional " << oracle_provisional_count_
                       << "   body drift " << oracle_body_mismatch_count_
                       << "   no-return drift " << oracle_no_return_mismatch_count_
+                      << "   call-fixup drift " << oracle_call_fixup_mismatch_count_
                       << "   missing " << oracle_missing_count_
                       << "   errors " << oracle_error_count_ << '/'
                       // The sentinel means unlimited, so avoid wrapping its raw integer in the dashboard.
@@ -1121,6 +1181,30 @@ private:
                               ? "unlimited"
                               : std::to_string(oracle_allowed_errors_))
                       << " allowed\n";
+        }
+        if (!strings_oracle_path_.empty()) {
+            if (strings_oracle_summary_.is_object()) {
+                const auto expected = strings_oracle_summary_.value("expected_delta_count", 0U);
+                const auto matched = strings_oracle_summary_.value("matched_added_or_changed_strings", 0U);
+                const auto mismatches = strings_oracle_summary_.value("mismatch_count", 0U);
+                std::cout << "│ STRING ORACLE " << matched << '/' << expected << " matched   " << mismatches
+                          << " mismatches   "
+                          << (strings_oracle_summary_.value("comparison_complete", false) ? "complete" : "live")
+                          << '\n';
+                const auto final_inventory =
+                    strings_oracle_summary_.value("final_inventory", nlohmann::json::object());
+                if (final_inventory.value("comparison_complete", false)) {
+                    std::cout << "  FINAL STRINGS: native "
+                              << final_inventory.value("native_defined_strings", 0U) << " / Ghidra "
+                              << final_inventory.value("ghidra_defined_strings", 0U) << "; analyzer mismatches "
+                              << final_inventory.value("analyzer_output_mismatch_count", 0U) << "; baseline differences "
+                              << final_inventory.value("baseline_mismatch_count", 0U) << '\n';
+                } else {
+                    std::cout << "  FINAL STRINGS: inventory reconciliation pending\n";
+                }
+            } else {
+                std::cout << "│ STRING ORACLE loading inventory\n";
+            }
         }
         std::cout << "├──────────────────────────────────────────────────────────────────────────────┤\n";
         if (!errors_.empty()) {
@@ -1207,6 +1291,8 @@ private:
     std::string profile_name_;
     /// Oracle path, or an empty string when verification is disabled.
     std::string oracle_path_;
+    /// Ghidra string inventory path, or an empty string when entity comparison is disabled.
+    std::string strings_oracle_path_;
     /// Latest analyzer rows reported by the manager.
     std::vector<AnalyzerProgressEntry> analyzer_rows_;
     /// Start time of each analyzer callback batch currently active in the scheduler.
@@ -1229,8 +1315,12 @@ private:
     std::set<Address> live_body_candidate_entries_;
     /// Entries with a live no-return candidate, used to record later callback resolution in bounded history.
     std::set<Address> live_no_return_candidate_entries_;
+    /// Entries with a live call-fixup candidate, used to record later callback resolution in bounded history.
+    std::set<Address> live_call_fixup_candidate_entries_;
     /// Categorized diagnostics written to the progress JSON and dashboard.
     std::vector<std::pair<std::string, std::string>> errors_;
+    /// Latest bounded per-address string comparison summary for live progress and timeout reporting.
+    nlohmann::json strings_oracle_summary_{nullptr};
     /// Current user-facing stage message.
     std::string message_{"Preparing analysis"};
     /// Stable stage key from the most recent progress update.
@@ -1263,6 +1353,8 @@ private:
     std::size_t oracle_body_mismatch_count_{};
     /// Oracle-backed functions whose native no-return property currently differs from the oracle.
     std::size_t oracle_no_return_mismatch_count_{};
+    /// Oracle-backed functions whose native compiler-spec call-fixup currently differs from the oracle.
+    std::size_t oracle_call_fixup_mismatch_count_{};
     /// Oracle entries not yet seen in the current context.
     std::size_t oracle_missing_count_{};
     /// Mismatch count retained by the active OracleIndex.

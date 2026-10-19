@@ -1,5 +1,7 @@
 add_library(analyzer_ascii_strings STATIC)
-target_sources(analyzer_ascii_strings PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES src/ascii_strings.cppm)
+target_sources(analyzer_ascii_strings PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES
+    src/ascii_strings.cppm
+    src/ascii_string_model.cppm)
 target_link_libraries(analyzer_ascii_strings PUBLIC ReCode::AnalyzerShared)
 target_compile_features(analyzer_ascii_strings PUBLIC cxx_std_23)
 

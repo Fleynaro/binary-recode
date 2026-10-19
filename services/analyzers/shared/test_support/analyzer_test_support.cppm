@@ -20,18 +20,29 @@ import std;
 
 export namespace recode::analyzer::tests {
 
-/// Loads a checked-in x64 fixture through the production PE/Sleigh providers.
-///
-/// The `ANALYZER_FIXTURE_DIR` definition is supplied by the analyzer CMake
-/// target and points at the directory containing all feature fixtures.
-[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture) {
-    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / fixture / "tests" / "data" /
-                      ("test_" + std::string(fixture) + ".exe");
+/// Loads a named executable from one analyzer's fixture directory without copying it to shared test data.
+/// @param fixture Analyzer directory name whose `tests/data` folder owns the executable.
+/// @param executable_name File name within that fixture directory; it must be a file name, not a path.
+/// @return An analysis context backed by the parsed PE image and the x86-64 language specification.
+/// @throws std::runtime_error When the executable cannot be loaded.
+[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture,
+                                                                                std::string_view executable_name) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / std::string(fixture) / "tests" / "data" /
+                      std::string(executable_name);
     auto image = pe::PeLoader::load_file(path);
     if (!image) {
         throw std::runtime_error(image.error().message);
     }
     return AnalysisContext(std::move(*image), "x86-64.sla");
+}
+
+/// Loads the conventional checked-in x64 fixture through the production PE/Sleigh providers.
+/// @param fixture Analyzer directory name whose `tests/data` folder owns the executable.
+/// @return An analysis context backed by the parsed PE image and the x86-64 language specification.
+/// @throws std::runtime_error When the conventional fixture cannot be loaded.
+[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture) {
+    const std::string executable_name = "test_" + std::string(fixture) + ".exe";
+    return load_fixture(fixture, executable_name);
 }
 
 /// Materializes every executable byte before running a Ghidra-equivalent analyzer fixture.

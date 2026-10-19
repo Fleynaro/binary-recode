@@ -30,8 +30,10 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
   until the current instruction block has been committed.
 - **Complete for the PE export path, partial for general symbol sources:** `define_instruction` publishes decoded
   instructions and references; after flow disassembly, decoded PE export entries become functions when no current body
-  owns the exact entry address. This matches `EntryPointAnalyzer.doDisassembly()`'s external-entry promotion. Other
-  function discovery and body construction remain with downstream analyzers.
+  owns the exact entry address. The native function gets the non-forwarded export name as imported-symbol metadata;
+  an already-existing exact provider function receives that name too. This preserves the name-based compiler-spec
+  target matching that Ghidra gets from its SymbolTable. Other function discovery and body construction remain with
+  downstream analyzers.
 - **Partial for the exercised Ghidra dummy-function lifecycle:** full image analysis carries block ranges, so functions
   without a decoded entry instruction enter the decode worklist. As in `EntryPointAnalyzer.findDummyFunctions()` and
   `fixDummyFunctionBodies()`, only one-byte bodies are boundary-repaired after their flow completes. Non-chained PE
@@ -57,9 +59,9 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
   covers one-byte functions inside bulk memory events and selected caller refreshes, but does not reconstruct every
   Java symbol-source, reference-based keep/delete, or program-database transition rule.
 - Ghidra's code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, and delayed reanalysis
-  scheduling are **not transferred**. External-entry promotion is **partial**: native PE export addresses are
-  considered inside added executable ranges and through `external_entry_added` point events, but the native model does
-  not preserve every Java symbol source or primary-symbol selection rule.
+  scheduling are **not transferred**. PE export-name transfer is implemented for a unique named export at an address;
+  selecting Ghidra's primary label among multiple export aliases and importing other Java symbol sources remains
+  **partial**.
 - The descriptor handles `memory_added` and `external_entry_added`. `external_added` remains declared for scheduler
   compatibility but refers to imported external symbols and is not used as a code seed. Bulk memory ranges are
   scanned against the PE export set to match Java's external-entry iterator filtering by the added address set.
@@ -83,6 +85,7 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 | `findDummyFunctions()` marks one-byte bodies; `fixDummyFunctionBodies()` builds `redoFunctionSet` and reference-selected `recreateFunctionSet`, then re-creates their bodies | Native repair mirrors incoming-reference/caller selection and the current Java `HashSet` bucket order for PE `ram` addresses; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) follows exact entry barriers and directionally carves overlapping bodies |
 | `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events, defers direct call targets in a sorted seed set, then visits them only after non-call work drains |
 | `EntryPointAnalyzer.doDisassembly()` creates functions for decoded external entry points with no containing function | Native PE exports are promoted after their entry flows are decoded; non-PE symbol-source filtering remains unsupported |
+| Ghidra's PE export label is the local Function's primary symbol name | The entry analyzer applies a named PE export to a promoted or exact pre-existing function with `SymbolSource::imported`, enabling name-based compiler-spec matching |
 | `CreateFunctionCmd` excludes call destinations from the caller's body | [`follow_function_body`](../shared/src/analyzer_context.cppm) applies function-body boundaries separately; entry-point disassembly may still decode the callee |
 | `TaskMonitor` cancellation and status | [`CancellationToken`](../shared/src/analyzer_cancellation_token.cppm) plus bounded [`DisassemblyFlowProgress`](../shared/src/analyzer_types.cppm) checkpoints |
 

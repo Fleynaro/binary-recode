@@ -72,6 +72,7 @@ DEFAULT_SAMPLE_LIMIT = 10
 DECOMPILER_TIMEOUT_SECONDS = 120
 GENERATED_NAME = re.compile(r"^FUN_[0-9A-F]+\.md$")
 FUNCTIONS_JSON_NAME = "functions.json"
+STRING_INVENTORY_SCHEMA_VERSION = 1
 
 
 def address_value(address: object) -> int:
@@ -220,6 +221,88 @@ def function_rows(program: object) -> list[object]:
         if not function.isExternal()
     ]
     return sorted(functions, key=lambda function: address_value(function.getEntryPoint()))
+
+
+def string_inventory_rows(program: object) -> list[dict[str, object]]:
+    """Collect Ghidra's canonical initialized-memory string instances.
+
+    @param program Analyzed Ghidra program whose listing owns defined data.
+    @return Address-sorted rows containing exact start, end, length, and datatype name.
+    @raises RuntimeError If Ghidra's defined-string iterator cannot traverse the listing.
+    """
+    from ghidra.program.util import DefinedStringIterator
+
+    iterator = DefinedStringIterator.forProgram(program)
+    rows = []
+    while iterator.hasNext():
+        data = iterator.next()
+        rows.append(
+            {
+                "address": address_text(data.getAddress()),
+                "end_address": address_text(data.getMaxAddress()),
+                "length": int(data.getLength()),
+                "data_type": str(data.getDataType().getName()),
+                "value_preview": str(data.getValue())[:160],
+            }
+        )
+    rows.sort(key=lambda row: int(str(row["address"]), 16))
+    return rows
+
+
+def render_string_inventory_json(
+    input_path: Path,
+    enabled_analyzers: list[str],
+    before_rows: list[dict[str, object]],
+    after_rows: list[dict[str, object]],
+) -> str:
+    """Serialize Ghidra string counts and address ranges for entity-level comparison.
+
+    @param input_path Executable analyzed by the current Ghidra project.
+    @param enabled_analyzers Exact analyzer names enabled in that project.
+    @param before_rows Defined strings captured immediately before project analysis.
+    @param after_rows Defined strings captured immediately after project analysis.
+    @return Stable, indented JSON containing complete before/after inventories and their deltas.
+    """
+    before_by_address = {str(row["address"]): row for row in before_rows}
+    after_by_address = {str(row["address"]): row for row in after_rows}
+    added = [
+        row
+        for address, row in after_by_address.items()
+        if address not in before_by_address
+    ]
+    removed = [
+        row
+        for address, row in before_by_address.items()
+        if address not in after_by_address
+    ]
+    changed = [
+        {"before": before_by_address[address], "after": after_by_address[address]}
+        for address in sorted(
+            before_by_address.keys() & after_by_address.keys(),
+            key=lambda value: int(value, 16),
+        )
+        if before_by_address[address] != after_by_address[address]
+    ]
+    return json.dumps(
+        {
+            "schema_version": STRING_INVENTORY_SCHEMA_VERSION,
+            "input_executable": input_path.name,
+            "enabled_analyzers": enabled_analyzers,
+            "definition": "Ghidra DefinedStringIterator.forProgram after analysis",
+            "before_count": len(before_rows),
+            "after_count": len(after_rows),
+            "added_count": len(added),
+            "removed_count": len(removed),
+            "changed_count": len(changed),
+            "before": before_rows,
+            "after": after_rows,
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
 
 
 def option_value(options: object, name: str, option_type: object) -> str:
@@ -487,7 +570,7 @@ def function_inventory_entry(
     @param program Analyzed program supplying the instruction listing.
     @param function Non-external function whose report metadata is summarized.
     @param relationships Cached local caller/callee sets and query diagnostics.
-    @return JSON-serializable identity, prototype, body, and instruction counts.
+    @return JSON-serializable identity, prototype/call-fixup, body, and instruction counts.
     """
     instruction_count, operation_count, pcode_error_count = function_instruction_counts(
         program, function
@@ -497,6 +580,7 @@ def function_inventory_entry(
         for start, end in body_ranges(function)
     ]
     is_thunk = bool(function.isThunk())
+    call_fixup = function.getCallFixup()
     called_functions = relationships["called_functions"]
     calling_functions = relationships["calling_functions"]
     entry = {
@@ -509,6 +593,7 @@ def function_inventory_entry(
         "function_kind": "thunk" if is_thunk else "ordinary",
         "is_thunk": is_thunk,
         "no_return": bool(function.hasNoReturn()),
+        "call_fixup": str(call_fixup) if call_fixup is not None else None,
         "calling_convention": str(function.getCallingConventionName()),
         "original_instruction_count": instruction_count,
         "pcode_operation_count": operation_count,
@@ -1080,6 +1165,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Generate functions.json with compact metadata for every local function (default: enabled).",
     )
     parser.add_argument(
+        "--strings-json",
+        type=Path,
+        help="Export Ghidra's before/after defined-string counts and address ranges to this JSON file.",
+    )
+    parser.add_argument(
         "--analysis-only",
         action="store_true",
         help="Import and analyze the executable, then exit without creating reports or JSON.",
@@ -1245,11 +1335,43 @@ def main() -> int:
             return 2
         analyzer_configuration_seconds = time.perf_counter() - analyzer_configuration_started
 
+        # Keep the pre-analysis string snapshot so callers can distinguish
+        # strings created or changed by the selected analyzers from imported data.
+        strings_before = (
+            string_inventory_rows(program) if arguments.strings_json is not None else []
+        )
+
         # Keep the exact Ghidra auto-analysis call separate from import and
         # export work so the resulting value is comparable with ReCode analysis.
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        if arguments.strings_json is not None:
+            # This optional entity inventory complements functions.json because
+            # function parity alone cannot validate string-producing analyzers.
+            strings_after = string_inventory_rows(program)
+            strings_path = arguments.strings_json.resolve()
+            strings_path.parent.mkdir(parents=True, exist_ok=True)
+            strings_path.write_text(
+                render_string_inventory_json(
+                    input_path,
+                    enabled,
+                    strings_before,
+                    strings_after,
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            before_addresses = {str(row["address"]) for row in strings_before}
+            added_count = sum(
+                1 for row in strings_after if str(row["address"]) not in before_addresses
+            )
+            print(
+                f"[+] Defined strings: before={len(strings_before)}, after={len(strings_after)}, "
+                f"new_addresses={added_count}"
+            )
+            print(f"[+] Wrote {strings_path}")
 
         if arguments.inspect_function_address is not None:
             try:

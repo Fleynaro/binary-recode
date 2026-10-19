@@ -23,7 +23,9 @@ Flow following includes concrete call destinations as Ghidra's
 are visited, following Ghidra's deferred ordered-seed phase, and the call instruction still emits a call reference.
 After the seed batch,
 the analyzer promotes exported external entries into functions when an instruction exists at the exact address and no
-existing function body owns it, matching `EntryPointAnalyzer.doDisassembly()`. It repairs existing one-byte
+existing function body owns it, matching `EntryPointAnalyzer.doDisassembly()`. Promoted functions receive the exact
+non-forwarded PE export name at their address with imported-symbol priority; if provider metadata already created that
+exact function, the analyzer applies the export name to the existing record. It repairs existing one-byte
 PE-provider and PDB-created function bodies whose entry flow completed. The repair phase mirrors Ghidra's
 `redoFunctionSet` and `recreateFunctionSet` candidate selection, including reverse-thunk checks and the selected
 caller/fall-through re-creations, then uses the current Java `HashSet` bucket order so shared backward-flow blocks

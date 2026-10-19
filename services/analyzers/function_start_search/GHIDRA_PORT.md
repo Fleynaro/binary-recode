@@ -44,6 +44,14 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
 - Function bodies are materialized through the shared flow-based disassembler
   and `AnalysisContext::create_function()`. Optional analyzer bookmarks retain
   the matched pattern index.
+- If a matched candidate decodes across a later existing Listing instruction,
+  the shared disassembler refuses that impossible overlapping code unit and
+  the analyzer retains a one-byte function placeholder with no instruction.
+  This matches `FunctionStartAction.applyActionToSet()`, which independently
+  schedules disassembly for undefined data and function creation for the
+  accepted pattern address. The shared [`body_ranges` fixture](../shared/tests/data/test_body_ranges.asm)
+  and the focused analyzer regression cover the REX-prefix overlap seen in the
+  GTA5 differential.
 - PE patterns follow the architecture/compiler metadata selected by the PE
   loader. The current PE loader uses the Windows compiler specification, so
   AMD64 selects `x86-64win_patterns.xml` with no pre-pattern corpus; i386 selects

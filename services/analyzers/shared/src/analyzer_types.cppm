@@ -72,6 +72,18 @@ struct AnalysisMutation {
     bool removed{};
 };
 
+/// Describes a consecutive source callback represented inside one coalesced event-family batch.
+struct AnalysisEventAddressBatch {
+    /// Zero-based first address in the enclosing event's `addresses` vector.
+    std::size_t first_address_index{};
+    /// Number of consecutive addresses produced by the source callback represented by this batch.
+    std::size_t address_count{};
+    /// Sequence of the callback's first mutation, used to replay callback ordering across event families.
+    std::uint64_t first_sequence{};
+    /// Sequence of the callback's last mutation, or zero when a budget truncates the batch.
+    std::uint64_t last_sequence{};
+};
+
 /// Carries a coalesced program event and the affected addresses for manager scheduling.
 struct AnalysisEvent {
     /// Stable mutation family consumed by analyzer subscriptions.
@@ -88,6 +100,8 @@ struct AnalysisEvent {
     std::uint64_t last_sequence{};
     /// Inclusive memory blocks covered by a bulk memory-added event; point seeds leave this empty.
     std::vector<AddressRange> memory_ranges;
+    /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
+    std::vector<AnalysisEventAddressBatch> address_batches;
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -242,6 +256,7 @@ struct Function {
     std::int64_t stack_pointer_delta{};
     std::optional<std::string> frame_pointer;
     std::vector<AddressRange> body_ranges;
+    /// Instruction starts retained as flow/body-construction evidence; global Listing instructions remain in context.
     std::set<Address> instruction_starts;
     // BasicBlockModel blocks retain calls; SimpleBlockModel blocks split on
     // every flow instruction, including calls.
@@ -492,6 +507,19 @@ struct ConstantFact {
     Address function_entry{};
 };
 
+/// Maps one compiler-spec target function to its fixup payload and flow policy.
+/// The analysis profile carries these records because the analyzer context does not parse compiler-spec XML itself.
+struct CallFixupRule {
+    /// Function symbol spelling from a compiler-spec call-fixup target entry.
+    std::string target_name;
+    /// P-code injection payload name assigned when the target function matches.
+    std::string fixup_name;
+    /// Whether the payload terminates control flow and marks the target function no-return.
+    bool no_return{};
+    /// Whether the injected payload falls through to the original call continuation.
+    bool fallthrough{true};
+};
+
 /// Controls optional analyzers and their Ghidra-compatible thresholds.
 struct AnalysisOptions {
     /// Controls executable-memory checks for EntryPointAnalyzer seeds and Reference pointer-to-code candidates.
@@ -504,6 +532,20 @@ struct AnalysisOptions {
     bool function_start_after_data{};
     bool subroutine_references{true};
     bool reference{true};
+    /// Enables OperandReferenceAnalyzer's nested ASCII string-reference probe independently from ASCII Strings.
+    bool reference_ascii_strings{true};
+    /// Enables OperandReferenceAnalyzer's nested UTF-16 string-reference probe independently from ASCII Strings.
+    bool reference_unicode_strings{true};
+    /// Enables OperandReferenceAnalyzer's referenced-pointer CodeUnit creation independently from Data Reference.
+    bool reference_pointer_references{true};
+    /// Restricts referenced-pointer candidates to PE relocation targets when the image has relocation entries.
+    bool reference_relocation_guide{true};
+    /// Aligns ASCII strings created from references to the active processor instruction alignment; Ghidra defaults off.
+    bool reference_align_strings{};
+    /// Address alignment required for pointer values discovered by Reference; Ghidra defaults to one byte.
+    std::uint32_t reference_pointer_alignment{1};
+    /// Minimum visible character count for Reference's ASCII probe; Ghidra's Unicode probe has a fixed four-unit limit.
+    std::uint32_t reference_minimum_string_length{5};
     bool data_reference{true};
     bool scalar_operand_references{true};
     bool stack{true};
@@ -536,6 +578,8 @@ struct AnalysisOptions {
     bool ascii_strings{true};
     bool call_convention_id{};
     bool call_fixup_installer{true};
+    /// Compiler-spec mappings used by Call-Fixup Installer; an empty list leaves the adapter without target rules.
+    std::vector<CallFixupRule> call_fixup_rules;
     bool condense_filler_bytes{true};
     bool create_address_tables{};
     bool decompiler_parameter_id{};

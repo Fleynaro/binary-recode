@@ -39,6 +39,8 @@ struct CliConfiguration final {
     AnalysisOptions analysis_options;
     /// Optional oracle file with expected function entries and inclusive body ranges.
     std::filesystem::path oracle_path;
+    /// Optional Ghidra before/after inventory used to compare analyzer-produced strings by address and extent.
+    std::filesystem::path strings_oracle_path;
     /// Whether oracle verification is active for this session.
     bool oracle_enabled{true};
     /// Whether a pass must match every oracle body exactly and report every missing function.
@@ -55,8 +57,12 @@ struct CliConfiguration final {
     std::filesystem::path summary_json_path{"summary.json"};
     /// Optional directory receiving per-function differential Markdown and native event JSONL artifacts.
     std::optional<std::filesystem::path> differential_report_directory;
+    /// Optional exact output directory for string mismatch indexes and per-address context dossiers.
+    std::optional<std::filesystem::path> strings_differential_report_directory;
     /// Optional Java-side event trace created by the paired Ghidra run.
     std::filesystem::path ghidra_trace_path;
+    /// Optional targeted Java Listing snapshots used to explain per-address string differential reports.
+    std::filesystem::path ghidra_string_context_path;
     /// Optional instruction or function addresses whose mutation events are copied into progress JSON for diagnosis.
     std::vector<Address> trace_addresses;
     /// Enables the refreshed terminal dashboard when stdout is an interactive console.
@@ -67,6 +73,8 @@ struct CliConfiguration final {
     bool oracle_override{};
     /// Command-line oracle path, retained until JSON settings have been loaded.
     std::optional<std::filesystem::path> oracle_path_override;
+    /// Command-line Ghidra string-inventory path, resolved after profile expansion.
+    std::optional<std::filesystem::path> strings_oracle_override;
     /// True when the command line explicitly disabled oracle verification.
     bool oracle_disabled_override{};
     /// Explicit command-line repetition count overrides the JSON profile.
@@ -79,8 +87,12 @@ struct CliConfiguration final {
     std::optional<std::filesystem::path> summary_override;
     /// Explicit command-line differential report directory.
     std::optional<std::filesystem::path> differential_report_override;
+    /// Explicit command-line string differential report directory.
+    std::optional<std::filesystem::path> strings_differential_report_override;
     /// Explicit command-line Ghidra trace path used to correlate Java events into the report.
     std::optional<std::filesystem::path> ghidra_trace_override;
+    /// Explicit command-line path to the targeted Ghidra string Listing context JSON.
+    std::optional<std::filesystem::path> ghidra_string_context_override;
 };
 
 namespace detail {
@@ -342,6 +354,52 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
     }
 }
 
+/// Parses explicit compiler-spec call-fixup target mappings into the analyzer option snapshot.
+/// @param object JSON options object that may contain a `call_fixup_rules` array.
+/// @param target Destination rule list replaced when the property is present.
+/// @throws std::runtime_error When rows omit a required string/boolean, use empty names, or contain unknown fields.
+void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& target) {
+    const auto iterator = object.find("call_fixup_rules");
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_array()) {
+        throw std::runtime_error("options.call_fixup_rules must be an array of rule objects.");
+    }
+
+    std::vector<CallFixupRule> parsed;
+    parsed.reserve(iterator->size());
+    for (const Json& row : *iterator) {
+        if (!row.is_object()) {
+            throw std::runtime_error("Every options.call_fixup_rules entry must be an object.");
+        }
+        for (const std::string_view field : {"target_name", "fixup_name", "no_return", "fallthrough"}) {
+            if (!row.contains(std::string{field})) {
+                throw std::runtime_error("Every options.call_fixup_rules entry must contain '" +
+                                         std::string{field} + "'.");
+            }
+        }
+        if (!row["target_name"].is_string() || !row["fixup_name"].is_string() ||
+            !row["no_return"].is_boolean() || !row["fallthrough"].is_boolean()) {
+            throw std::runtime_error(
+                "Call-fixup rules require string target_name/fixup_name and boolean no_return/fallthrough fields.");
+        }
+        CallFixupRule rule{row["target_name"].get<std::string>(), row["fixup_name"].get<std::string>(),
+                           row["no_return"].get<bool>(), row["fallthrough"].get<bool>()};
+        if (rule.target_name.empty() || rule.fixup_name.empty()) {
+            throw std::runtime_error("Call-fixup rule target_name and fixup_name cannot be empty.");
+        }
+        for (const auto& [field, value] : row.items()) {
+            static_cast<void>(value);
+            if (field != "target_name" && field != "fixup_name" && field != "no_return" && field != "fallthrough") {
+                throw std::runtime_error("Unknown call-fixup rule field '" + field + "'.");
+            }
+        }
+        parsed.push_back(std::move(rule));
+    }
+    target = std::move(parsed);
+}
+
 #define RECODE_BOOLEAN_OPTION_FIELDS(X) \
     X(respect_execute_flag) \
     X(restrict_disassembly_to_execute_memory) \
@@ -352,6 +410,11 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
     X(function_start_after_data) \
     X(subroutine_references) \
     X(reference) \
+    X(reference_ascii_strings) \
+    X(reference_unicode_strings) \
+    X(reference_pointer_references) \
+    X(reference_relocation_guide) \
+    X(reference_align_strings) \
     X(data_reference) \
     X(scalar_operand_references) \
     X(stack) \
@@ -413,6 +476,8 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
     X(ascii_minimum_length) \
     X(ascii_alignment) \
     X(ascii_end_alignment) \
+    X(reference_minimum_string_length) \
+    X(reference_pointer_alignment) \
     X(filler_minimum_length) \
     X(filler_byte) \
     X(address_table_minimum_entries) \
@@ -445,6 +510,9 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
     if (options.address_table_index_workers == 0U || options.address_table_index_workers > 2U) {
         throw std::runtime_error("'options.address_table_index_workers' must be between 1 and 2.");
     }
+    if (options.reference_pointer_alignment == 0U) {
+        throw std::runtime_error("'options.reference_pointer_alignment' must be greater than zero.");
+    }
     assign_path(object, "pattern_root", options.pattern_root);
     assign_path(object, "no_return_names_file", options.no_return_names_file);
     assign_path(object, "ascii_model_file", options.ascii_model_file);
@@ -453,6 +521,7 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
     assign_path_array(object, "data_archive_paths", options.data_archive_paths);
     assign_path_array(object, "fid_database_paths", options.fid_database_paths);
     assign_uint64_array(object, "pdb_function_rvas", options.pdb_function_rvas);
+    assign_call_fixup_rules(object, options.call_fixup_rules);
 
     std::size_t timeout_ms = static_cast<std::size_t>(options.decompiler_timeout.count());
     assign_unsigned(object, "decompiler_timeout_ms", timeout_ms);
@@ -469,13 +538,16 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "retain_decoded_pcode",
         "maximum_events", "pattern_root",
         "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
-        "call_convention_id", "call_fixup_installer", "condense_filler_bytes", "create_address_tables",
+        "call_convention_id", "call_fixup_installer", "call_fixup_rules", "condense_filler_bytes", "create_address_tables",
         "decompiler_parameter_id", "decompiler_switch_analysis", "demangler_microsoft", "embedded_media",
         "external_entry_references", "function_id", "pdb_msdia", "pdb_universal", "shared_return_calls",
         "shared_return_assume_contiguous_functions_only", "shared_return_allow_conditional_jumps",
         "variadic_function_signature_override", "windows_pe_x86_propagate_external_parameters",
         "windows_resource_reference", "x86_constant_reference", "aggressive_minimum_functions",
-        "ascii_minimum_length", "ascii_alignment", "ascii_end_alignment", "ascii_require_null_termination",
+        "ascii_minimum_length", "ascii_alignment", "ascii_end_alignment", "reference_minimum_string_length",
+        "reference_ascii_strings", "reference_unicode_strings", "reference_pointer_references",
+        "reference_relocation_guide", "reference_align_strings", "reference_pointer_alignment",
+        "ascii_require_null_termination",
         "ascii_allow_middle_references", "ascii_allow_existing_substrings", "ascii_search_accessible_memory",
         "ascii_force_model_reload", "ascii_model_file", "ascii_create_one_time", "filler_minimum_length",
         "filler_byte", "filler_auto_detect", "address_table_minimum_entries", "address_table_alignment",
@@ -747,6 +819,11 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
             configuration.oracle_path_override.reset();
             continue;
         }
+        if (argument == "--strings-oracle") {
+            configuration.strings_oracle_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
         if (argument == "--repeat" || argument == "--repeat-count") {
             configuration.repeat_override = parse_size(required_value(argc, argv, index, argument), argument);
             continue;
@@ -770,8 +847,18 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
                 std::filesystem::path{required_value(argc, argv, index, argument)};
             continue;
         }
+        if (argument == "--strings-differential-report") {
+            configuration.strings_differential_report_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
         if (argument == "--ghidra-trace") {
             configuration.ghidra_trace_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
+        if (argument == "--ghidra-string-context") {
+            configuration.ghidra_string_context_override =
                 std::filesystem::path{required_value(argc, argv, index, argument)};
             continue;
         }
@@ -931,6 +1018,14 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
         throw std::runtime_error("Function oracle file does not exist: '" + configuration.oracle_path.string() +
                                  "'. Pass --oracle <functions.json> or --no-oracle.");
     }
+    if (configuration.strings_oracle_override) {
+        configuration.strings_oracle_path =
+            resolve_user_path(*configuration.strings_oracle_override, configuration.executable_directory);
+        if (!std::filesystem::is_regular_file(configuration.strings_oracle_path)) {
+            throw std::runtime_error("String oracle file does not exist: '" +
+                                     configuration.strings_oracle_path.string() + "'. Pass --strings-oracle <strings.json>.");
+        }
+    }
     if (configuration.repeat_override) {
         configuration.repeat_count = *configuration.repeat_override;
     }
@@ -946,8 +1041,14 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
     if (configuration.differential_report_override) {
         configuration.differential_report_directory = *configuration.differential_report_override;
     }
+    if (configuration.strings_differential_report_override) {
+        configuration.strings_differential_report_directory = *configuration.strings_differential_report_override;
+    }
     if (configuration.ghidra_trace_override) {
         configuration.ghidra_trace_path = *configuration.ghidra_trace_override;
+    }
+    if (configuration.ghidra_string_context_override) {
+        configuration.ghidra_string_context_path = *configuration.ghidra_string_context_override;
     }
     if (configuration.repeat_count == 0U || configuration.repeat_count > 1000U) {
         throw std::runtime_error("'repeat_count' must be between 1 and 1000.");
@@ -965,16 +1066,40 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
         configuration.differential_report_directory = std::filesystem::absolute(
             std::filesystem::current_path() / *configuration.differential_report_directory);
     }
+    if (configuration.strings_differential_report_directory &&
+        configuration.strings_differential_report_directory->is_relative()) {
+        configuration.strings_differential_report_directory = std::filesystem::absolute(
+            std::filesystem::current_path() / *configuration.strings_differential_report_directory);
+    }
     if (!configuration.ghidra_trace_path.empty() && configuration.ghidra_trace_path.is_relative()) {
         configuration.ghidra_trace_path =
             std::filesystem::absolute(std::filesystem::current_path() / configuration.ghidra_trace_path);
     }
+    if (!configuration.ghidra_string_context_path.empty() &&
+        configuration.ghidra_string_context_path.is_relative()) {
+        configuration.ghidra_string_context_path =
+            std::filesystem::absolute(std::filesystem::current_path() / configuration.ghidra_string_context_path);
+    }
     if (configuration.differential_report_directory && !configuration.oracle_enabled) {
         throw std::runtime_error("--differential-report requires an enabled --oracle so function differences can be identified.");
+    }
+    if (configuration.strings_differential_report_directory && configuration.strings_oracle_path.empty()) {
+        throw std::runtime_error("--strings-differential-report requires --strings-oracle.");
     }
     if (!configuration.ghidra_trace_path.empty() &&
         !std::filesystem::is_regular_file(configuration.ghidra_trace_path)) {
         throw std::runtime_error("Ghidra differential trace does not exist: '" + configuration.ghidra_trace_path.string() + "'.");
+    }
+    if (!configuration.ghidra_string_context_path.empty() &&
+        !std::filesystem::is_regular_file(configuration.ghidra_string_context_path)) {
+        throw std::runtime_error("Ghidra string context does not exist: '" +
+                                 configuration.ghidra_string_context_path.string() + "'.");
+    }
+    if (!configuration.ghidra_string_context_path.empty() &&
+        ((!configuration.differential_report_directory &&
+          !configuration.strings_differential_report_directory) || configuration.strings_oracle_path.empty())) {
+        throw std::runtime_error(
+            "--ghidra-string-context requires a differential report directory and --strings-oracle.");
     }
 }
 
@@ -992,12 +1117,15 @@ Options:
   -c, --config <name|path>      Profile name or JSON configuration; default: default.
       --oracle <path|none>      functions.json oracle; default: repository oracle.
       --no-oracle               Disable oracle verification.
+      --strings-oracle <path>   Compare native string mutations with Ghidra strings.json.
       --repeat <count>          Run fresh analysis passes sequentially; default: 1.
       --allowed-errors <count>  Oracle mismatches tolerated per pass; default: 0.
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
-      --differential-report <dir> Write index.md and one diagnostic Markdown file per function mismatch.
+      --differential-report <dir> Write function and, with --strings-oracle, string differential dossiers.
+      --strings-differential-report <dir> Write string mismatch dossiers without requiring a function oracle.
       --ghidra-trace <path>     Correlate Java-side differential events from the paired Ghidra run.
+      --ghidra-string-context <path> Add targeted Ghidra Listing evidence to string mismatch dossiers.
       --no-dashboard            Disable the refreshed terminal dashboard.
       --no-time-limit           Disable the per-pass watchdog; progress reporting remains active.
       --no-telemetry             Disable OTLP spans, logs, and metrics for this process.

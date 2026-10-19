@@ -623,6 +623,18 @@ public:
                 AnalysisEvent accepted_event = event;
                 if (accepted_source_events < event.source_event_count) {
                     accepted_event.addresses.resize(accepted_source_events);
+                    std::erase_if(accepted_event.address_batches, [&](AnalysisEventAddressBatch& batch) {
+                        if (batch.first_address_index >= accepted_source_events) {
+                            return true;
+                        }
+                        const std::size_t retained_count =
+                            std::min(batch.address_count, accepted_source_events - batch.first_address_index);
+                        if (retained_count != batch.address_count) {
+                            batch.address_count = retained_count;
+                            batch.last_sequence = 0U;
+                        }
+                        return batch.address_count == 0U;
+                    });
                     accepted_event.source_event_count = accepted_source_events;
                     // A partial coalesced prefix cannot associate bulk ranges with only the accepted point events.
                     accepted_event.memory_ranges.clear();
@@ -650,14 +662,47 @@ public:
                             auto& indexed_addresses = pending_address_index[index][{accepted_event.kind,
                                                                                    accepted_event.removed}];
                             // The unbatched scheduler discarded repeated addresses after the first source event.
-                            std::size_t unique_address_count{};
-                            for (const Address address : accepted_event.addresses) {
-                                if (!indexed_addresses.insert(address).second) {
-                                    continue;
+                            if (accepted_event.address_batches.empty()) {
+                                std::size_t unique_address_count{};
+                                for (const Address address : accepted_event.addresses) {
+                                    if (!indexed_addresses.insert(address).second) {
+                                        continue;
+                                    }
+                                    accepted_event.addresses[unique_address_count++] = address;
                                 }
-                                accepted_event.addresses[unique_address_count++] = address;
+                                accepted_event.addresses.resize(unique_address_count);
+                            } else {
+                                std::vector<Address> unique_addresses;
+                                std::vector<AnalysisEventAddressBatch> unique_batches;
+                                unique_addresses.reserve(accepted_event.addresses.size());
+                                unique_batches.reserve(accepted_event.address_batches.size());
+                                for (const auto& batch : accepted_event.address_batches) {
+                                    const std::size_t batch_end =
+                                        std::min(accepted_event.addresses.size(),
+                                                 batch.first_address_index + batch.address_count);
+                                    for (std::size_t address_index = batch.first_address_index;
+                                         address_index < batch_end; ++address_index) {
+                                        const Address address = accepted_event.addresses[address_index];
+                                        if (!indexed_addresses.insert(address).second) {
+                                            continue;
+                                        }
+                                        const std::size_t unique_index = unique_addresses.size();
+                                        unique_addresses.push_back(address);
+                                        // Table callback slices normally contain one address; split defensively so a
+                                        // deduplicated address still carries its exact source sequence.
+                                        const auto offset = address_index - batch.first_address_index;
+                                        const std::uint64_t source_sequence =
+                                            batch.address_count == 1U || batch.last_sequence == batch.first_sequence
+                                                ? batch.first_sequence
+                                                : batch.first_sequence + offset;
+                                        unique_batches.push_back(AnalysisEventAddressBatch{
+                                            unique_index, 1U, source_sequence,
+                                            batch.last_sequence == 0U ? 0U : source_sequence});
+                                    }
+                                }
+                                accepted_event.addresses = std::move(unique_addresses);
+                                accepted_event.address_batches = std::move(unique_batches);
                             }
-                            accepted_event.addresses.resize(unique_address_count);
                         }
                         target.push_back(accepted_event);
                         coalesced_events += accepted_source_events - 1U;
@@ -666,16 +711,48 @@ public:
                         existing->source_event_count += accepted_source_events;
                         if (accepted_event.kind == EventKind::code_added) {
                             // Code-unit creation is unique by address; appending keeps the source's discovery order.
+                            const std::size_t address_offset = existing->addresses.size();
                             existing->addresses.insert(existing->addresses.end(), accepted_event.addresses.begin(),
                                                        accepted_event.addresses.end());
+                            for (auto batch : accepted_event.address_batches) {
+                                batch.first_address_index += address_offset;
+                                existing->address_batches.push_back(batch);
+                            }
                         } else {
                             auto& indexed_addresses =
                                 pending_address_index[index][{accepted_event.kind, accepted_event.removed}];
-                            for (const Address address : accepted_event.addresses) {
-                                if (!indexed_addresses.insert(address).second) {
-                                    continue;
+                            if (accepted_event.address_batches.empty()) {
+                                for (const Address address : accepted_event.addresses) {
+                                    if (!indexed_addresses.insert(address).second) {
+                                        continue;
+                                    }
+                                    existing->addresses.push_back(address);
                                 }
-                                existing->addresses.push_back(address);
+                            } else {
+                                for (const auto& batch : accepted_event.address_batches) {
+                                    const std::size_t batch_end =
+                                        std::min(accepted_event.addresses.size(),
+                                                 batch.first_address_index + batch.address_count);
+                                    for (std::size_t address_index = batch.first_address_index;
+                                         address_index < batch_end; ++address_index) {
+                                        const Address address = accepted_event.addresses[address_index];
+                                        if (!indexed_addresses.insert(address).second) {
+                                            continue;
+                                        }
+                                        const std::size_t address_offset = existing->addresses.size();
+                                        existing->addresses.push_back(address);
+                                        // Preserve the CTA callback boundary even when another event batch already
+                                        // delivered the same table address to this scheduled analyzer.
+                                        const auto offset = address_index - batch.first_address_index;
+                                        const std::uint64_t source_sequence =
+                                            batch.address_count == 1U || batch.last_sequence == batch.first_sequence
+                                                ? batch.first_sequence
+                                                : batch.first_sequence + offset;
+                                        existing->address_batches.push_back(AnalysisEventAddressBatch{
+                                            address_offset, 1U, source_sequence,
+                                            batch.last_sequence == 0U ? 0U : source_sequence});
+                                    }
+                                }
                             }
                         }
                         merge_memory_ranges(*existing, accepted_event);

@@ -315,6 +315,36 @@
                                                                             "type":  "boolean",
                                                                             "description":  "Boolean AnalysisOptions setting for Reference. true enables this setting; false disables it."
                                                                         },
+                                                          "reference_ascii_strings":  {
+                                                                                           "title":  "Reference ASCII Strings",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "OperandReferenceAnalyzer option for creating ASCII string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                       },
+                                                          "reference_unicode_strings":  {
+                                                                                             "title":  "Reference Unicode Strings",
+                                                                                             "default":  true,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "OperandReferenceAnalyzer option for creating Unicode string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                         },
+                                                          "reference_pointer_references":  {
+                                                                                                 "title":  "Reference Pointer References",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Ghidra Reference option for creating pointer data at referenced pointer cells; independent from the separate Data Reference analyzer."
+                                                                                             },
+                                                          "reference_relocation_guide":  {
+                                                                                              "title":  "Reference Relocation Guide",
+                                                                                              "default":  true,
+                                                                                              "type":  "boolean",
+                                                                                              "description":  "When enabled, restricts pointer creation to PE relocation cells if the image contains relocations, matching Ghidra's Reference option."
+                                                                                          },
+                                                          "reference_align_strings":  {
+                                                                                          "title":  "Reference Align Strings",
+                                                                                          "default":  false,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Ghidra Reference option to align ASCII string extents to processor alignment; defaults to false."
+                                                                                      },
                                                           "data_reference":  {
                                                                                  "title":  "Data Reference",
                                                                                  "default":  true,
@@ -461,6 +491,23 @@
                                                                                        "type":  "boolean",
                                                                                        "description":  "Boolean AnalysisOptions setting for Call Fixup Installer. true enables this setting; false disables it."
                                                                                    },
+                                                          "call_fixup_rules":  {
+                                                                                   "title":  "Call Fixup Rules",
+                                                                                   "default":  [],
+                                                                                   "type":  "array",
+                                                                                   "description":  "Explicit compiler-spec target-to-payload mappings supplied to Call-Fixup Installer.",
+                                                                                   "items":  {
+                                                                                                 "type":  "object",
+                                                                                                 "properties":  {
+                                                                                                                    "target_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "fixup_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "no_return":  {"type":  "boolean"},
+                                                                                                                    "fallthrough":  {"type":  "boolean"}
+                                                                                                                },
+                                                                                                 "required":  ["target_name", "fixup_name", "no_return", "fallthrough"],
+                                                                                                 "additionalProperties":  false
+                                                                                             }
+                                                                               },
                                                           "condense_filler_bytes":  {
                                                                                         "title":  "Condense Filler Bytes",
                                                                                         "default":  true,
@@ -595,6 +642,14 @@
                                                                                       "maximum":  4294967295,
                                                                                       "description":  "Non-negative integer value for Ascii End Alignment, limited by the corresponding AnalysisOptions storage type."
                                                                                   },
+                                                          "reference_minimum_string_length":  {
+                                                                                                   "title":  "Reference Minimum String Length",
+                                                                                                   "default":  5,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  0,
+                                                                                                   "maximum":  4294967295,
+                                                          "description":  "Minimum visible character count for ASCII strings inferred from Reference operands; Ghidra defaults to five. The Unicode probe follows Ghidra's fixed requirement of more than three visible code units."
+                                                                                               },
                                                           "ascii_require_null_termination":  {
                                                                                                  "title":  "Ascii Require Null Termination",
                                                                                                  "default":  true,
@@ -613,6 +668,14 @@
                                                                                                   "type":  "boolean",
                                                                                                   "description":  "Boolean AnalysisOptions setting for Ascii Allow Existing Substrings. true enables this setting; false disables it."
                                                                                               },
+                                                          "reference_pointer_alignment":  {
+                                                                                                 "title":  "Reference Pointer Alignment",
+                                                                                                 "default":  1,
+                                                                                                 "type":  "integer",
+                                                                                                 "minimum":  1,
+                                                                                                 "maximum":  4294967295,
+                                                                                                 "description":  "Positive byte alignment required for pointer values checked by Reference; Ghidra defaults to one and this is separate from Create Address Tables table-start alignment."
+                                                                                             },
                                                           "ascii_search_accessible_memory":  {
                                                                                                  "title":  "Ascii Search Accessible Memory",
                                                                                                  "default":  true,

@@ -1,6 +1,6 @@
-// Module purpose: This module loads Ghidra function reports into an address-indexed oracle and checks function
-// mutations synchronously as analyzer events are emitted. It keeps transient body and no-return disagreements visible
-// as pending candidates and charges them only if they remain after the analyzer queue reaches its final state.
+// Module purpose: This module loads Ghidra function and string inventories into address-indexed oracles and checks
+// mutations synchronously as analyzer events are emitted. It keeps transient function disagreements provisional,
+// checks string deltas live, and reconciles the final string inventory without retaining native result dumps.
 module;
 
 #include <nlohmann/json.hpp>
@@ -17,7 +17,7 @@ export namespace recode::analyzer::cli {
 // Keep oracle diagnostics on the shared structured telemetry path used by analyzer modules.
 namespace telemetry = recode::observability::telemetry;
 
-/// Indexes expected function entries and verifies their inclusive bodies and return classifications during analysis.
+/// Indexes expected function entries and verifies bodies, return classification, and optional call-fixup metadata live.
 class OracleIndex final {
 public:
     /// Loads a functions.json oracle and establishes mismatch behavior for one analysis pass.
@@ -45,6 +45,7 @@ public:
             // A removed function is no longer a live body mismatch and must not remain in the pending dashboard count.
             pending_body_mismatches_.erase(mutation.address);
             pending_no_return_mismatches_.erase(mutation.address);
+            pending_call_fixup_mismatches_.erase(mutation.address);
             remove_progress_state(mutation.address);
             return within_limit();
         }
@@ -85,6 +86,20 @@ public:
             }
         } else {
             pending_no_return_mismatches_.erase(address);
+        }
+        const auto& metadata = expected_metadata_by_entry_.at(address);
+        if (metadata.contains("call_fixup")) {
+            const std::string expected_call_fixup =
+                metadata["call_fixup"].is_string() ? metadata["call_fixup"].get<std::string>() : std::string{};
+            const std::string actual_call_fixup = function->call_fixup_name.value_or(std::string{});
+            if (actual_call_fixup != expected_call_fixup) {
+                pending_call_fixup_mismatches_[address] =
+                    "Function " + address_text(address) + " currently has call_fixup='" +
+                    (actual_call_fixup.empty() ? std::string{"none"} : actual_call_fixup) + "'; oracle expects '" +
+                    (expected_call_fixup.empty() ? std::string{"none"} : expected_call_fixup) + "'.";
+            } else {
+                pending_call_fixup_mismatches_.erase(address);
+            }
         }
         set_progress_state(address, progress_state);
         return within_limit();
@@ -132,6 +147,24 @@ public:
                                                  expected_no_return->second, "finished");
                         pending_no_return_mismatches_[entry] = message;
                         record_mismatch("final_no_return:" + address_text(entry), message);
+                    }
+                }
+                if (const auto metadata = expected_metadata_by_entry_.find(entry);
+                    metadata != expected_metadata_by_entry_.end() && metadata->second.contains("call_fixup")) {
+                    const std::string expected_call_fixup = metadata->second["call_fixup"].is_string()
+                                                                ? metadata->second["call_fixup"].get<std::string>()
+                                                                : std::string{};
+                    const std::string actual_call_fixup = function.call_fixup_name.value_or(std::string{});
+                    if (actual_call_fixup == expected_call_fixup) {
+                        pending_call_fixup_mismatches_.erase(entry);
+                    } else {
+                        const std::string message =
+                            "Function " + address_text(entry) + " finished with call_fixup='" +
+                            (actual_call_fixup.empty() ? std::string{"none"} : actual_call_fixup) +
+                            "'; oracle expects '" +
+                            (expected_call_fixup.empty() ? std::string{"none"} : expected_call_fixup) + "'.";
+                        pending_call_fixup_mismatches_[entry] = message;
+                        record_mismatch("final_call_fixup:" + address_text(entry), message);
                     }
                 }
             }
@@ -186,7 +219,7 @@ public:
 
     /// Returns compact Ghidra metadata retained for one function without keeping the parsed 100 MB JSON document.
     /// @param entry Expected function entry address.
-    /// @return Selected identity, thunk, instruction, and call-count fields, or an empty JSON object.
+    /// @return Selected identity, thunk, call-fixup, instruction, and call-count fields, or an empty JSON object.
     [[nodiscard]] const nlohmann::json& expected_metadata(Address entry) const noexcept {
         static const nlohmann::json empty = nlohmann::json::object();
         const auto found = expected_metadata_by_entry_.find(entry);
@@ -223,6 +256,18 @@ public:
     /// @return Count of live no-return disagreements, including final mismatches after reconciliation.
     [[nodiscard]] std::size_t no_return_mismatch_count() const noexcept {
         return pending_no_return_mismatches_.size();
+    }
+
+    /// Reports the current number of expected call-fixup names that differ from the native function state.
+    /// @return Count of live call-fixup disagreements, including final mismatches after reconciliation.
+    [[nodiscard]] std::size_t call_fixup_mismatch_count() const noexcept {
+        return pending_call_fixup_mismatches_.size();
+    }
+
+    /// Returns call-fixup disagreements that can still be changed by a later analyzer callback.
+    /// @return Address-indexed diagnostics retained until a later mutation or final reconciliation resolves them.
+    [[nodiscard]] const std::map<Address, std::string>& pending_call_fixup_mismatches() const noexcept {
+        return pending_call_fixup_mismatches_;
     }
 
     /// Reports cached oracle verification counts without rescanning the growing analysis context.
@@ -678,6 +723,9 @@ private:
                 }
                 no_return_by_entry_.emplace(entry, row["no_return"].get<bool>());
             }
+            if (row.contains("call_fixup") && !row["call_fixup"].is_null() && !row["call_fixup"].is_string()) {
+                throw std::runtime_error("Oracle field 'call_fixup' must be a string or null when present.");
+            }
             if (row.contains("name")) {
                 if (!row["name"].is_string()) {
                     throw std::runtime_error("Oracle field 'name' must be a string when present.");
@@ -685,7 +733,7 @@ private:
                 oracle_names_by_entry_.emplace(entry, row["name"].get<std::string>());
             }
             nlohmann::json metadata = nlohmann::json::object();
-            for (const std::string_view key : {"name", "function_kind", "is_thunk", "body_address_count",
+            for (const std::string_view key : {"name", "function_kind", "is_thunk", "call_fixup", "body_address_count",
                                                "original_instruction_count", "called_function_count",
                                                "calling_function_count"}) {
                 const auto field = row.find(std::string{key});
@@ -996,6 +1044,8 @@ private:
     std::map<Address, std::string> pending_body_mismatches_;
     /// Current return-classification disagreements, including final mismatches retained for progress output.
     std::map<Address, std::string> pending_no_return_mismatches_;
+    /// Current compiler-spec call-fixup disagreements, including final mismatches retained for progress output.
+    std::map<Address, std::string> pending_call_fixup_mismatches_;
     /// Mismatch keys suppress repeated callback reports for the same kind of failure at one entry.
     std::set<std::string, std::less<>> reported_error_keys_;
     /// User-facing mismatch explanations accumulated in first-detection order.
@@ -1004,6 +1054,710 @@ private:
     std::size_t allowed_errors_{};
     /// Whether absent oracle entries are part of final mismatch accounting.
     bool require_all_functions_{};
+};
+
+/// Compares native string mutations with the analyzer-added rows in a Ghidra before/after string inventory.
+/// This index treats addresses already defined by Ghidra's import stage as baseline state and defers a contained
+/// native string when Ghidra's final inventory proves a later parent-string replacement is expected.
+class StringOracleIndex final {
+public:
+    /// Loads and validates a Ghidra strings.json inventory for one analyzer pass.
+    /// @param oracle_path Ghidra inventory containing before, after, added, and changed string rows.
+    /// @throws std::runtime_error If the file is unreadable, malformed, or has inconsistent string ranges.
+    explicit StringOracleIndex(const std::filesystem::path& oracle_path) : oracle_path_(oracle_path) {
+        load();
+    }
+
+    /// Observes one committed string-data mutation before the manager dispatches its next event.
+    /// @param context Read-only analysis context after the data object was committed.
+    /// @param mutation Mutation notification that identifies the affected data address.
+    /// @param analyzer Analyzer currently handling the callback, used to attribute mismatch counts.
+    /// @remarks Only string data objects are considered; other analyzers' data mutations are ignored. Removed rows
+    /// clear deferred contained-string candidates so intermediate Reference results do not fail against final output.
+    void observe(const AnalysisContext& context, const AnalysisMutation& mutation, std::string_view analyzer) {
+        if (mutation.kind != EventKind::data_added) {
+            return;
+        }
+        if (mutation.removed) {
+            deferred_contained_strings_.erase(mutation.address);
+            return;
+        }
+        const auto found = context.data().find(mutation.address);
+        if (found == context.data().end() || !found->second.string_data || found->second.size == 0U) {
+            return;
+        }
+        const DataObject& actual = found->second;
+        if (!observed_native_addresses_.insert(mutation.address).second) {
+            return;
+        }
+        if (const auto changed = expected_updates_by_address_.find(mutation.address);
+            changed != expected_updates_by_address_.end()) {
+            compare_expected(actual, changed->second, "changed", analyzer);
+            return;
+        }
+        // A removed row was part of Ghidra's import baseline, so test removal before treating that address as baseline.
+        if (removed_addresses_.contains(mutation.address)) {
+            record_mismatch("native retained a string at an address that Ghidra removed", actual.address,
+                            actual.size, actual.type, actual_end_address(actual), actual_preview(actual), std::nullopt,
+                            {}, 0U, {}, analyzer);
+            return;
+        }
+        if (const auto baseline = baseline_by_address_.find(mutation.address); baseline != baseline_by_address_.end()) {
+            ++baseline_overlap_count_;
+            if (actual.size != baseline->second.length) {
+                ++baseline_extent_mismatch_count_;
+            }
+            return;
+        }
+        if (const auto expected = expected_additions_by_address_.find(mutation.address);
+            expected != expected_additions_by_address_.end()) {
+            compare_expected(actual, expected->second, "added", analyzer);
+            return;
+        }
+        if (has_expected_parent_replacement(actual)) {
+            // A final Ghidra parent row can consume this exact same-ending suffix in a later ASCII Strings pass.
+            // Keep it visible as pending progress and decide only if the suffix survives pass finalization.
+            deferred_contained_strings_.insert_or_assign(mutation.address, std::string{analyzer});
+            return;
+        }
+        record_mismatch("native added a string absent from Ghidra's final inventory",
+                        actual.address, actual.size, actual.type, actual_end_address(actual), actual_preview(actual),
+                        std::nullopt, {}, 0U, {}, analyzer);
+    }
+
+    /// Finalizes analyzer deltas and compares every final native string with Ghidra's defined-string inventory.
+    /// @param context Completed native listing whose string-backed data rows form the final inventory.
+    /// @sideeffects Adds bounded mismatch samples for missing analyzer additions and final inventory differences.
+    void finalize(const AnalysisContext& context) {
+        if (finalized_) {
+            return;
+        }
+        for (const auto& [address, analyzer] : deferred_contained_strings_) {
+            const auto existing = context.data().find(address);
+            if (existing != context.data().end() && existing->second.string_data && existing->second.size > 0U) {
+                const DataObject& actual = existing->second;
+                record_mismatch("native retained a contained string that Ghidra replaced with its parent string",
+                                actual.address, actual.size, actual.type, actual_end_address(actual),
+                                actual_preview(actual), std::nullopt, {}, 0U, {}, analyzer);
+            }
+        }
+        deferred_contained_strings_.clear();
+        for (const auto& [address, expected] : expected_additions_by_address_) {
+            const auto actual = context.data().find(address);
+            if (actual == context.data().end() || !actual->second.string_data) {
+                record_mismatch("Ghidra added a string that native did not materialize",
+                                address, 0U, {}, std::nullopt, {}, expected.end_address, expected.data_type,
+                                expected.length, expected.value_preview);
+            }
+        }
+        for (const auto& [address, expected] : expected_updates_by_address_) {
+            if (!observed_native_addresses_.contains(address)) {
+                record_mismatch("Ghidra changed an existing string that native did not materialize",
+                                address, 0U, {}, std::nullopt, {}, expected.end_address, expected.data_type,
+                                expected.length, expected.value_preview);
+            }
+        }
+        compare_final_inventory(context);
+        annotate_address_table_provenance(context);
+        finalized_ = true;
+    }
+
+    /// Summarizes exact analyzer-output parity and bounded address-level mismatch examples.
+    /// @return Compact JSON for the CLI progress and benchmark summary files.
+    [[nodiscard]] nlohmann::json summary() const {
+        const std::size_t expected_count = expected_additions_by_address_.size() + expected_updates_by_address_.size();
+        return {
+            {"enabled", true},
+            {"oracle_path", oracle_path_.string()},
+            {"expected_added_strings", expected_additions_by_address_.size()},
+            {"expected_changed_strings", expected_updates_by_address_.size()},
+            {"expected_removed_strings", removed_addresses_.size()},
+            {"observed_native_string_addresses", observed_native_addresses_.size()},
+            {"matched_added_or_changed_strings", matched_expected_count_},
+            {"missing_or_mismatched_expected_strings", missing_or_mismatched_count_},
+            {"missing_expected_strings", missing_expected_count_},
+            {"field_mismatch_strings", field_mismatch_count_},
+            {"native_only_strings", native_only_count_},
+            {"baseline_address_overlaps", baseline_overlap_count_},
+            {"baseline_extent_mismatches", baseline_extent_mismatch_count_},
+            {"deferred_contained_string_count", deferred_contained_strings_.size()},
+            {"expected_delta_count", expected_count},
+            {"mismatch_count", missing_or_mismatched_count_ + native_only_count_},
+            {"delta_exact", finalized_ && missing_or_mismatched_count_ == 0U && native_only_count_ == 0U},
+            {"final_inventory", final_inventory_summary_},
+            {"comparison_complete", finalized_},
+            {"exact", finalized_ && missing_or_mismatched_count_ == 0U && native_only_count_ == 0U &&
+                          final_inventory_mismatch_count_ == 0U},
+            {"mismatch_counts_by_analyzer", mismatch_counts_by_analyzer_},
+            {"extent_delta_counts", extent_delta_counts_},
+            {"mismatch_samples", mismatch_samples_},
+        };
+    }
+
+    /// Reports whether Ghidra's analyzer deltas and complete final string inventory match native output exactly.
+    /// @return True after finalization when both address-indexed comparisons have no mismatches.
+    [[nodiscard]] bool exact() const noexcept {
+        return finalized_ && missing_or_mismatched_count_ == 0U && native_only_count_ == 0U &&
+               final_inventory_mismatch_count_ == 0U;
+    }
+
+    /// Reports all address-level string mismatches observed so far, including missing rows after finalization.
+    /// @return Current missing, field-mismatch, and native-only count.
+    [[nodiscard]] std::size_t mismatch_count() const noexcept {
+        return missing_or_mismatched_count_ + native_only_count_;
+    }
+
+    /// Reports final-inventory mismatches independently from analyzer-delta mismatches.
+    /// @return Number of final rows missing, native-only, or different in range, type, or value preview.
+    [[nodiscard]] std::size_t final_inventory_mismatch_count() const noexcept {
+        return final_inventory_mismatch_count_;
+    }
+
+private:
+    /// Formats one virtual address for stable string-oracle samples without exposing the function index helper.
+    /// @param address Program address represented by a native or Ghidra string row.
+    /// @return Uppercase hexadecimal address with a `0x` prefix.
+    [[nodiscard]] static std::string format_address(Address address) {
+        std::ostringstream output;
+        output << "0x" << std::uppercase << std::hex << address;
+        return output.str();
+    }
+
+    /// One compact expected or baseline string row retained after discarding the parsed JSON document.
+    struct Row {
+        /// String start address used as its stable identity.
+        Address address{};
+        /// Inclusive final address of the defined string data object.
+        Address end_address{};
+        /// Byte length reported by Ghidra's listing.
+        std::uint32_t length{};
+        /// Ghidra data type name, normally string or unicode for analyzer additions.
+        std::string data_type;
+        /// First 160 characters exported by the Ghidra inventory for safe, bounded comparisons.
+        std::string value_preview;
+    };
+
+    /// Parses one Ghidra address string without depending on the function-oracle class's private parser.
+    /// @param value JSON value containing a 0x-prefixed or bare hexadecimal address.
+    /// @param field Inventory field name used in malformed-input diagnostics.
+    /// @return Parsed program address.
+    /// @throws std::runtime_error If the value is not a valid unsigned hexadecimal address.
+    [[nodiscard]] static Address parse_address(const nlohmann::json& value, std::string_view field) {
+        if (!value.is_string()) {
+            throw std::runtime_error("String oracle field '" + std::string{field} +
+                                     "' must be a hexadecimal address string.");
+        }
+        const std::string text = value.get<std::string>();
+        std::string_view digits{text};
+        if (digits.starts_with("0x") || digits.starts_with("0X")) {
+            digits.remove_prefix(2U);
+        }
+        Address address{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), address, 16);
+        if (digits.empty() || error != std::errc{} || end != digits.data() + digits.size()) {
+            throw std::runtime_error("String oracle field '" + std::string{field} + "' contains invalid address '" +
+                                     text + "'.");
+        }
+        return address;
+    }
+
+    /// Converts and validates one row from the Ghidra string inventory.
+    /// @param value JSON row from before/after/added/changed.
+    /// @param description Collection name included in diagnostics.
+    /// @return Compact address, extent, datatype, and preview tuple.
+    /// @throws std::runtime_error If the row fields are malformed or its extent is inconsistent.
+    [[nodiscard]] static Row parse_row(const nlohmann::json& value, std::string_view description) {
+        if (!value.is_object() || !value.contains("address") || !value.contains("end_address") ||
+            !value.contains("length") || !value.contains("data_type") || !value.contains("value_preview")) {
+            throw std::runtime_error("String oracle " + std::string{description} + " row is missing required fields.");
+        }
+        Row row;
+        row.address = parse_address(value.at("address"), "address");
+        row.end_address = parse_address(value.at("end_address"), "end_address");
+        const auto& length_value = value.at("length");
+        if (!length_value.is_number_unsigned() && !length_value.is_number_integer()) {
+            throw std::runtime_error("String oracle " + std::string{description} + " length must be an integer.");
+        }
+        std::uint64_t length{};
+        if (length_value.is_number_unsigned()) {
+            length = length_value.get<std::uint64_t>();
+        } else {
+            const std::int64_t signed_length = length_value.get<std::int64_t>();
+            if (signed_length <= 0) {
+                throw std::runtime_error("String oracle " + std::string{description} +
+                                         " length must be a positive integer.");
+            }
+            length = static_cast<std::uint64_t>(signed_length);
+        }
+        if (length == 0U || length > std::numeric_limits<std::uint32_t>::max() ||
+            row.address > std::numeric_limits<Address>::max() - (length - 1U) ||
+            row.end_address != row.address + length - 1U) {
+            throw std::runtime_error("String oracle " + std::string{description} + " row has an inconsistent extent.");
+        }
+        if (!value.at("data_type").is_string() || !value.at("value_preview").is_string()) {
+            throw std::runtime_error("String oracle " + std::string{description} +
+                                     " datatype and preview fields must be strings.");
+        }
+        row.length = static_cast<std::uint32_t>(length);
+        row.data_type = value.at("data_type").get<std::string>();
+        row.value_preview = value.at("value_preview").get<std::string>();
+        return row;
+    }
+
+    /// Loads the bounded rows needed for live matching and discards the complete source document on return.
+    /// @throws std::runtime_error If the inventory is malformed, unreadable, or repeats an address in one collection.
+    void load() {
+        std::ifstream input{oracle_path_, std::ios::binary};
+        if (!input) {
+            throw std::runtime_error("Could not open string oracle '" + oracle_path_.string() + "'.");
+        }
+        nlohmann::json document;
+        try {
+            input >> document;
+        } catch (const nlohmann::json::exception& error) {
+            throw std::runtime_error("Could not parse string oracle '" + oracle_path_.string() +
+                                     "': " + error.what());
+        }
+        const auto load_rows = [&](std::string_view key, auto&& receiver) {
+            const auto found = document.find(std::string{key});
+            if (found == document.end() || !found->is_array()) {
+                throw std::runtime_error("String oracle must contain an array named '" + std::string{key} + "'.");
+            }
+            for (const auto& item : *found) {
+                receiver(parse_row(item, key));
+            }
+        };
+        load_rows("before", [&](Row row) {
+            if (!baseline_by_address_.emplace(row.address, std::move(row)).second) {
+                throw std::runtime_error("String oracle before inventory repeats an address.");
+            }
+        });
+        load_rows("after", [&](Row row) {
+            if (!final_by_address_.emplace(row.address, std::move(row)).second) {
+                throw std::runtime_error("String oracle after inventory repeats an address.");
+            }
+        });
+        load_rows("added", [&](Row row) {
+            if (!expected_additions_by_address_.emplace(row.address, std::move(row)).second) {
+                throw std::runtime_error("String oracle added inventory repeats an address.");
+            }
+        });
+        load_rows("removed", [&](Row row) {
+            if (!removed_addresses_.insert(row.address).second) {
+                throw std::runtime_error("String oracle removed inventory repeats an address.");
+            }
+        });
+        const auto changed = document.find("changed");
+        if (changed == document.end() || !changed->is_array()) {
+            throw std::runtime_error("String oracle must contain an array named 'changed'.");
+        }
+        for (const auto& item : *changed) {
+            if (!item.is_object() || !item.contains("after")) {
+                throw std::runtime_error("String oracle changed row must contain its after value.");
+            }
+            Row row = parse_row(item.at("after"), "changed.after");
+            if (!expected_updates_by_address_.emplace(row.address, std::move(row)).second) {
+                throw std::runtime_error("String oracle changed inventory repeats an address.");
+            }
+        }
+        index_expected_parent_candidates();
+    }
+
+    /// Indexes untruncated expected string rows by their pre-padding inclusive end address.
+    /// @remarks Ghidra's standalone StringsAnalyzer may replace an earlier Reference-created suffix only when both
+    /// strings share this raw terminator address; the final oracle extent can additionally include end-alignment
+    /// padding. Rows whose value preview was truncated cannot safely prove that suffix relation.
+    /// @sideeffects Adds one raw-end lookup entry for each complete expected added or changed string row.
+    void index_expected_parent_candidates() {
+        // A hash-style multimap avoids rescanning a very large oracle for every native string callback.
+        const auto index = [this](const auto& rows) {
+            for (const auto& [address, row] : rows) {
+                if (row.value_preview.empty() || row.value_preview.size() >= maximum_value_preview_length_) {
+                    continue;
+                }
+                const std::uint64_t width = row.data_type == "unicode" ? 2U : 1U;
+                const std::uint64_t raw_length = row.value_preview.size() * width + width;
+                if (raw_length == 0U || address > std::numeric_limits<Address>::max() - (raw_length - 1U)) {
+                    continue;
+                }
+                const Address raw_end = address + raw_length - 1U;
+                if (raw_end <= row.end_address) {
+                    expected_parent_raw_ends_.emplace(raw_end, address);
+                }
+            }
+        };
+        index(expected_additions_by_address_);
+        index(expected_updates_by_address_);
+    }
+
+    /// Reports whether an actual suffix exactly matches the tail of a Ghidra-added parent string ending at the same
+    /// unpadded terminator address.
+    /// @param actual Native string data observed during an analyzer callback.
+    /// @return True when a complete expected parent row has the same datatype, width, terminator, and suffix value.
+    [[nodiscard]] bool has_expected_parent_replacement(const DataObject& actual) const {
+        const auto actual_end = actual_end_address(actual);
+        if (!actual_end || actual.value.empty()) {
+            return false;
+        }
+        const auto [first, last] = expected_parent_raw_ends_.equal_range(*actual_end);
+        for (auto candidate = first; candidate != last; ++candidate) {
+            const Address parent_address = candidate->second;
+            if (parent_address >= actual.address) {
+                continue;
+            }
+            const auto find_parent = [this, parent_address]() -> const Row* {
+                if (const auto added = expected_additions_by_address_.find(parent_address);
+                    added != expected_additions_by_address_.end()) {
+                    return &added->second;
+                }
+                if (const auto changed = expected_updates_by_address_.find(parent_address);
+                    changed != expected_updates_by_address_.end()) {
+                    return &changed->second;
+                }
+                return nullptr;
+            };
+            const Row* parent = find_parent();
+            if (parent == nullptr || parent->data_type != actual.type ||
+                (parent->data_type == "unicode" ? 2U : 1U) != actual.character_width ||
+                parent->value_preview.size() <= actual.value.size() ||
+                !std::string_view{parent->value_preview}.ends_with(actual.value)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Compares one actual native row with a Ghidra analyzer-added or changed row.
+    /// @param actual Native string-backed data object committed by the analyzer.
+    /// @param expected Ghidra string row at the same start address.
+    /// @param category Stable expected delta category used in mismatch samples.
+    void compare_expected(const DataObject& actual, const Row& expected, std::string_view category,
+                          std::string_view analyzer) {
+        const auto actual_end = actual_end_address(actual);
+        const bool extent_matches = actual_end && actual.size == expected.length && *actual_end == expected.end_address;
+        const bool type_matches = actual.type == expected.data_type;
+        const std::string preview_text = actual_preview(actual);
+        const bool value_matches = preview_text == expected.value_preview;
+        if (extent_matches && type_matches && value_matches) {
+            ++matched_expected_count_;
+            return;
+        }
+        record_mismatch("native string disagrees with Ghidra's " + std::string{category} + " row",
+                        actual.address, actual.size, actual.type, actual_end, preview_text, expected.end_address,
+                        expected.data_type, expected.length, expected.value_preview, analyzer);
+    }
+
+    /// Returns the inclusive final byte of a native data object when its extent cannot overflow its address type.
+    /// @param actual Committed native string data object with a non-zero byte size.
+    /// @return Inclusive last byte, or no value when the extent is invalid.
+    [[nodiscard]] static std::optional<Address> actual_end_address(const DataObject& actual) noexcept {
+        if (actual.size == 0U || actual.address > std::numeric_limits<Address>::max() - (actual.size - 1U)) {
+            return std::nullopt;
+        }
+        return actual.address + actual.size - 1U;
+    }
+
+    /// Returns the same bounded text prefix exported by the Ghidra inventory.
+    /// @param actual Native string record whose text is compared without copying a full result set.
+    /// @return At most the first 160 bytes of the decoded string value.
+    [[nodiscard]] static std::string actual_preview(const DataObject& actual) {
+        return actual.value.substr(0U, std::min<std::size_t>(160U, actual.value.size()));
+    }
+
+    /// Adds table-cell origins to bounded mismatch samples so CTA/Reference scheduling differences can be separated.
+    /// @param context Completed native listing and accepted address-table records for this analysis pass.
+    /// @sideeffects Adds `native_address_table_sources` arrays to online and final-inventory mismatch samples.
+    void annotate_address_table_provenance(const AnalysisContext& context) {
+        std::unordered_set<std::string> sampled_addresses;
+        const auto collect_addresses = [&](const nlohmann::json& samples) {
+            if (!samples.is_array()) {
+                return;
+            }
+            for (const auto& sample : samples) {
+                if (sample.is_object() && sample.contains("address") && sample["address"].is_string()) {
+                    sampled_addresses.insert(sample["address"].get<std::string>());
+                }
+            }
+        };
+        collect_addresses(mismatch_samples_);
+        if (final_inventory_summary_.is_object() && final_inventory_summary_.contains("mismatch_samples")) {
+            collect_addresses(final_inventory_summary_["mismatch_samples"]);
+        }
+        if (sampled_addresses.empty()) {
+            return;
+        }
+
+        std::unordered_map<std::string, nlohmann::json> source_facts_by_target;
+        for (const auto& table : context.address_tables()) {
+            if (table.entry_size == 0U) {
+                continue;
+            }
+            for (std::size_t index = 0U; index < table.targets.size(); ++index) {
+                const Address target = table.targets[index];
+                const std::string target_text = format_address(target);
+                if (!sampled_addresses.contains(target_text)) {
+                    continue;
+                }
+                if (index > (std::numeric_limits<Address>::max() - table.address) / table.entry_size) {
+                    continue;
+                }
+                const Address source = table.address + index * table.entry_size;
+                source_facts_by_target[target_text].push_back({
+                    {"table_start", format_address(table.address)},
+                    {"table_entry_index", index},
+                    {"source_address", format_address(source)},
+                    {"entry_size", table.entry_size},
+                    {"relative", table.relative},
+                    {"relocation_backed", table.relocation_backed},
+                    {"split", table.split},
+                });
+            }
+        }
+
+        const auto annotate_samples = [&](nlohmann::json& samples) {
+            if (!samples.is_array()) {
+                return;
+            }
+            for (auto& sample : samples) {
+                if (!sample.is_object() || !sample.contains("address") || !sample["address"].is_string()) {
+                    continue;
+                }
+                const std::string address = sample["address"].get<std::string>();
+                const auto found = source_facts_by_target.find(address);
+                sample["native_address_table_sources"] =
+                    found == source_facts_by_target.end() ? nlohmann::json::array() : found->second;
+            }
+        };
+        annotate_samples(mismatch_samples_);
+        if (final_inventory_summary_.is_object() && final_inventory_summary_.contains("mismatch_samples")) {
+            annotate_samples(final_inventory_summary_["mismatch_samples"]);
+        }
+    }
+
+    /// Compares the complete final native string map with Ghidra's post-analysis DefinedStringIterator inventory.
+    /// @param context Completed analysis context whose string-backed data objects are the native final inventory.
+    /// @sideeffects Stores exact membership and row-field counts plus a bounded mismatch sample in the summary.
+    void compare_final_inventory(const AnalysisContext& context) {
+        std::map<Address, Row> native_rows;
+        for (const auto& [address, data] : context.data()) {
+            if (!data.string_data || data.size == 0U) {
+                continue;
+            }
+            const auto end_address = actual_end_address(data);
+            if (!end_address) {
+                continue;
+            }
+            native_rows.emplace(address, Row{address, *end_address, data.size, data.type, actual_preview(data)});
+        }
+
+        std::size_t matched_rows{};
+        std::size_t missing_native_rows{};
+        std::size_t native_only_rows{};
+        std::size_t field_mismatch_rows{};
+        std::size_t analyzer_output_mismatches{};
+        std::size_t baseline_mismatches{};
+        nlohmann::json samples = nlohmann::json::array();
+        const auto is_baseline_only = [&](Address address) {
+            return baseline_by_address_.contains(address) &&
+                   !expected_additions_by_address_.contains(address) &&
+                   !expected_updates_by_address_.contains(address) && !removed_addresses_.contains(address);
+        };
+        const auto append_sample = [&](const Row* native, const Row* ghidra, Address address,
+                                       std::string_view reason) {
+            if (samples.size() >= maximum_mismatch_samples_) {
+                return;
+            }
+            // A bounded sample keeps a 100 MB executable's progress JSON useful while counters remain exact.
+            const auto row_json = [](const Row* row) -> nlohmann::json {
+                if (row == nullptr) {
+                    return nullptr;
+                }
+                return {{"end_address", format_address(row->end_address)},
+                        {"length", row->length},
+                        {"data_type", row->data_type},
+                        {"value_preview", row->value_preview}};
+            };
+            std::string category = "analyzer_delta";
+            if (baseline_by_address_.contains(address)) {
+                category = "ghidra_import_baseline";
+            } else if (removed_addresses_.contains(address)) {
+                category = "removed_by_ghidra";
+            }
+            samples.push_back({{"address", format_address(address)},
+                               {"category", std::move(category)},
+                               {"reason", reason},
+                               {"native", row_json(native)},
+                               {"ghidra", row_json(ghidra)}});
+        };
+
+        // Ordered maps let one merge walk compare every address without a second large union or retained native dump.
+        auto native = native_rows.begin();
+        auto ghidra = final_by_address_.begin();
+        while (native != native_rows.end() || ghidra != final_by_address_.end()) {
+            if (ghidra == final_by_address_.end() ||
+                (native != native_rows.end() && native->first < ghidra->first)) {
+                ++native_only_rows;
+                if (is_baseline_only(native->first)) {
+                    ++baseline_mismatches;
+                } else {
+                    ++analyzer_output_mismatches;
+                }
+                append_sample(&native->second, nullptr, native->first,
+                              "Native defined a string absent from Ghidra's final inventory");
+                ++native;
+                continue;
+            }
+            if (native == native_rows.end() || ghidra->first < native->first) {
+                ++missing_native_rows;
+                if (is_baseline_only(ghidra->first)) {
+                    ++baseline_mismatches;
+                } else {
+                    ++analyzer_output_mismatches;
+                }
+                append_sample(nullptr, &ghidra->second, ghidra->first,
+                              "Ghidra's final inventory contains a string absent from native output");
+                ++ghidra;
+                continue;
+            }
+            const Row& native_row = native->second;
+            const Row& ghidra_row = ghidra->second;
+            if (native_row.end_address == ghidra_row.end_address && native_row.length == ghidra_row.length &&
+                native_row.data_type == ghidra_row.data_type && native_row.value_preview == ghidra_row.value_preview) {
+                ++matched_rows;
+            } else {
+                ++field_mismatch_rows;
+                if (is_baseline_only(native->first)) {
+                    ++baseline_mismatches;
+                } else {
+                    ++analyzer_output_mismatches;
+                }
+                append_sample(&native_row, &ghidra_row, native->first,
+                              "Native and Ghidra rows differ in range, datatype, or value preview");
+            }
+            ++native;
+            ++ghidra;
+        }
+
+        const std::size_t literal_mismatch_count = missing_native_rows + native_only_rows + field_mismatch_rows;
+        final_inventory_mismatch_count_ = analyzer_output_mismatches;
+        final_inventory_summary_ = {
+            {"comparison_complete", true},
+            {"native_defined_strings", native_rows.size()},
+            {"ghidra_defined_strings", final_by_address_.size()},
+            {"matched_rows", matched_rows},
+            {"missing_native_rows", missing_native_rows},
+            {"native_only_rows", native_only_rows},
+            {"field_mismatch_rows", field_mismatch_rows},
+            {"literal_mismatch_count", literal_mismatch_count},
+            {"baseline_mismatch_count", baseline_mismatches},
+            {"analyzer_output_mismatch_count", final_inventory_mismatch_count_},
+            {"mismatch_count", final_inventory_mismatch_count_},
+            {"literal_exact", literal_mismatch_count == 0U},
+            {"analyzer_output_exact", final_inventory_mismatch_count_ == 0U},
+            {"exact", final_inventory_mismatch_count_ == 0U},
+            {"mismatch_samples", std::move(samples)},
+        };
+    }
+
+    /// Adds one compact mismatch diagnostic while retaining only a small address sample.
+    /// @param reason Difference category written into the sample.
+    /// @param address Start address shared by or unique to the compared string.
+    /// @param actual_length Native byte length, or zero when native did not create the expected row.
+    /// @param actual_type Native data type name, or empty when native did not create the expected row.
+    /// @param actual_end Native inclusive final byte, or no value when native has no valid row.
+    /// @param actual_value Native bounded decoded text prefix, or empty when native has no row.
+    /// @param expected_end Ghidra inclusive final byte, or no value when Ghidra has no final row.
+    /// @param expected_type Ghidra datatype name, or empty when Ghidra has no final row.
+    /// @param expected_length Ghidra byte length, or zero when Ghidra has no final row.
+    /// @param expected_value Ghidra bounded decoded text prefix, or empty when Ghidra has no final row.
+    /// @param analyzer Analyzer that first emitted the native string, or empty for a missing final row.
+    void record_mismatch(std::string reason, Address address, std::uint32_t actual_length,
+                         std::string actual_type, std::optional<Address> actual_end, std::string actual_value,
+                         std::optional<Address> expected_end, std::string expected_type,
+                         std::uint32_t expected_length, std::string expected_value, std::string_view analyzer = {}) {
+        if (mismatch_samples_.size() < maximum_mismatch_samples_) {
+            mismatch_samples_.push_back({
+                {"address", format_address(address)},
+                {"analyzer", analyzer.empty() ? "<no native event>" : std::string{analyzer}},
+                {"reason", std::move(reason)},
+                {"native", {{"end_address", actual_end ? nlohmann::json(format_address(*actual_end))
+                                                          : nlohmann::json(nullptr)},
+                             {"length", actual_length}, {"data_type", std::move(actual_type)},
+                             {"value_preview", std::move(actual_value)}}},
+                {"ghidra", {{"end_address", expected_end ? nlohmann::json(format_address(*expected_end))
+                                                           : nlohmann::json(nullptr)},
+                             {"length", expected_length}, {"data_type", std::move(expected_type)},
+                             {"value_preview", std::move(expected_value)}}},
+            });
+        }
+        if (actual_length == 0U) {
+            ++missing_expected_count_;
+            ++missing_or_mismatched_count_;
+        } else if (expected_length == 0U) {
+            ++native_only_count_;
+        } else {
+            ++field_mismatch_count_;
+            ++missing_or_mismatched_count_;
+        }
+        const std::string_view source = analyzer.empty() ? std::string_view{"<no native event>"} : analyzer;
+        ++mismatch_counts_by_analyzer_[std::string{source}];
+        if (actual_length != 0U && expected_length != 0U) {
+            const auto extent_delta = static_cast<std::int64_t>(expected_length) -
+                                      static_cast<std::int64_t>(actual_length);
+            ++extent_delta_counts_[std::to_string(extent_delta)];
+        }
+    }
+
+    /// Ghidra addresses already defined before analyzer execution and therefore treated as import baseline.
+    std::map<Address, Row> baseline_by_address_;
+    /// Complete Ghidra post-analysis string inventory used for final membership and row-field reconciliation.
+    std::map<Address, Row> final_by_address_;
+    /// Ghidra rows newly created by the selected analyzers.
+    std::map<Address, Row> expected_additions_by_address_;
+    /// Ghidra rows changed in place by the selected analyzers.
+    std::map<Address, Row> expected_updates_by_address_;
+    /// Baseline addresses removed by Ghidra analysis.
+    std::set<Address> removed_addresses_;
+    /// Expected final parent rows indexed by their unpadded string terminator address.
+    std::unordered_multimap<Address, Address> expected_parent_raw_ends_;
+    /// Native contained strings temporarily superseded by later analyzers, keyed to their original producer.
+    std::map<Address, std::string> deferred_contained_strings_;
+    /// Native string start addresses observed through committed data events.
+    std::set<Address> observed_native_addresses_;
+    /// Address-level mismatch samples kept small to avoid turning the benchmark summary into a result dump.
+    nlohmann::json mismatch_samples_{nlohmann::json::array()};
+    /// Exact mismatch totals attributed to the analyzer that first emitted each native string.
+    std::map<std::string, std::size_t> mismatch_counts_by_analyzer_;
+    /// Exact paired-row extent deltas, keyed by expected byte length minus native byte length.
+    std::map<std::string, std::size_t> extent_delta_counts_;
+    /// Number of expected Ghidra additions or changes that match all native string fields.
+    std::size_t matched_expected_count_{};
+    /// Number of expected Ghidra rows missing natively or mismatched in extent, type, or preview.
+    std::size_t missing_or_mismatched_count_{};
+    /// Expected analyzer-added or changed rows absent at the native address by pass finalization.
+    std::size_t missing_expected_count_{};
+    /// Expected rows present natively at the same address but different in range, datatype, or preview.
+    std::size_t field_mismatch_count_{};
+    /// Number of native string rows with no Ghidra baseline or final row at their start address.
+    std::size_t native_only_count_{};
+    /// Number of native strings whose start address was already defined by Ghidra's import pipeline.
+    std::size_t baseline_overlap_count_{};
+    /// Number of baseline-overlapping native strings whose byte extent differs from Ghidra's imported data.
+    std::size_t baseline_extent_mismatch_count_{};
+    /// Resolved inventory file path retained for reproducible summary metadata.
+    std::filesystem::path oracle_path_;
+    /// Prevents duplicate pass-end reconciliation when summary generation is retried.
+    bool finalized_{};
+    /// Exact final-inventory mismatch count, including Ghidra import-baseline rows.
+    std::size_t final_inventory_mismatch_count_{};
+    /// Final membership and row-field comparison, kept separate from analyzer-delta attribution.
+    nlohmann::json final_inventory_summary_{{"comparison_complete", false}, {"mismatch_count", 0U},
+                                            {"exact", false}, {"mismatch_samples", nlohmann::json::array()}};
+    /// Hard bound on recorded comparison detail; all mismatch totals remain exact after the sample fills.
+    static constexpr std::size_t maximum_mismatch_samples_ = 256U;
+    /// Full-value cutoff matching the Ghidra exporter; longer previews cannot prove an exact suffix replacement.
+    static constexpr std::size_t maximum_value_preview_length_ = 160U;
 };
 
 } // namespace recode::analyzer::cli

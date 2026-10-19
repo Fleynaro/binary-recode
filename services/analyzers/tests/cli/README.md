@@ -50,12 +50,15 @@ Positional invocation is also supported:
 | --config, --profile, -c | Profile alias or JSON file. Accepts all, default, minimal, and names without .json. Defaults to default. |
 | --oracle path | Oracle functions.json path. Defaults to the repository oracle above. |
 | --oracle none, --no-oracle | Disable oracle checks. |
+| --strings-oracle path | Ghidra `strings.json` inventory used for live string range and value-preview checks. |
 | --repeat count | Run that many fresh-context passes sequentially. The valid range is 1 through 1000. |
 | --allowed-errors count | Number of confirmed oracle mismatches tolerated per pass. Unexpected entries can exceed the limit immediately; body-range candidates are confirmed after the analyzer queue drains. |
 | --progress-json path | Detailed live progress report. Defaults to analyzer_progress.json in the current directory. |
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
-| --differential-report dir | Write an index and one detailed Markdown dossier per differing function, plus native-trace.jsonl. Requires an oracle. |
+| --differential-report dir | Write function and string indexes with one detailed Markdown dossier per sampled mismatch, plus native-trace.jsonl. Requires the function oracle. |
+| --strings-differential-report dir | Write per-string mismatch Markdown reports without requiring a function oracle; requires --strings-oracle. |
 | --ghidra-trace path | Optional Ghidra JSONL trace to merge into the per-function dossiers. |
+| --ghidra-string-context path | Optional targeted Ghidra Listing probe JSON merged into per-string dossiers; requires a string differential report and --strings-oracle. |
 | --no-dashboard | Disable terminal progress rendering. JSON progress is still written. |
 | --no-time-limit | Disable the normal 50-minute watchdog for a full correctness pass. Progress reporting remains active. |
 | --no-telemetry | Skip OTLP span, log, and metric providers for isolated runs; progress and summary files remain active. |
@@ -146,6 +149,11 @@ classes from the Ghidra source checkout. A trace without `--ghidra-trace` still 
 explicitly marks Java events as unavailable. Differential reports are written after the pass so every function
 discrepancy can be listed; live oracle checking remains enabled during analysis.
 
+Per-function `original_instruction_count` comparison counts actual native Listing records whose start addresses fall
+inside the function's body ranges, matching Ghidra's `Listing.getInstructions(body, true)`. The diagnostic report shows
+that Listing count separately from `Function::instruction_starts`, which is flow evidence used to construct the body
+and may not include instructions added globally by a later analyzer inside an existing one-byte provider body.
+
 ## Incremental analyzer differential
 
 [`differential_create_address_tables.json`](differential_create_address_tables.json) preserves the exact matched
@@ -203,6 +211,12 @@ the existing 3 KB fixture first; its Ghidra helper captures actual reference row
 function inventory, and the native tests exercise bounded pointer-to-code validation. Then generate the same
 five-analyzer inventory and compare functions:
 
+The native Reference profile accepts `reference_ascii_strings`, `reference_unicode_strings`,
+`reference_align_strings`, and `reference_minimum_string_length`. Their defaults are `true`, `true`, `false`, and `5`.
+The minimum-length option applies to ASCII; Ghidra's Unicode probe has a fixed requirement of more than three visible
+code units. `reference_align_strings` follows the target language's instruction alignment; supported PE x86/x64 targets
+have alignment one, so enabling it does not add bytes to a referenced string.
+
 This GTA5 profile sets `options.retain_decoded_pcode` to `false` to bound the benchmark context's memory use. The
 listing keeps compact LOAD/STORE and indirect-flow flags; `Reference` and thunk validation re-decode full p-code only
 for the current candidate. Normal backend contexts retain p-code by default. The CLI rejects this mode when Constant
@@ -250,9 +264,64 @@ compare different analyzer schedules.
 [`differential_ascii_strings.json`](differential_ascii_strings.json) extends the exact five-analyzer Reference stage
 with only **ASCII Strings**. It records the Java defaults for minimum length 5, null termination, start alignment 1,
 end alignment 4, accessible-memory scanning, existing-substring and middle-reference handling, and the
-`StringModel.sng` file. Native string-model scoring remains a documented limitation of the port. The focused ASCII
+`StringModel.sng` file. Native applies the Ghidra n-gram score when that model is available through the configured path
+or `GHIDRA_INSTALL_DIR`; without it, the conservative legacy spelling filter is reported in telemetry. The focused ASCII
 fixture checks that string creation in `.rdata` leaves an existing function body unchanged; its checked-in one-function
 Ghidra inventory lives at [`test_ascii_strings_functions.json`](../../ascii_strings/tests/data/test_ascii_strings_functions.json).
+`functions.json` does not describe strings, so add `--strings-json <path>` to a Ghidra run when validating analyzer
+outputs. That file records `DefinedStringIterator` counts before and after analysis plus each string's start, end,
+length, and datatype. `before_count` records strings already defined by the import pipeline and `added_count` records
+only new analyzer-created strings. The native summary starts with no imported listing strings, so its raw
+`artifact_counts.strings` may include candidates Ghidra already had in that baseline; use the exported before/after
+addresses to identify and account for those overlapping baseline entries before interpreting count differences. Pass
+the generated inventory as `--strings-oracle <strings.json>` to compare each committed string mutation while analysis
+runs. At pass completion, the CLI also compares the complete native string-backed listing against Ghidra's full
+post-analysis `after` inventory. The summary separates analyzer-output mismatches from literal final-inventory
+differences and classifies pre-analysis rows as `ghidra_import_baseline`, so importer data-type mappings are not
+confused with analyzer regressions. `analyzer_output_mismatch_count` covers final rows created or changed by the
+selected analyzers; `literal_mismatch_count` also includes baseline-only differences. Progress JSON records live delta
+counts and bounded mismatch samples; `summary.json` records final native and Ghidra string counts, membership and field
+differences, exact addresses, inclusive ranges, datatypes, and bounded value previews, plus session-level mismatch
+averages. The CLI retains only compact indexes, counters, and at most 256 samples; it does not export native string
+results. Bounded mismatch samples also include `native_address_table_sources` when a discovered string address is a
+target of a native Create Address Tables record; each row gives the table start, cell address, and entry index.
+Comparing those cells with Ghidra's `Address Table` bookmarks helps identify whether a `Reference`-attributed string
+came from a table callback or from a different reference source. An empty array means that no accepted native address
+table directly points to that string; it does not mean the separate `Data Reference` analyzer ran. `--allowed-errors`
+limits analyzer-delta and analyzer-output mismatch counts and stops the pass when the live delta budget is exceeded.
+
+With --strings-differential-report, the CLI writes index.md and one per-address Markdown dossier for each retained
+mismatch sample. When --differential-report is also enabled, the string reports are placed under its strings/
+subdirectory. Each dossier includes both oracle rows, mapped PE region and bytes, native overlapping data and decoded
+instructions, references targeting the compared byte range,
+native function ownership, and any Create Address Tables source cell. Add --ghidra-string-context with the targeted
+Listing-probe JSON to include Ghidra's pre/post callback code units and references. The Ghidra inventory runner in
+[run_ghidra.py](../../../../tests/ghidra_analysis_oracle/data/run_ghidra.py) exports string inventory rows;
+purpose-built targeted probes such as
+[probe_gta5_unmatched_candidates.py](../../ascii_strings/tests/data/probe_gta5_unmatched_candidates.py)
+capture the local Listing and callback decision for selected addresses. The index records effective native string
+settings and the exact Ghidra prerequisite analyzer options; each dossier also names the original Java decision methods
+for Reference and ASCII Strings, distinguishes first native mutation from Ghidra final-row provenance, and counts
+Ghidra interior `READ` edges that have no exact native edge. For every Ghidra source instruction, it also records
+exact code-unit boundaries, instruction bytes/flow, nearby Ghidra instructions, incoming references to that
+instruction, its containing function, the native standalone decode result, native incoming references, and native
+address-table cells that point to the source. This exposes both the
+candidate decision and the code-discovery path that supplied its references. `READ` and `DATA` are reference types and
+do not identify execution of the separate Data Reference analyzer.
+When a candidate byte overlaps a Ghidra instruction, the dossier also records that owning instruction's exact range,
+incoming references to every byte in that instruction, nearby Listing instructions, source instructions, and the
+containing function. It compares each incoming source and edge with the native Listing, reference index, and function
+owner. This shows the Listing conflict that prevents ASCII creation without assuming which analyzer in a combined
+prerequisite phase first established the code unit.
+The dossier marks evidence-backed interpretations as such; a final strings.json inventory by itself cannot explain why
+Ghidra rejected a candidate.
+
+Use --strings-differential-report when a matched function inventory was intentionally not exported; string
+verification needs only --strings-oracle. For example:
+
+~~~powershell
+.\build\analyzer_cli.exe --exe $exe --config $profile --no-oracle --strings-oracle "$stage\ghidra\strings.json" --strings-differential-report "$stage\string-differential" --ghidra-string-context "$stage\ghidra-unmatched-candidates.json" --summary-json "$stage\summary.json" --no-dashboard
+~~~
 
 First compare the small PE fixture with the six exact analyzer names, then run GTA5 with the same profile and a freshly
 generated matched Ghidra inventory:
@@ -271,12 +340,14 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
   '--output-dir', "$stage\ghidra",
   '--max-functions', '0',
   '--functions-json',
+  '--strings-json', "$stage\ghidra\strings.json",
   '--skip-function-reports'
 ), $utf8NoBom)
 # The wrapper forwards at most nine command-line slots; the response file keeps this invocation intact.
 .\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$ghidraArguments"
 .\build\analyzer_cli.exe --exe $fixture --config $profile `
   --oracle "$stage\ghidra\functions.json" `
+  --strings-oracle "$stage\ghidra\strings.json" `
   --differential-report "$stage\fixture-differential" `
   --progress-json "$stage\fixture-progress.json" `
   --summary-json "$stage\fixture-summary.json" --no-dashboard
@@ -292,15 +363,60 @@ $gtaArguments = Join-Path $gtaStage 'ghidra-arguments.txt'
   '--output-dir', "$gtaStage\ghidra",
   '--max-functions', '0',
   '--functions-json',
+  '--strings-json', "$gtaStage\ghidra\strings.json",
   '--skip-function-reports'
 ), $utf8NoBom)
 .\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$gtaArguments"
 .\build\analyzer_cli.exe --exe $exe --config $profile `
   --oracle "$gtaStage\ghidra\functions.json" `
+  --strings-oracle "$gtaStage\ghidra\strings.json" `
   --differential-report "$gtaStage\differential" `
   --progress-json "$gtaStage\progress.json" `
   --summary-json "$gtaStage\summary.json"
 ~~~
+
+### Stage 5: Call-Fixup Installer
+
+[`differential_call_fixup_installer.json`](differential_call_fixup_installer.json) adds only **Call-Fixup Installer**
+to the exact Stage 4 analyzer set. Ghidra reads mappings from the active compiler specification; the native adapter
+does not load compiler-spec XML yet, so the profile provides all seven x86-64 Windows target-name mappings for its
+three fixups from
+[`x86-64-win.cspec`](../../../../Ghidra/Processors/x86/data/languages/x86-64-win.cspec) explicitly. The CLI schema
+describes `options.call_fixup_rules`: each rule requires `target_name`, `fixup_name`, `no_return`, and `fallthrough`.
+Other languages and compiler specifications need their own mappings. The fixture proves the target function receives
+Ghidra's `security_check_cookie` fixup; live oracle verification and differential dossiers compare this metadata as
+well as function bodies.
+
+Run the fixture first with the matching seven-analyzer Ghidra pass, then run native against that freshly generated
+inventory. Only advance to GTA5 after the fixture reaches zero differences:
+
+~~~powershell
+$stage = 'build\analyzer_cli_results\call_fixup_stage5'
+$fixture = 'services\analyzers\call_fixup_installer\tests\data\test_call_fixup_installer.exe'
+$profile = 'services\analyzers\tests\cli\differential_call_fixup_installer.json'
+$arguments = Join-Path $stage 'fixture-ghidra-arguments.txt'
+New-Item -ItemType Directory -Force (Join-Path $stage 'ghidra') | Out-Null
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllLines($arguments, [string[]]@(
+  '--input', $fixture,
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Create Address Tables,Reference,ASCII Strings,Call-Fixup Installer',
+  '--no-create-thunks-early',
+  '--output-dir', (Join-Path $stage 'ghidra'),
+  '--max-functions', '0', '--functions-json',
+  '--strings-json', (Join-Path $stage 'ghidra\strings.json'),
+  '--skip-function-reports'
+), $utf8NoBom)
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$arguments"
+.\build\analyzer_cli.exe --exe $fixture --config $profile `
+  --oracle (Join-Path $stage 'ghidra\functions.json') `
+  --differential-report (Join-Path $stage 'fixture-differential') `
+  --progress-json (Join-Path $stage 'fixture-progress.json') `
+  --summary-json (Join-Path $stage 'fixture-summary.json') --no-dashboard
+~~~
+
+The same command shape applies to GTA5 after the fixture passes. Use the exact same analyzer list and nested-option
+overrides in Ghidra, generate a new functions inventory, and point the native CLI at it. The report compares function
+inventory and call-fixup metadata; it does not claim decompiler injection p-code parity.
 
 ## Shipped profiles
 
@@ -317,6 +433,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | differential_create_address_tables | Incremental baseline that adds only Create Address Tables to the exact three-analyzer differential set. |
 | differential_reference | Incremental baseline that adds only Reference to the exact four-analyzer stage-2 set; records its Java nested option defaults in the profile description. |
 | differential_ascii_strings | Incremental baseline that adds only ASCII Strings to the exact five-analyzer Reference stage; all Java string options are explicit in the profile. |
+| differential_call_fixup_installer | Incremental baseline adding Call-Fixup Installer; explicit x86-64 Windows compiler-spec mappings are included because generic compiler-spec loading is pending. |
 
 ### Bounded GTA5 smoke pass
 
@@ -478,7 +595,8 @@ Each callback checks:
 
 1. The function entry exists in the oracle.
 2. Current body ranges match, remain provisional inside oracle coverage, or become a pending body mismatch.
-3. The configured mismatch allowance has not been exceeded.
+3. Optional oracle metadata such as `no_return` and `call_fixup` agrees with the current function state.
+4. The configured mismatch allowance has not been exceeded.
 
 Growing ranges that remain inside expected oracle coverage are shown as provisional. Some analyzers temporarily extend
 or carve a function body and a later pass can repair it, so body disagreements are recorded in real time as candidates
@@ -487,8 +605,9 @@ confirmed at pass end and every missing oracle entry is checked. In bounded part
 remain provisional while out-of-coverage bodies remain errors. Unexpected entries are reported immediately. Diagnostics
 include addresses and expected/actual body ranges or `no_return` flags. No-return disagreements are also tracked during
 function-change callbacks and confirmed after analyzers finish, since the discovered no-return analyzer can later retract
-heuristic flags. The pass stops when confirmed mismatches exceed the allowance. The allowance resets for each repeated
-pass.
+heuristic flags. Call-fixup metadata is checked as soon as functions change and reconciled at pass end because its
+analyzer runs after initial function creation. The pass stops when confirmed mismatches exceed the allowance. The
+allowance resets for each repeated pass.
 
 Oracle exact/provisional/mismatch totals are maintained from function events, so progress updates do not rescan every
 known function. Aggregate artifact counts are collected at analyzer checkpoints; function totals update directly on
@@ -522,15 +641,15 @@ are still checked synchronously against the oracle before analysis continues. Th
 - One row per registered analyzer with state, invocation/event counts, manager callback microseconds, net artifact
   deltas, and bounded details.
 - Aggregate entity counts; artifact payloads and function bodies are not included.
-- Oracle expected/exact/provisional/body-mismatch/no-return-mismatch/missing counts, allowance, and confirmed mismatches.
+- Oracle expected/exact/provisional/body-mismatch/no-return-mismatch/call-fixup-mismatch/missing counts, allowance, and confirmed mismatches.
 - A bounded progress-event history and a function-event audit for newly confirmed mismatches, body-mismatch
-  candidates with expected/actual ranges, no-return candidates, later resolution events, and the active analyzer for
+  candidates with expected/actual ranges, no-return and call-fixup candidates, later resolution events, and the active analyzer for
   each recorded function mutation. Successful exact/provisional checks remain represented by aggregate counters instead
   of one timestamped record per function.
 
 summary.json is written when the session ends. It records the requested and completed pass counts, total duration,
 per-pass status and measurements, per-analyzer elapsed time and invocation counts, analyzer timing averages with each
-pass retained, per-pass entity counts and oracle exact/provisional/body-mismatch/no-return-mismatch/missing totals, and
+pass retained, per-pass entity counts and oracle exact/provisional/body-mismatch/no-return-mismatch/call-fixup-mismatch/missing totals, and
 average entity counts. Per-analyzer summary time subtracts the measured
 synchronous oracle/progress callback duration from the manager callback duration; both raw and adjusted values are kept
 for review. If the hard-timeout watchdog must exit a non-cooperative analyzer, it writes a compact failed summary using

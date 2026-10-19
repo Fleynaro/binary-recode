@@ -28,6 +28,8 @@ public:
         for (const auto& event : events) {
             auto& addresses = addresses_by_kind[event.kind];
             addresses.insert(addresses.end(), event.addresses.begin(), event.addresses.end());
+            auto& callback_batches = address_batches_by_kind[event.kind];
+            callback_batches.insert(callback_batches.end(), event.address_batches.begin(), event.address_batches.end());
             source_event_counts_by_kind[event.kind] += event.source_event_count;
             last_sequences_by_kind[event.kind] = event.last_sequence;
         }
@@ -35,6 +37,8 @@ public:
 
     /// Address batches captured for each triggered event family, preserving manager delivery order.
     std::map<EventKind, std::vector<Address>> addresses_by_kind;
+    /// Compact source callback slices captured from event families that retain causal boundaries.
+    std::map<EventKind, std::vector<AnalysisEventAddressBatch>> address_batches_by_kind;
     /// Original mutation counts reported by each coalesced event family.
     std::map<EventKind, std::uint64_t> source_event_counts_by_kind;
     /// Last known source sequence for each delivered event family; zero marks a partial batch.
@@ -1388,6 +1392,7 @@ TEST(AnalysisContextDisassemblyTest, DoesNotDecodeImportSlotsMappedInsideExecuta
 /// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
 TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplacingIt) {
     auto context = load_shared_fixture("function_body");
+    const std::size_t loader_reference_count = context.references().size();
     constexpr Address source = 0x140001000ULL;
     constexpr Address target = 0x140002000ULL;
     Reference original{source, target, ReferenceKind::data, 1U, std::nullopt, FlowOverride::none, false};
@@ -1399,15 +1404,17 @@ TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplaci
     analyzed.access = ReferenceAccess::write;
     EXPECT_TRUE(context.add_reference(analyzed));
 
-    ASSERT_EQ(context.references().size(), 1U);
-    EXPECT_FALSE(context.references().front().analysis_source);
-    EXPECT_EQ(context.references().front().kind, ReferenceKind::data);
-    EXPECT_EQ(context.references().front().access, ReferenceAccess::read_write);
+    ASSERT_EQ(context.references().size(), loader_reference_count + 1U);
+    const auto& enriched = context.references().back();
+    EXPECT_FALSE(enriched.analysis_source);
+    EXPECT_EQ(enriched.kind, ReferenceKind::data);
+    EXPECT_EQ(enriched.access, ReferenceAccess::read_write);
 }
 
 /// Verifies reference identity indexes follow mutable flow kinds through apply, deduplication, and restoration.
 TEST(AnalysisContextReferenceTest, ReindexesReferenceIdentityAcrossFlowOverride) {
     auto context = load_shared_fixture("function_body");
+    const std::size_t loader_reference_count = context.references().size();
     constexpr Address source = 0x140001100ULL;
     constexpr Address target = 0x140001200ULL;
     const Reference jump{source, target, ReferenceKind::unconditional_jump, std::nullopt, std::nullopt,
@@ -1415,20 +1422,22 @@ TEST(AnalysisContextReferenceTest, ReindexesReferenceIdentityAcrossFlowOverride)
     ASSERT_TRUE(context.add_reference(jump));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
-    EXPECT_EQ(context.references().front().kind, ReferenceKind::unconditional_call);
+    ASSERT_EQ(context.references().size(), loader_reference_count + 1U);
+    EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_call);
     EXPECT_FALSE(context.add_reference(
         Reference{source, target, ReferenceKind::unconditional_call, std::nullopt, std::nullopt,
                   FlowOverride::none, false}));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
-    EXPECT_EQ(context.references().front().kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_jump);
     EXPECT_FALSE(context.add_reference(jump));
-    EXPECT_EQ(context.references().size(), 1U);
+    EXPECT_EQ(context.references().size(), loader_reference_count + 1U);
 }
 
 /// Verifies computed jump identities map to computed calls and restore the exact original kind on reset.
 TEST(AnalysisContextReferenceTest, PreservesComputedJumpKindAcrossCallReturnOverride) {
     auto context = load_shared_fixture("function_body");
+    const std::size_t loader_reference_count = context.references().size();
     constexpr Address source = 0x140001300ULL;
     constexpr Address target = 0x140001400ULL;
     const Reference jump{source, target, ReferenceKind::computed_jump, std::nullopt, std::nullopt,
@@ -1436,16 +1445,17 @@ TEST(AnalysisContextReferenceTest, PreservesComputedJumpKindAcrossCallReturnOver
     ASSERT_TRUE(context.add_reference(jump));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
-    ASSERT_EQ(context.references().front().kind, ReferenceKind::computed_call);
-    ASSERT_EQ(context.references().front().flow_original_kind, ReferenceKind::computed_jump);
-    EXPECT_EQ(context.references().front().flow_override, FlowOverride::call_return);
+    ASSERT_EQ(context.references().size(), loader_reference_count + 1U);
+    ASSERT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::computed_call);
+    ASSERT_EQ(context.references()[loader_reference_count].flow_original_kind, ReferenceKind::computed_jump);
+    EXPECT_EQ(context.references()[loader_reference_count].flow_override, FlowOverride::call_return);
     EXPECT_FALSE(context.add_reference(
         Reference{source, target, ReferenceKind::computed_call, std::nullopt, std::nullopt,
                   FlowOverride::none, false}));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
-    EXPECT_EQ(context.references().front().kind, ReferenceKind::computed_jump);
-    EXPECT_EQ(context.references().front().flow_override, FlowOverride::none);
+    EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::computed_jump);
+    EXPECT_EQ(context.references()[loader_reference_count].flow_override, FlowOverride::none);
     EXPECT_FALSE(context.add_reference(jump));
 }
 
@@ -1454,6 +1464,7 @@ TEST(AnalysisContextReferenceTest, PreservesComputedJumpKindAcrossCallReturnOver
 TEST(AnalysisContextReferenceTest, AttachesPendingReferencesWhenSourceInstructionIsDefined) {
     auto context = load_shared_fixture("function_body");
     context.options().seed_provider_functions = false;
+    const std::size_t loader_reference_count = context.references().size();
     const auto executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
                      [](const pe::MemoryRegion& region) { return region.executable; });
@@ -1471,18 +1482,18 @@ TEST(AnalysisContextReferenceTest, AttachesPendingReferencesWhenSourceInstructio
     const auto* incoming = context.reference_indices_to(target);
     ASSERT_NE(incoming, nullptr);
     ASSERT_EQ(incoming->size(), 1U);
-    EXPECT_EQ(incoming->front(), 0U);
+    EXPECT_EQ(incoming->front(), loader_reference_count);
     const auto* unrelated_incoming = context.reference_indices_to(unrelated_target);
     ASSERT_NE(unrelated_incoming, nullptr);
     ASSERT_EQ(unrelated_incoming->size(), 1U);
-    EXPECT_EQ(unrelated_incoming->front(), 1U);
+    EXPECT_EQ(unrelated_incoming->front(), loader_reference_count + 1U);
     ASSERT_TRUE(context.add_reference(Reference{source + 0x80U, target, ReferenceKind::unconditional_jump,
                                                 std::nullopt, std::nullopt, FlowOverride::none, false}));
     incoming = context.reference_indices_to(target);
     ASSERT_NE(incoming, nullptr);
     ASSERT_EQ(incoming->size(), 2U);
-    EXPECT_EQ(incoming->front(), 0U);
-    EXPECT_EQ(incoming->back(), 2U);
+    EXPECT_EQ(incoming->front(), loader_reference_count);
+    EXPECT_EQ(incoming->back(), loader_reference_count + 2U);
 
     sleigh_runtime::Instruction instruction;
     instruction.address = source;
@@ -1491,16 +1502,20 @@ TEST(AnalysisContextReferenceTest, AttachesPendingReferencesWhenSourceInstructio
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
-    EXPECT_EQ(context.references()[0].kind, ReferenceKind::unconditional_call);
-    EXPECT_EQ(context.references()[1].kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_call);
+    EXPECT_EQ(context.references()[loader_reference_count + 1U].kind, ReferenceKind::unconditional_jump);
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
-    EXPECT_EQ(context.references()[0].kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_jump);
 }
 
 /// Verifies event coalescing keeps code discovery order and removes repeated reference-source addresses.
 TEST(AnalysisContextEventDispatchTest, CoalescesLargeAddressFamiliesInFirstSeenOrder) {
     auto context = load_shared_fixture("function_body");
     context.options().seed_provider_functions = false;
+    // Consume loader setup events before observing the explicit fixture mutations below.
+    AutoAnalysisManager loader_event_drain{context};
+    ASSERT_TRUE(loader_event_drain.analyze().completed);
+    const std::uint64_t initial_sequence = context.latest_mutation_sequence();
     std::vector<AnalysisMutation> observed_mutations;
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& event) {
         observed_mutations.push_back(event);
@@ -1545,14 +1560,24 @@ TEST(AnalysisContextEventDispatchTest, CoalescesLargeAddressFamiliesInFirstSeenO
               (std::vector<Address>{code_addresses.front()}));
     EXPECT_EQ(captured->source_event_counts_by_kind[EventKind::code_added], 3U);
     EXPECT_EQ(captured->source_event_counts_by_kind[EventKind::reference_added], 2U);
-    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::code_added], 3U);
-    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::reference_added], 5U);
+    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::code_added], initial_sequence + 3U);
+    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::reference_added], initial_sequence + 5U);
+    const auto& code_batches = captured->address_batches_by_kind[EventKind::code_added];
+    ASSERT_EQ(code_batches.size(), 1U);
+    EXPECT_EQ(code_batches.front().first_address_index, 0U);
+    EXPECT_EQ(code_batches.front().address_count, 3U);
+    EXPECT_EQ(code_batches.front().first_sequence, initial_sequence + 1U);
+    EXPECT_EQ(code_batches.front().last_sequence, initial_sequence + 3U);
 }
 
 /// Verifies a batched event is truncated at the original mutation boundary when the scheduler event budget is reached.
 TEST(AnalysisContextEventDispatchTest, PreservesPartialEventBudgetWhenDispatchingBatches) {
     auto context = load_shared_fixture("function_body");
     context.options().seed_provider_functions = false;
+    // Drain loader setup batches before setting the small budget for the explicit fixture mutations below.
+    AutoAnalysisManager loader_event_drain{context};
+    ASSERT_TRUE(loader_event_drain.analyze().completed);
+    const std::uint64_t initial_sequence = context.latest_mutation_sequence();
     const auto executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
                      [](const pe::MemoryRegion& region) { return region.executable; });
@@ -1589,7 +1614,7 @@ TEST(AnalysisContextEventDispatchTest, PreservesPartialEventBudgetWhenDispatchin
               (std::vector<Address>{code_addresses.front()}));
     EXPECT_EQ(captured->source_event_counts_by_kind[EventKind::code_added], 3U);
     EXPECT_EQ(captured->source_event_counts_by_kind[EventKind::reference_added], 1U);
-    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::code_added], 3U);
+    EXPECT_EQ(captured->last_sequences_by_kind[EventKind::code_added], initial_sequence + 3U);
     EXPECT_EQ(captured->last_sequences_by_kind[EventKind::reference_added], 0U);
 }
 
@@ -2992,6 +3017,7 @@ TEST(AnalysisContextDataOverlapTest, UsesOrderedDataNeighborsForRangeChecks) {
 /// Verifies overlapping code units use exact page-index checks and later direct insertions remain visible.
 TEST(AnalysisContextDataOverlapTest, IndexesDirectInstructionOverlapsForDataChecks) {
     auto context = load_shared_fixture("function_body");
+    const std::size_t loader_data_count = context.data().size();
     const auto executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
                      [](const pe::MemoryRegion& region) { return region.executable && region.size >= 32U; });
@@ -3014,7 +3040,7 @@ TEST(AnalysisContextDataOverlapTest, IndexesDirectInstructionOverlapsForDataChec
     EXPECT_TRUE(context.instruction_range_overlaps(executable->start + 8U, executable->start + 8U));
     EXPECT_EQ(context.instruction_overlap_query_count(), 1U);
     EXPECT_FALSE(context.add_data(DataObject{executable->start + 8U, 1U, "inside older code unit"}));
-    EXPECT_TRUE(context.data().empty());
+    EXPECT_EQ(context.data().size(), loader_data_count);
     EXPECT_EQ(context.instruction_overlap_query_count(), 2U);
     EXPECT_GT(context.instruction_overlap_index_page_count(), 0U);
     EXPECT_GE(context.instruction_overlap_indexed_interval_count(), 2U);

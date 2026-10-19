@@ -10,6 +10,10 @@ Exercise recognition of a contiguous valid pointer run, its following switch-ind
 ## Test Scenario
 The `.rdata` fixture contains relocatable function pointers, a four-byte switch index, and a terminating byte sentinel in that order, with exported boundary symbols. The script snapshots facts only inside the pointer-table range and reports target-created pointer data/bookmarks.
 
+The companion [`test_create_address_tables_offcut.cpp`](test_create_address_tables_offcut.cpp) fixture isolates Ghidra's target-CodeUnit boundary rule: a four-cell relocation-backed run points to two functions, then one byte into a defined 14-byte data unit, and then another function. [`run_ghidra_offcut.py`](run_ghidra_offcut.py) records that the raw `AddressTable.getEntry()` candidate has four entries while the full analyzer materializes only the first two pointer units with offcuts disabled. Native tests cover both default truncation and the explicit allow-offcuts option.
+
+The companion [`test_create_address_tables_reference_boundary.cpp`](test_create_address_tables_reference_boundary.cpp) fixture first makes an earlier pointer table reference the third cell of a later four-entry table. The same fixture also has a table-reached function read a volatile pointer from the third cell of a separate later run. [`run_ghidra_reference_boundary.py`](run_ghidra_reference_boundary.py) proves Ghidra's instruction reference exists before CTA starts and that CTA splits both later runs into two two-entry tables. The native tests check both the table-created data-reference boundary and the instruction-read boundary within one CTA pass; the latter ensures table-driven disassembly updates CTA's private boundary index before later candidates are scanned.
+
 ## Why This C++ Code Was Chosen
 Exported no-inline targets and an exported const pointer array produce real relocations and undefined imported data without predefining the table in Ghidra. Exported boundaries let extraction exclude unrelated loader/linker pointers.
 
@@ -36,6 +40,8 @@ Minimum-size, relocation, alignment, and memory heuristics remain controlled by 
 - [`test_create_address_tables.cpp`](test_create_address_tables.cpp) defines an aligned relocatable pointer run, a secondary byte index, and a terminating sentinel.
 - [`build.bat`](build.bat) builds the deterministic CRT-free MSVC x64 PE.
 - [`run_ghidra.py`](run_ghidra.py) opens the saved executable with `project.openProgram(...)`, resolves the exported table boundaries, runs only the target analyzer, and extracts confined before/after bookmarks/pointer data.
+- [`run_ghidra_offcut.py`](run_ghidra_offcut.py) defines the fixture's data CodeUnit before running only Create Address Tables and records its effective pointer-run boundary.
+- [`test_create_address_tables_reference_boundary.cpp`](test_create_address_tables_reference_boundary.cpp) and [`run_ghidra_reference_boundary.py`](run_ghidra_reference_boundary.py) compare same-pass data-reference and table-reached instruction-reference boundaries with the focused native CTA tests.
 - `test_create_address_tables.exe` and `test_create_address_tables.md` are generated artifacts when MSVC and PyGhidra are available.
 - [`../README.md`](../README.md) is the analyzer fixture collection guide.
 

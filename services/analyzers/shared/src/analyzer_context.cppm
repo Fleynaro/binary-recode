@@ -1992,7 +1992,25 @@ private:
         const auto key = std::pair{kind, removed};
         if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
             auto& batch = pending_events_[pending->second];
+            const auto address_index = batch.addresses.size();
             batch.addresses.push_back(address);
+            if (kind == EventKind::address_table_added) {
+                // Every accepted CTA table is a Java `codeDefined(tableRange)` callback boundary.
+                batch.address_batches.push_back(AnalysisEventAddressBatch{address_index, 1U, mutation.sequence,
+                                                                          mutation.sequence});
+            } else if (kind == EventKind::code_added) {
+                // Instructions from one synchronous decode form a compact callback run; a different mutation family
+                // starts a new run without retaining a sequence integer for every decoded instruction.
+                if (last_pending_event_key_ == key && !batch.address_batches.empty() &&
+                    batch.address_batches.back().first_address_index + batch.address_batches.back().address_count ==
+                        address_index) {
+                    ++batch.address_batches.back().address_count;
+                    batch.address_batches.back().last_sequence = mutation.sequence;
+                } else {
+                    batch.address_batches.push_back(AnalysisEventAddressBatch{address_index, 1U, mutation.sequence,
+                                                                              mutation.sequence});
+                }
+            }
             if (kind == EventKind::memory_added && memory_range &&
                 std::ranges::find(batch.memory_ranges, *memory_range) == batch.memory_ranges.end()) {
                 batch.memory_ranges.push_back(*memory_range);
@@ -2002,6 +2020,11 @@ private:
         } else {
             const auto index = pending_events_.size();
             AnalysisEvent batch{kind, {address}, mutation.sequence, removed};
+            if (kind == EventKind::address_table_added || kind == EventKind::code_added) {
+                // The first entry starts a source-callback slice; later adjacent code mutations extend it above.
+                batch.address_batches.push_back(
+                    AnalysisEventAddressBatch{0U, 1U, mutation.sequence, mutation.sequence});
+            }
             if (kind == EventKind::memory_added && memory_range) {
                 batch.memory_ranges.push_back(*memory_range);
             }
@@ -2009,6 +2032,7 @@ private:
             pending_events_.push_back(std::move(batch));
             pending_event_index_.emplace(key, index);
         }
+        last_pending_event_key_ = key;
         if (function_body_observer_ && (kind == EventKind::function_added || kind == EventKind::function_changed)) {
             // Body indexes need the committed map before the analyzer can process another candidate; keeping this
             // observer separate from diagnostic/oracle callbacks avoids replacing their per-mutation contract.
@@ -2043,6 +2067,7 @@ private:
         std::vector<AnalysisEvent> events;
         events.swap(pending_events_);
         pending_event_index_.clear();
+        last_pending_event_key_.reset();
         return events;
     }
 
@@ -2051,6 +2076,7 @@ private:
     void clear_pending_events() noexcept {
         std::vector<AnalysisEvent>{}.swap(pending_events_);
         pending_event_index_.clear();
+        last_pending_event_key_.reset();
     }
 
     /// Seeds provisional functions from PE exception/unwind metadata.
@@ -2126,7 +2152,8 @@ private:
                               false,
                               provider_end};
             function.body_ranges = {AddressRange{runtime.begin_va, runtime.begin_va}};
-            function.instruction_starts = {runtime.begin_va};
+            // The one-byte provider body establishes initial ownership only; Listing instruction evidence is added
+            // later when a disassembler actually accepts an instruction at this address.
             const auto [inserted_function, inserted] = functions_.emplace(runtime.begin_va, std::move(function));
             if (inserted) {
                 // Function-body traversal probes exact entries for every reached instruction; keep this compact hash
@@ -2243,8 +2270,66 @@ private:
     std::vector<AnalysisEvent> pending_events_;
     /// Maps each event family to its batch while preserving first-seen family order in `pending_events_`.
     std::map<std::pair<EventKind, bool>, std::size_t> pending_event_index_;
+    /// Tracks adjacent event families so code additions can retain callback runs without per-instruction sequences.
+    std::optional<std::pair<EventKind, bool>> last_pending_event_key_;
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
+
+    /// Imports Ghidra's AMD64 exception-directory Listing rows and their default image-base-relative references.
+    /// @remarks `ImageRuntimeFunctionEntries_X86.markup()` creates one 12-byte data row per runtime function; its
+    ///          IBO32 fields at offsets 0 and 8 create loader-owned DATA references before analyzer callbacks run.
+    void import_amd64_runtime_function_listing() {
+        if (image_.coff_header().machine != pe::Machine::amd64 || !image_.optional_header().pe32_plus) {
+            // The 12-byte IMAGE_RUNTIME_FUNCTION_ENTRY contract is specific to the AMD64 PE exception table.
+            return;
+        }
+
+        const auto directory = std::ranges::find(image_.data_directories(), pe::DirectoryIndex::exception_table,
+                                                 &pe::DataDirectory::index);
+        const auto& runtime_functions = image_.exception_functions();
+        constexpr std::uint32_t runtime_function_row_size = 12U;
+        if (directory == image_.data_directories().end() || directory->size == 0U ||
+            directory->size % runtime_function_row_size != 0U ||
+            directory->size / runtime_function_row_size != runtime_functions.size()) {
+            // A malformed, hybrid, or unsupported row layout must not be reinterpreted as ordinary AMD64 metadata.
+            return;
+        }
+
+        const auto directory_start = checked_add(image_.optional_header().image_base, directory->rva);
+        if (!directory_start) {
+            // PE validation normally guarantees this sum; keep loader-model construction safe if that contract changes.
+            return;
+        }
+
+        for (std::size_t index = 0; index < runtime_functions.size(); ++index) {
+            const auto row_offset = static_cast<std::uint64_t>(index) * runtime_function_row_size;
+            const auto row_start = checked_add(*directory_start, row_offset);
+            if (!row_start || !image_.find_memory_region(*row_start, runtime_function_row_size)) {
+                // Ghidra's loader logs and skips a row whose complete structure cannot be placed in mapped memory.
+                continue;
+            }
+            if (!add_data(DataObject{*row_start, runtime_function_row_size, "_IMAGE_RUNTIME_FUNCTION_ENTRY"})) {
+                // References only exist for the successfully created Data CodeUnit, matching PeUtils.createData().
+                continue;
+            }
+
+            const auto& runtime = runtime_functions[index];
+            Reference begin_reference;
+            begin_reference.source = *row_start;
+            begin_reference.target = runtime.begin_va;
+            begin_reference.kind = ReferenceKind::data;
+            static_cast<void>(add_reference(std::move(begin_reference)));
+
+            const auto unwind_reference_source = checked_add(*row_start, 8U);
+            if (unwind_reference_source) {
+                Reference unwind_reference;
+                unwind_reference.source = *unwind_reference_source;
+                unwind_reference.target = runtime.unwind_info_va;
+                unwind_reference.kind = ReferenceKind::data;
+                static_cast<void>(add_reference(std::move(unwind_reference)));
+            }
+        }
+    }
 
     friend class AutoAnalysisManager;
 
@@ -2263,10 +2348,11 @@ public:
         return rebuilt_body_overlap_owner_edit_count_;
     }
 
-    /// Creates a context from an already validated PE image and compiled SLA.
+    /// Creates a context from an already validated PE image and compiled SLA, including loader-owned Listing facts.
     /// Throws `std::runtime_error` when the decoder cannot load the SLA.
     /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
+    /// @post AMD64 `.pdata` structures and IBO32 DATA references are present before an analyzer manager is constructed.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
         : image_(std::move(image)), decoder_(sla_path),
           decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
@@ -2302,6 +2388,7 @@ public:
         for (const auto& symbol : image_.exported_symbols()) {
             external_entries_.insert(symbol.address_va);
         }
+        import_amd64_runtime_function_listing();
     }
 
     /// Prevents copying the owning provider-backed analysis state.
@@ -2510,20 +2597,48 @@ public:
         return options_.respect_execute_flag ? image_.is_executable(address) : image_.is_mapped(address);
     }
 
-    /// Decodes and records one instruction if it is valid executable code.
+    /// Decodes and records one instruction only when its full extent fits the current Listing.
+    /// @param address Preferred virtual address that must satisfy the program Disassembler policy.
+    /// @return True when a new non-overlapping instruction and its references are committed; false for an invalid,
+    /// duplicate, offcut, or overlapping candidate.
+    /// @remarks Normal listings reuse one ordered-map lookup to reject both predecessor offcuts and a later code unit
+    /// inside the decoded extent. Permissive test insertions use the exact overlap index fallback.
     [[nodiscard]] bool disassemble(Address address) {
-        if (instructions_.contains(address)) {
-            return false;
-        }
-        // A Ghidra Listing cannot hold a second instruction start inside an
-        // existing code unit.  This guard is required when EntryPointAnalyzer
-        // receives a whole newly-added memory range rather than one reachable
-        // flow seed.
-        if (is_instruction_offcut(*this, address)) {
+        const auto next_instruction = instructions_.lower_bound(address);
+        if (instruction_code_units_non_overlapping_) {
+            if (next_instruction != instructions_.end() && next_instruction->first == address) {
+                return false;
+            }
+            if (next_instruction != instructions_.begin()) {
+                const auto previous_instruction = std::prev(next_instruction);
+                const auto previous_end = instruction_end(previous_instruction->first,
+                                                          previous_instruction->second.instruction.length);
+                if (previous_end && address <= *previous_end) {
+                    return false;
+                }
+            }
+        } else if (instruction_range_overlaps(address, address)) {
+            // Direct test insertion may create nested overlaps, so the nearest predecessor is not enough to reject
+            // every offcut in that deliberately permissive context.
             return false;
         }
         const auto decoded = decode(address);
-        return decoded && define_instruction(*decoded);
+        if (!decoded) {
+            return false;
+        }
+        const auto decoded_end = instruction_end(decoded->address, decoded->length);
+        if (!decoded_end) {
+            return false;
+        }
+        if (instruction_code_units_non_overlapping_) {
+            if (next_instruction != instructions_.end() && next_instruction->first <= *decoded_end) {
+                // Ghidra's Listing rejects a decoded instruction that would consume bytes starting in another unit.
+                return false;
+            }
+        } else if (instruction_range_overlaps(address, *decoded_end)) {
+            return false;
+        }
+        return define_instruction(*decoded);
     }
 
     /// Follows local branches and fall-through before visiting deferred call targets, reusing completed expansions.
@@ -2825,12 +2940,13 @@ public:
         return true;
     }
 
-    /// Creates the one-byte function that Ghidra's PDB applicator uses before ordinary code analysis runs.
+    /// Creates a one-byte function boundary without inventing Listing instruction evidence.
     /// @param entry Mapped executable procedure entry that has not already been claimed by a function.
-    /// @param name Imported procedure spelling used as the initial primary function name.
+    /// @param name Optional imported or pattern-provided spelling used as the initial primary function name.
     /// @return True when a placeholder was inserted; false for an existing function or an invalid/conflicting entry.
     /// @sideeffects Adds a one-byte body to the function indexes and emits one function-added event without decoding.
-    /// @remarks PDB symbol application must not decide function-body flow; later analysis callbacks own disassembly.
+    /// @remarks PDB import and Function Start Search use placeholders when later callbacks own code discovery or a
+    /// candidate instruction would overlap an existing Listing code unit.
     [[nodiscard]] bool create_function_placeholder(Address entry, std::string name = {}) {
         MutationScope mutation{*this, "function"};
         if (functions_.contains(entry)) {
@@ -2929,6 +3045,24 @@ public:
             static_cast<void>(disassemble_flow(entry));
         }
         if (!instructions_.contains(entry)) {
+            const auto candidate_instruction = decode(entry);
+            std::optional<Address> candidate_end;
+            if (candidate_instruction && candidate_instruction->length != 0U) {
+                const Address trailing_bytes = candidate_instruction->length - 1U;
+                if (trailing_bytes <= std::numeric_limits<Address>::max() - entry) {
+                    candidate_end = entry + trailing_bytes;
+                }
+            }
+            if (candidate_instruction && candidate_end && instruction_range_overlaps(entry, *candidate_end) &&
+                create_function_placeholder(entry, name)) {
+                // Ghidra can create the requested function boundary after its scheduled disassembly is rejected by
+                // an existing code unit. Keep the boundary, but do not leave an impossible overlapping instruction.
+                report_function_candidate_decision(
+                    entry, decision_producer, "accepted",
+                    "instruction_overlap_preserved_one_byte_function_placeholder");
+                mutation.finish("applied");
+                return true;
+            }
             report_function_candidate_decision(entry, decision_producer, "rejected", "entry_disassembly_failed");
             return false;
         }
@@ -3931,8 +4065,139 @@ public:
         return true;
     }
 
-    /// Adds one recovered string and the corresponding listing data object.
-    [[nodiscard]] bool add_string(StringRecord string) {
+    /// Defines one pointer CodeUnit and its automatic DATA relation after validating the complete pointer extent.
+    /// @param address Start of the pointer cell in mapped image memory.
+    /// @param size Pointer width in bytes; callers must use the image's default address width.
+    /// @param target Resolved pointer destination already accepted by the calling analyzer's target policy.
+    /// @return True when pointer data, its resolved value, or the corresponding DATA relation changes.
+    /// @sideeffects Replaces only undefined placeholders, emits data/reference mutations, and preserves unaffected
+    /// undefined prefix and suffix ranges. Existing defined non-pointer data and code are never overwritten.
+    [[nodiscard]] bool add_pointer_data(Address address, std::uint32_t size, Address target) {
+        MutationScope mutation{*this, "pointer_data"};
+        if (size == 0U) {
+            mutation.finish("empty_extent_rejected");
+            return false;
+        }
+        const auto end = checked_add(address, static_cast<std::uint64_t>(size - 1U));
+        if (!end || !image_.find_memory_region(address, size) || instruction_range_overlaps(address, *end)) {
+            mutation.finish("invalid_or_code_overlapping_extent");
+            return false;
+        }
+
+        const auto exact = data_.find(address);
+        const bool exact_pointer = exact != data_.end() && exact->second.type == "pointer" &&
+                                   exact->second.size == size;
+        const auto overlaps = [&](Address data_address, const DataObject& data) {
+            const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
+            return data_end && !(address > *data_end || *end < data_address);
+        };
+        const auto replaceable_overlap = [&](Address data_address, const DataObject& data) {
+            if (!overlaps(data_address, data)) {
+                return true;
+            }
+            return is_undefined_data_type(data.type) ||
+                   (data_address == address && data.type == "pointer" && data.size == size);
+        };
+
+        // Preflight all ordered neighbors before clearing anything so a rejected pointer cannot partially erase
+        // undefined Listing placeholders.
+        const auto first_at_or_after_start = data_.lower_bound(address);
+        if (first_at_or_after_start != data_.begin() &&
+            !replaceable_overlap(std::prev(first_at_or_after_start)->first,
+                                 std::prev(first_at_or_after_start)->second)) {
+            mutation.finish("defined_data_overlap_rejected");
+            return false;
+        }
+        for (auto candidate = first_at_or_after_start;
+             candidate != data_.end() && candidate->first <= *end; ++candidate) {
+            if (!replaceable_overlap(candidate->first, candidate->second)) {
+                mutation.finish("defined_data_overlap_rejected");
+                return false;
+            }
+        }
+
+        bool data_changed{};
+        if (exact_pointer) {
+            if (exact->second.referenced_address != target) {
+                exact->second.referenced_address = target;
+                emit(EventKind::data_added, address);
+                data_changed = true;
+            }
+        } else {
+            std::vector<DataObject> preserved_undefined;
+            std::vector<Address> removed_undefined;
+            const auto preserve_undefined_overlap = [&](Address data_address, const DataObject& data) {
+                if (!is_undefined_data_type(data.type)) {
+                    return;
+                }
+                const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
+                if (!data_end || *data_end < address || data_address > *end) {
+                    return;
+                }
+                removed_undefined.push_back(data_address);
+                if (data_address < address) {
+                    DataObject prefix = data;
+                    prefix.size = static_cast<std::uint32_t>(address - data_address);
+                    prefix.type = "undefined";
+                    prefix.value.clear();
+                    prefix.referenced_address.reset();
+                    preserved_undefined.push_back(std::move(prefix));
+                }
+                if (*data_end > *end) {
+                    DataObject suffix = data;
+                    suffix.address = *end + 1U;
+                    suffix.size = static_cast<std::uint32_t>(*data_end - *end);
+                    suffix.type = "undefined";
+                    suffix.value.clear();
+                    suffix.referenced_address.reset();
+                    preserved_undefined.push_back(std::move(suffix));
+                }
+            };
+            if (first_at_or_after_start != data_.begin()) {
+                const auto previous = std::prev(first_at_or_after_start);
+                preserve_undefined_overlap(previous->first, previous->second);
+            }
+            for (auto candidate = first_at_or_after_start;
+                 candidate != data_.end() && candidate->first <= *end; ++candidate) {
+                preserve_undefined_overlap(candidate->first, candidate->second);
+            }
+            for (const Address removed_address : removed_undefined) {
+                data_.erase(removed_address);
+                emit(EventKind::data_added, removed_address, true);
+            }
+            for (auto& preserved : preserved_undefined) {
+                const Address preserved_address = preserved.address;
+                data_.emplace(preserved_address, std::move(preserved));
+                emit(EventKind::data_added, preserved_address);
+            }
+
+            DataObject pointer{address, size, "pointer"};
+            pointer.referenced_address = target;
+            if (!add_data(std::move(pointer))) {
+                mutation.finish("pointer_data_creation_rejected");
+                return false;
+            }
+            data_changed = true;
+        }
+
+        // Ghidra's CreateDataCmd materializes an automatic DEFAULT DATA reference for a pointer CodeUnit.
+        const bool reference_changed = add_reference(
+            Reference{address, target, ReferenceKind::data, std::nullopt, std::nullopt, FlowOverride::none, false});
+        mutation.finish(data_changed || reference_changed ? "applied" : "duplicate_noop");
+        return data_changed || reference_changed;
+    }
+
+    /// Adds one recovered string after replacing undefined Listing placeholders in its byte range.
+    /// @param string Candidate bytes, encoding, terminator state, and exact inclusive Listing extent.
+    /// @param replaceable_contained_string_end Optional inclusive end of the unpadded candidate. When present, permits
+    /// exactly one existing same-type string strictly inside the candidate whose end equals this address, matching
+    /// Ghidra StringsAnalyzer's opt-in contained-string replacement rule; Reference callers omit this value.
+    /// @return True when a new string and corresponding DataObject are retained; false for invalid input, code or
+    /// defined-data conflicts, an existing string at the same start address, or an ineligible contained string.
+    /// @sideeffects Splits intersected undefined units around the new string, updates ordered Listing indexes, and
+    /// emits removal and addition events for every committed Listing mutation.
+    [[nodiscard]] bool add_string(StringRecord string,
+                                  std::optional<Address> replaceable_contained_string_end = std::nullopt) {
         MutationScope mutation{*this, "string"};
         if (string.size == 0 || string.value.empty() || string.character_width == 0) {
             return false;
@@ -3942,11 +4207,108 @@ public:
             return false;
         }
         const auto duplicate = std::find_if(strings_.begin(), strings_.end(), [&](const StringRecord& existing) {
-            return existing.address == string.address && existing.size >= string.size;
+            return existing.address == string.address;
         });
         if (duplicate != strings_.end()) {
             mutation.finish("duplicate_noop");
             return false;
+        }
+        const auto end = checked_add(string.address, static_cast<std::uint64_t>(string.size - 1U));
+        if (!end || !image_.find_memory_region(string.address, string.size) ||
+            instruction_range_overlaps(string.address, *end)) {
+            mutation.finish("overlap_rejected");
+            return false;
+        }
+        if (replaceable_contained_string_end &&
+            (*replaceable_contained_string_end < string.address || *replaceable_contained_string_end > *end)) {
+            mutation.finish("invalid_replacement_extent");
+            return false;
+        }
+
+        // Ghidra's clearAllUndefined permits a string command to replace undefined code units, but any interpreted
+        // data in the target extent blocks Reference. The standalone Strings analyzer opts into one narrower
+        // exception: an existing same-type suffix string may be replaced when its end equals the raw candidate end.
+        // Preserve only unaffected edges of larger undefined placeholders in either case.
+        std::vector<DataObject> preserved_undefined;
+        std::vector<Address> removed_undefined;
+        std::optional<Address> contained_string_to_replace;
+        const auto consider_data_overlap = [&](Address data_address, const DataObject& data) {
+            const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
+            if (!data_end || *data_end < string.address || data_address > *end) {
+                return true;
+            }
+            if (!is_undefined_data_type(data.type)) {
+                if (!replaceable_contained_string_end || contained_string_to_replace ||
+                    data_address <= string.address || data_address > *replaceable_contained_string_end ||
+                    *data_end != *replaceable_contained_string_end || data.type != string.type ||
+                    data.character_width != string.character_width) {
+                    return false;
+                }
+                const auto existing_string =
+                    std::ranges::find_if(strings_, [data_address](const StringRecord& candidate) {
+                        return candidate.address == data_address;
+                    });
+                if (existing_string == strings_.end() || existing_string->size != data.size ||
+                    existing_string->type != string.type ||
+                    existing_string->character_width != string.character_width) {
+                    return false;
+                }
+                contained_string_to_replace = data_address;
+                return true;
+            }
+            removed_undefined.push_back(data_address);
+            if (data_address < string.address) {
+                DataObject prefix = data;
+                prefix.size = static_cast<std::uint32_t>(string.address - data_address);
+                prefix.type = "undefined";
+                prefix.value.clear();
+                prefix.referenced_address.reset();
+                preserved_undefined.push_back(std::move(prefix));
+            }
+            if (*data_end > *end) {
+                DataObject suffix = data;
+                suffix.address = *end + 1U;
+                suffix.size = static_cast<std::uint32_t>(*data_end - *end);
+                suffix.type = "undefined";
+                suffix.value.clear();
+                suffix.referenced_address.reset();
+                preserved_undefined.push_back(std::move(suffix));
+            }
+            return true;
+        };
+        const auto first_at_or_after_start = data_.lower_bound(string.address);
+        if (first_at_or_after_start != data_.begin() &&
+            !consider_data_overlap(std::prev(first_at_or_after_start)->first,
+                                   std::prev(first_at_or_after_start)->second)) {
+            mutation.finish("overlap_rejected");
+            return false;
+        }
+        for (auto candidate = first_at_or_after_start;
+             candidate != data_.end() && candidate->first <= *end; ++candidate) {
+            if (!consider_data_overlap(candidate->first, candidate->second)) {
+                mutation.finish("overlap_rejected");
+                return false;
+            }
+        }
+
+        // Remove old placeholders only after every conflicting data unit has been rejected, so the update is atomic.
+        for (const Address address : removed_undefined) {
+            data_.erase(address);
+            emit(EventKind::data_added, address, true);
+        }
+        if (contained_string_to_replace) {
+            // The opt-in path mirrors DataUtilities.CLEAR_ALL_CONFLICT_DATA after StringsAnalyzer validates the
+            // contained datatype and shared raw end; Reference keeps the default strict defined-data conflict rule.
+            data_.erase(*contained_string_to_replace);
+            std::erase_if(strings_, [address = *contained_string_to_replace](const StringRecord& existing) {
+                return existing.address == address;
+            });
+            emit(EventKind::data_added, *contained_string_to_replace, true);
+        }
+        for (auto& data : preserved_undefined) {
+            const Address address = data.address;
+            data_.emplace(address, std::move(data));
+            emit(EventKind::data_added, address);
         }
         const Address address = string.address;
         const auto size = string.size;

@@ -63,6 +63,22 @@ namespace {
            kind == ReferenceKind::computed_jump;
 }
 
+/// Indexes non-forwarded export labels for exact local-entry promotion.
+/// @param context Loaded PE and listing state supplying stable exported-name storage.
+/// @return Address-to-name views whose lifetime is bounded by the owning analysis context.
+/// @remarks PE export aliases keep their first parser-order name; callers apply it only to the exact exported entry.
+[[nodiscard]] std::unordered_map<Address, std::string_view> exported_function_names(const AnalysisContext& context) {
+    std::unordered_map<Address, std::string_view> names;
+    const auto& exports = context.image().exported_symbols();
+    names.reserve(exports.size());
+    for (const auto& symbol : exports) {
+        if (!symbol.forwarded && symbol.name && !symbol.name->empty()) {
+            names.try_emplace(symbol.address_va, *symbol.name);
+        }
+    }
+    return names;
+}
+
 } // namespace
 
 /// Returns the EntryPointAnalyzer name and its byte-analysis priority.
@@ -97,6 +113,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     std::size_t non_executable_instructions_added{};
     std::size_t range_external_entry_count{};
     std::size_t external_entry_functions_created{};
+    std::size_t external_entry_function_names_applied{};
     std::size_t non_disassemblable_seeds{};
     std::size_t flow_attempts{};
     std::size_t seeds_with_new_instructions{};
@@ -296,6 +313,17 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         }
     }
     if (!cancelled) {
+        // Ghidra's SymbolTable gives an exported label to the promoted Function. Keep the lookup linear in the number
+        // of PE exports rather than rescanning the export table for every entry candidate.
+        std::unordered_map<Address, std::string_view> exported_names;
+        if (!external_entry_candidates.empty()) {
+            exported_names = exported_function_names(context);
+        }
+        const auto apply_exported_name = [&context, &exported_names](Address entry) {
+            const auto exported_name = exported_names.find(entry);
+            return exported_name != exported_names.end() &&
+                   context.set_function_name(entry, std::string{exported_name->second}, SymbolSource::imported);
+        };
         for (const Address entry : external_entry_candidates) {
             // Ghidra promotes only an exact decoded external entry that no current function body owns.
             if (!context.instructions().contains(entry)) {
@@ -304,6 +332,12 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 continue;
             }
             if (const Function* owner = context.function_containing(entry); owner != nullptr) {
+                if (owner->entry == entry) {
+                    // Provider metadata may have created the exact entry earlier; preserve the stronger PE export
+                    // label on that existing function instead of treating it as an overlap conflict.
+                    external_entry_function_names_applied += apply_exported_name(entry) ? 1U : 0U;
+                    continue;
+                }
                 context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
                                                            "external_entry_is_owned_by_another_function_body",
                                                            owner->entry);
@@ -311,6 +345,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             }
             // EntryPointAnalyzer creates a function only after disassembly produced an instruction at the export.
             if (context.create_function(entry)) {
+                external_entry_function_names_applied += apply_exported_name(entry) ? 1U : 0U;
                 ++external_entry_functions_created;
             }
         }
@@ -447,6 +482,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                    static_cast<std::int64_t>(external_entry_candidates.size()));
     span.attribute("recode.analyzer.external_entry_functions_created",
                    static_cast<std::int64_t>(external_entry_functions_created));
+    span.attribute("recode.analyzer.external_entry_function_names_applied",
+                   static_cast<std::int64_t>(external_entry_function_names_applied));
     span.attribute("recode.analyzer.non_disassemblable_seed_count", static_cast<std::int64_t>(non_disassemblable_seeds));
     span.attribute("recode.analyzer.flow_attempt_count", static_cast<std::int64_t>(flow_attempts));
     span.attribute("recode.analyzer.seeds_decoded", static_cast<std::int64_t>(seeds_with_new_instructions));
@@ -495,6 +532,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                                                static_cast<std::int64_t>(external_entry_candidates.size())},
                               telemetry::Field{"recode.analyzer.external_entry_functions_created",
                                                static_cast<std::int64_t>(external_entry_functions_created)},
+                              telemetry::Field{"recode.analyzer.external_entry_function_names_applied",
+                                               static_cast<std::int64_t>(external_entry_function_names_applied)},
                               telemetry::Field{"recode.analyzer.reused_seed_flow_count",
                                                static_cast<std::int64_t>(reused_seed_flows)},
                               telemetry::Field{"recode.analyzer.single_byte_function_candidate_count",

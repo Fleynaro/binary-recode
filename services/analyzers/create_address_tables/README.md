@@ -25,9 +25,21 @@ pointer cell whose first or fourth byte overlaps such a string.
 Candidate runs stop at the first interior symbol or reference and can resume at
 a later aligned entry. Existing undefined pointer arrays can be replaced while
 undefined bytes outside the accepted table remain represented in the listing.
-Incoming reference destinations are indexed in sorted order and extended when
-table-driven disassembly adds references, so finding the next Ghidra boundary is
-logarithmic instead of rescanning the full reference list for each candidate.
+With offcuts disabled, a pointer to the interior of an existing data CodeUnit
+also truncates the table at that entry, following `AddressTableAnalyzer.checkTable()`;
+the listing snapshot answers this through the same sorted range index used for
+other overlap checks. Dynamically created pointer cells retain their individual
+unit starts so later tables distinguish a pointer-cell start from its interior.
+Incoming reference destinations are indexed in sorted order and extended after
+each newly materialized table and any table-driven disassembly. This makes data
+references created by an earlier table visible to later candidates in the same
+callback, matching Ghidra's live `ReferenceManager` boundary check without
+rescanning the full reference list for each candidate. The same-pass index also
+includes concrete targets from direct memory/address operands on instructions CTA
+decodes itself. Ghidra exposes those operand references as soon as the instruction
+is defined; native `Reference` publishes its reference entities in a later
+callback. CTA records only the boundary in its private index, leaving reference
+entity creation to `Reference`.
 The analyzer emits a bounded start record and 30-second aggregate scan checkpoints
 to Loki, including candidate and acceptance counts, so a watchdog stop still leaves
 progress evidence before its in-flight span can be closed.

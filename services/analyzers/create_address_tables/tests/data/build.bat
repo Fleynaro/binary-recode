@@ -29,6 +29,30 @@ link /nologo test_create_address_tables.obj /OUT:test_create_address_tables.exe 
     /INCREMENTAL:NO /DEBUG:NONE /Brepro
 if errorlevel 1 exit /b 1
 
-del /q test_create_address_tables.obj test_create_address_tables.lib test_create_address_tables.exp >nul 2>&1
-echo Built test_create_address_tables.exe
+cl /nologo /c test_create_address_tables_offcut.cpp /Fo:test_create_address_tables_offcut.obj ^
+    /O1 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- ^
+    /W4 /WX /Brepro
+if errorlevel 1 exit /b 1
+
+link /nologo test_create_address_tables_offcut.obj /OUT:test_create_address_tables_offcut.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:offcut_fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF ^
+    /INCREMENTAL:NO /DEBUG:NONE /Brepro
+if errorlevel 1 exit /b 1
+
+cl /nologo /c test_create_address_tables_reference_boundary.cpp /Fo:test_create_address_tables_reference_boundary.obj ^
+    /O1 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- ^
+    /W4 /WX /Brepro
+if errorlevel 1 exit /b 1
+
+link /nologo test_create_address_tables_reference_boundary.obj /OUT:test_create_address_tables_reference_boundary.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:reference_boundary_fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF ^
+    /INCREMENTAL:NO /DEBUG:NONE /Brepro
+if errorlevel 1 exit /b 1
+
+del /q test_create_address_tables.obj test_create_address_tables_offcut.obj ^
+    test_create_address_tables_reference_boundary.obj test_create_address_tables.lib ^
+    test_create_address_tables_offcut.lib test_create_address_tables_reference_boundary.lib ^
+    test_create_address_tables.exp test_create_address_tables_offcut.exp ^
+    test_create_address_tables_reference_boundary.exp >nul 2>&1
+echo Built all Create Address Tables fixture executables
 exit /b 0

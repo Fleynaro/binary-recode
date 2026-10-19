@@ -64,8 +64,10 @@ namespace {
 struct IncomingReferenceIndex {
     /// Destinations of all references, used to split runs at referenced interior table cells.
     std::unordered_set<Address> destinations;
-    /// Sorted distinct reference destinations used for logarithmic next-boundary queries.
+    /// Sorted distinct reference destinations present before this analyzer pass starts.
     std::vector<Address> sorted_destinations;
+    /// Newly emitted destinations kept ordered so each later table sees live boundaries without re-sorting the snapshot.
+    std::set<Address> incremental_sorted_destinations;
     /// Destinations reached by instruction fall-through, which Ghidra rejects as pointer targets.
     std::unordered_set<Address> fallthrough_destinations;
     /// Function-interior destinations with a data or direct-jump reference, allowed as shared routines.
@@ -84,6 +86,8 @@ struct TableScanCounters {
     std::size_t invalid_targets{};
     /// Candidate cells rejected by code, function-interior, or fall-through checks.
     std::size_t target_collisions{};
+    /// Candidate cells rejected because their decoded target points inside a defined data CodeUnit.
+    std::size_t target_data_offcuts{};
     /// Runs stopped because an interior pointer cell already had an incoming reference.
     std::size_t referenced_interiors{};
     /// Runs stopped because adjacent targets exceeded the configured maximum distance.
@@ -234,6 +238,8 @@ struct ListingConflictIndex {
     ListingByteCoverageIndex added_instruction_bytes;
     /// Pointer bytes materialized after the initial snapshot by accepted address tables.
     ListingByteCoverageIndex added_pointer_data_bytes;
+    /// Starts of pointer CodeUnits created during this pass, separating valid cell starts from offcuts.
+    std::unordered_set<Address> added_pointer_data_starts;
     /// Address-table body bytes added during this scan, used to avoid rediscovering shifted starts within them.
     ListingByteCoverageIndex added_address_table_bytes;
 
@@ -317,15 +323,24 @@ struct ListingConflictIndex {
         return added_instruction_bytes.add_range(start, start + static_cast<Address>(length - 1U));
     }
 
-    /// Records pointer-data bytes created by one accepted address table.
+    /// Records pointer-data units created by one accepted address table.
     /// @param start First pointer-cell byte in the table.
-    /// @param byte_length Total pointer-cell byte count; zero and overflowing ranges are rejected.
+    /// @param byte_length Total pointer-cell byte count; zero, partial-cell, and overflowing ranges are rejected.
+    /// @param pointer_size Width of each distinct pointer CodeUnit; it must divide the complete byte range.
     /// @return True when the complete range was indexed; false for invalid bounds.
-    [[nodiscard]] bool add_pointer_data(Address start, std::uint64_t byte_length) {
-        if (byte_length == 0U || byte_length - 1U > std::numeric_limits<Address>::max() - start) {
+    [[nodiscard]] bool add_pointer_data(Address start, std::uint64_t byte_length, std::uint32_t pointer_size) {
+        if (pointer_size == 0U || byte_length == 0U || byte_length % pointer_size != 0U ||
+            byte_length - 1U > std::numeric_limits<Address>::max() - start) {
             return false;
         }
-        return added_pointer_data_bytes.add_range(start, start + byte_length - 1U);
+        if (!added_pointer_data_bytes.add_range(start, start + byte_length - 1U)) {
+            return false;
+        }
+        // Ghidra creates one pointer CodeUnit per table entry, so each cell start remains a valid destination.
+        for (std::uint64_t offset = 0U; offset < byte_length; offset += pointer_size) {
+            added_pointer_data_starts.insert(start + offset);
+        }
+        return true;
     }
 
     /// Records a table body accepted during the active scan so nested starts cannot claim its bytes again.
@@ -383,7 +398,58 @@ struct ListingConflictIndex {
         return data.contains_if(address, [](const ListingRange&) { return true; }) ||
                added_pointer_data_bytes.contains(address);
     }
+
+    /// Reports whether an address lies inside an existing data CodeUnit rather than at its first byte.
+    /// @param address Destination address to check against initial and newly created data units.
+    /// @return True when the address is an offcut of a data unit; false for undefined bytes or unit starts.
+    [[nodiscard]] bool contains_data_offcut(Address address) const {
+        return data.contains_if(address, [&](const ListingRange& range) { return range.start < address; }) ||
+               (added_pointer_data_bytes.contains(address) && !added_pointer_data_starts.contains(address));
+    }
 };
+
+/// Resolves a concrete absolute memory operand that Ghidra's disassembler publishes as a reference destination.
+/// @param context Analysis listing and PE map used to distinguish VAs from supported RVAs.
+/// @param operand Decoded address or memory operand; register-relative expressions are intentionally rejected.
+/// @return Mapped target address, or no value when the operand does not name one concrete mapped location.
+[[nodiscard]] std::optional<Address> disassembled_reference_target(const AnalysisContext& context,
+                                                                   const sleigh_runtime::Operand& operand) {
+    std::uint64_t encoded_address{};
+    if (operand.value) {
+        encoded_address = *operand.value;
+    } else {
+        const std::string_view text = operand.text;
+        const auto open_bracket = text.find('[');
+        const auto close_bracket = text.find(']', open_bracket == std::string_view::npos ? 0U : open_bracket + 1U);
+        if (open_bracket == std::string_view::npos || close_bracket == std::string_view::npos) {
+            return std::nullopt;
+        }
+        auto expression = text.substr(open_bracket + 1U, close_bracket - open_bracket - 1U);
+        const auto first = expression.find_first_not_of(" \t");
+        const auto last = expression.find_last_not_of(" \t");
+        if (first == std::string_view::npos || last == std::string_view::npos) {
+            return std::nullopt;
+        }
+        expression = expression.substr(first, last - first + 1U);
+        if (!expression.starts_with("0x")) {
+            // A register-relative operand such as [rip + 0x20] is not an absolute target without decoder metadata.
+            return std::nullopt;
+        }
+        const auto parsed = std::from_chars(expression.data() + 2U, expression.data() + expression.size(),
+                                            encoded_address, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != expression.data() + expression.size()) {
+            return std::nullopt;
+        }
+    }
+    if (context.image().find_memory_region(encoded_address)) {
+        return encoded_address;
+    }
+    const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(encoded_address));
+    if (translated && context.image().find_memory_region(*translated)) {
+        return *translated;
+    }
+    return std::nullopt;
+}
 
 /// Reads one little-endian PE pointer from a mapped address.
 [[nodiscard]] std::optional<std::uint64_t> read_pointer(const AnalysisContext& context, Address address,
@@ -522,13 +588,20 @@ struct ListingConflictIndex {
         }
         const auto target = CreateAddressTablesAnalyzer::resolve_pointer_target(context.image(), *raw, pointer_size,
                                                                                 options.address_table_pointer_shift);
-        if (!target || *target < options.address_table_minimum_pointer_address ||
-            *target % std::max<std::uint32_t>(1U, options.address_table_pointer_alignment) != 0U ||
-            has_target_collision(context, *target, options.address_table_allow_offcuts, references)) {
+        const bool invalid_target = !target || *target < options.address_table_minimum_pointer_address ||
+                                    *target % std::max<std::uint32_t>(1U, options.address_table_pointer_alignment) !=
+                                        0U;
+        const bool data_offcut = target && !options.address_table_allow_offcuts &&
+                                 listing.contains_data_offcut(*target);
+        const bool target_collision = target && !invalid_target &&
+                                      has_target_collision(context, *target, options.address_table_allow_offcuts,
+                                                          references);
+        if (invalid_target || data_offcut || target_collision) {
             if (counters != nullptr) {
-                if (!target || *target < options.address_table_minimum_pointer_address ||
-                    *target % std::max<std::uint32_t>(1U, options.address_table_pointer_alignment) != 0U) {
+                if (invalid_target) {
                     ++counters->invalid_targets;
+                } else if (data_offcut) {
+                    ++counters->target_data_offcuts;
                 } else {
                     ++counters->target_collisions;
                 }
@@ -581,6 +654,12 @@ struct ListingConflictIndex {
                                                          references.sorted_destinations.end(), start);
             if (next_reference != references.sorted_destinations.end()) {
                 consider_boundary(*next_reference);
+            }
+            // AddressTable.makeTable publishes pointer references while the analyzer is running; their sorted side
+            // index is maintained separately so repeated table commits do not re-sort the large initial snapshot.
+            const auto next_incremental_reference = references.incremental_sorted_destinations.upper_bound(start);
+            if (next_incremental_reference != references.incremental_sorted_destinations.end()) {
+                consider_boundary(*next_incremental_reference);
             }
             for (const auto& symbol : context.symbols()) {
                 consider_boundary(symbol.address);
@@ -908,15 +987,20 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     }
     IncomingReferenceIndex incoming_references;
     std::size_t indexed_reference_count = 0U;
+    bool initial_reference_index_ready = false;
     const AnalysisContext& snapshot_source = context;
     const auto refresh_reference_index = [&] {
-        // AnalysisContext appends references as instructions are discovered, so only new targets need indexing.
+        // AnalysisContext appends references as tables and instructions are discovered, so only new targets need indexing.
         const auto& references = snapshot_source.references();
         bool destinations_changed = false;
         while (indexed_reference_count < references.size()) {
             const auto& reference = references[indexed_reference_count];
             if (incoming_references.destinations.insert(reference.target).second) {
-                incoming_references.sorted_destinations.push_back(reference.target);
+                if (initial_reference_index_ready) {
+                    incoming_references.incremental_sorted_destinations.insert(reference.target);
+                } else {
+                    incoming_references.sorted_destinations.push_back(reference.target);
+                }
                 destinations_changed = true;
             }
             if (reference.kind == ReferenceKind::fallthrough) {
@@ -930,7 +1014,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             }
             ++indexed_reference_count;
         }
-        if (destinations_changed) {
+        if (destinations_changed && !initial_reference_index_ready) {
             std::sort(incoming_references.sorted_destinations.begin(), incoming_references.sorted_destinations.end());
             incoming_references.sorted_destinations.erase(
                 std::unique(incoming_references.sorted_destinations.begin(),
@@ -986,6 +1070,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         refresh_reference_index();
         listing_conflicts.rebuild(snapshot_source);
     }
+    // The base snapshot is immutable after this point; later table materializations use the incremental ordered set.
+    initial_reference_index_ready = true;
     span.attribute("recode.analyzer.snapshot_index_parallel", parallel_index_build);
     std::unordered_set<Address> existing_address_table_bookmarks;
     existing_address_table_bookmarks.reserve(context.bookmarks().size());
@@ -1001,9 +1087,27 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             if (!listing_conflicts.add_instruction(address, length)) {
                 throw std::logic_error("A decoded instruction range could not be added to the address-table index.");
             }
+            const auto decoded = context.instructions().find(address);
+            if (decoded == context.instructions().end() || decoded->second.instruction.mnemonic == "LEA") {
+                // LEA computes an address but Ghidra does not publish a reference for its x86 address operand.
+                return;
+            }
+            for (const auto& operand : decoded->second.instruction.operands) {
+                if (operand.kind != sleigh_runtime::OperandKind::memory &&
+                    operand.kind != sleigh_runtime::OperandKind::address) {
+                    continue;
+                }
+                const auto target = disassembled_reference_target(context, operand);
+                if (target && incoming_references.destinations.insert(*target).second) {
+                    // Ghidra's disassembler adds explicit operand references as code is defined; retain the same
+                    // same-pass boundary even though native Reference publishes the Reference entity later.
+                    incoming_references.incremental_sorted_destinations.insert(*target);
+                }
+            }
         };
     span.attribute("recode.analyzer.unique_reference_destination_count",
-                   static_cast<std::int64_t>(incoming_references.sorted_destinations.size()));
+                   static_cast<std::int64_t>(incoming_references.sorted_destinations.size() +
+                                             incoming_references.incremental_sorted_destinations.size()));
     const auto scan_started_at = std::chrono::steady_clock::now();
     auto next_progress_log_at = scan_started_at + std::chrono::seconds{30};
     std::size_t progress_checkpoint_count = 0U;
@@ -1020,7 +1124,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                               telemetry::Field{"recode.analyzer.snapshot_index_worker_count",
                                                static_cast<std::int64_t>(parallel_index_build ? 2U : 1U)},
                               telemetry::Field{"recode.analyzer.reference_destination_count",
-                                               static_cast<std::int64_t>(incoming_references.sorted_destinations.size())}});
+                                               static_cast<std::int64_t>(incoming_references.sorted_destinations.size() +
+                                                                         incoming_references.incremental_sorted_destinations.size())}});
     std::size_t scanned_cells = 0;
     std::size_t unaligned_cells = 0;
     std::size_t main_listing_conflicts = 0;
@@ -1144,13 +1249,16 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 // AddressTable materialization changes only data bytes. The added primary range is pointer data,
                 // which preserves the pointer-tolerant conflict result while making new data coverage visible to
                 // code-target checks.
-                if (!listing_conflicts.add_pointer_data(start, primary_size)) {
+                if (!listing_conflicts.add_pointer_data(start, primary_size, pointer_size)) {
                     throw std::logic_error("An accepted address-table range could not be added to the listing index.");
                 }
                 const auto indexed_table_size = primary_size + secondary_index_size;
                 if (!listing_conflicts.add_address_table(start, indexed_table_size)) {
                     throw std::logic_error("An accepted address-table body could not be added to the ownership index.");
                 }
+                // Ghidra's ReferenceManager sees each pointer edge as soon as makeTable commits it. Refresh here so a
+                // later candidate in this same pass stops at a cell targeted by the table just materialized.
+                refresh_reference_index();
                 target_entries += targets.size();
                 if (context.options().address_table_create_bookmarks && context.options().create_analysis_bookmarks) {
                     if (context.add_bookmark(Bookmark{
@@ -1235,6 +1343,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                    static_cast<std::int64_t>(table_counters.relocation_rejections));
     span.attribute("recode.analyzer.invalid_targets", static_cast<std::int64_t>(table_counters.invalid_targets));
     span.attribute("recode.analyzer.target_collisions", static_cast<std::int64_t>(table_counters.target_collisions));
+    span.attribute("recode.analyzer.target_data_offcuts",
+                   static_cast<std::int64_t>(table_counters.target_data_offcuts));
     span.attribute("recode.analyzer.referenced_interiors", static_cast<std::int64_t>(table_counters.referenced_interiors));
     span.attribute("recode.analyzer.distance_rejections", static_cast<std::int64_t>(table_counters.distance_rejections));
     span.attribute("recode.analyzer.validated_targets", static_cast<std::int64_t>(table_counters.accepted_targets));

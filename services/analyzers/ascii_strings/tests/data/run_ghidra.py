@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 
 ANALYZER_NAME = "ASCII Strings"
 DEPENDENCIES: tuple[str, ...] = ()
-POSITIVE_SYMBOLS = ("ascii_welcome", "ascii_protocol")
+POSITIVE_SYMBOLS = ("ascii_welcome", "ascii_protocol", "ascii_alignment_probe", "ascii_wide_text")
 NEGATIVE_SYMBOLS = ("ascii_short", "ascii_unterminated", "ascii_non_ascii")
 
 
@@ -21,25 +22,87 @@ def address_text(address) -> str:
 
 
 def configure_analysis(project, program) -> list[str]:
-    """Disable unrelated boolean analyzers and enable the target plus dependencies."""
+    """Toggle only root analyzer switches and preserve nested analyzer settings.
+
+    Args:
+        project: Project whose analyzer enablement options will be changed.
+        program: Imported fixture whose analysis options are being configured.
+
+    Returns:
+        Sorted names of enabled root analyzers.
+    """
     from ghidra.framework.options import OptionType
 
     options = project.getAnalysisOptions(program)
     wanted = {ANALYZER_NAME, *DEPENDENCIES}
     for name in options.getOptionNames():
-        if options.getType(name) == OptionType.BOOLEAN_TYPE:
-            options.setBoolean(name, str(name) in wanted)
+        rendered_name = str(name)
+        # Analyzer-owned booleans such as "Create Strings Containing References" are nested and must keep Ghidra's defaults.
+        if "." not in rendered_name and options.getType(name) == OptionType.BOOLEAN_TYPE:
+            options.setBoolean(name, rendered_name in wanted)
     return sorted(
         str(name)
         for name in options.getOptionNames()
-        if options.getType(name) == OptionType.BOOLEAN_TYPE
+        if "." not in str(name)
+        and options.getType(name) == OptionType.BOOLEAN_TYPE
         and options.getBoolean(name, False)
     )
+
+
+def string_option_facts(project, program) -> dict[str, object]:
+    """Read the effective Ghidra string thresholds so alignment results have reproducible settings.
+
+    Args:
+        project: Project whose analysis options supplied the analyzer configuration.
+        program: Imported fixture whose analyzer options are being inspected.
+
+    Returns:
+        The effective minimum length, termination gate, and start/end alignments.
+    """
+    options = project.getAnalysisOptions(program).getOptions(ANALYZER_NAME)
+    return {
+        "minimum_length": str(options.getValueAsString("Minimum String Length")),
+        "require_null_termination": bool(options.getBoolean("Require Null Termination", True)),
+        "start_alignment": str(options.getValueAsString("String Start Alignment")),
+        "end_alignment": int(options.getInt("String end alignment", 4)),
+        "create_strings_containing_existing_strings": bool(
+            options.getBoolean("Create Strings Containing Existing Strings", True)
+        ),
+        "create_strings_containing_references": bool(
+            options.getBoolean("Create Strings Containing References", True)
+        ),
+        "search_only_accessible_memory_blocks": bool(
+            options.getBoolean("Search Only in Accessible Memory Blocks", True)
+        ),
+    }
 
 
 def fixture_symbol(program, name):
     """Find one exported fixture symbol by its stable C-linkage name."""
     return next(iter(program.getSymbolTable().getGlobalSymbols(name)), None)
+
+
+def create_alignment_barrier(program):
+    """Place defined data in the protocol string's alignment bytes to test Ghidra's range boundary.
+
+    Args:
+        program: Imported fixture whose Listing receives the one-byte barrier before analysis.
+
+    Returns:
+        Address of the defined byte occupying the first candidate padding byte.
+
+    Raises:
+        RuntimeError: If the exported protocol-string symbol is absent.
+    """
+    from ghidra.program.model.data import ByteDataType
+
+    symbol = fixture_symbol(program, "ascii_protocol")
+    if symbol is None:
+        raise RuntimeError("Fixture symbol was not imported: ascii_protocol")
+    # The terminating NUL follows the 52 visible bytes; the next zero byte is the first possible pad byte.
+    padding_start = symbol.getAddress().add(len("Ghidra ASCII string analysis discovers readable data") + 1)
+    program.getListing().createData(padding_start, ByteDataType.dataType)
+    return padding_start
 
 
 def fixture_string_facts(program):
@@ -55,11 +118,47 @@ def fixture_string_facts(program):
             data = listing.getDataAt(address)
             defined = data is not None and data.isDefined()
             data_type = str(data.getDataType()) if defined else "undefined"
-            is_string = defined and "string" in str(data.getDataType().getName()).lower()
+            data_type_name = str(data.getDataType().getName()).lower() if defined else ""
+            is_string = defined and ("string" in data_type_name or "unicode" in data_type_name)
             value = str(data.getValue()) if is_string else ""
             end = int(data.getMaxAddress().getOffset()) if defined else int(address.getOffset())
             rows.append((expected, name, int(address.getOffset()), end, defined, data_type, value, is_string))
     return sorted(rows, key=lambda row: row[2])
+
+
+def alignment_probe_padding_state(program) -> dict[str, object]:
+    """Capture the byte and Listing unit immediately after the isolated probe terminator.
+
+    Args:
+        program: Imported or analyzed fixture whose Listing and memory are inspected.
+
+    Returns:
+        The candidate padding byte and its current code-unit type/defined state.
+    """
+    from ghidra.program.model.listing import Data
+
+    symbol = fixture_symbol(program, "ascii_alignment_probe")
+    if symbol is None:
+        raise RuntimeError("Fixture symbol was not imported: ascii_alignment_probe")
+    padding_address = symbol.getAddress().add(len("Ghidra") + 1)
+    unit = program.getListing().getCodeUnitContaining(padding_address)
+    state: dict[str, object] = {
+        "address": address_text(padding_address),
+        "byte": f"0x{program.getMemory().getByte(padding_address) & 0xFF:02X}",
+    }
+    if unit is None:
+        state["unit"] = "none"
+    elif isinstance(unit, Data):
+        state["unit"] = "Data"
+        state["defined"] = bool(unit.isDefined())
+        state["datatype"] = str(unit.getDataType().getName())
+        state["unit_start"] = address_text(unit.getAddress())
+        state["unit_end"] = address_text(unit.getMaxAddress())
+    else:
+        state["unit"] = type(unit).__name__
+        state["unit_start"] = address_text(unit.getAddress())
+        state["unit_end"] = address_text(unit.getMaxAddress())
+    return state
 
 
 def delta_section(before, after) -> list[str]:
@@ -108,8 +207,30 @@ def string_table(rows):
     ]
 
 
-def write_report(output_path: Path, input_path: Path, enabled: list[str], before, after) -> None:
-    """Write fixture-owned positive strings and retained negative-control context."""
+def write_report(
+    output_path: Path,
+    input_path: Path,
+    enabled: list[str],
+    before,
+    after,
+    alignment_barrier,
+    string_options,
+    padding_before,
+    padding_after,
+) -> None:
+    """Write the generated behavioral report for string matches and the alignment boundary.
+
+    Args:
+        output_path: Destination Markdown file.
+        input_path: Executable fixture analyzed by Ghidra.
+        enabled: Boolean analyzers enabled for the temporary project.
+        before: Fixture symbol facts captured before target analysis.
+        after: Fixture symbol facts captured after target analysis.
+        alignment_barrier: Optional address of the pre-defined byte that limits protocol string padding.
+        string_options: Effective Ghidra string settings read from the selected analyzer.
+        padding_before: Candidate alignment byte state immediately before analysis.
+        padding_after: Candidate alignment byte state immediately after analysis.
+    """
     lines = [
         "# ASCII Strings Behavioral Fixture",
         "",
@@ -123,8 +244,19 @@ def write_report(output_path: Path, input_path: Path, enabled: list[str], before
         "## Analysis Configuration",
         "",
         f"- **Enabled boolean analyzers:** `{', '.join(enabled)}`",
-        "- **Minimum string length:** `5` (authoritative default)",
-        "- **Require null termination:** `true` (authoritative default)",
+        f"- **Minimum string length:** `{string_options['minimum_length']}`",
+        f"- **Require null termination:** `{str(string_options['require_null_termination']).lower()}`",
+        f"- **String start alignment:** `{string_options['start_alignment']}`",
+        f"- **String end alignment:** `{string_options['end_alignment']}`",
+        f"- **Create strings containing existing strings:** `{str(string_options['create_strings_containing_existing_strings']).lower()}`",
+        f"- **Create strings containing references:** `{str(string_options['create_strings_containing_references']).lower()}`",
+        f"- **Search only accessible memory blocks:** `{str(string_options['search_only_accessible_memory_blocks']).lower()}`",
+        f"- **Defined alignment barrier:** `{address_text(alignment_barrier) if alignment_barrier is not None else 'none'}`",
+        "",
+        "## Isolated end-alignment probe",
+        "",
+        f"- **Candidate padding before analysis:** `{padding_before}`",
+        f"- **Candidate padding after analysis:** `{padding_after}`",
         "",
         "## Before target analysis",
         "",
@@ -173,10 +305,26 @@ def write_report(output_path: Path, input_path: Path, enabled: list[str], before
 
 
 def main() -> int:
-    """Create, save, reopen, analyze, report, and cleanly close the temporary project."""
+    """Create, analyze, report, and close a temporary Ghidra project for the ASCII fixture.
+
+    Returns:
+        Process exit status; zero means the configured positive and negative controls passed.
+
+    Raises:
+        RuntimeError: If import, analyzer setup, or fixture assertions fail.
+    """
     fixture_dir = Path(__file__).resolve().parent
-    input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_ascii_strings.exe"
-    output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_ascii_strings.md"
+    parser = argparse.ArgumentParser(description="Run the focused Ghidra ASCII Strings fixture.")
+    parser.add_argument("input", nargs="?", type=Path, default=fixture_dir / "test_ascii_strings.exe")
+    parser.add_argument("output", nargs="?", type=Path, default=fixture_dir / "test_ascii_strings.md")
+    parser.add_argument(
+        "--define-alignment-barrier",
+        action="store_true",
+        help="Define a byte in ascii_protocol's end padding to test a Listing conflict.",
+    )
+    arguments = parser.parse_args(sys.argv[1:])
+    input_path = arguments.input.resolve()
+    output_path = arguments.output.resolve()
     if not input_path.is_file():
         print(f"Input file does not exist: {input_path}", file=sys.stderr)
         return 2
@@ -204,15 +352,29 @@ def main() -> int:
         enabled = configure_analysis(project, program)
         if ANALYZER_NAME not in enabled:
             raise RuntimeError(f"Target analyzer was not enabled: {enabled}")
-        # Configuration is the only prerequisite for this data-scan analyzer.
+        alignment_barrier = create_alignment_barrier(program) if arguments.define_alignment_barrier else None
+        effective_string_options = string_option_facts(project, program)
+        # The default run matches a clean Listing; the optional barrier isolates conflict handling.
         before = fixture_string_facts(program)
+        padding_before = alignment_probe_padding_state(program)
         project.analyze(program)
         after = fixture_string_facts(program)
+        padding_after = alignment_probe_padding_state(program)
         if not all(row[7] for row in after if row[0] == "positive"):
             raise RuntimeError(f"Not all positive fixture strings were created: before={before}, after={after}")
         if any(row[7] for row in after if row[0] == "negative"):
             raise RuntimeError(f"A negative fixture string was accepted: before={before}, after={after}")
-        write_report(output_path, input_path, enabled, before, after)
+        write_report(
+            output_path,
+            input_path,
+            enabled,
+            before,
+            after,
+            alignment_barrier,
+            effective_string_options,
+            padding_before,
+            padding_after,
+        )
         project.save(program)
         print(f"[+] Wrote {output_path}")
     finally:

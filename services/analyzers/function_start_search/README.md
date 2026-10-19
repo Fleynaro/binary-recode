@@ -31,6 +31,9 @@ restricted to executable memory, rejected when already functions, and
 materialized through the same flow-based function creation path. Pattern
 indexes are retained in bookmark comments. The compiled provider profiles
 currently limit execution to architectures for which an SLA is available.
+When a valid pattern mark starts a decoded instruction whose extent would cross
+an existing Listing instruction, the analyzer preserves Ghidra's one-byte
+function boundary without publishing the overlapping instruction.
 
 Golden evidence: [`tests/data/`](tests/data/).
 

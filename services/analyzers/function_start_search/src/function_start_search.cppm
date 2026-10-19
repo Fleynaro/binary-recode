@@ -24,7 +24,7 @@ public:
     /// Returns the byte-analysis pattern analyzer contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Validates candidates, disassembles them, and creates functions.
+    /// Validates candidates, disassembles non-overlapping code, and creates functions or one-byte boundaries.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 
@@ -950,6 +950,42 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
             if (properties.thunk)
                 static_cast<void>(context.set_function_thunk(address, true));
             continue;
+        }
+        if (!context.instructions().contains(address)) {
+            const auto candidate_instruction = context.decode(address);
+            std::optional<Address> candidate_end;
+            if (candidate_instruction && candidate_instruction->length != 0U) {
+                const Address trailing_bytes = candidate_instruction->length - 1U;
+                if (trailing_bytes <= std::numeric_limits<Address>::max() - address) {
+                    candidate_end = address + trailing_bytes;
+                }
+            }
+            if (candidate_instruction && candidate_end &&
+                context.instruction_range_overlaps(address, *candidate_end)) {
+                // FunctionStartAction schedules disassembly and function creation independently. If another
+                // Listing instruction begins inside this candidate's byte sequence, Ghidra keeps a one-byte
+                // function boundary but cannot commit the overlapping instruction; preserve that placeholder.
+                const bool created = context.create_function_placeholder(
+                    address, properties.label.value_or(std::string{}));
+                if (created) {
+                    if (properties.no_return)
+                        static_cast<void>(context.set_function_no_return(address, true));
+                    if (properties.thunk)
+                        static_cast<void>(context.set_function_thunk(address, true));
+                    if (context.options().create_analysis_bookmarks) {
+                        static_cast<void>(context.add_bookmark(
+                            Bookmark{address, "Function Start Search", "Match pattern " + std::to_string(pattern_index)}));
+                    }
+                    context.report_function_candidate_decision(
+                        address, "Function Start Search", "accepted",
+                        "instruction_overlap_preserved_one_byte_function_placeholder");
+                } else {
+                    context.report_function_candidate_decision(
+                        address, "Function Start Search", "rejected",
+                        "instruction_overlap_placeholder_creation_failed");
+                }
+                continue;
+            }
         }
         static_cast<void>(context.disassemble_flow(address, &cancellation));
         if (!context.instructions().contains(address)) {

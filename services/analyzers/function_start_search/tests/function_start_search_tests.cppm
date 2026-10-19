@@ -63,5 +63,43 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     }));
 }
 
+/// Verifies Function Start Search preserves Ghidra's one-byte function when a decoded candidate would cross an
+/// already-defined instruction owned by the function immediately after it. The fixture encodes a REX prefix at the
+/// candidate address and the remaining MOV bytes at the existing function entry, so accepting the alternate decode
+/// would create an impossible overlapping Listing instruction.
+TEST(FunctionStartSearchAnalyzerTest, KeepsOneBytePlaceholderWhenCandidateDecodeOverlapsNextFunction) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto owner_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_overlap_owner"; });
+    ASSERT_NE(owner_export, context.image().exported_symbols().end());
+    const Address owner_entry = owner_export->address_va;
+    ASSERT_GT(owner_entry, 0U);
+    const Address candidate_entry = owner_entry - 1U;
+
+    // The owner establishes Listing code at the candidate instruction's second byte, matching the GTA5 differential.
+    ASSERT_TRUE(context.create_function(owner_entry, "body_overlap_owner"));
+    const auto alternate_decode = context.decode(candidate_entry);
+    ASSERT_TRUE(alternate_decode.has_value()) << alternate_decode.error().message;
+    ASSERT_EQ(alternate_decode->length, 5U);
+    ASSERT_TRUE(context.instructions().contains(owner_entry));
+    ASSERT_FALSE(context.instructions().contains(candidate_entry));
+    EXPECT_FALSE(context.disassemble(candidate_entry));
+    ASSERT_FALSE(context.instructions().contains(candidate_entry));
+    ASSERT_TRUE(context.mark_potential_function_start(candidate_entry, 999U));
+
+    // Invoke the main pass directly so only the seeded candidate is materialized; no unrelated fixture patterns run.
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const Function* candidate = context.function_at(candidate_entry);
+    ASSERT_NE(candidate, nullptr);
+    EXPECT_EQ(candidate->body_ranges, (std::vector<AddressRange>{{candidate_entry, candidate_entry}}));
+    EXPECT_TRUE(candidate->instruction_starts.empty());
+    EXPECT_FALSE(context.instructions().contains(candidate_entry));
+    EXPECT_TRUE(context.instructions().contains(owner_entry));
+}
+
 } // namespace
 } // namespace recode::analyzer::tests

@@ -1,7 +1,7 @@
 {
   "$schema": "./analyzer_config.schema.json",
   "profile": "default",
-  "description": "Differential stage 3: the exact four-analyzer baseline plus Reference. Ghidra Reference nested options remain at OperandReferenceAnalyzer.java defaults: ASCII and Unicode strings, pointers, relocation guidance, subroutine checks, and address tables enabled; string alignment and switch-table references disabled; minimum string length 5; address-table alignment 1; table-size threshold derived from the program; execute-flag checks enabled.",
+  "description": "Differential stage 3: the exact four-analyzer baseline plus Reference. Ghidra Reference nested options are explicit: ASCII and Unicode strings, pointers, relocation guidance, subroutine checks, and address tables enabled; string alignment and switch-table references disabled; minimum string length 5; address-table alignment 1; table-size threshold derived from the program; execute-flag checks enabled.",
   "repeat_count": 1,
   "allowed_oracle_errors": 1000000,
   "require_all_functions": true,
@@ -34,6 +34,13 @@
     "address_table_create_bookmarks": true,
     "address_table_auto_label": false,
     "address_table_relocation_guide": true,
-    "address_table_allow_offcuts": false
+    "address_table_allow_offcuts": false,
+    "reference_ascii_strings": true,
+    "reference_unicode_strings": true,
+    "reference_pointer_references": true,
+    "reference_relocation_guide": true,
+    "reference_align_strings": false,
+    "reference_minimum_string_length": 5,
+    "reference_pointer_alignment": 1
   }
 }

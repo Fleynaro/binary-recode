@@ -29,6 +29,7 @@ TEST(AnalyzerRegistryTest, RejectsDuplicateNames) {
 TEST(AutoAnalysisManagerTest, SchedulesPriorityAndNewEvents) {
     auto context = load_fixture("disassemble_entry_points");
     context.options() = {};
+    const std::size_t loader_data_count = context.data().size();
     std::vector<std::string> order;
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<RecordingAnalyzer>("late", 300, order));
@@ -38,7 +39,8 @@ TEST(AutoAnalysisManagerTest, SchedulesPriorityAndNewEvents) {
     ASSERT_EQ(order.size(), 2U);
     EXPECT_EQ(order[0], "early");
     EXPECT_EQ(order[1], "late");
-    EXPECT_EQ(context.data().size(), 1U);
+    // Loader-owned .pdata code units exist before analyzer scheduling and must not be mistaken for emitted data.
+    EXPECT_EQ(context.data().size(), loader_data_count + 1U);
 }
 
 /// Verifies analyzer exceptions remain visible and mark the run incomplete.
@@ -57,6 +59,7 @@ TEST(AutoAnalysisManagerTest, ReportsAnalyzerErrors) {
 TEST(AutoAnalysisManagerTest, ClearsPendingEventsAfterCancellation) {
     auto context = load_fixture("disassemble_entry_points");
     context.options() = {};
+    const std::size_t loader_data_count = context.data().size();
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<CancellingEmitter>());
     auto observer = std::make_unique<DataObserver>();
@@ -66,11 +69,13 @@ TEST(AutoAnalysisManagerTest, ClearsPendingEventsAfterCancellation) {
     const auto cancelled = manager.analyze(std::array<Address, 1>{0x140001000});
     ASSERT_TRUE(cancelled.cancelled);
     EXPECT_EQ(observer_state->calls, 0U);
-    ASSERT_EQ(context.data().size(), 1U);
+    // Cancellation retains one committed test mutation alongside loader-owned metadata already present at startup.
+    ASSERT_EQ(context.data().size(), loader_data_count + 1U);
 
     const auto resumed = manager.analyze(std::span<const Address>{});
     ASSERT_TRUE(resumed.completed);
     EXPECT_EQ(observer_state->calls, 0U);
+    EXPECT_EQ(context.data().size(), loader_data_count + 1U);
 }
 
 /// Verifies prerequisite validation still delivers the terminal analyzer lifecycle callback.
@@ -156,6 +161,29 @@ TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
     EXPECT_FALSE(function->body_ranges.empty());
+}
+
+/// Verifies a decoded PE export keeps its imported symbol name so name-based analyzers can match compiler rules.
+TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
+    auto context = load_fixture("call_fixup_installer");
+    context.options().seed_provider_functions = false;
+    const auto exported = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                       [](const pe::ExportedSymbol& symbol) {
+                                           return symbol.name && *symbol.name == "__security_check_cookie";
+                                       });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    ASSERT_EQ(context.function_at(exported->address_va), nullptr);
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{
+        AnalysisEvent{.kind = EventKind::external_entry_added, .addresses = {exported->address_va}}};
+    analyzer.analyze(context, events, cancellation);
+
+    const Function* function = context.function_at(exported->address_va);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "__security_check_cookie");
+    EXPECT_EQ(function->name_source, SymbolSource::imported);
 }
 
 /// Verifies Ghidra's call queue keeps caller fall-through work ahead of a discovered callee entry.

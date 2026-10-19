@@ -77,15 +77,19 @@ private:
                                   telemetry::SpanKind::internal, "analyzer"};
         pass_span.attribute("recode.analysis.run_index", static_cast<std::int64_t>(run_index));
         pass_span.attribute("recode.analysis.repeat_count", static_cast<std::int64_t>(configuration_.repeat_count));
+        pass_span.attribute("recode.analysis.strings_oracle.enabled", !configuration_.strings_oracle_path.empty());
 
         std::unique_ptr<AnalysisContext> context;
         std::unique_ptr<OracleIndex> oracle;
+        std::unique_ptr<StringOracleIndex> strings_oracle;
         std::optional<AnalysisProgressSnapshot> latest_progress;
         std::optional<DisassemblyProgressSnapshot> latest_disassembly_progress;
         std::optional<AnalyzerWorkProgressSnapshot> latest_analyzer_work_progress;
         std::unique_ptr<DifferentialTraceWriter> differential_trace;
         std::optional<std::filesystem::path> differential_pass_directory;
+        std::optional<std::filesystem::path> strings_differential_pass_directory;
         std::optional<std::size_t> differential_discrepancy_count;
+        std::optional<std::size_t> differential_string_dossier_count;
         std::optional<std::string> traced_active_analyzer;
         std::map<std::string, std::size_t, std::less<>> traced_invocation_counts;
         std::atomic_bool analyzer_results_ready{};
@@ -114,6 +118,9 @@ private:
                                                        configuration_.allowed_oracle_errors,
                                                        configuration_.require_all_functions);
             }
+            if (!configuration_.strings_oracle_path.empty()) {
+                strings_oracle = std::make_unique<StringOracleIndex>(configuration_.strings_oracle_path);
+            }
             if (configuration_.differential_report_directory) {
                 if (oracle == nullptr) {
                     throw std::runtime_error("Differential reports require an initialized function oracle.");
@@ -132,6 +139,19 @@ private:
                                            "differential_trace_configured",
                                            {{"target", configuration_.executable_path.string()},
                                             {"oracle", configuration_.oracle_path.string()}});
+            }
+            if (strings_oracle != nullptr && configuration_.strings_differential_report_directory) {
+                auto report_directory = *configuration_.strings_differential_report_directory;
+                if (configuration_.repeat_count > 1U) {
+                    std::ostringstream run_directory;
+                    run_directory << "run_" << std::setfill('0') << std::setw(3) << run_index;
+                    report_directory /= run_directory.str();
+                }
+                std::filesystem::create_directories(report_directory);
+                strings_differential_pass_directory = std::move(report_directory);
+            } else if (strings_oracle != nullptr && differential_pass_directory) {
+                strings_differential_pass_directory = *differential_pass_directory / "strings";
+                std::filesystem::create_directories(*strings_differential_pass_directory);
             }
             AutoAnalysisManager manager(*context);
             manager.register_builtin_analyzers();
@@ -219,6 +239,7 @@ private:
                         fields["instruction_count"] = changed->instruction_starts.size();
                         fields["no_return"] = changed->no_return;
                         fields["is_thunk"] = changed->thunk;
+                        fields["call_fixup"] = changed->call_fixup_name.value_or(std::string{});
                         if (changed->thunk_target) {
                             std::ostringstream target;
                             target << "0x" << std::uppercase << std::hex << *changed->thunk_target;
@@ -248,7 +269,8 @@ private:
                             : std::string_view{"analysis_setup"};
                     progress_monitor_->on_trace_event(observed_context, event, trace_analyzer);
                 }
-                if (!oracle_function_event) {
+                const bool string_data_event = strings_oracle != nullptr && event.kind == EventKind::data_added;
+                if (!oracle_function_event && !string_data_event) {
                     return;
                 }
                 const auto observer_started = std::chrono::steady_clock::now();
@@ -256,14 +278,31 @@ private:
                     latest_progress && latest_progress->active_analyzer_id
                         ? std::string_view{*latest_progress->active_analyzer_id}
                         : std::string_view{"analysis_setup"};
-                bool accepted{};
+                bool accepted = true;
                 try {
-                    accepted = oracle->observe(observed_context, event, originating_analyzer);
-                    progress_monitor_->on_oracle_event(observed_context, *oracle, event, accepted,
-                                                       originating_analyzer,
-                                                       latest_analyzer_work_progress
-                                                           ? std::addressof(*latest_analyzer_work_progress)
-                                                           : nullptr);
+                    if (string_data_event) {
+                        strings_oracle->observe(observed_context, event, originating_analyzer);
+                        progress_monitor_->on_string_oracle_event(*strings_oracle);
+                        accepted = strings_oracle->mismatch_count() <= configuration_.allowed_oracle_errors;
+                    }
+                    if (oracle_function_event) {
+                        const bool function_accepted =
+                            oracle->observe(observed_context, event, originating_analyzer);
+                        progress_monitor_->on_oracle_event(observed_context, *oracle, event, function_accepted,
+                                                           originating_analyzer,
+                                                           latest_analyzer_work_progress
+                                                               ? std::addressof(*latest_analyzer_work_progress)
+                                                               : nullptr);
+                        accepted = accepted && function_accepted;
+                    }
+                    const std::size_t function_errors = oracle == nullptr ? 0U : oracle->error_count();
+                    const std::size_t string_errors =
+                        strings_oracle == nullptr ? 0U : strings_oracle->mismatch_count();
+                    // Both output families draw from the same user-configured error budget.
+                    if (function_errors > configuration_.allowed_oracle_errors ||
+                        string_errors > configuration_.allowed_oracle_errors - function_errors) {
+                        accepted = false;
+                    }
                 } catch (...) {
                     record_observer_overhead(observer_started, latest_progress, observer_overhead_by_analyzer);
                     throw;
@@ -271,10 +310,25 @@ private:
                 record_observer_overhead(observer_started, latest_progress, observer_overhead_by_analyzer);
                 if (!accepted) {
                     manager.cancel();
-                    const auto& diagnostics = oracle->errors();
-                    throw std::runtime_error(diagnostics.empty()
-                                                 ? "Oracle mismatch allowance exceeded."
-                                                 : diagnostics.back());
+                    const std::size_t function_errors = oracle == nullptr ? 0U : oracle->error_count();
+                    const std::size_t string_errors =
+                        strings_oracle == nullptr ? 0U : strings_oracle->mismatch_count();
+                    if (function_errors > configuration_.allowed_oracle_errors) {
+                        const auto& diagnostics = oracle->errors();
+                        throw std::runtime_error(diagnostics.empty()
+                                                     ? "Function oracle mismatch allowance exceeded."
+                                                     : diagnostics.back());
+                    }
+                    if (strings_oracle != nullptr &&
+                        string_errors > configuration_.allowed_oracle_errors - function_errors) {
+                        const auto string_summary = strings_oracle->summary();
+                        const auto sample = string_summary.at("mismatch_samples");
+                        const std::string address = sample.empty()
+                                                        ? "unknown address"
+                                                        : sample.back().value("address", "unknown address");
+                        throw std::runtime_error("String oracle mismatch allowance exceeded at " + address + ".");
+                    }
+                    throw std::runtime_error("Combined oracle mismatch allowance exceeded.");
                 }
             });
             context->set_function_candidate_decision_handler(
@@ -374,19 +428,47 @@ private:
                 oracle_within_budget = oracle->finalize(*context);
                 progress_monitor_->refresh_oracle(*context, *oracle);
             }
+            bool strings_within_budget = strings_oracle == nullptr;
+            if (strings_oracle != nullptr) {
+                if (!pass_timed_out && context != nullptr) {
+                    strings_oracle->finalize(*context);
+                }
+                progress_monitor_->refresh_string_oracle(*strings_oracle);
+                const auto string_summary = strings_oracle->summary();
+                const std::size_t string_mismatches = string_summary.at("mismatch_count").get<std::size_t>();
+                const std::size_t final_inventory_mismatches = strings_oracle->final_inventory_mismatch_count();
+                strings_within_budget = string_mismatches <= configuration_.allowed_oracle_errors &&
+                                        final_inventory_mismatches <= configuration_.allowed_oracle_errors;
+                if (!pass_timed_out && !strings_within_budget) {
+                    failure_message =
+                        "String oracle comparison found " + std::to_string(string_mismatches) +
+                        " analyzer-delta mismatches and " + std::to_string(final_inventory_mismatches) +
+                        " final-inventory mismatches (" +
+                        std::to_string(string_summary.at("missing_or_mismatched_expected_strings").get<std::size_t>()) +
+                        " missing or mismatched expected, " +
+                        std::to_string(string_summary.at("native_only_strings").get<std::size_t>()) +
+                        " delta-native-only); allowed " + std::to_string(configuration_.allowed_oracle_errors) +
+                        " in each comparison.";
+                    progress_monitor_->record_error("string_oracle", failure_message);
+                }
+            }
             for (const auto& error : analysis_result.errors) {
                 progress_monitor_->record_error("analyzer", error);
             }
             if (pass_timed_out) {
                 pass_status = "failed";
-            } else if (analysis_result.completed && !analysis_result.cancelled && oracle_within_budget) {
-                pass_status = oracle != nullptr && oracle->error_count() > 0U
+            } else if (analysis_result.completed && !analysis_result.cancelled && oracle_within_budget &&
+                       strings_within_budget) {
+                const bool string_mismatches = strings_oracle != nullptr && !strings_oracle->exact();
+                pass_status = (oracle != nullptr && oracle->error_count() > 0U) || string_mismatches
                                   ? "completed_with_tolerated_errors"
                                   : "completed";
             } else {
-                failure_message = !analysis_result.errors.empty()
-                                      ? analysis_result.errors.front()
-                                      : "Analysis did not complete within the configured oracle error budget.";
+                if (failure_message.empty()) {
+                    failure_message = !analysis_result.errors.empty()
+                                          ? analysis_result.errors.front()
+                                          : "Analysis did not complete within the configured oracle error budget.";
+                }
             }
         } catch (const std::exception& error) {
             failure_message = error.what();
@@ -396,6 +478,16 @@ private:
             progress_monitor_->record_error(context == nullptr ? "setup" : "analysis", failure_message);
         }
 
+        std::vector<std::string> analyzer_names;
+        if (latest_progress) {
+            for (const auto& analyzer : latest_progress->analyzers) {
+                const bool internal_function_start_phase =
+                    analyzer.name.starts_with("Function Start ") && analyzer.name != "Function Start Search";
+                if (analyzer.state != AnalyzerProgressState::disabled && !internal_function_start_phase) {
+                    analyzer_names.push_back(analyzer.name);
+                }
+            }
+        }
         if (differential_trace != nullptr && differential_pass_directory && context != nullptr && oracle != nullptr) {
             try {
                 if (traced_active_analyzer) {
@@ -407,16 +499,6 @@ private:
                 differential_trace->write("trace_finished", "native", std::nullopt, pass_status,
                                           "analysis_pass_finished");
                 differential_trace->flush();
-                std::vector<std::string> analyzer_names;
-                if (latest_progress) {
-                    for (const auto& analyzer : latest_progress->analyzers) {
-                        const bool internal_function_start_phase =
-                            analyzer.name.starts_with("Function Start ") && analyzer.name != "Function Start Search";
-                        if (analyzer.state != AnalyzerProgressState::disabled && !internal_function_start_phase) {
-                            analyzer_names.push_back(analyzer.name);
-                        }
-                    }
-                }
                 differential_discrepancy_count = write_differential_report(
                     *context, *oracle, *differential_pass_directory, analyzer_names,
                     configuration_.analysis_options,
@@ -429,6 +511,21 @@ private:
                 failure_message = "Differential report generation failed with an unknown exception.";
                 pass_status = "failed";
                 progress_monitor_->record_error("differential_report", failure_message);
+            }
+        }
+        if (strings_differential_pass_directory && strings_oracle != nullptr && context != nullptr) {
+            try {
+                differential_string_dossier_count = write_string_differential_report(
+                    *context, strings_oracle->summary(), *strings_differential_pass_directory, analyzer_names,
+                    context->options(), configuration_.ghidra_string_context_path);
+            } catch (const std::exception& error) {
+                failure_message = std::string{"String differential report generation failed: "} + error.what();
+                pass_status = "failed";
+                progress_monitor_->record_error("string_differential_report", failure_message);
+            } catch (...) {
+                failure_message = "String differential report generation failed with an unknown exception.";
+                pass_status = "failed";
+                progress_monitor_->record_error("string_differential_report", failure_message);
             }
         }
 
@@ -452,6 +549,15 @@ private:
         pass_span.attribute("recode.analysis.status", pass_status);
         pass_span.attribute("recode.analysis.oracle.error_count",
                             static_cast<std::int64_t>(oracle == nullptr ? 0U : oracle->error_count()));
+        pass_span.attribute("recode.analysis.strings_oracle.mismatch_count",
+                            static_cast<std::int64_t>(strings_oracle == nullptr ? 0U
+                                                                                : strings_oracle->mismatch_count()));
+        pass_span.attribute("recode.analysis.strings_oracle.final_inventory_mismatch_count",
+                            static_cast<std::int64_t>(strings_oracle == nullptr
+                                                          ? 0U
+                                                          : strings_oracle->final_inventory_mismatch_count()));
+        pass_span.attribute("recode.analysis.strings_oracle.exact",
+                            strings_oracle != nullptr && strings_oracle->exact());
         pass_span.attribute("recode.analysis.timed_out", pass_timed_out);
         pass_span.result(pass_status == "failed" ? "error" : "ok");
         telemetry::log(pass_status == "failed" ? telemetry::Severity::error : telemetry::Severity::info,
@@ -461,11 +567,22 @@ private:
                                   telemetry::Field{"recode.analysis.timed_out", pass_timed_out},
                                   telemetry::Field{"recode.analysis.oracle.error_count",
                                                    static_cast<std::int64_t>(oracle == nullptr ? 0U
-                                                                                              : oracle->error_count())}});
+                                                                                              : oracle->error_count())},
+                                  telemetry::Field{"recode.analysis.strings_oracle.mismatch_count",
+                                                   static_cast<std::int64_t>(strings_oracle == nullptr
+                                                                                 ? 0U
+                                                                                 : strings_oracle->mismatch_count())},
+                                  telemetry::Field{"recode.analysis.strings_oracle.final_inventory_mismatch_count",
+                                                   static_cast<std::int64_t>(
+                                                       strings_oracle == nullptr
+                                                           ? 0U
+                                                           : strings_oracle->final_inventory_mismatch_count())},
+                                  telemetry::Field{"recode.analysis.strings_oracle.exact",
+                                                   strings_oracle != nullptr && strings_oracle->exact()}});
 
         auto run_summary = make_run_summary(run_index, pass_status, run_started_utc, elapsed, context.get(), oracle.get(),
-                                            latest_progress, latest_disassembly_progress, latest_analyzer_work_progress,
-                                            observer_overhead_by_analyzer,
+                                            strings_oracle.get(), latest_progress, latest_disassembly_progress,
+                                            latest_analyzer_work_progress, observer_overhead_by_analyzer,
                                             analysis_result, failure_message, pass_timed_out);
         if (differential_pass_directory) {
             run_summary["differential_report"] = {
@@ -473,9 +590,26 @@ private:
                 {"discrepant_functions", differential_discrepancy_count.value_or(0U)},
                 {"index", (*differential_pass_directory / "index.md").string()},
                 {"native_trace", (*differential_pass_directory / "native-trace.jsonl").string()},
+                {"strings_index", !strings_differential_pass_directory
+                                      ? nlohmann::json(nullptr)
+                                      : nlohmann::json((*strings_differential_pass_directory / "index.md").string())},
+                {"string_dossiers", differential_string_dossier_count.value_or(0U)},
+                {"ghidra_string_context", configuration_.ghidra_string_context_path.empty()
+                                             ? nlohmann::json(nullptr)
+                                             : nlohmann::json(configuration_.ghidra_string_context_path.string())},
                 {"ghidra_trace", configuration_.ghidra_trace_path.empty()
                                      ? nlohmann::json(nullptr)
                                      : nlohmann::json(configuration_.ghidra_trace_path.string())},
+            };
+        }
+        if (strings_differential_pass_directory) {
+            run_summary["strings_differential_report"] = {
+                {"directory", strings_differential_pass_directory->string()},
+                {"index", (*strings_differential_pass_directory / "index.md").string()},
+                {"dossiers", differential_string_dossier_count.value_or(0U)},
+                {"ghidra_context", configuration_.ghidra_string_context_path.empty()
+                                       ? nlohmann::json(nullptr)
+                                       : nlohmann::json(configuration_.ghidra_string_context_path.string())},
             };
         }
         return run_summary;
@@ -591,6 +725,7 @@ private:
     /// @param elapsed Wall-clock time from context preparation through finalization.
     /// @param context Final context, or null when preparation failed before construction.
     /// @param oracle Final oracle index, or null when oracle checks were disabled or loading failed.
+    /// @param strings_oracle Final Ghidra string inventory comparison, or null when string checking is disabled.
     /// @param progress Last manager progress snapshot, when the manager started.
     /// @param disassembly_progress Last entry-point flow checkpoint, when that analyzer started.
     /// @param analyzer_work_progress Last internal phase checkpoint, when a long analyzer reported work.
@@ -601,7 +736,7 @@ private:
     [[nodiscard]] nlohmann::json make_run_summary(
         std::size_t run_index, std::string_view status, std::string_view started_at_utc,
         std::chrono::steady_clock::duration elapsed,
-        const AnalysisContext* context, const OracleIndex* oracle,
+        const AnalysisContext* context, const OracleIndex* oracle, const StringOracleIndex* strings_oracle,
         const std::optional<AnalysisProgressSnapshot>& progress,
         const std::optional<DisassemblyProgressSnapshot>& disassembly_progress,
         const std::optional<AnalyzerWorkProgressSnapshot>& analyzer_work_progress,
@@ -623,6 +758,29 @@ private:
                 diagnostics.push_back({{"category", "oracle"}, {"message", error}});
             }
         }
+        if (strings_oracle != nullptr) {
+            const auto string_comparison = strings_oracle->summary();
+            for (const auto& sample : string_comparison.at("mismatch_samples")) {
+                diagnostics.push_back({
+                    {"category", "string_oracle"},
+                    {"address", sample.value("address", std::string{"unknown"})},
+                    {"message", sample.value("reason", std::string{"String output mismatch"})},
+                    {"native", sample.value("native", nlohmann::json::object())},
+                    {"ghidra", sample.value("ghidra", nlohmann::json::object())},
+                });
+            }
+            const auto& final_inventory = string_comparison.at("final_inventory");
+            for (const auto& sample : final_inventory.at("mismatch_samples")) {
+                diagnostics.push_back({
+                    {"category", "string_oracle_final_inventory"},
+                    {"address", sample.value("address", std::string{"unknown"})},
+                    {"classification", sample.value("category", std::string{"unknown"})},
+                    {"message", sample.value("reason", std::string{"Final string inventory mismatch"})},
+                    {"native", sample.value("native", nlohmann::json::object())},
+                    {"ghidra", sample.value("ghidra", nlohmann::json::object())},
+                });
+            }
+        }
         if (!failure_message.empty() &&
             std::ranges::none_of(diagnostics, [&](const auto& row) {
                 return row.value("message", std::string{}) == failure_message;
@@ -637,12 +795,15 @@ private:
             {"errors_detected", oracle == nullptr ? 0U : oracle->error_count()},
             {"require_all_functions", oracle == nullptr ? false : oracle->requires_all_functions()},
         };
+        const nlohmann::json strings_oracle_summary =
+            strings_oracle == nullptr ? nlohmann::json(nullptr) : strings_oracle->summary();
         if (oracle != nullptr && context != nullptr) {
             const auto counts = oracle->progress_counts();
             oracle_summary["exact_functions"] = counts[0];
             oracle_summary["provisional_functions"] = counts[1];
             oracle_summary["body_mismatch_functions"] = counts[2];
             oracle_summary["no_return_mismatch_functions"] = oracle->no_return_mismatch_count();
+            oracle_summary["call_fixup_mismatch_functions"] = oracle->call_fixup_mismatch_count();
             oracle_summary["missing_or_pending_functions"] = counts[3];
             oracle_summary["missing_evidence"] = oracle->missing_function_evidence(*context);
         } else {
@@ -650,6 +811,7 @@ private:
             oracle_summary["provisional_functions"] = 0U;
             oracle_summary["body_mismatch_functions"] = 0U;
             oracle_summary["no_return_mismatch_functions"] = 0U;
+            oracle_summary["call_fixup_mismatch_functions"] = 0U;
             oracle_summary["missing_or_pending_functions"] = 0U;
             oracle_summary["missing_evidence"] = nullptr;
         }
@@ -695,6 +857,7 @@ private:
             {"executed_analyzers", result.executed_analyzers},
             {"artifacts", context == nullptr ? nlohmann::json::object() : artifact_counts(*context)},
             {"oracle", std::move(oracle_summary)},
+            {"strings_oracle", strings_oracle_summary},
             {"disassembly_work", std::move(disassembly_work)},
             {"analyzer_work", std::move(analyzer_work)},
             {"analyzers", std::move(analyzer_rows)},
@@ -756,6 +919,40 @@ private:
             average_artifacts[name] =
                 artifact_measurements == 0U ? 0.0 : static_cast<double>(total) / artifact_measurements;
         }
+        nlohmann::json strings_oracle_runs = nlohmann::json::array();
+        std::size_t strings_oracle_measurements{};
+        std::size_t strings_oracle_exact_runs{};
+        std::uint64_t total_string_mismatches{};
+        for (const auto& run : runs) {
+            if (!run.contains("strings_oracle") || !run["strings_oracle"].is_object()) {
+                continue;
+            }
+            const auto& comparison = run["strings_oracle"];
+            const auto mismatch_count = comparison.value("mismatch_count", std::uint64_t{});
+            ++strings_oracle_measurements;
+            total_string_mismatches += mismatch_count;
+            strings_oracle_exact_runs += comparison.value("exact", false) ? 1U : 0U;
+            strings_oracle_runs.push_back({
+                {"run", run.value("run", 0U)},
+                {"mismatch_count", mismatch_count},
+                {"exact", comparison.value("exact", false)},
+                {"comparison_complete", comparison.value("comparison_complete", false)},
+            });
+        }
+        const nlohmann::json strings_oracle_summary{
+            {"enabled", !configuration_.strings_oracle_path.empty()},
+            {"path", configuration_.strings_oracle_path.empty()
+                         ? nlohmann::json(nullptr)
+                         : nlohmann::json(configuration_.strings_oracle_path.string())},
+            {"measurement_count", strings_oracle_measurements},
+            {"exact_run_count", strings_oracle_exact_runs},
+            {"total_mismatch_count", total_string_mismatches},
+            {"average_mismatch_count", strings_oracle_measurements == 0U
+                                            ? 0.0
+                                            : static_cast<double>(total_string_mismatches) /
+                                                  strings_oracle_measurements},
+            {"per_run", std::move(strings_oracle_runs)},
+        };
         return {
             {"schema_version", 1},
             {"status", status},
@@ -772,6 +969,7 @@ private:
                 {"allowed_errors_per_run", configuration_.allowed_oracle_errors},
                 {"require_all_functions", configuration_.require_all_functions},
             }},
+            {"strings_oracle", strings_oracle_summary},
             {"telemetry_enabled", !configuration_.telemetry_disabled},
             {"repeat_count_requested", configuration_.repeat_count},
             {"completed_run_count", runs.size()},
@@ -821,6 +1019,13 @@ private:
                   << summary.value("completed_run_count", 0U) << '/'
                   << configuration_.repeat_count << "   elapsed "
                   << format_duration(summary.value("elapsed_milliseconds", std::int64_t{})) << '\n';
+        if (!configuration_.strings_oracle_path.empty() && summary.contains("strings_oracle") &&
+            summary["strings_oracle"].is_object()) {
+            const auto& string_comparison = summary["strings_oracle"];
+            std::cout << "│ String oracle: " << string_comparison.value("exact_run_count", 0U) << '/'
+                      << string_comparison.value("measurement_count", 0U) << " exact passes   "
+                      << string_comparison.value("total_mismatch_count", std::uint64_t{}) << " total mismatches\n";
+        }
         std::cout << "├─ AVERAGE ANALYZER TIME ───────────────────────────────────────────────────────┤\n";
         std::cout << "│ " << std::left << std::setw(43) << "Analyzer" << std::right << std::setw(12) << "Avg ms"
                   << std::setw(12) << "Passes" << '\n';

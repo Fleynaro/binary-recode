@@ -16,7 +16,7 @@ if errorlevel 1 (
 )
 cl /nologo /c test_reference.cpp /Fo:test_reference.obj /O1 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
-link /nologo test_reference.obj /OUT:test_reference.exe /SUBSYSTEM:CONSOLE /ENTRY:reference_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro
+link /nologo test_reference.obj /OUT:test_reference.exe /SUBSYSTEM:CONSOLE /ENTRY:reference_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /FIXED /Brepro
 if errorlevel 1 exit /b 1
 del /q test_reference.obj test_reference.lib test_reference.exp >nul 2>&1
 echo Built test_reference.exe
