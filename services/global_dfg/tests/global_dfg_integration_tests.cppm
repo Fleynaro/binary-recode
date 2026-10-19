@@ -1618,6 +1618,213 @@ TEST(GlobalDfgReturnRelaySummaries, SummarizesFullWidthCopyAliasesAroundNestedRe
         true);
 }
 
+/// Keeps return-relay acceleration limited to copies that provably leave machine return state unchanged.
+/// This differential fixture rejects a partial-width temporary read, a computed temporary, and a local RAX write.
+TEST(GlobalDfgReturnRelaySummaries, RejectsPartialComputedAndRegisterWritingCopyAliases) {
+    constexpr std::uint64_t leaf_entry = 0x2f2200U;
+    constexpr std::uint64_t partial_relay_entry = 0x2f2300U;
+    constexpr std::uint64_t computed_relay_entry = 0x2f2400U;
+    constexpr std::uint64_t register_write_relay_entry = 0x2f2500U;
+    constexpr std::uint64_t partial_caller_entry = 0x2f2600U;
+    constexpr std::uint64_t computed_caller_entry = 0x2f2700U;
+    constexpr std::uint64_t register_write_caller_entry = 0x2f2800U;
+    constexpr std::uint64_t returned_constant = 0x6b2dU;
+    constexpr std::uint64_t overwritten_constant = 0x7719U;
+    const auto rax = storage("register", 0U, 8U);
+
+    LowPcodeFixture leaf_fixture{"unsafe_relay_leaf", leaf_entry};
+    leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", returned_constant, 8U)}));
+    leaf_fixture.return_from_function();
+    LowPcodeFixture partial_relay_fixture{"partial_copy_relay", partial_relay_entry};
+    partial_relay_fixture.call(leaf_entry);
+    partial_relay_fixture.emit(operation(PcodeOpcode::copy,
+                                         storage("unique", partial_relay_entry + 0x20U, 4U), {rax}));
+    partial_relay_fixture.return_from_function();
+    LowPcodeFixture computed_relay_fixture{"computed_copy_relay", computed_relay_entry};
+    computed_relay_fixture.call(leaf_entry);
+    computed_relay_fixture.emit(operation(PcodeOpcode::int_add,
+                                          storage("unique", computed_relay_entry + 0x20U, 8U),
+                                          {rax, storage("const", 0U, 8U)}));
+    computed_relay_fixture.return_from_function();
+    LowPcodeFixture register_write_relay_fixture{"register_write_relay", register_write_relay_entry};
+    register_write_relay_fixture.call(leaf_entry);
+    register_write_relay_fixture.emit(operation(
+        PcodeOpcode::copy, rax, {storage("const", overwritten_constant, 8U)}));
+    register_write_relay_fixture.return_from_function();
+
+    LowPcodeFixture partial_caller_fixture{"partial_copy_caller", partial_caller_entry};
+    partial_caller_fixture.call(partial_relay_entry);
+    partial_caller_fixture.emit(operation(PcodeOpcode::copy,
+                                         storage("unique", partial_caller_entry + 0x20U, 8U), {rax}));
+    partial_caller_fixture.return_from_function();
+    LowPcodeFixture computed_caller_fixture{"computed_copy_caller", computed_caller_entry};
+    computed_caller_fixture.call(computed_relay_entry);
+    computed_caller_fixture.emit(operation(PcodeOpcode::copy,
+                                           storage("unique", computed_caller_entry + 0x20U, 8U), {rax}));
+    computed_caller_fixture.return_from_function();
+    LowPcodeFixture register_write_caller_fixture{"register_write_caller", register_write_caller_entry};
+    register_write_caller_fixture.call(register_write_relay_entry);
+    register_write_caller_fixture.emit(operation(PcodeOpcode::copy,
+                                                 storage("unique", register_write_caller_entry + 0x20U, 8U),
+                                                 {rax}));
+    register_write_caller_fixture.return_from_function();
+
+    const auto leaf_input = leaf_fixture.finish();
+    const auto partial_relay_input = partial_relay_fixture.finish();
+    const auto computed_relay_input = computed_relay_fixture.finish();
+    const auto register_write_relay_input = register_write_relay_fixture.finish();
+    const auto partial_caller_input = partial_caller_fixture.finish();
+    const auto computed_caller_input = computed_caller_fixture.finish();
+    const auto register_write_caller_input = register_write_caller_fixture.finish();
+    const std::array inputs{leaf_input, partial_relay_input, computed_relay_input,
+                            register_write_relay_input, partial_caller_input, computed_caller_input,
+                            register_write_caller_input};
+    GlobalDataFlowService service;
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(published->size(), inputs.size());
+
+    const auto partial_caller_graph = service.get_local_graph(partial_caller_input.function.key);
+    const auto computed_caller_graph = service.get_local_graph(computed_caller_input.function.key);
+    const auto register_write_caller_graph = service.get_local_graph(register_write_caller_input.function.key);
+    const auto partial_relay_graph = service.get_local_graph(partial_relay_input.function.key);
+    const auto computed_relay_graph = service.get_local_graph(computed_relay_input.function.key);
+    const auto register_write_relay_graph = service.get_local_graph(register_write_relay_input.function.key);
+    const auto leaf_graph = service.get_local_graph(leaf_input.function.key);
+    ASSERT_TRUE(partial_caller_graph);
+    ASSERT_TRUE(computed_caller_graph);
+    ASSERT_TRUE(register_write_caller_graph);
+    ASSERT_TRUE(partial_relay_graph);
+    ASSERT_TRUE(computed_relay_graph);
+    ASSERT_TRUE(register_write_relay_graph);
+    ASSERT_TRUE(leaf_graph);
+
+    const auto leaf_return = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    const auto overwritten_return = std::ranges::find_if((*register_write_relay_graph)->values,
+                                                          [&](const auto& value) {
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rax ||
+            !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*register_write_relay_graph)->operations,
+                                                  *value.defining_operation, &GlobalDfgOperation::id);
+        return definition != (*register_write_relay_graph)->operations.end() &&
+               definition->low_pcode.opcode == PcodeOpcode::copy &&
+               definition->low_pcode.inputs.size() == 1U &&
+               definition->low_pcode.inputs.front().space.name() == "const" &&
+               definition->low_pcode.inputs.front().offset == overwritten_constant;
+    });
+    ASSERT_NE(leaf_return, (*leaf_graph)->values.end());
+    ASSERT_NE(overwritten_return, (*register_write_relay_graph)->values.end());
+
+    struct RelayQuery final {
+        /// Caller graph and call site used to resolve one relay result.
+        const GlobalDfgLocalGraph* caller_graph{};
+        /// Call site whose post-call RAX value is checked in both resolver modes.
+        const GlobalDfgCallBoundary* caller_call{};
+        /// Function owning the precise RAX producer expected from the fixture path.
+        FunctionKey expected_value_function;
+        /// SSA value identity that proves which leaf or relay definition reaches the caller.
+        GlobalDfgId expected_value_id{};
+        /// Stable explanation of the rejected body shape.
+        std::string_view rejection_reason;
+    };
+    const auto* partial_call = find_direct_call(**partial_caller_graph, partial_relay_entry);
+    const auto* computed_call = find_direct_call(**computed_caller_graph, computed_relay_entry);
+    const auto* register_write_call = find_direct_call(**register_write_caller_graph,
+                                                       register_write_relay_entry);
+    ASSERT_NE(partial_call, nullptr);
+    ASSERT_NE(computed_call, nullptr);
+    ASSERT_NE(register_write_call, nullptr);
+    const std::array queries{
+        RelayQuery{partial_caller_graph->get(), partial_call, leaf_input.function.key, leaf_return->id,
+                   "four-byte COPY cannot stand in for the full eight-byte return slice"},
+        RelayQuery{computed_caller_graph->get(), computed_call, leaf_input.function.key, leaf_return->id,
+                   "INT_ADD is a computation even when its literal happens to be zero"},
+        RelayQuery{register_write_caller_graph->get(), register_write_call,
+                   register_write_relay_input.function.key, overwritten_return->id,
+                   "a local write to RAX changes the machine return state and must remain visible"},
+    };
+    std::vector<GlobalDfgSliceOrigin> return_origins;
+    return_origins.reserve(queries.size());
+    for (const auto& query : queries) {
+        const auto call_effect = std::ranges::find_if(query.caller_graph->values, [&](const auto& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.call_site == query.caller_call->id &&
+                   value.storage == rax;
+        });
+        ASSERT_NE(call_effect, query.caller_graph->values.end());
+        return_origins.push_back(GlobalDfgSliceOrigin{query.caller_graph->function, call_effect->id, false,
+                                                      query.caller_graph->graph_version});
+
+        telemetry::SpanCaptureScope span_capture;
+        const auto accelerated = service.resolve_call_output(query.caller_call->id,
+                                                             GlobalDfgLocation{rax, false, {}});
+        ASSERT_TRUE(accelerated) << query.rejection_reason;
+        GlobalDfgQueryPolicy reference_policy;
+        reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+        const auto reference = service.resolve_call_output(query.caller_call->id,
+                                                           GlobalDfgLocation{rax, false, {}}, reference_policy);
+        ASSERT_TRUE(reference) << query.rejection_reason;
+        EXPECT_EQ(accelerated->has_unresolved_remainder, reference->has_unresolved_remainder)
+            << query.rejection_reason;
+        EXPECT_EQ(accelerated->incomplete_reason, reference->incomplete_reason) << query.rejection_reason;
+        ASSERT_EQ(accelerated->alternatives.size(), 1U) << query.rejection_reason;
+        EXPECT_EQ(accelerated->alternatives.front().value.function,
+                  std::optional<FunctionKey>{query.expected_value_function}) << query.rejection_reason;
+        EXPECT_EQ(accelerated->alternatives.front().value.value_id,
+                  std::optional<GlobalDfgId>{query.expected_value_id}) << query.rejection_reason;
+        ASSERT_EQ(accelerated->alternatives.size(), reference->alternatives.size()) << query.rejection_reason;
+        for (std::size_t index = 0U; index < accelerated->alternatives.size(); ++index) {
+            const auto& actual = accelerated->alternatives[index];
+            const auto& expected = reference->alternatives[index];
+            EXPECT_EQ(actual.value.kind, expected.value.kind) << query.rejection_reason;
+            EXPECT_EQ(actual.value.function, expected.value.function) << query.rejection_reason;
+            EXPECT_EQ(actual.value.graph_version, expected.value.graph_version) << query.rejection_reason;
+            EXPECT_EQ(actual.value.value_id, expected.value.value_id) << query.rejection_reason;
+            EXPECT_EQ(actual.value.constant_value, expected.value.constant_value) << query.rejection_reason;
+            EXPECT_EQ(actual.value.storage, expected.value.storage) << query.rejection_reason;
+            EXPECT_EQ(actual.guard, expected.guard) << query.rejection_reason;
+            EXPECT_EQ(actual.certainty, expected.certainty) << query.rejection_reason;
+            EXPECT_EQ(actual.provenance, expected.provenance) << query.rejection_reason;
+        }
+        EXPECT_FALSE(std::ranges::any_of(span_capture.spans(), [](const auto& captured) {
+            return captured.name == "global_dfg.solve_return_relay_chain";
+        })) << "Rejected relay bodies must use the general resolver, not claim the iterative shortcut.";
+    }
+
+    report::verify_function_report(
+        service, "UnsafeReturnRelayAliasesStayOnGeneralResolver",
+        "Three CALL/RETURN candidates contain respectively a partial-width COPY, an arithmetic result, and a local "
+        "RAX write. The first two do not alter RAX but are outside the exact full-width-copy proof; the third changes "
+        "the returned machine state. Every accelerated query is compared to the recursive reference.",
+        {{partial_caller_input, *partial_caller_graph, {{"register:0x0:8", "RAX"}},
+          "void partial_copy_caller(void) {\n    uint64_t observed = partial_copy_relay();\n    (void)observed;\n}"},
+         {partial_relay_input, *partial_relay_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t partial_copy_relay(void) {\n    uint64_t value = unsafe_relay_leaf();\n"
+          "    // Low P-code captures only the low four bytes in unique space.\n    return value;\n}"},
+         {computed_caller_input, *computed_caller_graph, {{"register:0x0:8", "RAX"}},
+          "void computed_copy_caller(void) {\n    uint64_t observed = computed_copy_relay();\n    (void)observed;\n}"},
+         {computed_relay_input, *computed_relay_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t computed_copy_relay(void) {\n    uint64_t value = unsafe_relay_leaf();\n"
+          "    uint64_t discarded = value + 0;\n    return value;\n}"},
+         {register_write_caller_input, *register_write_caller_graph, {{"register:0x0:8", "RAX"}},
+          "void register_write_caller(void) {\n    uint64_t observed = register_write_relay();\n"
+          "    (void)observed;\n}"},
+         {register_write_relay_input, *register_write_relay_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t register_write_relay(void) {\n    (void)unsafe_relay_leaf();\n"
+          "    // Low P-code replaces RAX after the child returns.\n    return 0x7719;\n}"},
+         {leaf_input, *leaf_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t unsafe_relay_leaf(void) { return 0x6b2d; }"}},
+        {"A partial-width unique COPY is not mistaken for a full-width transparent read.",
+         "An INT_ADD by zero remains a computed operation and stays on the general resolver path.",
+         "A local RAX write is preserved as the actual return value rather than the child's value.",
+         "The first two cases resolve to the leaf's RAX producer; the write case resolves to the relay's 0x7719 producer.",
+         "All three general results match the recursive-reference values, guards, certainty, and provenance.",
+         "No rejected relay emits the iterative return-relay summary span."},
+        false, {}, {}, std::move(return_origins), true);
+}
+
 /// Ensures an exact call/return cycle without any grounded producer remains Unknown instead of supporting itself.
 TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicSelfSupport) {
     constexpr std::uint64_t function_a_entry = 0x2f0000U;

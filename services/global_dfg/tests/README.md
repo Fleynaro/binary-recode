@@ -120,6 +120,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   it also accepts a full-width COPY read into a unique temporary when the return register and RETURN target are
   unchanged, with an explicit copy count on the summary span/log and a recursive-reference differential check. See
   [the focused report](reports/interprocedural/ReturnRelaySummaryAcceptsFullWidthCopyAliases.md).
+  Its negative companion rejects partial-width copies, computed aliases and local RAX writes from the shortcut;
+  each result remains on the general resolver and is compared field-for-field with the recursive reference. See
+  [the fallback report](reports/interprocedural/UnsafeReturnRelayAliasesStayOnGeneralResolver.md).
   Target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
   compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
   CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for

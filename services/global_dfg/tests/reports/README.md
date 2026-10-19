@@ -14,6 +14,9 @@ for build-tree outputs, so a failed snapshot comparison maps directly to its rev
 The [full-width temporary-copy return relay](interprocedural/ReturnRelaySummaryAcceptsFullWidthCopyAliases.md)
 shows a transit function reading RAX into unique space while preserving the call result. Its query section compares the
 iterative summary with the recursive reference and documents the accepted-copy count emitted by summary telemetry.
+The paired [fallback report](interprocedural/UnsafeReturnRelayAliasesStayOnGeneralResolver.md) shows why partial-width
+copies, computed temporary values, and writes to RAX stay on the general resolver; each result is compared with the
+recursive reference and visualized from the caller's observed return effect.
 
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a

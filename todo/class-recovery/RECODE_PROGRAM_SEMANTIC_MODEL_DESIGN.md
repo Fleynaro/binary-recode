@@ -1643,6 +1643,12 @@ diagrams in 47 Global DFG reports. This narrows one common relay-shape exclusion
 recursive value/memory SCC lattice, general recursive-value fixed point, widening, or certification invalidation;
 P8 and its gate remain open.
 
+2026-10-19 P8 continuation: the relay acceptance boundary now has a complementary negative fixture. It compares
+partial-width COPY, `INT_ADD`-derived temporary, and local RAX-write results with `recursive_reference`, and asserts
+that none emits the iterative relay-summary span. Its report starts from each real caller call-effect so the diagrams
+show the returned values and the fallback route. The P8 shared recursive value/memory SCC solver and remaining gate
+are still open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections
