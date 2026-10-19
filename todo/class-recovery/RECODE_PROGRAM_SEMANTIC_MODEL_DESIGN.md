@@ -2043,3 +2043,14 @@ are never combined; a one-state query budget checks explicit exhaustion. The ful
 targeted packed/bitfield/discriminator Class Recovery tests pass in VERIFY, including Mermaid validation. This closes
 only local CFG byte-fragment composition. Interprocedural guard substitution, general memory epochs/lifetimes,
 call-clobber coverage, and broader alias/TLS/stack cases remain open; P4/G07 is still incomplete.
+
+2026-10-20 continuation: `find_node_views` now returns bounded, ordered call-argument routes for object views, so a
+guarded caller can be traced through an unchanged relay into a shared field reader. Each callsite route is a separate
+view; complete full-range bit mappings may be either MUST or MAY, and the weakest route strength remains attached
+without upgrading MAY evidence. Contexts from sibling callers are removed before one route is projected. A computed
+receiver adjustment, partial mapping, recursion cycle, or route-search bound leaves explicit incomplete provenance
+and does not project an outer guard. The mega machine-only fixture checks an exact Vehicle A -> B -> C relay, a
+computed Ped receiver adjustment negative, sibling/direct caller separation, report output, and query telemetry;
+the semantic and raw Global DFG snapshots pass VERIFY and Mermaid validation. This adds route provenance at the node
+query layer, not general interprocedural guard substitution for memory epochs: call/return memory state, aliases,
+activation identity, and opaque-call effects remain open, so P4/G07 remains incomplete.

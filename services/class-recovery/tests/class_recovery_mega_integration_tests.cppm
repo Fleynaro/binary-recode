@@ -105,6 +105,43 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Creates an unchanged-argument relay between guarded callers and the shared field reader.
+/// @param entry Function code address used for Low-P-code identities.
+/// @param reader_entry Direct target address of the shared object reader.
+/// @return Machine-only function that forwards its receiver through one exact ABI call boundary.
+[[nodiscard]] GlobalDfgFunctionInput mega_shared_object_relay(std::uint64_t entry,
+                                                               std::uint64_t reader_entry) {
+    const std::string name{"psm_shared_object_relay"};
+    const auto observed_receiver = storage("unique", entry + 0x100U, 8U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            // Keep RCX as an explicit body input; the following CALL forwards the ABI register unchanged.
+            operation(PcodeOpcode::copy, observed_receiver, {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", reader_entry, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a relay that deliberately adjusts its receiver before forwarding it to the shared reader.
+/// @param entry Function code address used for Low-P-code identities and unique temporaries.
+/// @param reader_entry Direct target address of the shared object reader.
+/// @return Machine-only function whose +0x10 pointer adjustment must stop outer-object guard projection.
+[[nodiscard]] GlobalDfgFunctionInput mega_adjusted_object_relay(std::uint64_t entry,
+                                                                 std::uint64_t reader_entry) {
+    const std::string name{"psm_adjusted_object_relay"};
+    const auto adjusted_receiver = storage("unique", entry + 0x100U, 8U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, adjusted_receiver,
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {adjusted_receiver}),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", reader_entry, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
 /// Creates one guarded caller that invokes the shared reader only on a specific 32-bit discriminator value.
 /// @param name Stable function identity used by the semantic report and context indexes.
 /// @param entry Unique caller code address.
@@ -395,6 +432,10 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     };
 
     constexpr std::uint64_t reader_entry = 0x910000U;
+    constexpr std::uint64_t relay_entry = 0x91a000U;
+    constexpr std::uint64_t adjusted_relay_entry = 0x91b000U;
+    constexpr std::uint64_t relay_guarded_caller_entry = 0x91c000U;
+    constexpr std::uint64_t adjusted_guarded_caller_entry = 0x91d000U;
     constexpr std::uint64_t vehicle_caller_entry = 0x911000U;
     constexpr std::uint64_t ped_caller_entry = 0x912000U;
     constexpr std::uint64_t stack_callee_entry = 0x913000U;
@@ -412,11 +453,17 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
 
     std::vector<GlobalDfgFunctionInput> inputs;
     inputs.push_back(mega_shared_object_reader(reader_entry));
+    inputs.push_back(mega_shared_object_relay(relay_entry, reader_entry));
+    inputs.push_back(mega_adjusted_object_relay(adjusted_relay_entry, reader_entry));
     inputs.push_back(mega_guarded_reader_caller("psm_vehicle_guarded_caller", vehicle_caller_entry,
                                                 reader_entry, 1U));
     inputs.push_back(mega_guarded_reader_caller("psm_ped_guarded_caller", ped_caller_entry,
                                                 reader_entry, 2U));
     inputs.push_back(mega_unconditional_reader_caller(unknown_caller_entry, reader_entry));
+    inputs.push_back(mega_guarded_reader_caller("psm_vehicle_relay_guarded_caller",
+                                                relay_guarded_caller_entry, relay_entry, 1U));
+    inputs.push_back(mega_guarded_reader_caller("psm_ped_adjusted_relay_caller",
+                                                adjusted_guarded_caller_entry, adjusted_relay_entry, 2U));
     inputs.push_back(mega_shared_device_reader(device_reader_entry));
     inputs.push_back(mega_guarded_reader_caller("psm_weapon_guarded_caller", weapon_caller_entry,
                                                 device_reader_entry, 3U));
@@ -432,8 +479,8 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     inputs.push_back(mega_recursive_relay("psm_recursive_C", recursive_c_entry,
                                           recursive_a_entry, 0x20U));
     inputs.push_back(mega_packed_lane_transform(packed_entry));
-    ASSERT_EQ(inputs.size(), 14U)
-        << "The composed fixture includes both discriminator families and the two standalone object types.";
+    ASSERT_EQ(inputs.size(), 18U)
+        << "The composed fixture includes two discriminator families, two standalone types, exact and adjusted argument relays, and bounded recursion.";
 
     const auto abi_profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(abi_profile_result) << abi_profile_result.error().message;
@@ -464,6 +511,16 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
                 "    return p->direct_0x18 + p->nested_0x10->value_0x20 + p->embedded_0x30.value_0x08 + "
                 "p->samples_0x40[i];\n"
                 "}";
+        } else if (input.function.name == "psm_shared_object_relay") {
+            source_oracle =
+                "unsigned long long relay(MegaEntity *p, unsigned int i) {\n"
+                "    return inspect(p, i);\n"
+                "}";
+        } else if (input.function.name == "psm_adjusted_object_relay") {
+            source_oracle =
+                "unsigned long long adjusted_relay(MegaEntity *p, unsigned int i) {\n"
+                "    return inspect((unsigned char *)p + 0x10, i);\n"
+                "}";
         } else if (input.function.name == "psm_vehicle_guarded_caller") {
             source_oracle =
                 "void vehicle_path(MegaEntity *p, unsigned int i) {\n"
@@ -473,6 +530,16 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
             source_oracle =
                 "void pedestrian_path(MegaEntity *p, unsigned int i) {\n"
                 "    if (p->kind_0x08 == 2) { inspect(p, i); use(p->ped_value_0x58); }\n"
+                "}";
+        } else if (input.function.name == "psm_vehicle_relay_guarded_caller") {
+            source_oracle =
+                "void vehicle_relay_path(MegaEntity *p, unsigned int i) {\n"
+                "    if (p->kind_0x08 == 1) { relay(p, i); use(p->vehicle_value_0x50); }\n"
+                "}";
+        } else if (input.function.name == "psm_ped_adjusted_relay_caller") {
+            source_oracle =
+                "void adjusted_ped_path(MegaEntity *p, unsigned int i) {\n"
+                "    if (p->kind_0x08 == 2) { adjusted_relay(p, i); use(p->ped_value_0x58); }\n"
                 "}";
         } else if (input.function.name == "psm_shared_device_reader") {
             source_oracle =
@@ -542,13 +609,21 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
         });
     };
     const auto reader_report = report_function_named("psm_shared_object_reader");
+    const auto relay_report = report_function_named("psm_shared_object_relay");
+    const auto adjusted_relay_report = report_function_named("psm_adjusted_object_relay");
     const auto vehicle_report = report_function_named("psm_vehicle_guarded_caller");
     const auto ped_report = report_function_named("psm_ped_guarded_caller");
     const auto unknown_report = report_function_named("psm_unknown_guard_caller");
+    const auto vehicle_relay_report = report_function_named("psm_vehicle_relay_guarded_caller");
+    const auto adjusted_relay_caller_report = report_function_named("psm_ped_adjusted_relay_caller");
     ASSERT_NE(reader_report, report_functions.end());
+    ASSERT_NE(relay_report, report_functions.end());
+    ASSERT_NE(adjusted_relay_report, report_functions.end());
     ASSERT_NE(vehicle_report, report_functions.end());
     ASSERT_NE(ped_report, report_functions.end());
     ASSERT_NE(unknown_report, report_functions.end());
+    ASSERT_NE(vehicle_relay_report, report_functions.end());
+    ASSERT_NE(adjusted_relay_caller_report, report_functions.end());
 
     FixtureOracleManifest shared_guard_manifest;
     shared_guard_manifest.case_id = "s1-5-shared-reader-distinct-discriminator-contexts";
@@ -575,6 +650,22 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
             FixtureOperationAnchor{ped_report->input.function.key,
                                    Address{AddressSpaceId{"ram"}, ped_caller_entry + 2U}, 2U},
             4U, false, 0x58, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{vehicle_relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, relay_guarded_caller_entry}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{vehicle_relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, relay_guarded_caller_entry + 2U}, 2U},
+            8U, false, 0x50, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{adjusted_relay_caller_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, adjusted_guarded_caller_entry}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{adjusted_relay_caller_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, adjusted_guarded_caller_entry + 2U}, 2U},
+            4U, false, 0x58, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
     };
     shared_guard_manifest.fields = {
         FixtureExpectedField{
@@ -589,8 +680,24 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
             FixtureOperationAnchor{ped_report->input.function.key,
                                    Address{AddressSpaceId{"ram"}, ped_caller_entry + 2U}, 2U},
             0x58, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{vehicle_relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, relay_guarded_caller_entry + 2U}, 2U},
+            0x50, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{adjusted_relay_caller_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, adjusted_guarded_caller_entry + 2U}, 2U},
+            0x58, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
     };
     shared_guard_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, relay_entry}, 1U},
+            GlobalDfgCallKind::direct, reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{adjusted_relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, adjusted_relay_entry}, 2U},
+            GlobalDfgCallKind::direct, reader_entry},
         FixtureExpectedMachineCall{
             FixtureOperationAnchor{vehicle_report->input.function.key,
                                    Address{AddressSpaceId{"ram"}, vehicle_caller_entry + 2U}, 0U},
@@ -603,6 +710,14 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
             FixtureOperationAnchor{unknown_report->input.function.key,
                                    Address{AddressSpaceId{"ram"}, unknown_caller_entry}, 1U},
             GlobalDfgCallKind::direct, reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{vehicle_relay_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, relay_guarded_caller_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, relay_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{adjusted_relay_caller_report->input.function.key,
+                                   Address{AddressSpaceId{"ram"}, adjusted_guarded_caller_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, adjusted_relay_entry},
     };
     const auto shared_guard_graphs = oracle_function_graphs(report_functions);
     ASSERT_TRUE(verify_fixture_machine_manifest(shared_guard_manifest, shared_guard_graphs));
@@ -1080,16 +1195,33 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     EXPECT_TRUE(neighboring_lane_preserved)
         << "Shape construction must retain adjacent lanes independently instead of promoting lane arithmetic to a copy.";
 
+    // Resolves a function-manifest row to the fixture's display name without assuming names live in FunctionKey.
+    // @param function_index Dense function-manifest index in the current semantic model.
+    // @return Fixture function name or a stable fallback label when the report omitted the body.
+    const auto semantic_function_name = [&](std::uint32_t function_index) {
+        if (function_index >= model.functions.size())
+            return std::string{"unknown function"};
+        const auto report = std::ranges::find_if(report_functions, [&](const SemanticReportFunction& candidate) {
+            return candidate.input.function.key == model.functions[function_index].function;
+        });
+        return report == report_functions.end() ? "function#" + std::to_string(function_index)
+                                                : report->input.function.name;
+    };
     std::set<std::uint32_t> common_reader_contexts;
     for (const auto& fact : model.relations) {
         if (fact.kind != SemanticRelationKind::call_argument || fact.context_id >= model.contexts.size())
             continue;
         const auto& context = model.contexts[fact.context_id];
+        if (context.function_index >= model.functions.size())
+            continue;
+        const auto caller_name = semantic_function_name(context.function_index);
         if (context.predicate.starts_with("callsite(") &&
             fact.destination_occurrence < model.occurrences.size() &&
             model.occurrences[fact.destination_occurrence].function_index < model.functions.size() &&
             model.functions[model.occurrences[fact.destination_occurrence].function_index].function ==
-                reader_input->function.key)
+                reader_input->function.key &&
+            (caller_name == "psm_vehicle_guarded_caller" || caller_name == "psm_ped_guarded_caller" ||
+             caller_name == "psm_unknown_guard_caller"))
             common_reader_contexts.insert(fact.context_id);
     }
     EXPECT_GE(common_reader_contexts.size(), 3U)
@@ -1318,6 +1450,34 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
         contextual_view_diagnostic << "; fields=";
         for (const auto field : view.field_indexes)
             contextual_view_diagnostic << field << ',';
+        if (view.invocation_route) {
+            contextual_view_diagnostic << "; route="
+                                       << (view.invocation_route->exact_complete ? "exact" :
+                                           view.invocation_route->incomplete_reason) << '[';
+            for (const auto relation_index : view.invocation_route->call_binding_relation_indexes) {
+                if (relation_index >= model.relations.size())
+                    continue;
+                const auto& relation = model.relations[relation_index];
+                contextual_view_diagnostic << semantic_function_name(
+                    model.occurrences[relation.source_occurrence].function_index) << "->"
+                    << semantic_function_name(model.occurrences[relation.destination_occurrence].function_index)
+                    << "(strength=" << std::to_underlying(relation.strength)
+                    << ",transform=" << std::to_underlying(relation.transformation) << ",src=";
+                if (relation.source_bits)
+                    contextual_view_diagnostic << relation.source_bits->begin_bit << ':'
+                                               << relation.source_bits->end_bit;
+                else
+                    contextual_view_diagnostic << "?";
+                contextual_view_diagnostic << ",dst=";
+                if (relation.destination_bits)
+                    contextual_view_diagnostic << relation.destination_bits->begin_bit << ':'
+                                               << relation.destination_bits->end_bit;
+                else
+                    contextual_view_diagnostic << "?";
+                contextual_view_diagnostic << "),";
+            }
+            contextual_view_diagnostic << ']';
+        }
         contextual_view_diagnostic << ')';
     }
     EXPECT_GE(contextual_view_count, 3U)
@@ -1330,13 +1490,140 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
                    std::ranges::find(view.field_indexes, direct_field_index_value) != view.field_indexes.end();
         })) << "Each invocation view must conjoin its caller guard with the callee-local field context.";
     }
+
+    // Resolves a typed callsite context by its caller and callee function identities for route assertions.
+    // @param caller_name Exact fixture function that supplies the actual argument.
+    // @param callee_name Exact fixture function that owns the corresponding formal argument.
+    // @return The unique invocation context or no value when the machine model has no such binding.
+    const auto call_context_between = [&](std::string_view caller_name,
+                                          std::string_view callee_name) -> std::optional<std::uint32_t> {
+        for (const auto& relation : model.relations) {
+            if (relation.kind != SemanticRelationKind::call_argument ||
+                relation.context_id >= model.contexts.size() ||
+                relation.source_occurrence >= model.occurrences.size() ||
+                relation.destination_occurrence >= model.occurrences.size())
+                continue;
+            const auto caller_function = model.occurrences[relation.source_occurrence].function_index;
+            const auto callee_function = model.occurrences[relation.destination_occurrence].function_index;
+            if (caller_function < model.functions.size() && callee_function < model.functions.size() &&
+                semantic_function_name(caller_function) == caller_name &&
+                semantic_function_name(callee_function) == callee_name)
+                return relation.context_id;
+        }
+        return std::nullopt;
+    };
+    const auto guarded_relay_context = call_context_between(
+        "psm_vehicle_relay_guarded_caller", "psm_shared_object_relay");
+    const auto relay_reader_context = call_context_between("psm_shared_object_relay", "psm_shared_object_reader");
+    const auto adjusted_guard_context = call_context_between(
+        "psm_ped_adjusted_relay_caller", "psm_adjusted_object_relay");
+    const auto adjusted_reader_context = call_context_between("psm_adjusted_object_relay",
+                                                               "psm_shared_object_reader");
+    ASSERT_TRUE(guarded_relay_context);
+    ASSERT_TRUE(relay_reader_context);
+    ASSERT_TRUE(adjusted_guard_context);
+    ASSERT_TRUE(adjusted_reader_context);
+    ASSERT_FALSE(model.contexts[*guarded_relay_context].typed_predicates.empty());
+    ASSERT_FALSE(model.contexts[*adjusted_guard_context].typed_predicates.empty());
+    EXPECT_TRUE(model.contexts[*adjusted_guard_context].typed_predicates.front().predicate ==
+                GlobalDfgPredicateOperator::equal);
+
+    const auto exact_transitive_view = std::ranges::find_if(*contextual_views, [&](const SemanticNodeViews& view) {
+        return view.invocation_route && view.invocation_route->exact_complete &&
+               view.invocation_route->strength == SemanticEvidenceStrength::may &&
+               view.invocation_route->call_binding_relation_indexes.size() == 2U &&
+               view.invocation_route->context_ids ==
+                   std::vector<std::uint32_t>{*guarded_relay_context, *relay_reader_context} &&
+               std::ranges::find(view.field_indexes, direct_field_index_value) != view.field_indexes.end();
+    });
+    ASSERT_NE(exact_transitive_view, contextual_views->end())
+        << "The Vehicle discriminator must project through the exact A-to-B-to-C receiver relay without upgrading may certainty."
+        << contextual_view_diagnostic.str();
+    EXPECT_NE(std::ranges::find(exact_transitive_view->contexts, *guarded_relay_context),
+              exact_transitive_view->contexts.end());
+    EXPECT_NE(std::ranges::find(exact_transitive_view->contexts, *relay_reader_context),
+              exact_transitive_view->contexts.end());
+    for (const auto direct_context : common_reader_contexts)
+        EXPECT_EQ(std::ranges::find(exact_transitive_view->contexts, direct_context),
+                  exact_transitive_view->contexts.end())
+            << "An unrelated direct caller must not be conjoined into the transitive route.";
+    ASSERT_EQ(exact_transitive_view->invocation_route->call_binding_relation_indexes.size(), 2U);
+    const auto& outer_binding = model.relations[
+        exact_transitive_view->invocation_route->call_binding_relation_indexes[0U]];
+    const auto& inner_binding = model.relations[
+        exact_transitive_view->invocation_route->call_binding_relation_indexes[1U]];
+    ASSERT_LT(outer_binding.destination_occurrence, model.occurrences.size());
+    ASSERT_LT(inner_binding.destination_occurrence, model.occurrences.size());
+    EXPECT_EQ(semantic_function_name(model.occurrences[outer_binding.destination_occurrence].function_index),
+              "psm_shared_object_relay");
+    EXPECT_EQ(semantic_function_name(model.occurrences[inner_binding.destination_occurrence].function_index),
+              "psm_shared_object_reader");
+
+    const auto adjusted_transitive_view = std::ranges::find_if(*contextual_views, [&](const SemanticNodeViews& view) {
+        return view.invocation_route && !view.invocation_route->exact_complete &&
+               view.invocation_route->incomplete_reason == "unfollowed_local_value_dependency" &&
+               view.invocation_route->context_ids == std::vector<std::uint32_t>{*adjusted_reader_context} &&
+               std::ranges::find(view.field_indexes, direct_field_index_value) != view.field_indexes.end();
+    });
+    ASSERT_NE(adjusted_transitive_view, contextual_views->end())
+        << "The adjusted child receiver must retain its local boundary without inheriting the parent's Ped guard.";
+    EXPECT_EQ(std::ranges::find(adjusted_transitive_view->contexts, *adjusted_guard_context),
+              adjusted_transitive_view->contexts.end())
+        << "A parent discriminator cannot qualify an adjusted child pointer without an exact identity route.";
+
+    std::string invocation_route_report{
+        "\n## Transitive invocation-context routes\n\n"
+        "Routes are shown outermost-caller first. Exact complete routes combine only their own typed contexts; "
+        "an adjusted value route is shown as incomplete provenance and does not inherit the parent's guard.\n\n"
+        "| Queried field | Call route | Guard context chain | Route status |\n"
+        "|---|---|---|---|\n"};
+    const auto function_name_for_occurrence = [&](std::uint32_t occurrence_index) {
+        if (occurrence_index >= model.occurrences.size())
+            return std::string{"unknown"};
+        const auto function_index = model.occurrences[occurrence_index].function_index;
+        return function_index < model.functions.size()
+            ? semantic_function_name(function_index) : std::string{"unknown"};
+    };
+    for (const auto& view : *contextual_views) {
+        if (!view.invocation_route)
+            continue;
+        const auto& route = *view.invocation_route;
+        std::string call_route;
+        std::string guard_chain;
+        for (std::size_t index = 0U; index < route.call_binding_relation_indexes.size(); ++index) {
+            const auto relation_index = route.call_binding_relation_indexes[index];
+            if (relation_index >= model.relations.size())
+                continue;
+            const auto& relation = model.relations[relation_index];
+            if (index == 0U)
+                call_route = function_name_for_occurrence(relation.source_occurrence);
+            call_route += " -> " + function_name_for_occurrence(relation.destination_occurrence);
+            const auto context_id = index < route.context_ids.size() ? route.context_ids[index]
+                                                                      : std::numeric_limits<std::uint32_t>::max();
+            if (context_id < model.contexts.size()) {
+                if (!guard_chain.empty())
+                    guard_chain += " AND ";
+                guard_chain += model.contexts[context_id].predicate;
+            }
+        }
+        if (guard_chain.empty())
+            guard_chain = "no typed guard context";
+        invocation_route_report += "| O" + std::to_string(direct_field_access->operation) + " / +0x18 | " +
+            call_route + " | `" + guard_chain + "` | " +
+            (route.exact_complete ? "exact mapping, " : "incomplete: ") +
+            (route.exact_complete
+                 ? std::string{route.strength == SemanticEvidenceStrength::must ? "must" : "may"}
+                 : route.incomplete_reason) + " |\n";
+    }
     EXPECT_LT(model.statistics.call_input_queries, 100U)
         << "The A-to-B-to-C-to-A boundary must terminate under the explicit resolver budget.";
 
     std::vector<std::string> must{
-        "All fourteen independent machine bodies are indexed without source declarations or caller-selected roots.",
+        "All eighteen independent machine bodies are indexed without source declarations or caller-selected roots.",
         "The shared guarded Entity reader exposes direct, embedded-subobject, nested-pointer, and affine-array "
         "accesses with their physical offsets.",
+        "The Vehicle discriminator crosses an exact caller-to-relay-to-reader route, while an adjusted child "
+        "receiver does not inherit its parent's Ped guard.",
         "Two independent discriminator families preserve Vehicle/Ped and Weapon/Tool field alternatives at offsets "
         "+0x50, +0x58, +0x20, and +0x24.",
         "Both hierarchies independently expose a +0x10 pointer slot and a separate pointee view with a +0x20 field.",
@@ -1364,11 +1651,13 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
                             "Composed whole-program fixture: two discriminator-based object families and two "
                             "untagged standalone types, guarded "
                             "subtype fields, nested object pointers, an affine array, a fifth Win64 stack argument, "
-                            "a packed XMM round trip, and a bounded three-function recursive call component. The "
+                            "a packed XMM round trip, exact and adjusted guarded caller relays, and a bounded "
+                            "three-function recursive call component. The "
                             "source sketches are independent oracles; "
                             "the analyzer receives only Low P-code, ABI effects, and Graph service inputs.",
                             report_functions, model, std::move(must), std::move(may), std::move(must_not),
-                            flow_origins);
+                            flow_origins, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false,
+                            std::move(invocation_route_report));
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "class_recovery.build" &&
@@ -1385,6 +1674,14 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
                           *std::get_if<std::int64_t>(&attribute.value) > 0;
                });
     })) << "The indexed substitution query reports its bounded aggregate result through OpenTelemetry.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.find_node_views" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const recode::runtime::telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.invocation_route_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) > 0;
+               });
+    })) << "Node-view telemetry must report the bounded number of invocation routes inspected.";
     EXPECT_FALSE(logs.logs().empty())
         << "The composed whole-program build should emit structured lifecycle diagnostics.";
 }

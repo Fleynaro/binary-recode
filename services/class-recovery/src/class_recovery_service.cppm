@@ -11954,11 +11954,14 @@ public:
         return std::shared_ptr<const ProgramSemanticModel>{std::move(projected)};
     }
 
-    /// Resolves a stable node identity to its indexed context and group view.
+    /// Resolves a stable node identity to its indexed context, group, and exact invocation-route views.
     /// @param model Immutable model generation whose content identity is queried.
     /// @param node Stable node key including function body content and value/operation kind.
     /// @param page Offset and maximum row count used for bounded client paging.
-    /// @return Context-separated page of matching views; absent/stale content anchors return an empty page.
+    /// @return Context-separated page of matching views; fully mapped argument routes project only their own caller
+    ///         contexts and retain the route's must/may strength, while partial mappings and route cuts remain
+    ///         explicit provenance and never qualify the object.
+    ///         Absent/stale content anchors return an empty page.
     /// @errors Returns invalid_argument for an invalid query page or incomplete stable reference.
     [[nodiscard]] Result<std::vector<SemanticNodeViews>> find_node_views(
         const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
@@ -12029,6 +12032,133 @@ public:
                     context_ids_for_node.insert(relation.context_id);
                     inherited_invocation_contexts.insert(relation.context_id);
                 }
+            }
+        }
+        // Keep each transitive actual/formal chain as its own route. A relay can carry an object through several
+        // function entries, but caller predicates are valid for the queried object only while every intervening
+        // call binding proves the same complete value bits.
+        constexpr std::size_t maximum_invocation_route_depth = 64U;
+        constexpr std::size_t maximum_invocation_route_alternatives = 256U;
+        std::vector<SemanticInvocationContextRoute> invocation_routes;
+        std::set<std::vector<std::uint32_t>> emitted_invocation_routes;
+        bool invocation_route_alternatives_complete = true;
+        std::string invocation_route_incomplete_reason;
+        const auto route_strength = [](SemanticEvidenceStrength left, SemanticEvidenceStrength right) {
+            return std::max(left, right);
+        };
+        const auto is_exact_argument_binding = [](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument &&
+                   (relation.strength == SemanticEvidenceStrength::must ||
+                    relation.strength == SemanticEvidenceStrength::may) &&
+                   relation.transformation == SemanticTransformationKind::call_argument &&
+                   relation.source_bits && relation.destination_bits &&
+                   *relation.source_bits == *relation.destination_bits;
+        };
+        const auto mark_invocation_route_search_incomplete = [&](std::string reason) {
+            invocation_route_alternatives_complete = false;
+            if (invocation_route_incomplete_reason.empty())
+                invocation_route_incomplete_reason = std::move(reason);
+        };
+        const auto emit_invocation_route = [&](const std::vector<std::uint32_t>& reverse_relation_indexes,
+                                               const std::vector<std::uint32_t>& reverse_context_ids,
+                                               SemanticEvidenceStrength strength, bool exact_complete,
+                                               std::string incomplete_reason) {
+            if (reverse_relation_indexes.empty())
+                return;
+            std::vector<std::uint32_t> relation_indexes(reverse_relation_indexes.rbegin(),
+                                                        reverse_relation_indexes.rend());
+            if (!emitted_invocation_routes.insert(relation_indexes).second)
+                return;
+            if (invocation_routes.size() >= maximum_invocation_route_alternatives) {
+                mark_invocation_route_search_incomplete("invocation_route_alternative_budget");
+                return;
+            }
+            std::vector<std::uint32_t> context_ids(reverse_context_ids.rbegin(), reverse_context_ids.rend());
+            invocation_routes.push_back(SemanticInvocationContextRoute{
+                std::move(relation_indexes), std::move(context_ids), strength, exact_complete,
+                std::move(incomplete_reason)});
+        };
+        std::function<void(std::uint32_t, std::vector<std::uint32_t>&, std::vector<std::uint32_t>&,
+                           std::set<std::uint32_t>&, SemanticEvidenceStrength)> walk_invocation_route;
+        walk_invocation_route = [&](std::uint32_t current_occurrence,
+                                    std::vector<std::uint32_t>& reverse_relation_indexes,
+                                    std::vector<std::uint32_t>& reverse_context_ids,
+                                    std::set<std::uint32_t>& path_occurrences,
+                                    SemanticEvidenceStrength strength) {
+            if (invocation_routes.size() >= maximum_invocation_route_alternatives) {
+                mark_invocation_route_search_incomplete("invocation_route_alternative_budget");
+                return;
+            }
+            std::vector<std::uint32_t> incoming_call_arguments;
+            for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                               current_occurrence)) {
+                if (posting.row_index >= model.relations.size())
+                    continue;
+                const auto& relation = model.relations[posting.row_index];
+                if (relation.kind == SemanticRelationKind::call_argument &&
+                    relation.destination_occurrence == current_occurrence)
+                    incoming_call_arguments.push_back(posting.row_index);
+            }
+            if (incoming_call_arguments.empty()) {
+                const bool has_unfollowed_local_value_dependency = std::ranges::any_of(
+                    postings_for_occurrence(model.query_index.relations_by_occurrence, current_occurrence),
+                    [&](const SemanticOccurrencePosting& posting) {
+                        if (posting.row_index >= model.relations.size())
+                            return false;
+                        const auto& relation = model.relations[posting.row_index];
+                        if (relation.destination_occurrence != current_occurrence ||
+                            relation.source_occurrence == current_occurrence)
+                            return false;
+                        return relation.kind == SemanticRelationKind::exact_bits ||
+                               relation.kind == SemanticRelationKind::computed_dependency ||
+                               relation.kind == SemanticRelationKind::address_expression ||
+                               relation.kind == SemanticRelationKind::phi_alternative;
+                    });
+                emit_invocation_route(reverse_relation_indexes, reverse_context_ids, strength,
+                                      !has_unfollowed_local_value_dependency,
+                                      has_unfollowed_local_value_dependency
+                                          ? "unfollowed_local_value_dependency" : std::string{});
+                return;
+            }
+            for (const auto relation_index : incoming_call_arguments) {
+                if (invocation_routes.size() >= maximum_invocation_route_alternatives) {
+                    mark_invocation_route_search_incomplete("invocation_route_alternative_budget");
+                    return;
+                }
+                const auto& relation = model.relations[relation_index];
+                const auto next_strength = route_strength(strength, relation.strength);
+                reverse_relation_indexes.push_back(relation_index);
+                reverse_context_ids.push_back(relation.context_id);
+                if (!is_exact_argument_binding(relation)) {
+                    // Retain unmapped boundaries as provenance, but do not let their caller guard qualify the object.
+                    emit_invocation_route(reverse_relation_indexes, reverse_context_ids, next_strength, false,
+                                          "non_exact_call_argument_mapping");
+                } else if (path_occurrences.contains(relation.source_occurrence)) {
+                    // Repeated formal occurrences indicate a recursive call cycle; the prefix remains inspectable.
+                    emit_invocation_route(reverse_relation_indexes, reverse_context_ids, next_strength, false,
+                                          "recursive_invocation_route_cycle");
+                } else if (reverse_relation_indexes.size() >= maximum_invocation_route_depth) {
+                    emit_invocation_route(reverse_relation_indexes, reverse_context_ids, next_strength, false,
+                                          "invocation_route_depth_limit");
+                } else {
+                    path_occurrences.insert(relation.source_occurrence);
+                    walk_invocation_route(relation.source_occurrence, reverse_relation_indexes,
+                                          reverse_context_ids, path_occurrences, next_strength);
+                    path_occurrences.erase(relation.source_occurrence);
+                }
+                reverse_relation_indexes.pop_back();
+                reverse_context_ids.pop_back();
+            }
+        };
+        for (const auto group_id : related_object_groups) {
+            if (group_id >= model.object_groups.size())
+                continue;
+            for (const auto root_occurrence : model.object_groups[group_id].root_occurrences) {
+                std::vector<std::uint32_t> reverse_relation_indexes;
+                std::vector<std::uint32_t> reverse_context_ids;
+                std::set<std::uint32_t> path_occurrences{root_occurrence};
+                walk_invocation_route(root_occurrence, reverse_relation_indexes, reverse_context_ids,
+                                      path_occurrences, SemanticEvidenceStrength::must);
             }
         }
         for (const auto& posting : postings_for_occurrence(model.query_index.type_evidence_by_occurrence,
@@ -12167,6 +12297,56 @@ public:
                                       view.frontier_indexes.empty();
             views.push_back(std::move(view));
         }
+        if (!invocation_routes.empty()) {
+            std::vector<bool> replace_base_view(views.size(), false);
+            std::vector<SemanticNodeViews> route_views;
+            route_views.reserve(invocation_routes.size());
+            for (const auto& route : invocation_routes) {
+                if (route.context_ids.empty())
+                    continue;
+                const auto leaf_context = route.context_ids.back();
+                const auto base_view = std::ranges::find_if(views, [&](const SemanticNodeViews& candidate) {
+                    const bool has_leaf_context = leaf_context != no_context &&
+                        std::ranges::find(candidate.contexts, leaf_context) != candidate.contexts.end();
+                    const bool has_object_evidence = !candidate.field_indexes.empty() ||
+                        !candidate.object_groups.empty() || !candidate.points_to_fact_indexes.empty();
+                    return has_object_evidence && (has_leaf_context || leaf_context == no_context);
+                });
+                if (base_view == views.end())
+                    continue;
+                auto route_view = *base_view;
+                route_view.invocation_route = route;
+                route_view.invocation_route_alternatives_complete = invocation_route_alternatives_complete;
+                route_view.invocation_route_incomplete_reason = invocation_route_incomplete_reason;
+                // Base views summarize every direct caller of a shared field. Strip those sibling call contexts
+                // before attaching one route so a route-qualified result cannot accidentally conjoin alternatives.
+                std::erase_if(route_view.contexts, [&](std::uint32_t context_id) {
+                    return inherited_invocation_contexts.contains(context_id);
+                });
+                if (route.exact_complete) {
+                    // A complete mapped route qualifies only its own alternative; route strength still carries may.
+                    for (const auto context_id : route.context_ids)
+                        if (context_id != no_context)
+                            route_view.contexts.push_back(context_id);
+                    std::ranges::sort(route_view.contexts);
+                    route_view.contexts.erase(std::unique(route_view.contexts.begin(), route_view.contexts.end()),
+                                              route_view.contexts.end());
+                }
+                if (invocation_route_alternatives_complete)
+                    replace_base_view[static_cast<std::size_t>(base_view - views.begin())] = true;
+                route_views.push_back(std::move(route_view));
+            }
+            if (!route_views.empty()) {
+                std::vector<SemanticNodeViews> route_qualified_views;
+                route_qualified_views.reserve(views.size() + route_views.size());
+                for (std::size_t index = 0U; index < views.size(); ++index)
+                    if (!replace_base_view[index])
+                        route_qualified_views.push_back(std::move(views[index]));
+                for (auto& route_view : route_views)
+                    route_qualified_views.push_back(std::move(route_view));
+                views = std::move(route_qualified_views);
+            }
+        }
         const auto begin = std::min<std::uint64_t>(page.offset, views.size());
         const auto count = std::min<std::uint64_t>(page.limit, views.size() - begin);
         std::vector<SemanticNodeViews> page_result;
@@ -12175,6 +12355,22 @@ public:
             page_result.push_back(std::move(views[static_cast<std::size_t>(begin + index)]));
         span.attribute("class_recovery.node_kind", node.kind == SemanticNodeKind::operation ? "operation" : "value");
         span.attribute("class_recovery.view_count", static_cast<std::int64_t>(page_result.size()));
+        span.attribute("class_recovery.invocation_route_count",
+                       static_cast<std::int64_t>(invocation_routes.size()));
+        span.attribute("class_recovery.invocation_route_incomplete_count",
+                       static_cast<std::int64_t>(std::ranges::count_if(
+                           invocation_routes, [](const SemanticInvocationContextRoute& route) {
+                               return !route.exact_complete;
+                           })));
+        span.attribute("class_recovery.invocation_route_search_complete",
+                       invocation_route_alternatives_complete ? "true" : "false");
+        if (!invocation_route_alternatives_complete) {
+            telemetry::log_required(
+                telemetry::Severity::warning, "class_recovery",
+                "Invocation-context route query reached its alternative budget",
+                std::array{telemetry::Field{"route_count", static_cast<std::int64_t>(invocation_routes.size())},
+                           telemetry::Field{"reason", invocation_route_incomplete_reason}});
+        }
         span.result("ok");
         return page_result;
     }

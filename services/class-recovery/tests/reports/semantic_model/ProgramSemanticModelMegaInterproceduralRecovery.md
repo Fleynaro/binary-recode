@@ -1,23 +1,23 @@
 # ProgramSemanticModelMegaInterproceduralRecovery
 
-Composed whole-program fixture: two discriminator-based object families and two untagged standalone types, guarded subtype fields, nested object pointers, an affine array, a fifth Win64 stack argument, a packed XMM round trip, and a bounded three-function recursive call component. The source sketches are independent oracles; the analyzer receives only Low P-code, ABI effects, and Graph service inputs.
+Composed whole-program fixture: two discriminator-based object families and two untagged standalone types, guarded subtype fields, nested object pointers, an affine array, a fifth Win64 stack argument, a packed XMM round trip, exact and adjusted guarded caller relays, and a bounded three-function recursive call component. The source sketches are independent oracles; the analyzer receives only Low P-code, ABI effects, and Graph service inputs.
 
 ## Analysis manifest
 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-986dd6fea067fb0ff2c28eec2a2b2e087b84b04492294d4cf1878d9e2cd80a22` |
+| Model identity | `psm-model-sha256-v20-1b8df1a24fce923d667f3af72a0b338bf34ae6ec0be25423d018e6440764c608` |
 | Rule set | `program-semantic-model.rules.v22` |
-| Global DFG target epoch | 14 |
+| Global DFG target epoch | 18 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
-| Functions / operations / values | 14 / 109 / 174 |
-| Memory accesses / transparent queries | 26 / 4 |
+| Functions / operations / values | 18 / 136 / 215 |
+| Memory accesses / transparent queries | 30 / 4 |
 | Current memory-state facts | 0 |
-| Call input / return queries | 12 / 6 |
-| Relations / fields / type uses / frontiers | 335 / 54 / 285 / 11 |
-| Source instructions / exact encodings / observed bytes | 24 / 0 / 0 B |
+| Call input / return queries | 18 / 8 |
+| Relations / fields / type uses / frontiers | 425 / 74 / 372 / 15 |
+| Source instructions / exact encodings / observed bytes | 32 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
 ## Source-body provenance
@@ -28,12 +28,16 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 |---|---:|---:|---|---|---:|
 | `psm_unknown_guard_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `psm_stack_pointer_callee` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_shared_object_relay` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_vehicle_relay_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `psm_recursive_A` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `psm_shared_device_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_adjusted_object_relay` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `psm_recursive_C` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `psm_weapon_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `psm_ped_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `psm_stack_pointer_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_ped_adjusted_relay_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `psm_shared_object_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `psm_recursive_B` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 | `psm_packed_lane_transform` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
@@ -49,12 +53,16 @@ These are the exact ABI, call-effect, and byte-order facts retained from each so
 |---|---|---|---|
 | `psm_unknown_guard_caller` at `ram:0x919000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_stack_pointer_callee` at `ram:0x913000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | psm-mega-fixture-win64-v1; established: yes; return address: 8 B; stack pointer: register:0x20:8; preserved: none; volatile: none; register writes: none |
+| `psm_shared_object_relay` at `ram:0x91a000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `psm_vehicle_relay_guarded_caller` at `ram:0x91c000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_recursive_A` at `ram:0x915000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_shared_device_reader` at `ram:0x921000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
+| `psm_adjusted_object_relay` at `ram:0x91b000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_recursive_C` at `ram:0x917000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_weapon_guarded_caller` at `ram:0x922000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_ped_guarded_caller` at `ram:0x912000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_stack_pointer_caller` at `ram:0x914000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | psm-mega-fixture-win64-v1; established: yes; return address: 8 B; stack pointer: register:0x20:8; preserved: none; volatile: none; register writes: none |
+| `psm_ped_adjusted_relay_caller` at `ram:0x91d000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_shared_object_reader` at `ram:0x910000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_recursive_B` at `ram:0x916000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 | `psm_packed_lane_transform` at `ram:0x918000` | little-endian | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
@@ -124,9 +132,86 @@ flowchart TD
 | 4 | 10 | 4 bytes | read | unknown | no |
 | 5 | 13 | 4 bytes | read | 56 | no |
 
+## Function psm_shared_object_relay
+
+Entry: `ram:0x91a000`; graph revision: 2; operations: 3; values: 4.
+
+### Independent source-model oracle
+
+```c
+unsigned long long relay(MegaEntity *p, unsigned int i) {
+    return inspect(p, i);
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x91a000 | 0 | COPY | unique:0x91a100:8 | register:0x8:8 |
+| ram:0x91a000 | 1 | CALL | - | const:0x910000:8 |
+| ram:0x91a000 | 2 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F1([function entry])
+  B_F1_1["block 1"]
+  ENTRY_F1 -->|entry e1| B_F1_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+
+## Function psm_adjusted_object_relay
+
+Entry: `ram:0x91b000`; graph revision: 3; operations: 4; values: 6.
+
+### Independent source-model oracle
+
+```c
+unsigned long long adjusted_relay(MegaEntity *p, unsigned int i) {
+    return inspect((unsigned char *)p + 0x10, i);
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x91b000 | 0 | INT_ADD | unique:0x91b100:8 | register:0x8:8, const:0x10:8 |
+| ram:0x91b000 | 1 | COPY | register:0x8:8 | unique:0x91b100:8 |
+| ram:0x91b000 | 2 | CALL | - | const:0x910000:8 |
+| ram:0x91b000 | 3 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F2([function entry])
+  B_F2_1["block 1"]
+  ENTRY_F2 -->|entry e1| B_F2_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+
 ## Function psm_vehicle_guarded_caller
 
-Entry: `ram:0x911000`; graph revision: 2; operations: 10; values: 15.
+Entry: `ram:0x911000`; graph revision: 4; operations: 10; values: 15.
 
 ### Independent source-model oracle
 
@@ -155,13 +240,13 @@ void vehicle_path(MegaEntity *p, unsigned int i) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F1([function entry])
-  B_F1_1["block 1"]
-  B_F1_2["block 2"]
-  B_F1_3["block 3"]
-  ENTRY_F1 -->|entry e1| B_F1_1
-  B_F1_1 -->|e2 / guarded| B_F1_3
-  B_F1_1 -->|e3 / guarded| B_F1_2
+  ENTRY_F3([function entry])
+  B_F3_1["block 1"]
+  B_F3_2["block 2"]
+  B_F3_3["block 3"]
+  ENTRY_F3 -->|entry e1| B_F3_1
+  B_F3_1 -->|e2 / guarded| B_F3_3
+  B_F3_1 -->|e3 / guarded| B_F3_2
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -179,7 +264,7 @@ flowchart TD
 
 ## Function psm_ped_guarded_caller
 
-Entry: `ram:0x912000`; graph revision: 3; operations: 10; values: 16.
+Entry: `ram:0x912000`; graph revision: 5; operations: 10; values: 16.
 
 ### Independent source-model oracle
 
@@ -208,13 +293,13 @@ void pedestrian_path(MegaEntity *p, unsigned int i) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F2([function entry])
-  B_F2_1["block 1"]
-  B_F2_2["block 2"]
-  B_F2_3["block 3"]
-  ENTRY_F2 -->|entry e1| B_F2_1
-  B_F2_1 -->|e2 / guarded| B_F2_3
-  B_F2_1 -->|e3 / guarded| B_F2_2
+  ENTRY_F4([function entry])
+  B_F4_1["block 1"]
+  B_F4_2["block 2"]
+  B_F4_3["block 3"]
+  ENTRY_F4 -->|entry e1| B_F4_1
+  B_F4_1 -->|e2 / guarded| B_F4_3
+  B_F4_1 -->|e3 / guarded| B_F4_2
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -232,7 +317,7 @@ flowchart TD
 
 ## Function psm_unknown_guard_caller
 
-Entry: `ram:0x919000`; graph revision: 4; operations: 3; values: 4.
+Entry: `ram:0x919000`; graph revision: 6; operations: 3; values: 4.
 
 ### Independent source-model oracle
 
@@ -254,9 +339,9 @@ void unrefined_path(MegaEntity *p, unsigned int i) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F3([function entry])
-  B_F3_1["block 1"]
-  ENTRY_F3 -->|entry e1| B_F3_1
+  ENTRY_F5([function entry])
+  B_F5_1["block 1"]
+  ENTRY_F5 -->|entry e1| B_F5_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -268,9 +353,115 @@ flowchart TD
 | Access | Operation | Width | Kind | Normalized offset | Unknown effect |
 |---:|---:|---:|---|---:|---|
 
+## Function psm_vehicle_relay_guarded_caller
+
+Entry: `ram:0x91c000`; graph revision: 7; operations: 10; values: 15.
+
+### Independent source-model oracle
+
+```c
+void vehicle_relay_path(MegaEntity *p, unsigned int i) {
+    if (p->kind_0x08 == 1) { relay(p, i); use(p->vehicle_value_0x50); }
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x91c000 | 0 | INT_ADD | unique:0x91c100:8 | register:0x8:8, const:0x8:8 |
+| ram:0x91c000 | 1 | LOAD | unique:0x91c108:4 | const:0x1:8, unique:0x91c100:8 |
+| ram:0x91c000 | 2 | INT_EQUAL | unique:0x91c110:1 | unique:0x91c108:4, const:0x1:4 |
+| ram:0x91c000 | 3 | CBRANCH | - | const:0x91c002:8, unique:0x91c110:1 |
+| ram:0x91c001 | 0 | RETURN | - | const:0x0:8 |
+| ram:0x91c002 | 0 | CALL | - | const:0x91a000:8 |
+| ram:0x91c002 | 1 | INT_ADD | unique:0x91c118:8 | register:0x8:8, const:0x50:8 |
+| ram:0x91c002 | 2 | LOAD | unique:0x91c120:8 | const:0x1:8, unique:0x91c118:8 |
+| ram:0x91c002 | 3 | INT_ADD | unique:0x91c128:8 | unique:0x91c120:8, const:0x1:8 |
+| ram:0x91c002 | 4 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F6([function entry])
+  B_F6_1["block 1"]
+  B_F6_2["block 2"]
+  B_F6_3["block 3"]
+  ENTRY_F6 -->|entry e1| B_F6_1
+  B_F6_1 -->|e2 / guarded| B_F6_3
+  B_F6_1 -->|e3 / guarded| B_F6_2
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 3 | `value:v3[unique:9552136:4] == const:1:4` | no |
+| 3 | 1 | 2 | `value:v3[unique:9552136:4] != const:1:4` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | read | 8 | no |
+| 2 | 8 | 8 bytes | read | 80 | yes |
+
+## Function psm_ped_adjusted_relay_caller
+
+Entry: `ram:0x91d000`; graph revision: 8; operations: 10; values: 16.
+
+### Independent source-model oracle
+
+```c
+void adjusted_ped_path(MegaEntity *p, unsigned int i) {
+    if (p->kind_0x08 == 2) { adjusted_relay(p, i); use(p->ped_value_0x58); }
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x91d000 | 0 | INT_ADD | unique:0x91d100:8 | register:0x8:8, const:0x8:8 |
+| ram:0x91d000 | 1 | LOAD | unique:0x91d108:4 | const:0x1:8, unique:0x91d100:8 |
+| ram:0x91d000 | 2 | INT_EQUAL | unique:0x91d110:1 | unique:0x91d108:4, const:0x2:4 |
+| ram:0x91d000 | 3 | CBRANCH | - | const:0x91d002:8, unique:0x91d110:1 |
+| ram:0x91d001 | 0 | RETURN | - | const:0x0:8 |
+| ram:0x91d002 | 0 | CALL | - | const:0x91b000:8 |
+| ram:0x91d002 | 1 | INT_ADD | unique:0x91d118:8 | register:0x8:8, const:0x58:8 |
+| ram:0x91d002 | 2 | LOAD | unique:0x91d120:4 | const:0x1:8, unique:0x91d118:8 |
+| ram:0x91d002 | 3 | INT_ADD | unique:0x91d128:4 | unique:0x91d120:4, const:0x1:4 |
+| ram:0x91d002 | 4 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F7([function entry])
+  B_F7_1["block 1"]
+  B_F7_2["block 2"]
+  B_F7_3["block 3"]
+  ENTRY_F7 -->|entry e1| B_F7_1
+  B_F7_1 -->|e2 / guarded| B_F7_3
+  B_F7_1 -->|e3 / guarded| B_F7_2
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 3 | `value:v3[unique:9556232:4] == const:2:4` | no |
+| 3 | 1 | 2 | `value:v3[unique:9556232:4] != const:2:4` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | read | 8 | no |
+| 2 | 8 | 4 bytes | read | 88 | yes |
+
 ## Function psm_shared_device_reader
 
-Entry: `ram:0x921000`; graph revision: 5; operations: 8; values: 13.
+Entry: `ram:0x921000`; graph revision: 9; operations: 8; values: 13.
 
 ### Independent source-model oracle
 
@@ -299,9 +490,9 @@ unsigned long long inspect_device(MegaDevice *p) { return p->common_value_0x18; 
 
 ```mermaid
 flowchart TD
-  ENTRY_F4([function entry])
-  B_F4_1["block 1"]
-  ENTRY_F4 -->|entry e1| B_F4_1
+  ENTRY_F8([function entry])
+  B_F8_1["block 1"]
+  ENTRY_F8 -->|entry e1| B_F8_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -318,7 +509,7 @@ flowchart TD
 
 ## Function psm_weapon_guarded_caller
 
-Entry: `ram:0x922000`; graph revision: 6; operations: 10; values: 15.
+Entry: `ram:0x922000`; graph revision: 10; operations: 10; values: 15.
 
 ### Independent source-model oracle
 
@@ -347,13 +538,13 @@ void weapon_path(MegaDevice *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F5([function entry])
-  B_F5_1["block 1"]
-  B_F5_2["block 2"]
-  B_F5_3["block 3"]
-  ENTRY_F5 -->|entry e1| B_F5_1
-  B_F5_1 -->|e2 / guarded| B_F5_3
-  B_F5_1 -->|e3 / guarded| B_F5_2
+  ENTRY_F9([function entry])
+  B_F9_1["block 1"]
+  B_F9_2["block 2"]
+  B_F9_3["block 3"]
+  ENTRY_F9 -->|entry e1| B_F9_1
+  B_F9_1 -->|e2 / guarded| B_F9_3
+  B_F9_1 -->|e3 / guarded| B_F9_2
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -371,7 +562,7 @@ flowchart TD
 
 ## Function psm_tool_guarded_caller
 
-Entry: `ram:0x923000`; graph revision: 7; operations: 10; values: 16.
+Entry: `ram:0x923000`; graph revision: 11; operations: 10; values: 16.
 
 ### Independent source-model oracle
 
@@ -400,13 +591,13 @@ void tool_path(MegaDevice *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F6([function entry])
-  B_F6_1["block 1"]
-  B_F6_2["block 2"]
-  B_F6_3["block 3"]
-  ENTRY_F6 -->|entry e1| B_F6_1
-  B_F6_1 -->|e2 / guarded| B_F6_3
-  B_F6_1 -->|e3 / guarded| B_F6_2
+  ENTRY_F10([function entry])
+  B_F10_1["block 1"]
+  B_F10_2["block 2"]
+  B_F10_3["block 3"]
+  ENTRY_F10 -->|entry e1| B_F10_1
+  B_F10_1 -->|e2 / guarded| B_F10_3
+  B_F10_1 -->|e3 / guarded| B_F10_2
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -424,7 +615,7 @@ flowchart TD
 
 ## Function psm_standalone_configuration
 
-Entry: `ram:0x924000`; graph revision: 8; operations: 5; values: 8.
+Entry: `ram:0x924000`; graph revision: 12; operations: 5; values: 8.
 
 ### Independent source-model oracle
 
@@ -449,9 +640,9 @@ void configure(MegaConfiguration *p, unsigned long long mask) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F7([function entry])
-  B_F7_1["block 1"]
-  ENTRY_F7 -->|entry e1| B_F7_1
+  ENTRY_F11([function entry])
+  B_F11_1["block 1"]
+  ENTRY_F11 -->|entry e1| B_F11_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -467,7 +658,7 @@ flowchart TD
 
 ## Function psm_stack_pointer_callee
 
-Entry: `ram:0x913000`; graph revision: 9; operations: 6; values: 10.
+Entry: `ram:0x913000`; graph revision: 13; operations: 6; values: 10.
 
 ### Independent source-model oracle
 
@@ -493,9 +684,9 @@ unsigned long long inspect_fifth(void *, void *, void *, void *, MegaPayload *p)
 
 ```mermaid
 flowchart TD
-  ENTRY_F8([function entry])
-  B_F8_1["block 1"]
-  ENTRY_F8 -->|entry e1| B_F8_1
+  ENTRY_F12([function entry])
+  B_F12_1["block 1"]
+  ENTRY_F12 -->|entry e1| B_F12_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -511,7 +702,7 @@ flowchart TD
 
 ## Function psm_stack_pointer_caller
 
-Entry: `ram:0x914000`; graph revision: 10; operations: 5; values: 8.
+Entry: `ram:0x914000`; graph revision: 14; operations: 5; values: 8.
 
 ### Independent source-model oracle
 
@@ -535,9 +726,9 @@ void pass_fifth(MegaPayload *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F9([function entry])
-  B_F9_1["block 1"]
-  ENTRY_F9 -->|entry e1| B_F9_1
+  ENTRY_F13([function entry])
+  B_F13_1["block 1"]
+  ENTRY_F13 -->|entry e1| B_F13_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -552,7 +743,7 @@ flowchart TD
 
 ## Function psm_recursive_A
 
-Entry: `ram:0x915000`; graph revision: 11; operations: 8; values: 11.
+Entry: `ram:0x915000`; graph revision: 15; operations: 8; values: 11.
 
 ### Independent source-model oracle
 
@@ -579,13 +770,13 @@ unsigned long long recurse(MegaEntity *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F10([function entry])
-  B_F10_1["block 1"]
-  B_F10_2["block 2"]
-  B_F10_3["block 3"]
-  ENTRY_F10 -->|entry e1| B_F10_1
-  B_F10_1 -->|e2 / guarded| B_F10_3
-  B_F10_1 -->|e3 / guarded| B_F10_2
+  ENTRY_F14([function entry])
+  B_F14_1["block 1"]
+  B_F14_2["block 2"]
+  B_F14_3["block 3"]
+  ENTRY_F14 -->|entry e1| B_F14_1
+  B_F14_1 -->|e2 / guarded| B_F14_3
+  B_F14_1 -->|e3 / guarded| B_F14_2
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -602,7 +793,7 @@ flowchart TD
 
 ## Function psm_recursive_B
 
-Entry: `ram:0x916000`; graph revision: 12; operations: 5; values: 9.
+Entry: `ram:0x916000`; graph revision: 16; operations: 5; values: 9.
 
 ### Independent source-model oracle
 
@@ -626,9 +817,9 @@ unsigned long long recurse(MegaEntity *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F11([function entry])
-  B_F11_1["block 1"]
-  ENTRY_F11 -->|entry e1| B_F11_1
+  ENTRY_F15([function entry])
+  B_F15_1["block 1"]
+  ENTRY_F15 -->|entry e1| B_F15_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -643,7 +834,7 @@ flowchart TD
 
 ## Function psm_recursive_C
 
-Entry: `ram:0x917000`; graph revision: 13; operations: 5; values: 9.
+Entry: `ram:0x917000`; graph revision: 17; operations: 5; values: 9.
 
 ### Independent source-model oracle
 
@@ -667,9 +858,9 @@ unsigned long long recurse(MegaEntity *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F12([function entry])
-  B_F12_1["block 1"]
-  ENTRY_F12 -->|entry e1| B_F12_1
+  ENTRY_F16([function entry])
+  B_F16_1["block 1"]
+  ENTRY_F16 -->|entry e1| B_F16_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -684,7 +875,7 @@ flowchart TD
 
 ## Function psm_packed_lane_transform
 
-Entry: `ram:0x918000`; graph revision: 14; operations: 9; values: 15.
+Entry: `ram:0x918000`; graph revision: 18; operations: 9; values: 15.
 
 ### Independent source-model oracle
 
@@ -715,9 +906,9 @@ void transform(MegaVector *p) {
 
 ```mermaid
 flowchart TD
-  ENTRY_F13([function entry])
-  B_F13_1["block 1"]
-  ENTRY_F13 -->|entry e1| B_F13_1
+  ENTRY_F17([function entry])
+  B_F17_1["block 1"]
+  ENTRY_F17 -->|entry e1| B_F17_1
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -739,13 +930,15 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 |---:|---|
 | 0 | O3 (F0/V1), O4 (F0/V2) |
 | 1 | O16 (F1/V4), O17 (F1/V5) |
-| 2 | O34 (F2/V4), O41 (F2/V11) |
-| 3 | O55 (F3/V6), O56 (F3/V7) |
-| 4 | O68 (F4/V1), O71 (F4/V4) |
-| 5 | O133 (F7/V1), O135 (F7/V3) |
-| 6 | O157 (F8/V2), O169 (F8/V14) |
-| 7 | O186 (F9/V1), O189 (F9/V4) |
-| 8 | O207 (F10/V4), O210 (F10/V7) |
+| 2 | O26 (F2/V1), O27 (F2/V2) |
+| 3 | O66 (F4/V4), O73 (F4/V11) |
+| 4 | O87 (F5/V6), O88 (F5/V7) |
+| 5 | O99 (F6/V1), O100 (F6/V2) |
+| 6 | O110 (F7/V1), O113 (F7/V4) |
+| 7 | O175 (F10/V1), O177 (F10/V3) |
+| 8 | O225 (F12/V2), O237 (F12/V14) |
+| 9 | O254 (F13/V1), O257 (F13/V4) |
+| 10 | O275 (F14/V4), O278 (F14/V7) |
 
 ## Semantic quantity domains
 
@@ -753,17 +946,21 @@ Exact groups contain only full-width bit identities; computed arithmetic remains
 |---:|---|---|
 | 0 | O3, O4 | `copy.same-width.bits.v1` |
 | 1 | O16, O17 | `copy.same-width.bits.v1` |
-| 2 | O34, O41 | `copy.same-width.bits.v1` |
-| 3 | O55, O56 | `copy.same-width.bits.v1` |
-| 4 | O68, O71 | `copy.same-width.bits.v1` |
-| 5 | O92, O93 | `integer.constant.quantity_update.v1` |
-| 6 | O117, O118 | `integer.constant.quantity_update.v1` |
-| 7 | O133, O135 | `copy.same-width.bits.v1` |
-| 8 | O157, O169 | `copy.same-width.bits.v1` |
-| 9 | O186, O189 | `copy.same-width.bits.v1` |
-| 10 | O207, O210 | `copy.same-width.bits.v1` |
-| 11 | O247, O248 | `integer.constant.quantity_update.v1` |
-| 12 | O272, O273 | `float.constant.quantity_update.v1` |
+| 2 | O26, O27 | `copy.same-width.bits.v1` |
+| 3 | O45, O46 | `integer.constant.quantity_update.v1` |
+| 4 | O66, O73 | `copy.same-width.bits.v1` |
+| 5 | O87, O88 | `copy.same-width.bits.v1` |
+| 6 | O99, O100 | `copy.same-width.bits.v1` |
+| 7 | O110, O113 | `copy.same-width.bits.v1` |
+| 8 | O134, O135 | `integer.constant.quantity_update.v1` |
+| 9 | O159, O160 | `integer.constant.quantity_update.v1` |
+| 10 | O175, O177 | `copy.same-width.bits.v1` |
+| 11 | O198, O199 | `integer.constant.quantity_update.v1` |
+| 12 | O225, O237 | `copy.same-width.bits.v1` |
+| 13 | O254, O257 | `copy.same-width.bits.v1` |
+| 14 | O275, O278 | `copy.same-width.bits.v1` |
+| 15 | O315, O316 | `integer.constant.quantity_update.v1` |
+| 16 | O340, O341 | `float.constant.quantity_update.v1` |
 
 ## Recovered field observations
 
@@ -773,58 +970,78 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 48 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G1 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v2[unique:9523464:4] != const:0:4` | may | prior row #16 / original machine field #16 / source guard context C10 `true` via call O5 / actual O5 / delta 0 |
-| G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v2[unique:9523464:4] != const:0:4` | may | prior row #37 / original machine field #5 / source guard context C3 `true` via call O5 / actual O5 / delta 0 |
-| G2 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C60: (true && value:v3[unique:9576712:4] == const:3:4)) | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | machine observation |
-| G2 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | machine observation |
-| G3 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G4 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O5 / delta 0 |
-| G4 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #50 / original machine field #16 / source guard context C10 `true` via call O3 / actual O5 / delta 0 |
-| G4 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G5 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G5 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C60: (true && value:v3[unique:9576712:4] == const:3:4)) | `value:v3[unique:9576712:4] == const:3:4` | may | prior row #2 / original machine field #2 / source guard context C60 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
-| G5 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9576712:4] == const:3:4` | may | prior row #4 / original machine field #4 / source guard context C60 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
-| G6 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | machine observation |
+| G1 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9552136:4] == const:1:4` | may | prior row #48 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G1 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9552136:4] == const:1:4` | may | prior row #43 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G1 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9552136:4] == const:1:4` | may | prior row #58 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G1 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `value:v3[unique:9552136:4] == const:1:4` | may | prior row #53 / original machine field #18 / source guard context C13 `true` via call O6 / actual O8 / delta 0 |
+| G2 | 80 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
+| G3 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G3 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v2[unique:9523464:4] != const:0:4` | may | prior row #20 / original machine field #20 / source guard context C14 `true` via call O5 / actual O5 / delta 0 |
+| G3 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v2[unique:9523464:4] != const:0:4` | may | prior row #41 / original machine field #7 / source guard context C5 `true` via call O5 / actual O5 / delta 0 |
+| G4 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C4: true)<br/>data pointer (unspecified width, must, C75: (true && value:v3[unique:9576712:4] == const:3:4)) | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | machine observation |
+| G4 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | machine observation |
+| G5 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G6 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #3 / original machine field #3 / source guard context C3 `true` via call O3 / actual O5 / delta 0 |
+| G6 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #62 / original machine field #20 / source guard context C14 `true` via call O3 / actual O5 / delta 0 |
+| G6 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G7 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G7 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C62: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #12 / original machine field #12 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G7 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #11 / original machine field #11 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G7 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #15 / original machine field #15 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G7 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #14 / original machine field #14 / source guard context C9 `true` via call O6 / actual O8 / delta 0 |
-| G8 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | machine observation |
-| G9 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C23: callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)) | `true` | must | machine observation |
-| G10 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C62: (true && value:v3[unique:9507080:4] == const:1:4)) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
-| G10 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
-| G10 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
-| G10 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `true` | must | machine observation |
-| G11 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G12 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #32 / original machine field #1 / source guard context C1 `true` via call O3 / actual O5 / delta 0 |
-| G12 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G12 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #5 / original machine field #5 / source guard context C3 `true` via call O3 / actual O5 / delta 0 |
-| G13 | 96 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 96 | 16 bytes | memory[0,32) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 96 | 16 bytes | value[0,32) -> memory[32,64) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
-| G13 | 96 | 16 bytes | memory[64,128) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 112 | 16 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 112 | 16 bytes | memory[0,32) |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G13 | 112 | 16 bytes | value[0,32) -> memory[32,64) |  | write | floating point (32 logical bits, must) | `true` | must | machine observation |
-| G13 | 112 | 16 bytes | memory[64,128) |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G14 | 0 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G14 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G15 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G15 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C62: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #12 / original machine field #12 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G15 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #11 / original machine field #11 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G15 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #15 / original machine field #15 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
-| G15 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #14 / original machine field #14 / source guard context C9 `true` via call O6 / actual O8 / delta 0 |
-| G16 | 80 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
-| G17 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G17 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C60: (true && value:v3[unique:9576712:4] == const:3:4)) | `value:v3[unique:9580808:4] == const:4:4` | may | prior row #2 / original machine field #2 / source guard context C60 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
-| G17 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9580808:4] == const:4:4` | may | prior row #4 / original machine field #4 / source guard context C60 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
-| G18 | 36 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | machine observation |
-| G19 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C62: (true && value:v3[unique:9507080:4] == const:1:4)) | `true` | may | prior row #12 / original machine field #12 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
-| G19 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #11 / original machine field #11 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
-| G19 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #15 / original machine field #15 / source guard context C62 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
-| G19 | 64 | 4 bytes | whole access | O176 * 4 | read | unknown (no typed use) | `true` | may | prior row #14 / original machine field #14 / source guard context C9 `true` via call O2 / actual O2 / delta 0 |
-| G33 | 48 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
+| G7 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C4: true)<br/>data pointer (unspecified width, must, C75: (true && value:v3[unique:9576712:4] == const:3:4)) | `value:v3[unique:9576712:4] == const:3:4` | may | prior row #4 / original machine field #4 / source guard context C75 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
+| G7 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9576712:4] == const:3:4` | may | prior row #6 / original machine field #6 / source guard context C75 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
+| G8 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | machine observation |
+| G9 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G9 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #16 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G9 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #15 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G9 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #19 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G9 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `value:v3[unique:9511176:4] == const:2:4` | may | prior row #18 / original machine field #18 / source guard context C13 `true` via call O6 / actual O8 / delta 0 |
+| G10 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | machine observation |
+| G11 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C30: callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)) | `true` | must | machine observation |
+| G12 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G12 | 32 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9556232:4] == const:2:4` | may | prior row #49 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G12 | 40 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9556232:4] == const:2:4` | may | prior row #44 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G12 | 72 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9556232:4] == const:2:4` | may | prior row #59 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G12 | 80 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `value:v3[unique:9556232:4] == const:2:4` | may | prior row #54 / original machine field #18 / source guard context C13 `true` via call O6 / actual O8 / delta 0 |
+| G13 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | machine observation |
+| G14 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
+| G14 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
+| G14 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
+| G14 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `true` | must | machine observation |
+| G15 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G16 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #36 / original machine field #3 / source guard context C3 `true` via call O3 / actual O5 / delta 0 |
+| G16 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G16 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #7 / original machine field #7 / source guard context C5 `true` via call O3 / actual O5 / delta 0 |
+| G17 | 96 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G17 | 96 | 16 bytes | memory[0,32) |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G17 | 96 | 16 bytes | value[0,32) -> memory[32,64) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
+| G17 | 96 | 16 bytes | memory[64,128) |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G17 | 112 | 16 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G17 | 112 | 16 bytes | memory[0,32) |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G17 | 112 | 16 bytes | value[0,32) -> memory[32,64) |  | write | floating point (32 logical bits, must) | `true` | must | machine observation |
+| G17 | 112 | 16 bytes | memory[64,128) |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G18 | 0 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G18 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G19 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G19 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #16 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G19 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #15 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G19 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #19 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O6 / actual O8 / delta 0 |
+| G19 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `value:v3[unique:9507080:4] == const:1:4` | may | prior row #18 / original machine field #18 / source guard context C13 `true` via call O6 / actual O8 / delta 0 |
+| G20 | 80 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
+| G21 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G21 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C4: true)<br/>data pointer (unspecified width, must, C75: (true && value:v3[unique:9576712:4] == const:3:4)) | `value:v3[unique:9580808:4] == const:4:4` | may | prior row #4 / original machine field #4 / source guard context C75 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
+| G21 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v3[unique:9580808:4] == const:4:4` | may | prior row #6 / original machine field #6 / source guard context C75 `(true && value:v3[unique:9576712:4] == const:3:4)` via call O6 / actual O8 / delta 0 |
+| G22 | 36 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | machine observation |
+| G23 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `true` | may | prior row #16 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G23 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #15 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G23 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #19 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G23 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `true` | may | prior row #18 / original machine field #18 / source guard context C13 `true` via call O2 / actual O2 / delta 0 |
+| G27 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `true` | may | prior row #16 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G27 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #15 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G27 | 56 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #19 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O2 / actual O2 / delta 0 |
+| G27 | 64 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `true` | may | prior row #18 / original machine field #18 / source guard context C13 `true` via call O2 / actual O2 / delta 0 |
+| G36 | 32 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C13: true)<br/>data pointer (unspecified width, must, C77: (true && value:v3[unique:9507080:4] == const:1:4)) | `true` | may | prior row #16 / original machine field #16 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O3 / actual O2 / delta 16 |
+| G36 | 40 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #15 / original machine field #15 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O3 / actual O2 / delta 16 |
+| G36 | 72 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #19 / original machine field #19 / source guard context C77 `(true && value:v3[unique:9507080:4] == const:1:4)` via call O3 / actual O2 / delta 16 |
+| G36 | 80 | 4 bytes | whole access | O244 * 4 | read | unknown (no typed use) | `true` | may | prior row #18 / original machine field #18 / source guard context C13 `true` via call O3 / actual O2 / delta 16 |
+| G44 | 48 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -832,20 +1049,22 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G33 | 1 | yes | +0x30/8B / R | F0, F31 |
-| S1 | G1, G4, G12 | 3 | yes | +0x8/4B / R / integer<br>+0x18/4B / R<br>+0x20/4B / R | F1, F5, F16, F32, F37, F50, F51, F52, F53 |
-| S2 | G2 | 2 | yes | +0x10/8B / R / data pointer<br>+0x18/8B / R | F2, F4 |
-| S3 | G3, G11 | 1 | yes | +0x20/4B / R | F3, F13 |
-| S4 | G5, G17 | 3 | yes | +0x8/4B / R / integer<br>+0x10/8B / R / data pointer<br>+0x18/8B / R | F6, F23, F33, F34, F35, F36 |
-| S5 | G6 | 1 | yes | +0x20/8B / R / integer | F7 |
-| S6 | G7, G15 | 5 | yes | +0x8/4B / R / integer<br>+0x10/8B / R / data pointer<br>+0x18/8B / R<br>+0x38/4B / R<br>+0x40/4B strides{4} / R | F8, F21, F39, F40, F42, F43, F45, F46, F48, F49 |
-| S7 | G8 | 1 | yes | +0x58/4B / R / integer | F9 |
-| S8 | G9 | 1 | yes | +0x20/8B / W / data pointer | F10 |
-| S9 | G10, G19 | 4 | yes | +0x10/8B / R / data pointer<br>+0x18/8B / R<br>+0x38/4B / R<br>+0x40/4B strides{4} / R | F11, F12, F14, F15, F38, F41, F44, F47 |
-| S10 | G13 | 8 | yes | +0x60/16B / R<br>+0x60/16B memory[0,32) / R<br>+0x60/16B map{V[0,32)->M[32,64)} / R / floating point<br>+0x60/16B memory[64,128) / R<br>+0x70/16B / W<br>+0x70/16B memory[0,32) / W<br>+0x70/16B map{V[0,32)->M[32,64)} / W / floating point<br>+0x70/16B memory[64,128) / W | F17, F18, F25, F26, F27, F28, F29, F30 |
-| S11 | G14 | 2 | yes | +0x0/4B / R<br>+0x8/8B / W | F19, F20 |
-| S12 | G16 | 1 | yes | +0x50/8B / R / integer | F22 |
-| S13 | G18 | 1 | yes | +0x24/4B / R / floating point | F24 |
+| S0 | G0, G44 | 1 | yes | +0x30/8B / R | F0, F35 |
+| S1 | G1, G9, G19 | 5 | yes | +0x8/4B / R / integer<br>+0x10/8B / R / data pointer<br>+0x18/8B / R<br>+0x38/4B / R<br>+0x40/4B strides{4} / R | F1, F10, F25, F45, F46, F50, F51, F55, F56, F60, F61, F65, F67, F69, F71 |
+| S2 | G2, G20 | 1 | yes | +0x50/8B / R / integer | F2, F26 |
+| S3 | G3, G6, G16 | 3 | yes | +0x8/4B / R / integer<br>+0x18/4B / R<br>+0x20/4B / R | F3, F7, F20, F36, F41, F62, F63, F64, F73 |
+| S4 | G4 | 2 | yes | +0x10/8B / R / data pointer<br>+0x18/8B / R | F4, F6 |
+| S5 | G5, G15 | 1 | yes | +0x20/4B / R | F5, F17 |
+| S6 | G7, G21 | 3 | yes | +0x8/4B / R / integer<br>+0x10/8B / R / data pointer<br>+0x18/8B / R | F8, F27, F37, F38, F39, F40 |
+| S7 | G8 | 1 | yes | +0x20/8B / R / integer | F9 |
+| S8 | G10, G13 | 1 | yes | +0x58/4B / R / integer | F11, F14 |
+| S9 | G11 | 1 | yes | +0x20/8B / W / data pointer | F12 |
+| S10 | G12 | 5 | yes | +0x8/4B / R / integer<br>+0x20/8B / R / data pointer<br>+0x28/8B / R<br>+0x48/4B / R<br>+0x50/4B strides{4} / R | F13, F66, F68, F70, F72 |
+| S11 | G14, G23, G27 | 4 | yes | +0x10/8B / R / data pointer<br>+0x18/8B / R<br>+0x38/4B / R<br>+0x40/4B strides{4} / R | F15, F16, F18, F19, F42, F43, F47, F48, F52, F53, F57, F58 |
+| S12 | G17 | 8 | yes | +0x60/16B / R<br>+0x60/16B memory[0,32) / R<br>+0x60/16B map{V[0,32)->M[32,64)} / R / floating point<br>+0x60/16B memory[64,128) / R<br>+0x70/16B / W<br>+0x70/16B memory[0,32) / W<br>+0x70/16B map{V[0,32)->M[32,64)} / W / floating point<br>+0x70/16B memory[64,128) / W | F21, F22, F29, F30, F31, F32, F33, F34 |
+| S13 | G18 | 2 | yes | +0x0/4B / R<br>+0x8/8B / W | F23, F24 |
+| S14 | G22 | 1 | yes | +0x24/4B / R / floating point | F28 |
+| S15 | G36 | 4 | yes | +0x20/8B / R / data pointer<br>+0x28/8B / R<br>+0x48/4B / R<br>+0x50/4B strides{4} / R | F44, F49, F54, F59 |
 
 ## Object origin evidence
 
@@ -862,9 +1081,9 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G6 | unknown origin | - | - | unknown |
 | G7 | unknown origin | - | - | unknown |
 | G8 | unknown origin | - | - | unknown |
-| G9 | stack frame activation | - | F7 / psm_stack_pointer_caller | must |
+| G9 | unknown origin | - | - | unknown |
 | G10 | unknown origin | - | - | unknown |
-| G11 | unknown origin | - | - | unknown |
+| G11 | stack frame activation | - | F10 / psm_stack_pointer_caller | must |
 | G12 | unknown origin | - | - | unknown |
 | G13 | unknown origin | - | - | unknown |
 | G14 | unknown origin | - | - | unknown |
@@ -904,6 +1123,19 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G48 | unknown origin | - | - | unknown |
 | G49 | unknown origin | - | - | unknown |
 | G50 | unknown origin | - | - | unknown |
+| G51 | unknown origin | - | - | unknown |
+| G52 | unknown origin | - | - | unknown |
+| G53 | unknown origin | - | - | unknown |
+| G54 | unknown origin | - | - | unknown |
+| G55 | unknown origin | - | - | unknown |
+| G56 | unknown origin | - | - | unknown |
+| G57 | unknown origin | - | - | unknown |
+| G58 | unknown origin | - | - | unknown |
+| G59 | unknown origin | - | - | unknown |
+| G60 | unknown origin | - | - | unknown |
+| G61 | unknown origin | - | - | unknown |
+| G62 | unknown origin | - | - | unknown |
+| G63 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -923,287 +1155,374 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (psm_stack_pointer_callee / V2)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
 | `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
 | `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O51 (psm_shared_device_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O51 (psm_shared_device_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O52 (psm_shared_device_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O52 (psm_shared_device_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O136 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O136 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O134 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O134 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O159 (psm_shared_object_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O159 (psm_shared_object_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O160 (psm_shared_object_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O160 (psm_shared_object_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O164 (psm_shared_object_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O164 (psm_shared_object_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | lower alternative | none | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | upper requirement | none | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O204 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O204 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O209 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O209 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | lower alternative | none | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | none | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O224 (psm_standalone_configuration / V1)` | data pointer | 64 bits | lower alternative | none | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O224 (psm_standalone_configuration / V1)` | data pointer | 64 bits | upper requirement | none | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | lower alternative | none | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | none | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O226 (psm_standalone_configuration / V3)` | data pointer | 64 bits | lower alternative | none | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O226 (psm_standalone_configuration / V3)` | data pointer | 64 bits | upper requirement | none | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
+| `O47 (psm_vehicle_relay_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O47 (psm_vehicle_relay_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O40 (psm_vehicle_relay_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O40 (psm_vehicle_relay_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O83 (psm_shared_device_reader / V2)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O83 (psm_shared_device_reader / V2)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O84 (psm_shared_device_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O84 (psm_shared_device_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | upper requirement | none | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O136 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O136 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O130 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O130 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O129 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O129 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O133 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O133 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O161 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O161 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O155 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O155 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O154 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O154 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O158 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O158 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O178 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | lower alternative | none | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O178 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | upper requirement | none | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O176 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O176 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O200 (psm_ped_adjusted_relay_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O200 (psm_ped_adjusted_relay_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O194 (psm_ped_adjusted_relay_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O194 (psm_ped_adjusted_relay_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O193 (psm_ped_adjusted_relay_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O193 (psm_ped_adjusted_relay_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O197 (psm_ped_adjusted_relay_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O197 (psm_ped_adjusted_relay_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O227 (psm_shared_object_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O227 (psm_shared_object_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O228 (psm_shared_object_reader / V5)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O228 (psm_shared_object_reader / V5)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O232 (psm_shared_object_reader / V9)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O232 (psm_shared_object_reader / V9)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | lower alternative | none | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | upper requirement | none | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O272 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O272 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O277 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | lower alternative | none | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O277 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | upper requirement | none | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | lower alternative | none | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | none | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O292 (psm_standalone_configuration / V1)` | data pointer | 64 bits | lower alternative | none | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O292 (psm_standalone_configuration / V1)` | data pointer | 64 bits | upper requirement | none | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | lower alternative | none | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | none | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O294 (psm_standalone_configuration / V3)` | data pointer | 64 bits | lower alternative | none | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O294 (psm_standalone_configuration / V3)` | data pointer | 64 bits | upper requirement | none | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O317 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O317 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O311 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O311 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O310 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O310 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O314 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O314 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O342 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | lower alternative | none | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O342 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O336 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O336 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | none | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | lower alternative | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
+| `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
+| `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
+| `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
 | `O5 (psm_unknown_guard_caller / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (psm_unknown_guard_caller / op2)` |
 | `O13 (psm_stack_pointer_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | - | `O8 (psm_stack_pointer_callee / op2)` |
 | `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
-| `O33 (psm_recursive_A / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O25 (psm_recursive_A / op3)` |
-| `O32 (psm_recursive_A / V2)` | integer | 32 bits | upper requirement | none | must | - | `O25 (psm_recursive_A / op3)` |
-| `O33 (psm_recursive_A / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O26 (psm_recursive_A / op4)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O40 (psm_recursive_A / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (psm_recursive_A / op5)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O52 (psm_shared_device_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O75 (psm_recursive_C / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O65 (psm_recursive_C / op3)` |
-| `O90 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O79 (psm_weapon_guarded_caller / op3)` |
-| `O89 (psm_weapon_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O79 (psm_weapon_guarded_caller / op3)` |
-| `O90 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O80 (psm_weapon_guarded_caller / op4)` |
-| `O93 (psm_weapon_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O85 (psm_weapon_guarded_caller / op9)` |
-| `O92 (psm_weapon_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O85 (psm_weapon_guarded_caller / op9)` |
-| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O100 (psm_weapon_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O115 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O104 (psm_ped_guarded_caller / op3)` |
-| `O114 (psm_ped_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O104 (psm_ped_guarded_caller / op3)` |
-| `O115 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O105 (psm_ped_guarded_caller / op4)` |
-| `O118 (psm_ped_guarded_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O110 (psm_ped_guarded_caller / op9)` |
-| `O117 (psm_ped_guarded_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O110 (psm_ped_guarded_caller / op9)` |
-| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O125 (psm_ped_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O107 (psm_ped_guarded_caller / op6)` |
-| `O134 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O139 (psm_stack_pointer_caller / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O131 (psm_stack_pointer_caller / op4)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O160 (psm_shared_object_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O164 (psm_shared_object_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O193 (psm_recursive_B / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O183 (psm_recursive_B / op3)` |
-| `O207 (psm_packed_lane_transform / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O198 (psm_packed_lane_transform / op4)` |
-| `O206 (psm_packed_lane_transform / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O198 (psm_packed_lane_transform / op4)` |
-| `O204 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O209 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O224 (psm_standalone_configuration / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O226 (psm_standalone_configuration / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O245 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O234 (psm_vehicle_guarded_caller / op3)` |
-| `O244 (psm_vehicle_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O234 (psm_vehicle_guarded_caller / op3)` |
-| `O245 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O235 (psm_vehicle_guarded_caller / op4)` |
-| `O248 (psm_vehicle_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O240 (psm_vehicle_guarded_caller / op9)` |
-| `O247 (psm_vehicle_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O240 (psm_vehicle_guarded_caller / op9)` |
-| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O255 (psm_vehicle_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O270 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O259 (psm_tool_guarded_caller / op3)` |
-| `O269 (psm_tool_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O259 (psm_tool_guarded_caller / op3)` |
-| `O270 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O260 (psm_tool_guarded_caller / op4)` |
-| `O273 (psm_tool_guarded_caller / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O265 (psm_tool_guarded_caller / op9)` |
-| `O272 (psm_tool_guarded_caller / V6)` | floating point | 32 bits | upper requirement | none | must | - | `O265 (psm_tool_guarded_caller / op9)` |
-| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O280 (psm_tool_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O262 (psm_tool_guarded_caller / op6)` |
-| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | lower alternative | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | lower alternative | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O183 (psm_recursive_B / op3)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O4 (psm_unknown_guard_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O1 (psm_unknown_guard_caller / op2)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O183 (psm_recursive_B / op3)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
+| `O28 (psm_shared_object_relay / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O24 (psm_shared_object_relay / op2)` |
+| `O43 (psm_vehicle_relay_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O32 (psm_vehicle_relay_guarded_caller / op3)` |
+| `O42 (psm_vehicle_relay_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O32 (psm_vehicle_relay_guarded_caller / op3)` |
+| `O43 (psm_vehicle_relay_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O33 (psm_vehicle_relay_guarded_caller / op4)` |
+| `O46 (psm_vehicle_relay_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O38 (psm_vehicle_relay_guarded_caller / op9)` |
+| `O45 (psm_vehicle_relay_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O38 (psm_vehicle_relay_guarded_caller / op9)` |
+| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O53 (psm_vehicle_relay_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
+| `O65 (psm_recursive_A / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O57 (psm_recursive_A / op3)` |
+| `O64 (psm_recursive_A / V2)` | integer | 32 bits | upper requirement | none | must | - | `O57 (psm_recursive_A / op3)` |
+| `O65 (psm_recursive_A / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O58 (psm_recursive_A / op4)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O72 (psm_recursive_A / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O59 (psm_recursive_A / op5)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O84 (psm_shared_device_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O103 (psm_adjusted_object_relay / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O97 (psm_adjusted_object_relay / op3)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O117 (psm_recursive_C / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O107 (psm_recursive_C / op3)` |
+| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
+| `O131 (psm_weapon_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
+| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O122 (psm_weapon_guarded_caller / op4)` |
+| `O135 (psm_weapon_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
+| `O134 (psm_weapon_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
+| `O130 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O133 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O142 (psm_weapon_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O124 (psm_weapon_guarded_caller / op6)` |
+| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
+| `O156 (psm_ped_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
+| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O147 (psm_ped_guarded_caller / op4)` |
+| `O160 (psm_ped_guarded_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
+| `O159 (psm_ped_guarded_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
+| `O155 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O158 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O167 (psm_ped_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O149 (psm_ped_guarded_caller / op6)` |
+| `O176 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O181 (psm_stack_pointer_caller / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O173 (psm_stack_pointer_caller / op4)` |
+| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
+| `O195 (psm_ped_adjusted_relay_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
+| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O186 (psm_ped_adjusted_relay_caller / op4)` |
+| `O199 (psm_ped_adjusted_relay_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
+| `O198 (psm_ped_adjusted_relay_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
+| `O194 (psm_ped_adjusted_relay_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O197 (psm_ped_adjusted_relay_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O206 (psm_ped_adjusted_relay_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O188 (psm_ped_adjusted_relay_caller / op6)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O228 (psm_shared_object_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O232 (psm_shared_object_reader / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O261 (psm_recursive_B / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O251 (psm_recursive_B / op3)` |
+| `O275 (psm_packed_lane_transform / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
+| `O274 (psm_packed_lane_transform / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
+| `O272 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O277 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O292 (psm_standalone_configuration / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O294 (psm_standalone_configuration / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
+| `O312 (psm_vehicle_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
+| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O303 (psm_vehicle_guarded_caller / op4)` |
+| `O316 (psm_vehicle_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
+| `O315 (psm_vehicle_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
+| `O311 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O314 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O323 (psm_vehicle_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O305 (psm_vehicle_guarded_caller / op6)` |
+| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
+| `O337 (psm_tool_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
+| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O328 (psm_tool_guarded_caller / op4)` |
+| `O341 (psm_tool_guarded_caller / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
+| `O340 (psm_tool_guarded_caller / V6)` | floating point | 32 bits | upper requirement | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
+| `O336 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
+| `O348 (psm_tool_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O330 (psm_tool_guarded_caller / op6)` |
+| `O175 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C30 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O173 (psm_stack_pointer_caller / op4)` |
+| `O27 (psm_shared_object_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C23 / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O59 (psm_recursive_A / op5)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O107 (psm_recursive_C / op3)` |
+| `O136 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O124 (psm_weapon_guarded_caller / op6)` |
+| `O342 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O330 (psm_tool_guarded_caller / op6)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O107 (psm_recursive_C / op3)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O251 (psm_recursive_B / op3)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O124 (psm_weapon_guarded_caller / op6)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O149 (psm_ped_guarded_caller / op6)` |
+| `O101 (psm_adjusted_object_relay / V3)` | data pointer | 64 bits | lower alternative | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O188 (psm_ped_adjusted_relay_caller / op6)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O4 (psm_unknown_guard_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C21 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O1 (psm_unknown_guard_caller / op2)` |
+| `O27 (psm_shared_object_relay / V2)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O24 (psm_shared_object_relay / op2)` |
+| `O100 (psm_adjusted_object_relay / V2)` | data pointer | 64 bits | upper requirement | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O161 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O149 (psm_ped_guarded_caller / op6)` |
+| `O317 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O305 (psm_vehicle_guarded_caller / op6)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | lower alternative | none | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O251 (psm_recursive_B / op3)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O59 (psm_recursive_A / op5)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O305 (psm_vehicle_guarded_caller / op6)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | lower alternative | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O330 (psm_tool_guarded_caller / op6)` |
 | `O14 (psm_stack_pointer_callee / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O51 (psm_shared_device_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O45 (psm_shared_device_reader / op4)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O136 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O159 (psm_shared_object_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O146 (psm_shared_object_reader / op6)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `true` | `O196 (psm_packed_lane_transform / op2)` |
-| `O211 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C11 / `true` | `O201 (psm_packed_lane_transform / op7)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `true` | `O220 (psm_standalone_configuration / op2)` |
-| `O227 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C10 / `true` | `O182 (psm_recursive_B / op2)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O24 (psm_recursive_A / op2)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O43 (psm_shared_device_reader / op2)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O47 (psm_shared_device_reader / op6)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O144 (psm_shared_object_reader / op4)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O64 (psm_recursive_C / op2)` |
-| `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O183 (psm_recursive_B / op3)` |
-| `O4 (psm_unknown_guard_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O1 (psm_unknown_guard_caller / op2)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
-| `O210 (psm_packed_lane_transform / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O202 (psm_packed_lane_transform / op8)` |
-| `O18 (psm_stack_pointer_callee / V6)` | data pointer | 64 bits | upper requirement | none | must | C28 / `true` | `O7 (psm_stack_pointer_callee / op1)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O23 (psm_recursive_A / op1)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O23 (psm_recursive_A / op1)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O23 (psm_recursive_A / op1)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O46 (psm_shared_device_reader / op5)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O46 (psm_shared_device_reader / op5)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
-| `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
-| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O77 (psm_weapon_guarded_caller / op1)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C37 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C37 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
-| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O102 (psm_ped_guarded_caller / op1)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C40 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C40 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O143 (psm_shared_object_reader / op3)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O143 (psm_shared_object_reader / op3)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O147 (psm_shared_object_reader / op7)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O147 (psm_shared_object_reader / op7)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_shared_object_reader / op11)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O151 (psm_shared_object_reader / op11)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O181 (psm_recursive_B / op1)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O181 (psm_recursive_B / op1)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O181 (psm_recursive_B / op1)` |
-| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O232 (psm_vehicle_guarded_caller / op1)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C55 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C55 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
-| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O257 (psm_tool_guarded_caller / op1)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C58 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C58 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
-| `O18 (psm_stack_pointer_callee / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C28 / `true` | `O7 (psm_stack_pointer_callee / op1)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O23 (psm_recursive_A / op1)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C37 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C40 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O181 (psm_recursive_B / op1)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C55 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C58 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
-| `O51 (psm_shared_device_reader / V2)` | data pointer | unspecified | lower alternative | none | must | C60 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O43 (psm_shared_device_reader / op2)` |
-| `O51 (psm_shared_device_reader / V2)` | data pointer | unspecified | upper requirement | none | must | C60 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O43 (psm_shared_device_reader / op2)` |
-| `O159 (psm_shared_object_reader / V4)` | data pointer | unspecified | lower alternative | none | must | C62 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O144 (psm_shared_object_reader / op4)` |
-| `O159 (psm_shared_object_reader / V4)` | data pointer | unspecified | upper requirement | none | must | C62 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O144 (psm_shared_object_reader / op4)` |
+| `O47 (psm_vehicle_relay_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O40 (psm_vehicle_relay_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O83 (psm_shared_device_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O77 (psm_shared_device_reader / op4)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O136 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
+| `O129 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
+| `O161 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
+| `O154 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
+| `O178 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
+| `O200 (psm_ped_adjusted_relay_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
+| `O193 (psm_ped_adjusted_relay_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O227 (psm_shared_object_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O214 (psm_shared_object_reader / op6)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
+| `O279 (psm_packed_lane_transform / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
+| `O295 (psm_standalone_configuration / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
+| `O317 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
+| `O310 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
+| `O342 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
+| `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
+| `O177 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | none | must | C30 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O170 (psm_stack_pointer_caller / op1)` |
+| `O26 (psm_shared_object_relay / V1)` | data pointer | 64 bits | lower alternative | none | may | C23 / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O23 (psm_shared_object_relay / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O24 (psm_shared_object_relay / op2)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C14 / `true` | `O250 (psm_recursive_B / op2)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O56 (psm_recursive_A / op2)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C4 / `true` | `O79 (psm_shared_device_reader / op6)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C13 / `true` | `O210 (psm_shared_object_reader / op2)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C13 / `true` | `O212 (psm_shared_object_reader / op4)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C13 / `true` | `O218 (psm_shared_object_reader / op10)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O99 (psm_adjusted_object_relay / V1)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O47 (psm_vehicle_relay_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C23 / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
+| `O99 (psm_adjusted_object_relay / V1)` | data pointer | 64 bits | upper requirement | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O96 (psm_adjusted_object_relay / op2)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C5 / `true` | `O106 (psm_recursive_C / op2)` |
+| `O175 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C30 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O173 (psm_stack_pointer_caller / op4)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O107 (psm_recursive_C / op3)` |
+| `O136 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O124 (psm_weapon_guarded_caller / op6)` |
+| `O342 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O330 (psm_tool_guarded_caller / op6)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O251 (psm_recursive_B / op3)` |
+| `O4 (psm_unknown_guard_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C21 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O1 (psm_unknown_guard_caller / op2)` |
+| `O27 (psm_shared_object_relay / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O24 (psm_shared_object_relay / op2)` |
+| `O100 (psm_adjusted_object_relay / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O161 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O149 (psm_ped_guarded_caller / op6)` |
+| `O317 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O305 (psm_vehicle_guarded_caller / op6)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O59 (psm_recursive_A / op5)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O100 (psm_adjusted_object_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O96 (psm_adjusted_object_relay / op2)` |
+| `O101 (psm_adjusted_object_relay / V3)` | data pointer | 64 bits | upper requirement | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O177 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C30 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O170 (psm_stack_pointer_caller / op1)` |
+| `O47 (psm_vehicle_relay_guarded_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C23 / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
+| `O99 (psm_adjusted_object_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O96 (psm_adjusted_object_relay / op2)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O200 (psm_ped_adjusted_relay_caller / V8)` | data pointer | 64 bits | upper requirement | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O188 (psm_ped_adjusted_relay_caller / op6)` |
+| `O101 (psm_adjusted_object_relay / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O97 (psm_adjusted_object_relay / op3)` |
+| `O200 (psm_ped_adjusted_relay_caller / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O188 (psm_ped_adjusted_relay_caller / op6)` |
+| `O278 (psm_packed_lane_transform / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O270 (psm_packed_lane_transform / op8)` |
+| `O18 (psm_stack_pointer_callee / V6)` | data pointer | 64 bits | upper requirement | none | must | C36 / `true` | `O7 (psm_stack_pointer_callee / op1)` |
+| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C23 / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O30 (psm_vehicle_relay_guarded_caller / op1)` |
+| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C40 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O36 (psm_vehicle_relay_guarded_caller / op7)` |
+| `O40 (psm_vehicle_relay_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C40 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O36 (psm_vehicle_relay_guarded_caller / op7)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O55 (psm_recursive_A / op1)` |
+| `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O55 (psm_recursive_A / op1)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | none | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O55 (psm_recursive_A / op1)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O78 (psm_shared_device_reader / op5)` |
+| `O86 (psm_shared_device_reader / V5)` | data pointer | 64 bits | lower alternative | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O78 (psm_shared_device_reader / op5)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O105 (psm_recursive_C / op1)` |
+| `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | lower alternative | none | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O105 (psm_recursive_C / op1)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | none | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O105 (psm_recursive_C / op1)` |
+| `O130 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O119 (psm_weapon_guarded_caller / op1)` |
+| `O133 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C49 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O125 (psm_weapon_guarded_caller / op7)` |
+| `O129 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C49 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O125 (psm_weapon_guarded_caller / op7)` |
+| `O155 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O144 (psm_ped_guarded_caller / op1)` |
+| `O158 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C52 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O150 (psm_ped_guarded_caller / op7)` |
+| `O154 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C52 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O150 (psm_ped_guarded_caller / op7)` |
+| `O194 (psm_ped_adjusted_relay_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O183 (psm_ped_adjusted_relay_caller / op1)` |
+| `O197 (psm_ped_adjusted_relay_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C56 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O189 (psm_ped_adjusted_relay_caller / op7)` |
+| `O193 (psm_ped_adjusted_relay_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C56 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O189 (psm_ped_adjusted_relay_caller / op7)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O224 (psm_shared_object_reader / V1)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O211 (psm_shared_object_reader / op3)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O211 (psm_shared_object_reader / op3)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O211 (psm_shared_object_reader / op3)` |
+| `O226 (psm_shared_object_reader / V3)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O211 (psm_shared_object_reader / op3)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O215 (psm_shared_object_reader / op7)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O215 (psm_shared_object_reader / op7)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O215 (psm_shared_object_reader / op7)` |
+| `O230 (psm_shared_object_reader / V7)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O215 (psm_shared_object_reader / op7)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O219 (psm_shared_object_reader / op11)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O219 (psm_shared_object_reader / op11)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O219 (psm_shared_object_reader / op11)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O219 (psm_shared_object_reader / op11)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O249 (psm_recursive_B / op1)` |
+| `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | lower alternative | none | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O249 (psm_recursive_B / op1)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | none | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O249 (psm_recursive_B / op1)` |
+| `O311 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O300 (psm_vehicle_guarded_caller / op1)` |
+| `O314 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C70 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O306 (psm_vehicle_guarded_caller / op7)` |
+| `O310 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C70 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O306 (psm_vehicle_guarded_caller / op7)` |
+| `O336 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | lower alternative | none | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O325 (psm_tool_guarded_caller / op1)` |
+| `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C73 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O331 (psm_tool_guarded_caller / op7)` |
+| `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C73 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O331 (psm_tool_guarded_caller / op7)` |
+| `O18 (psm_stack_pointer_callee / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C36 / `true` | `O7 (psm_stack_pointer_callee / op1)` |
+| `O40 (psm_vehicle_relay_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C40 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O36 (psm_vehicle_relay_guarded_caller / op7)` |
+| `O67 (psm_recursive_A / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C26 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O55 (psm_recursive_A / op1)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C28 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O89 (psm_shared_device_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | may | C35 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O74 (psm_shared_device_reader / op1)` |
+| `O114 (psm_recursive_C / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C32 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O105 (psm_recursive_C / op1)` |
+| `O129 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C49 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O125 (psm_weapon_guarded_caller / op7)` |
+| `O154 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C52 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O150 (psm_ped_guarded_caller / op7)` |
+| `O193 (psm_ped_adjusted_relay_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C56 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O189 (psm_ped_adjusted_relay_caller / op7)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O209 (psm_shared_object_reader / op1)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O234 (psm_shared_object_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O258 (psm_recursive_B / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C24 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O249 (psm_recursive_B / op1)` |
+| `O310 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C70 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O306 (psm_vehicle_guarded_caller / op7)` |
+| `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C73 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O331 (psm_tool_guarded_caller / op7)` |
+| `O99 (psm_adjusted_object_relay / V1)` | data pointer | 64 bits | lower alternative | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O95 (psm_adjusted_object_relay / op1)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C22 / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C25 / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | `O220 (psm_shared_object_reader / op12)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C29 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | lower alternative | none | may | C34 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O220 (psm_shared_object_reader / op12)` |
+| `O101 (psm_adjusted_object_relay / V3)` | data pointer | 64 bits | upper requirement | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O95 (psm_adjusted_object_relay / op1)` |
+| `O101 (psm_adjusted_object_relay / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O95 (psm_adjusted_object_relay / op1)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | none | may | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O238 (psm_shared_object_reader / V15)` | data pointer | 64 bits | upper requirement | read pointee | may | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
+| `O100 (psm_adjusted_object_relay / V2)` | data pointer | 64 bits | lower alternative | none | may | C31 / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O96 (psm_adjusted_object_relay / op2)` |
+| `O83 (psm_shared_device_reader / V2)` | data pointer | unspecified | lower alternative | none | must | C75 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O75 (psm_shared_device_reader / op2)` |
+| `O83 (psm_shared_device_reader / V2)` | data pointer | unspecified | upper requirement | none | must | C75 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O75 (psm_shared_device_reader / op2)` |
+| `O227 (psm_shared_object_reader / V4)` | data pointer | unspecified | lower alternative | none | must | C77 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O212 (psm_shared_object_reader / op4)` |
+| `O227 (psm_shared_object_reader / V4)` | data pointer | unspecified | upper requirement | none | must | C77 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O212 (psm_shared_object_reader / op4)` |
 
 ## Invocation-context field views
 
@@ -1211,32 +1530,48 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / psm_stack_pointer_callee / G0 +0x30 / 8 bytes / operation psm_stack_pointer_callee O4 / constant address / original guard C0 `true` | field #31 / psm_stack_pointer_caller / G33 +0x30 / 8 bytes (delta +0x0, must; constant address) | psm_stack_pointer_caller O1 -> psm_stack_pointer_callee O2 | C23 / psm_stack_pointer_caller / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` |
-| field #1 / local observation / psm_recursive_A / G1 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C1 `true` | field #32 / psm_recursive_C / G4 +0x8 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C19 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| field #2 / local observation / psm_shared_device_reader / G2 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #33 / psm_weapon_guarded_caller / G5 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
-| field #2 / local observation / psm_shared_device_reader / G2 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #34 / psm_tool_guarded_caller / G17 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
-| field #4 / local observation / psm_shared_device_reader / G2 +0x18 / 8 bytes / operation psm_shared_device_reader O6 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #35 / psm_weapon_guarded_caller / G5 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
-| field #4 / local observation / psm_shared_device_reader / G2 +0x18 / 8 bytes / operation psm_shared_device_reader O6 / constant address / original guard C60 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #36 / psm_tool_guarded_caller / G17 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
-| field #5 / local observation / psm_recursive_C / G4 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C3 `true` | field #37 / psm_recursive_B / G12 +0x20 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_B O5 -> psm_recursive_C O5 | C24 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
-| field #11 / local observation / psm_shared_object_reader / G10 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #38 / psm_unknown_guard_caller / G19 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| field #11 / local observation / psm_shared_object_reader / G10 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #39 / psm_ped_guarded_caller / G7 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
-| field #11 / local observation / psm_shared_object_reader / G10 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #40 / psm_vehicle_guarded_caller / G15 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
-| field #12 / local observation / psm_shared_object_reader / G10 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #41 / psm_unknown_guard_caller / G19 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| field #12 / local observation / psm_shared_object_reader / G10 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #42 / psm_ped_guarded_caller / G7 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
-| field #12 / local observation / psm_shared_object_reader / G10 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #43 / psm_vehicle_guarded_caller / G15 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
-| field #14 / local observation / psm_shared_object_reader / G10 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C9 `true` | field #44 / psm_unknown_guard_caller / G19 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| field #14 / local observation / psm_shared_object_reader / G10 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C9 `true` | field #45 / psm_ped_guarded_caller / G7 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
-| field #14 / local observation / psm_shared_object_reader / G10 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C9 `true` | field #46 / psm_vehicle_guarded_caller / G15 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O176 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
-| field #15 / local observation / psm_shared_object_reader / G10 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #47 / psm_unknown_guard_caller / G19 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| field #15 / local observation / psm_shared_object_reader / G10 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #48 / psm_ped_guarded_caller / G7 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
-| field #15 / local observation / psm_shared_object_reader / G10 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C62 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #49 / psm_vehicle_guarded_caller / G15 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
-| field #16 / local observation / psm_recursive_B / G12 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C10 `true` | field #50 / psm_recursive_A / G1 +0x18 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_A O5 -> psm_recursive_B O5 | C18 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
-| field #32 / immediate parent #1 / psm_recursive_C / G4 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C1 `true` | field #51 / psm_recursive_B / G12 +0x8 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_B O5 -> psm_recursive_C O5 | C24 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
-| field #37 / immediate parent #5 / psm_recursive_B / G12 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C3 `true` | field #52 / psm_recursive_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_A O5 -> psm_recursive_B O5 | C18 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
-| field #50 / immediate parent #16 / psm_recursive_A / G1 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C10 `true` | field #53 / psm_recursive_C / G4 +0x18 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C19 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| field #51 / immediate parent #32 / psm_recursive_B / G12 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C1 `true` | — | psm_recursive_A O5 -> psm_recursive_B O5 | C18 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
-| field #52 / immediate parent #37 / psm_recursive_A / G1 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C3 `true` | — | psm_recursive_C O5 -> psm_recursive_A O5 | C19 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| field #53 / immediate parent #50 / psm_recursive_C / G4 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C10 `true` | — | psm_recursive_B O5 -> psm_recursive_C O5 | C24 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
+| field #0 / local observation / psm_stack_pointer_callee / G0 +0x30 / 8 bytes / operation psm_stack_pointer_callee O4 / constant address / original guard C0 `true` | field #35 / psm_stack_pointer_caller / G44 +0x30 / 8 bytes (delta +0x0, must; constant address) | psm_stack_pointer_caller O1 -> psm_stack_pointer_callee O2 | C30 / psm_stack_pointer_caller / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` |
+| field #3 / local observation / psm_recursive_A / G3 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C3 `true` | field #36 / psm_recursive_C / G6 +0x8 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
+| field #4 / local observation / psm_shared_device_reader / G4 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C75 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #37 / psm_weapon_guarded_caller / G7 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C28 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
+| field #4 / local observation / psm_shared_device_reader / G4 +0x10 / 8 bytes / operation psm_shared_device_reader O2 / constant address / original guard C75 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #38 / psm_tool_guarded_caller / G21 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C35 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
+| field #6 / local observation / psm_shared_device_reader / G4 +0x18 / 8 bytes / operation psm_shared_device_reader O6 / constant address / original guard C75 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #39 / psm_weapon_guarded_caller / G7 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C28 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
+| field #6 / local observation / psm_shared_device_reader / G4 +0x18 / 8 bytes / operation psm_shared_device_reader O6 / constant address / original guard C75 `(true && value:v3[unique:9576712:4] == const:3:4)` | field #40 / psm_tool_guarded_caller / G21 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C35 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
+| field #7 / local observation / psm_recursive_C / G6 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C5 `true` | field #41 / psm_recursive_B / G16 +0x20 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_B O5 -> psm_recursive_C O5 | C32 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
+| field #15 / local observation / psm_shared_object_reader / G14 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #42 / psm_unknown_guard_caller / G23 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C21 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
+| field #15 / local observation / psm_shared_object_reader / G14 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #43 / psm_shared_object_relay / G27 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_shared_object_relay O2 -> psm_shared_object_reader O15 | C22 / psm_shared_object_relay / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` |
+| field #15 / local observation / psm_shared_object_reader / G14 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #44 / psm_adjusted_object_relay / G36 +0x28 / 8 bytes (delta +0x10, may; constant address) | psm_adjusted_object_relay O2 -> psm_shared_object_reader O15 | C25 / psm_adjusted_object_relay / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` |
+| field #15 / local observation / psm_shared_object_reader / G14 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #45 / psm_ped_guarded_caller / G9 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C29 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #15 / local observation / psm_shared_object_reader / G14 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #46 / psm_vehicle_guarded_caller / G19 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C34 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #16 / local observation / psm_shared_object_reader / G14 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #47 / psm_unknown_guard_caller / G23 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C21 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
+| field #16 / local observation / psm_shared_object_reader / G14 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #48 / psm_shared_object_relay / G27 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_shared_object_relay O2 -> psm_shared_object_reader O15 | C22 / psm_shared_object_relay / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` |
+| field #16 / local observation / psm_shared_object_reader / G14 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #49 / psm_adjusted_object_relay / G36 +0x20 / 8 bytes (delta +0x10, may; constant address) | psm_adjusted_object_relay O2 -> psm_shared_object_reader O15 | C25 / psm_adjusted_object_relay / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` |
+| field #16 / local observation / psm_shared_object_reader / G14 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #50 / psm_ped_guarded_caller / G9 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C29 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #16 / local observation / psm_shared_object_reader / G14 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #51 / psm_vehicle_guarded_caller / G19 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C34 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #18 / local observation / psm_shared_object_reader / G14 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #52 / psm_unknown_guard_caller / G23 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C21 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
+| field #18 / local observation / psm_shared_object_reader / G14 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #53 / psm_shared_object_relay / G27 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_shared_object_relay O2 -> psm_shared_object_reader O15 | C22 / psm_shared_object_relay / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` |
+| field #18 / local observation / psm_shared_object_reader / G14 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #54 / psm_adjusted_object_relay / G36 +0x50 / 4 bytes (delta +0x10, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_adjusted_object_relay O2 -> psm_shared_object_reader O15 | C25 / psm_adjusted_object_relay / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` |
+| field #18 / local observation / psm_shared_object_reader / G14 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #55 / psm_ped_guarded_caller / G9 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C29 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #18 / local observation / psm_shared_object_reader / G14 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #56 / psm_vehicle_guarded_caller / G19 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C34 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #19 / local observation / psm_shared_object_reader / G14 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #57 / psm_unknown_guard_caller / G23 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C21 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
+| field #19 / local observation / psm_shared_object_reader / G14 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #58 / psm_shared_object_relay / G27 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_shared_object_relay O2 -> psm_shared_object_reader O15 | C22 / psm_shared_object_relay / `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` |
+| field #19 / local observation / psm_shared_object_reader / G14 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #59 / psm_adjusted_object_relay / G36 +0x48 / 4 bytes (delta +0x10, may; constant address) | psm_adjusted_object_relay O2 -> psm_shared_object_reader O15 | C25 / psm_adjusted_object_relay / `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` |
+| field #19 / local observation / psm_shared_object_reader / G14 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #60 / psm_ped_guarded_caller / G9 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C29 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #19 / local observation / psm_shared_object_reader / G14 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #61 / psm_vehicle_guarded_caller / G19 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C34 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #20 / local observation / psm_recursive_B / G16 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | field #62 / psm_recursive_A / G3 +0x18 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_A O5 -> psm_recursive_B O5 | C24 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
+| field #36 / immediate parent #3 / psm_recursive_C / G6 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C3 `true` | field #63 / psm_recursive_B / G16 +0x8 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_B O5 -> psm_recursive_C O5 | C32 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
+| field #41 / immediate parent #7 / psm_recursive_B / G16 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C5 `true` | field #64 / psm_recursive_A / G3 +0x20 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_A O5 -> psm_recursive_B O5 | C24 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
+| field #43 / immediate parent #15 / psm_shared_object_relay / G27 +0x18 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #65 / psm_vehicle_relay_guarded_caller / G1 +0x18 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_relay_guarded_caller O8 -> psm_shared_object_relay O2 | C23 / psm_vehicle_relay_guarded_caller / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #44 / immediate parent #15 / psm_adjusted_object_relay / G36 +0x28 / 8 bytes / operation psm_shared_object_reader O2 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #66 / psm_ped_adjusted_relay_caller / G12 +0x28 / 8 bytes (delta +0x0, may; constant address) | psm_ped_adjusted_relay_caller O8 -> psm_adjusted_object_relay O3 | C31 / psm_ped_adjusted_relay_caller / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #48 / immediate parent #16 / psm_shared_object_relay / G27 +0x10 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #67 / psm_vehicle_relay_guarded_caller / G1 +0x10 / 8 bytes (delta +0x0, may; constant address) | psm_vehicle_relay_guarded_caller O8 -> psm_shared_object_relay O2 | C23 / psm_vehicle_relay_guarded_caller / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #49 / immediate parent #16 / psm_adjusted_object_relay / G36 +0x20 / 8 bytes / operation psm_shared_object_reader O4 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #68 / psm_ped_adjusted_relay_caller / G12 +0x20 / 8 bytes (delta +0x0, may; constant address) | psm_ped_adjusted_relay_caller O8 -> psm_adjusted_object_relay O3 | C31 / psm_ped_adjusted_relay_caller / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #53 / immediate parent #18 / psm_shared_object_relay / G27 +0x40 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #69 / psm_vehicle_relay_guarded_caller / G1 +0x40 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_vehicle_relay_guarded_caller O8 -> psm_shared_object_relay O2 | C23 / psm_vehicle_relay_guarded_caller / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #54 / immediate parent #18 / psm_adjusted_object_relay / G36 +0x50 / 4 bytes / operation psm_shared_object_reader O10 / index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes / original guard C13 `true` | field #70 / psm_ped_adjusted_relay_caller / G12 +0x50 / 4 bytes (delta +0x0, may; index terms: RDX slice at byte +0 (register offset 0x10, 4 bytes) (O244 (psm_shared_object_reader / V21)) * +0x4 bytes) | psm_ped_adjusted_relay_caller O8 -> psm_adjusted_object_relay O3 | C31 / psm_ped_adjusted_relay_caller / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #58 / immediate parent #19 / psm_shared_object_relay / G27 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #71 / psm_vehicle_relay_guarded_caller / G1 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_vehicle_relay_guarded_caller O8 -> psm_shared_object_relay O2 | C23 / psm_vehicle_relay_guarded_caller / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| field #59 / immediate parent #19 / psm_adjusted_object_relay / G36 +0x48 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C77 `(true && value:v3[unique:9507080:4] == const:1:4)` | field #72 / psm_ped_adjusted_relay_caller / G12 +0x48 / 4 bytes (delta +0x0, may; constant address) | psm_ped_adjusted_relay_caller O8 -> psm_adjusted_object_relay O3 | C31 / psm_ped_adjusted_relay_caller / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| field #62 / immediate parent #20 / psm_recursive_A / G3 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | field #73 / psm_recursive_C / G6 +0x18 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
+| field #63 / immediate parent #36 / psm_recursive_B / G16 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C3 `true` | — | psm_recursive_A O5 -> psm_recursive_B O5 | C24 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
+| field #64 / immediate parent #41 / psm_recursive_A / G3 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C5 `true` | — | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
+| field #73 / immediate parent #62 / psm_recursive_C / G6 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | — | psm_recursive_B O5 -> psm_recursive_C O5 | C32 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -1244,33 +1579,43 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| C5 | 0 | yes | F5 | - | B1 | e2 | `==` | O89 (32) | O97 (32) | O79 | may |
-| C7 | 0 | yes | F6 | - | B1 | e2 | `==` | O114 (32) | O122 (32) | O104 | may |
-| C14 | 0 | yes | F12 | - | B1 | e2 | `==` | O244 (32) | O252 (32) | O234 | may |
-| C16 | 0 | yes | F13 | - | B1 | e2 | `==` | O269 (32) | O277 (32) | O259 | may |
-| C17 | 0 | yes | F0 | O170 | - | - | No typed atoms | - | - | - | - |
-| C18 | 0 | yes | F2 | O32 | B1 | e3 | `!=` | O32 (32) | O38 (32) | O25 | may |
-| C19 | 0 | yes | F4 | O35 | - | - | No typed atoms | - | - | - | - |
-| C20 | 0 | yes | F4 | O68 | - | - | No typed atoms | - | - | - | - |
-| C21 | 0 | yes | F5 | O89 | B1 | e2 | `==` | O89 (32) | O97 (32) | O79 | may |
-| C22 | 0 | yes | F6 | O114 | B1 | e2 | `==` | O114 (32) | O122 (32) | O104 | may |
-| C23 | 0 | yes | F7 | O14 | - | - | No typed atoms | - | - | - | - |
-| C24 | 0 | yes | F9 | O72 | - | - | No typed atoms | - | - | - | - |
-| C25 | 0 | yes | F9 | O186 | - | - | No typed atoms | - | - | - | - |
-| C26 | 0 | yes | F12 | O244 | B1 | e2 | `==` | O244 (32) | O252 (32) | O234 | may |
-| C27 | 0 | yes | F13 | O269 | B1 | e2 | `==` | O269 (32) | O277 (32) | O259 | may |
-| C36 | 0 | yes | F5 | - | B1 | e2 | `==` | O89 (32) | O97 (32) | O79 | may |
-| C37 | 0 | yes | F5 | - | B1 | e2 | `==` | O89 (32) | O97 (32) | O79 | may |
-| C39 | 0 | yes | F6 | - | B1 | e2 | `==` | O114 (32) | O122 (32) | O104 | may |
-| C40 | 0 | yes | F6 | - | B1 | e2 | `==` | O114 (32) | O122 (32) | O104 | may |
-| C54 | 0 | yes | F12 | - | B1 | e2 | `==` | O244 (32) | O252 (32) | O234 | may |
-| C55 | 0 | yes | F12 | - | B1 | e2 | `==` | O244 (32) | O252 (32) | O234 | may |
-| C57 | 0 | yes | F13 | - | B1 | e2 | `==` | O269 (32) | O277 (32) | O259 | may |
-| C58 | 0 | yes | F13 | - | B1 | e2 | `==` | O269 (32) | O277 (32) | O259 | may |
-| C59 | 0 | yes | F3 | O57 | - | - | No typed atoms | - | - | - | - |
-| C60 | 0 | yes | F3 | O57 | - | - | No typed atoms | - | - | - | - |
-| C61 | 0 | yes | F8 | O170 | - | - | No typed atoms | - | - | - | - |
-| C62 | 0 | yes | F8 | O170 | - | - | No typed atoms | - | - | - | - |
+| C2 | 0 | yes | F3 | - | B1 | e2 | `==` | O42 (32) | O50 (32) | O32 | may |
+| C7 | 0 | yes | F8 | - | B1 | e2 | `==` | O131 (32) | O139 (32) | O121 | may |
+| C9 | 0 | yes | F9 | - | B1 | e2 | `==` | O156 (32) | O164 (32) | O146 | may |
+| C12 | 0 | yes | F11 | - | B1 | e2 | `==` | O195 (32) | O203 (32) | O185 | may |
+| C18 | 0 | yes | F16 | - | B1 | e2 | `==` | O312 (32) | O320 (32) | O302 | may |
+| C20 | 0 | yes | F17 | - | B1 | e2 | `==` | O337 (32) | O345 (32) | O327 | may |
+| C21 | 0 | yes | F0 | O238 | - | - | No typed atoms | - | - | - | - |
+| C22 | 0 | yes | F2 | O238 | - | - | No typed atoms | - | - | - | - |
+| C23 | 0 | yes | F3 | O42 | B1 | e2 | `==` | O42 (32) | O50 (32) | O32 | may |
+| C24 | 0 | yes | F4 | O64 | B1 | e3 | `!=` | O64 (32) | O70 (32) | O57 | may |
+| C25 | 0 | yes | F6 | O238 | - | - | No typed atoms | - | - | - | - |
+| C26 | 0 | yes | F7 | O67 | - | - | No typed atoms | - | - | - | - |
+| C27 | 0 | yes | F7 | O110 | - | - | No typed atoms | - | - | - | - |
+| C28 | 0 | yes | F8 | O131 | B1 | e2 | `==` | O131 (32) | O139 (32) | O121 | may |
+| C29 | 0 | yes | F9 | O156 | B1 | e2 | `==` | O156 (32) | O164 (32) | O146 | may |
+| C30 | 0 | yes | F10 | O14 | - | - | No typed atoms | - | - | - | - |
+| C31 | 0 | yes | F11 | O195 | B1 | e2 | `==` | O195 (32) | O203 (32) | O185 | may |
+| C32 | 0 | yes | F13 | O114 | - | - | No typed atoms | - | - | - | - |
+| C33 | 0 | yes | F13 | O254 | - | - | No typed atoms | - | - | - | - |
+| C34 | 0 | yes | F16 | O312 | B1 | e2 | `==` | O312 (32) | O320 (32) | O302 | may |
+| C35 | 0 | yes | F17 | O337 | B1 | e2 | `==` | O337 (32) | O345 (32) | O327 | may |
+| C39 | 0 | yes | F3 | - | B1 | e2 | `==` | O42 (32) | O50 (32) | O32 | may |
+| C40 | 0 | yes | F3 | - | B1 | e2 | `==` | O42 (32) | O50 (32) | O32 | may |
+| C48 | 0 | yes | F8 | - | B1 | e2 | `==` | O131 (32) | O139 (32) | O121 | may |
+| C49 | 0 | yes | F8 | - | B1 | e2 | `==` | O131 (32) | O139 (32) | O121 | may |
+| C51 | 0 | yes | F9 | - | B1 | e2 | `==` | O156 (32) | O164 (32) | O146 | may |
+| C52 | 0 | yes | F9 | - | B1 | e2 | `==` | O156 (32) | O164 (32) | O146 | may |
+| C55 | 0 | yes | F11 | - | B1 | e2 | `==` | O195 (32) | O203 (32) | O185 | may |
+| C56 | 0 | yes | F11 | - | B1 | e2 | `==` | O195 (32) | O203 (32) | O185 | may |
+| C69 | 0 | yes | F16 | - | B1 | e2 | `==` | O312 (32) | O320 (32) | O302 | may |
+| C70 | 0 | yes | F16 | - | B1 | e2 | `==` | O312 (32) | O320 (32) | O302 | may |
+| C72 | 0 | yes | F17 | - | B1 | e2 | `==` | O337 (32) | O345 (32) | O327 | may |
+| C73 | 0 | yes | F17 | - | B1 | e2 | `==` | O337 (32) | O345 (32) | O327 | may |
+| C74 | 0 | yes | F5 | O89 | - | - | No typed atoms | - | - | - | - |
+| C75 | 0 | yes | F5 | O89 | - | - | No typed atoms | - | - | - | - |
+| C76 | 0 | yes | F12 | O238 | - | - | No typed atoms | - | - | - | - |
+| C77 | 0 | yes | F12 | O238 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
@@ -1289,179 +1634,214 @@ flowchart LR
   O19["F1 / V7"]
   O20["F1 / V8"]
   O21["F1 / V9"]
-  O31["F2 / V1"]
-  O32["F2 / V2"]
-  O33["F2 / V3"]
-  O34["F2 / V4"]
-  O35["F2 / V5"]
-  O36["F2 / V6"]
-  O37["F2 / V7"]
-  O38["F2 / V8"]
-  O41["F2 / V11"]
-  O50["F3 / V1"]
-  O51["F3 / V2"]
-  O52["F3 / V3"]
-  O53["F3 / V4"]
-  O54["F3 / V5"]
-  O55["F3 / V6"]
-  O56["F3 / V7"]
-  O57["F3 / V8"]
-  O58["F3 / V9"]
-  O59["F3 / V10"]
-  O60["F3 / V11"]
-  O61["F3 / V12"]
-  O68["F4 / V1"]
-  O69["F4 / V2"]
-  O70["F4 / V3"]
-  O71["F4 / V4"]
-  O72["F4 / V5"]
-  O73["F4 / V6"]
-  O74["F4 / V7"]
-  O87["F5 / V1"]
-  O88["F5 / V2"]
-  O89["F5 / V3"]
-  O90["F5 / V4"]
-  O91["F5 / V5"]
-  O92["F5 / V6"]
-  O93["F5 / V7"]
-  O94["F5 / V8"]
-  O95["F5 / V9"]
-  O96["F5 / V10"]
-  O97["F5 / V11"]
-  O101["F5 / V15"]
-  O112["F6 / V1"]
-  O113["F6 / V2"]
-  O114["F6 / V3"]
-  O115["F6 / V4"]
-  O116["F6 / V5"]
-  O117["F6 / V6"]
-  O118["F6 / V7"]
-  O119["F6 / V8"]
-  O120["F6 / V9"]
-  O121["F6 / V10"]
-  O122["F6 / V11"]
-  O126["F6 / V15"]
-  O127["F6 / V16"]
-  O133["F7 / V1"]
-  O134["F7 / V2"]
-  O135["F7 / V3"]
-  O136["F7 / V4"]
-  O137["F7 / V5"]
-  O156["F8 / V1"]
-  O157["F8 / V2"]
-  O158["F8 / V3"]
-  O159["F8 / V4"]
-  O160["F8 / V5"]
-  O161["F8 / V6"]
-  O162["F8 / V7"]
-  O163["F8 / V8"]
-  O164["F8 / V9"]
-  O165["F8 / V10"]
-  O166["F8 / V11"]
-  O167["F8 / V12"]
-  O168["F8 / V13"]
-  O169["F8 / V14"]
-  O170["F8 / V15"]
-  O171["F8 / V16"]
-  O172["F8 / V17"]
-  O173["F8 / V18"]
-  O174["F8 / V19"]
-  O175["F8 / V20"]
-  O176["F8 / V21"]
-  O177["F8 / V22"]
-  O178["F8 / V23"]
-  O179["F8 / V24"]
-  O186["F9 / V1"]
-  O187["F9 / V2"]
-  O188["F9 / V3"]
-  O189["F9 / V4"]
-  O190["F9 / V5"]
-  O191["F9 / V6"]
-  O192["F9 / V7"]
-  O201["F10 / op7"]
-  O204["F10 / V1"]
-  O205["F10 / V2"]
-  O206["F10 / V3"]
-  O207["F10 / V4"]
-  O208["F10 / V5"]
-  O209["F10 / V6"]
-  O210["F10 / V7"]
-  O211["F10 / V8"]
-  O212["F10 / V9"]
-  O213["F10 / V10"]
-  O214["F10 / V11"]
-  O215["F10 / V12"]
-  O216["F10 / V13"]
-  O217["F10 / V14"]
-  O224["F11 / V1"]
-  O225["F11 / V2"]
-  O226["F11 / V3"]
-  O227["F11 / V4"]
-  O228["F11 / V5"]
-  O229["F11 / V6"]
-  O230["F11 / V7"]
-  O242["F12 / V1"]
-  O243["F12 / V2"]
-  O244["F12 / V3"]
-  O245["F12 / V4"]
-  O246["F12 / V5"]
-  O247["F12 / V6"]
-  O248["F12 / V7"]
-  O249["F12 / V8"]
-  O250["F12 / V9"]
-  O251["F12 / V10"]
-  O252["F12 / V11"]
-  O256["F12 / V15"]
-  O267["F13 / V1"]
-  O268["F13 / V2"]
-  O269["F13 / V3"]
-  O270["F13 / V4"]
-  O271["F13 / V5"]
-  O272["F13 / V6"]
-  O273["F13 / V7"]
-  O274["F13 / V8"]
-  O275["F13 / V9"]
-  O276["F13 / V10"]
-  O277["F13 / V11"]
-  O281["F13 / V15"]
-  O282["F13 / V16"]
+  O26["F2 / V1"]
+  O27["F2 / V2"]
+  O40["F3 / V1"]
+  O41["F3 / V2"]
+  O42["F3 / V3"]
+  O43["F3 / V4"]
+  O44["F3 / V5"]
+  O45["F3 / V6"]
+  O46["F3 / V7"]
+  O47["F3 / V8"]
+  O48["F3 / V9"]
+  O49["F3 / V10"]
+  O50["F3 / V11"]
+  O54["F3 / V15"]
+  O63["F4 / V1"]
+  O64["F4 / V2"]
+  O65["F4 / V3"]
+  O66["F4 / V4"]
+  O67["F4 / V5"]
+  O68["F4 / V6"]
+  O69["F4 / V7"]
+  O70["F4 / V8"]
+  O73["F4 / V11"]
+  O82["F5 / V1"]
+  O83["F5 / V2"]
+  O84["F5 / V3"]
+  O85["F5 / V4"]
+  O86["F5 / V5"]
+  O87["F5 / V6"]
+  O88["F5 / V7"]
+  O89["F5 / V8"]
+  O90["F5 / V9"]
+  O91["F5 / V10"]
+  O92["F5 / V11"]
+  O93["F5 / V12"]
+  O99["F6 / V1"]
+  O100["F6 / V2"]
+  O101["F6 / V3"]
+  O102["F6 / V4"]
+  O110["F7 / V1"]
+  O111["F7 / V2"]
+  O112["F7 / V3"]
+  O113["F7 / V4"]
+  O114["F7 / V5"]
+  O115["F7 / V6"]
+  O116["F7 / V7"]
+  O129["F8 / V1"]
+  O130["F8 / V2"]
+  O131["F8 / V3"]
+  O132["F8 / V4"]
+  O133["F8 / V5"]
+  O134["F8 / V6"]
+  O135["F8 / V7"]
+  O136["F8 / V8"]
+  O137["F8 / V9"]
+  O138["F8 / V10"]
+  O139["F8 / V11"]
+  O143["F8 / V15"]
+  O154["F9 / V1"]
+  O155["F9 / V2"]
+  O156["F9 / V3"]
+  O157["F9 / V4"]
+  O158["F9 / V5"]
+  O159["F9 / V6"]
+  O160["F9 / V7"]
+  O161["F9 / V8"]
+  O162["F9 / V9"]
+  O163["F9 / V10"]
+  O164["F9 / V11"]
+  O168["F9 / V15"]
+  O169["F9 / V16"]
+  O175["F10 / V1"]
+  O176["F10 / V2"]
+  O177["F10 / V3"]
+  O178["F10 / V4"]
+  O179["F10 / V5"]
+  O193["F11 / V1"]
+  O194["F11 / V2"]
+  O195["F11 / V3"]
+  O196["F11 / V4"]
+  O197["F11 / V5"]
+  O198["F11 / V6"]
+  O199["F11 / V7"]
+  O200["F11 / V8"]
+  O201["F11 / V9"]
+  O202["F11 / V10"]
+  O203["F11 / V11"]
+  O207["F11 / V15"]
+  O208["F11 / V16"]
+  O224["F12 / V1"]
+  O225["F12 / V2"]
+  O226["F12 / V3"]
+  O227["F12 / V4"]
+  O228["F12 / V5"]
+  O229["F12 / V6"]
+  O230["F12 / V7"]
+  O231["F12 / V8"]
+  O232["F12 / V9"]
+  O233["F12 / V10"]
+  O234["F12 / V11"]
+  O235["F12 / V12"]
+  O236["F12 / V13"]
+  O237["F12 / V14"]
+  O238["F12 / V15"]
+  O239["F12 / V16"]
+  O240["F12 / V17"]
+  O241["F12 / V18"]
+  O242["F12 / V19"]
+  O243["F12 / V20"]
+  O244["F12 / V21"]
+  O245["F12 / V22"]
+  O246["F12 / V23"]
+  O247["F12 / V24"]
+  O254["F13 / V1"]
+  O255["F13 / V2"]
+  O256["F13 / V3"]
+  O257["F13 / V4"]
+  O258["F13 / V5"]
+  O259["F13 / V6"]
+  O260["F13 / V7"]
+  O269["F14 / op7"]
+  O272["F14 / V1"]
+  O273["F14 / V2"]
+  O274["F14 / V3"]
+  O275["F14 / V4"]
+  O276["F14 / V5"]
+  O277["F14 / V6"]
+  O278["F14 / V7"]
+  O279["F14 / V8"]
+  O280["F14 / V9"]
+  O281["F14 / V10"]
+  O282["F14 / V11"]
+  O283["F14 / V12"]
+  O284["F14 / V13"]
+  O285["F14 / V14"]
+  O292["F15 / V1"]
+  O293["F15 / V2"]
+  O294["F15 / V3"]
+  O295["F15 / V4"]
+  O296["F15 / V5"]
+  O297["F15 / V6"]
+  O298["F15 / V7"]
+  O310["F16 / V1"]
+  O311["F16 / V2"]
+  O312["F16 / V3"]
+  O313["F16 / V4"]
+  O314["F16 / V5"]
+  O315["F16 / V6"]
+  O316["F16 / V7"]
+  O317["F16 / V8"]
+  O318["F16 / V9"]
+  O319["F16 / V10"]
+  O320["F16 / V11"]
+  O324["F16 / V15"]
+  O335["F17 / V1"]
+  O336["F17 / V2"]
+  O337["F17 / V3"]
+  O338["F17 / V4"]
+  O339["F17 / V5"]
+  O340["F17 / V6"]
+  O341["F17 / V7"]
+  O342["F17 / V8"]
+  O343["F17 / V9"]
+  O344["F17 / V10"]
+  O345["F17 / V11"]
+  O349["F17 / V15"]
+  O350["F17 / V16"]
   O14 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O15
-  O35 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O24| O31
-  O57 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O43| O50
-  O51 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O45| O52
-  O57 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O47| O54
-  O72 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O64| O69
-  O94 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O78| O88
-  O87 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O84| O91
-  O119 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O103| O113
-  O112 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c7 / boundary O109| O116
-  O136 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O130| O134
-  O170 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c9 / boundary O142| O156
-  O170 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O144| O158
-  O159 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O146| O160
-  O170 -->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c9 / boundary O150| O162
-  O170 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c9 / boundary O153| O166
-  O166 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c9 / boundary O153| O167
-  O190 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c10 / boundary O182| O187
-  O211 -->|address expression / delta +96 bytes / address calculation / unspecified to unspecified / c11 / boundary O196| O204
-  O211 -->|address expression / delta +112 bytes / address calculation / unspecified to unspecified / c11 / boundary O201| O209
-  O227 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c12 / boundary O220| O224
-  O227 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c12 / boundary O222| O226
-  O249 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O233| O243
-  O242 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c14 / boundary O239| O246
-  O274 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c15 / boundary O258| O268
-  O267 -->|address expression / delta +36 bytes / address calculation / unspecified to unspecified / c16 / boundary O264| O271
-  O135 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O128| O133
-  O205 -->|exact bits / extraction / 32..64 to 0..32 / c- / boundary O197| O206
-  O205 -->|exact bits / composition / 0..32 to 0..32 / c- / boundary O199| O208
-  O205 -->|exact bits / composition / 64..128 to 64..128 / c- / boundary O199| O208
-  O206 -.->|computed dependency / computed / 0..32 to 0..32 / c- / boundary O198| O207
-  O207 -->|exact bits / composition / 0..32 to 32..64 / c- / boundary O199| O208
-  O207 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O202| O210
-  O208 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O201| O201
-  O208 -->|exact bits / exact identity / 32..64 to 32..64 / c- / boundary O201| O201
-  O208 -->|exact bits / exact identity / 64..128 to 64..128 / c- / boundary O201| O201
-  O215 -.->|computed dependency / computed / 0..32 to 0..32 / c- / boundary O198| O207
+  O47 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O31| O41
+  O40 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c2 / boundary O37| O44
+  O67 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O56| O63
+  O89 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O75| O82
+  O83 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O77| O84
+  O89 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O79| O86
+  O114 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O106| O111
+  O136 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O120| O130
+  O129 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c7 / boundary O126| O133
+  O161 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O145| O155
+  O154 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c9 / boundary O151| O158
+  O178 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O172| O176
+  O200 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c11 / boundary O184| O194
+  O193 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c12 / boundary O190| O197
+  O238 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O210| O224
+  O238 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c13 / boundary O212| O226
+  O227 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O214| O228
+  O238 -->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c13 / boundary O218| O230
+  O238 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c13 / boundary O221| O234
+  O234 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O221| O235
+  O258 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c14 / boundary O250| O255
+  O279 -->|address expression / delta +96 bytes / address calculation / unspecified to unspecified / c15 / boundary O264| O272
+  O279 -->|address expression / delta +112 bytes / address calculation / unspecified to unspecified / c15 / boundary O269| O277
+  O295 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c16 / boundary O288| O292
+  O295 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c16 / boundary O290| O294
+  O317 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c17 / boundary O301| O311
+  O310 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c18 / boundary O307| O314
+  O342 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O326| O336
+  O335 -->|address expression / delta +36 bytes / address calculation / unspecified to unspecified / c20 / boundary O332| O339
+  O177 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O170| O175
+  O273 -->|exact bits / extraction / 32..64 to 0..32 / c- / boundary O265| O274
+  O273 -->|exact bits / composition / 0..32 to 0..32 / c- / boundary O267| O276
+  O273 -->|exact bits / composition / 64..128 to 64..128 / c- / boundary O267| O276
+  O274 -.->|computed dependency / computed / 0..32 to 0..32 / c- / boundary O266| O275
+  O275 -->|exact bits / composition / 0..32 to 32..64 / c- / boundary O267| O276
+  O275 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O270| O278
+  O276 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O269| O269
+  O276 -->|exact bits / exact identity / 32..64 to 32..64 / c- / boundary O269| O269
+  O276 -->|exact bits / exact identity / 64..128 to 64..128 / c- / boundary O269| O269
+  O283 -.->|computed dependency / computed / 0..32 to 0..32 / c- / boundary O266| O275
   O4 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O0| O3
   O18 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O13
   O19 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O7| O13
@@ -1472,335 +1852,425 @@ flowchart LR
   O20 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O10| O16
   O15 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O10| O16
   O16 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O11| O17
-  O35 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O23| O31
-  O36 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O23| O31
-  O37 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O24| O32
-  O31 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O24| O32
-  O32 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O25| O33
-  O38 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O25| O33
-  O41 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O29| O34
-  O57 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O42| O50
-  O58 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O42| O50
-  O59 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O43| O51
-  O50 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O43| O51
-  O51 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O44| O52
-  O60 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O44| O52
-  O59 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O45| O53
-  O52 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O45| O53
-  O57 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O46| O54
-  O61 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O46| O54
-  O59 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O47| O55
-  O54 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O47| O55
-  O55 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O48| O56
-  O72 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O63| O69
-  O73 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O63| O69
-  O74 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O64| O70
-  O69 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O64| O70
-  O68 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O66| O71
-  O94 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O77| O88
-  O95 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O77| O88
-  O96 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O78| O89
-  O88 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O78| O89
-  O89 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O79| O90
-  O97 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O79| O90
-  O87 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O83| O91
-  O101 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O83| O91
-  O96 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O84| O92
-  O91 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O84| O92
-  O92 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O85| O93
-  O92 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O85| O93
-  O96 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O85| O93
-  O119 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O102| O113
-  O120 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O102| O113
-  O121 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O103| O114
-  O113 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O103| O114
-  O114 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O104| O115
-  O122 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O104| O115
-  O112 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O108| O116
-  O126 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O108| O116
-  O121 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O109| O117
-  O116 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O109| O117
-  O117 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O110| O118
-  O117 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O110| O118
-  O127 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O110| O118
-  O136 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O129| O134
-  O137 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O129| O134
-  O170 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O141| O156
-  O171 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O141| O156
-  O172 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O142| O157
-  O156 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O142| O157
-  O170 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O143| O158
-  O173 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O143| O158
-  O172 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O144| O159
-  O158 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O144| O159
-  O159 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O145| O160
-  O174 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O145| O160
-  O172 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O146| O161
-  O160 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O146| O161
-  O170 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O147| O162
-  O175 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O147| O162
-  O176 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O148| O163
-  O177 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O148| O163
-  O162 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O149| O164
-  O163 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O149| O164
-  O172 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O150| O165
-  O164 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O150| O165
-  O170 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O151| O166
-  O178 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O151| O166
-  O166 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O152| O167
-  O179 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O152| O167
-  O172 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O153| O168
-  O167 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O153| O168
-  O157 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O154| O169
-  O190 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O181| O187
-  O191 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O181| O187
-  O192 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O182| O188
-  O187 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O182| O188
-  O186 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O184| O189
-  O211 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O195| O204
-  O212 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O195| O204
-  O213 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O196| O205
-  O204 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O196| O205
-  O205 -.->|computed dependency / extraction / unspecified to unspecified / c- / boundary O197| O206
-  O214 -.->|computed dependency / extraction / unspecified to unspecified / c- / boundary O197| O206
-  O206 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O198| O207
-  O215 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O198| O207
-  O205 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O199| O208
-  O207 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O199| O208
-  O216 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O199| O208
-  O211 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O200| O209
-  O217 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O200| O209
-  O227 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O219| O224
-  O228 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O219| O224
-  O229 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O220| O225
-  O224 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O220| O225
-  O227 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O221| O226
-  O230 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O221| O226
-  O249 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O232| O243
-  O250 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O232| O243
-  O251 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O233| O244
-  O243 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O233| O244
-  O244 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O234| O245
-  O252 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O234| O245
-  O242 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O238| O246
-  O256 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O238| O246
-  O251 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O239| O247
-  O246 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O239| O247
-  O247 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O240| O248
-  O247 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O240| O248
-  O251 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O240| O248
-  O274 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O257| O268
-  O275 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O257| O268
-  O276 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O258| O269
-  O268 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O258| O269
-  O269 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O259| O270
-  O277 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O259| O270
-  O267 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O263| O271
-  O281 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O263| O271
-  O276 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O264| O272
-  O271 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O264| O272
-  O272 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O265| O273
-  O272 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O265| O273
-  O282 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O265| O273
-  O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c17 / boundary O1| O170
-  O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c17 / boundary O1| O170
-  O35 -.->|call argument / call argument transfer / 0..64 to 0..64 / c18 / boundary O27| O190
-  O35 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c18 / boundary O27| O190
-  O72 -.->|call argument / call argument transfer / 0..64 to 0..64 / c19 / boundary O65| O35
-  O72 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c19 / boundary O65| O35
-  O34 -.->|call return / call return transfer / 0..64 to 0..64 / c20 / boundary O65| O68
-  O34 -.->|exact bits / call return transfer / 0..64 to 0..64 / c20 / boundary O65| O68
-  O94 -.->|call argument / call argument transfer / 0..64 to 0..64 / c21 / boundary O82| O57
-  O94 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c21 / boundary O82| O57
-  O119 -.->|call argument / call argument transfer / 0..64 to 0..64 / c22 / boundary O107| O170
-  O119 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c22 / boundary O107| O170
-  O133 -.->|call argument / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
-  O133 -->|exact bits / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
-  O190 -.->|call argument / call argument transfer / 0..64 to 0..64 / c24 / boundary O183| O72
-  O190 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c24 / boundary O183| O72
-  O34 -.->|call return / call return transfer / 0..64 to 0..64 / c25 / boundary O183| O186
-  O34 -.->|exact bits / call return transfer / 0..64 to 0..64 / c25 / boundary O183| O186
-  O249 -.->|call argument / call argument transfer / 0..64 to 0..64 / c26 / boundary O237| O170
-  O249 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c26 / boundary O237| O170
-  O274 -.->|call argument / call argument transfer / 0..64 to 0..64 / c27 / boundary O262| O57
-  O274 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c27 / boundary O262| O57
-  O135 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O128| O133
-  O4 -.->|same object / call argument transfer / 0..64 to 0..64 / c17 / boundary O1| O170
-  O35 -.->|same object / call argument transfer / 0..64 to 0..64 / c18 / boundary O27| O190
-  O72 -.->|same object / call argument transfer / 0..64 to 0..64 / c19 / boundary O65| O35
-  O94 -.->|same object / call argument transfer / 0..64 to 0..64 / c21 / boundary O82| O57
-  O119 -.->|same object / call argument transfer / 0..64 to 0..64 / c22 / boundary O107| O170
-  O133 -.->|same object / call argument transfer / 0..64 to 0..64 / c23 / boundary O131| O14
-  O190 -.->|same object / call argument transfer / 0..64 to 0..64 / c24 / boundary O183| O72
-  O249 -.->|same object / call argument transfer / 0..64 to 0..64 / c26 / boundary O237| O170
-  O274 -.->|same object / call argument transfer / 0..64 to 0..64 / c27 / boundary O262| O57
+  O27 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O23| O26
+  O47 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O30| O41
+  O48 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O30| O41
+  O49 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O31| O42
+  O41 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O31| O42
+  O42 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O32| O43
+  O50 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O32| O43
+  O40 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O36| O44
+  O54 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O36| O44
+  O49 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O37| O45
+  O44 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O37| O45
+  O45 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O38| O46
+  O45 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O38| O46
+  O49 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O38| O46
+  O67 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O55| O63
+  O68 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O55| O63
+  O69 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O56| O64
+  O63 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O56| O64
+  O64 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O57| O65
+  O70 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O57| O65
+  O73 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O61| O66
+  O89 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O74| O82
+  O90 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O74| O82
+  O91 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O75| O83
+  O82 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O75| O83
+  O83 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O76| O84
+  O92 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O76| O84
+  O91 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O77| O85
+  O84 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O77| O85
+  O89 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O78| O86
+  O93 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O78| O86
+  O91 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O79| O87
+  O86 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O79| O87
+  O87 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O80| O88
+  O101 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O95| O99
+  O102 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O95| O99
+  O99 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O96| O100
+  O114 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O105| O111
+  O115 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O105| O111
+  O116 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O106| O112
+  O111 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O106| O112
+  O110 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O108| O113
+  O136 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O119| O130
+  O137 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O119| O130
+  O138 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O120| O131
+  O130 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O120| O131
+  O131 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O121| O132
+  O139 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O121| O132
+  O129 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O125| O133
+  O143 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O125| O133
+  O138 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O126| O134
+  O133 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O126| O134
+  O134 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O127| O135
+  O134 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O127| O135
+  O138 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O127| O135
+  O161 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O144| O155
+  O162 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O144| O155
+  O163 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O145| O156
+  O155 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O145| O156
+  O156 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O146| O157
+  O164 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O146| O157
+  O154 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O150| O158
+  O168 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O150| O158
+  O163 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O151| O159
+  O158 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O151| O159
+  O159 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O152| O160
+  O159 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O152| O160
+  O169 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O152| O160
+  O178 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O171| O176
+  O179 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O171| O176
+  O200 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O183| O194
+  O201 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O183| O194
+  O202 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O184| O195
+  O194 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O184| O195
+  O195 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O185| O196
+  O203 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O185| O196
+  O193 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O189| O197
+  O207 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O189| O197
+  O202 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O190| O198
+  O197 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O190| O198
+  O198 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O191| O199
+  O198 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O191| O199
+  O208 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O191| O199
+  O238 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O209| O224
+  O239 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O209| O224
+  O240 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O210| O225
+  O224 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O210| O225
+  O238 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O211| O226
+  O241 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O211| O226
+  O240 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O212| O227
+  O226 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O212| O227
+  O227 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O213| O228
+  O242 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O213| O228
+  O240 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O214| O229
+  O228 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O214| O229
+  O238 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O215| O230
+  O243 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O215| O230
+  O244 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O216| O231
+  O245 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O216| O231
+  O230 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O217| O232
+  O231 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O217| O232
+  O240 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O218| O233
+  O232 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O218| O233
+  O238 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O219| O234
+  O246 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O219| O234
+  O234 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O220| O235
+  O247 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O220| O235
+  O240 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O221| O236
+  O235 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O221| O236
+  O225 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O222| O237
+  O258 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O249| O255
+  O259 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O249| O255
+  O260 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O250| O256
+  O255 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O250| O256
+  O254 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O252| O257
+  O279 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O263| O272
+  O280 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O263| O272
+  O281 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O264| O273
+  O272 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O264| O273
+  O273 -.->|computed dependency / extraction / unspecified to unspecified / c- / boundary O265| O274
+  O282 -.->|computed dependency / extraction / unspecified to unspecified / c- / boundary O265| O274
+  O274 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O266| O275
+  O283 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O266| O275
+  O273 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O267| O276
+  O275 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O267| O276
+  O284 -.->|computed dependency / composition / unspecified to unspecified / c- / boundary O267| O276
+  O279 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O268| O277
+  O285 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O268| O277
+  O295 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O287| O292
+  O296 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O287| O292
+  O297 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O288| O293
+  O292 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O288| O293
+  O295 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O289| O294
+  O298 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O289| O294
+  O317 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O300| O311
+  O318 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O300| O311
+  O319 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O301| O312
+  O311 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O301| O312
+  O312 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O302| O313
+  O320 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O302| O313
+  O310 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O306| O314
+  O324 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O306| O314
+  O319 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O307| O315
+  O314 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O307| O315
+  O315 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O308| O316
+  O315 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O308| O316
+  O319 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O308| O316
+  O342 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O325| O336
+  O343 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O325| O336
+  O344 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O326| O337
+  O336 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O326| O337
+  O337 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O327| O338
+  O345 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O327| O338
+  O335 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O331| O339
+  O349 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O331| O339
+  O344 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O332| O340
+  O339 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O332| O340
+  O340 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O333| O341
+  O340 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O333| O341
+  O350 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O333| O341
+  O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c21 / boundary O1| O238
+  O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c21 / boundary O1| O238
+  O27 -.->|call argument / call argument transfer / 0..64 to 0..64 / c22 / boundary O24| O238
+  O27 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c22 / boundary O24| O238
+  O47 -.->|call argument / call argument transfer / 0..64 to 0..64 / c23 / boundary O35| O27
+  O47 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c23 / boundary O35| O27
+  O67 -.->|call argument / call argument transfer / 0..64 to 0..64 / c24 / boundary O59| O258
+  O67 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c24 / boundary O59| O258
+  O100 -.->|call argument / call argument transfer / 0..64 to 0..64 / c25 / boundary O97| O238
+  O100 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c25 / boundary O97| O238
+  O101 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O97| O99
+  O114 -.->|call argument / call argument transfer / 0..64 to 0..64 / c26 / boundary O107| O67
+  O114 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c26 / boundary O107| O67
+  O66 -.->|call return / call return transfer / 0..64 to 0..64 / c27 / boundary O107| O110
+  O66 -.->|exact bits / call return transfer / 0..64 to 0..64 / c27 / boundary O107| O110
+  O136 -.->|call argument / call argument transfer / 0..64 to 0..64 / c28 / boundary O124| O89
+  O136 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c28 / boundary O124| O89
+  O161 -.->|call argument / call argument transfer / 0..64 to 0..64 / c29 / boundary O149| O238
+  O161 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c29 / boundary O149| O238
+  O175 -.->|call argument / call argument transfer / 0..64 to 0..64 / c30 / boundary O173| O14
+  O175 -->|exact bits / call argument transfer / 0..64 to 0..64 / c30 / boundary O173| O14
+  O200 -.->|call argument / call argument transfer / 0..64 to 0..64 / c31 / boundary O188| O101
+  O200 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c31 / boundary O188| O101
+  O258 -.->|call argument / call argument transfer / 0..64 to 0..64 / c32 / boundary O251| O114
+  O258 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c32 / boundary O251| O114
+  O66 -.->|call return / call return transfer / 0..64 to 0..64 / c33 / boundary O251| O254
+  O66 -.->|exact bits / call return transfer / 0..64 to 0..64 / c33 / boundary O251| O254
+  O317 -.->|call argument / call argument transfer / 0..64 to 0..64 / c34 / boundary O305| O238
+  O317 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c34 / boundary O305| O238
+  O342 -.->|call argument / call argument transfer / 0..64 to 0..64 / c35 / boundary O330| O89
+  O342 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c35 / boundary O330| O89
+  O177 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O170| O175
+  O27 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O23| O26
+  O99 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O96| O100
+  O4 -.->|same object / call argument transfer / 0..64 to 0..64 / c21 / boundary O1| O238
+  O27 -.->|same object / call argument transfer / 0..64 to 0..64 / c22 / boundary O24| O238
+  O47 -.->|same object / call argument transfer / 0..64 to 0..64 / c23 / boundary O35| O27
+  O67 -.->|same object / call argument transfer / 0..64 to 0..64 / c24 / boundary O59| O258
+  O100 -.->|same object / call argument transfer / 0..64 to 0..64 / c25 / boundary O97| O238
+  O114 -.->|same object / call argument transfer / 0..64 to 0..64 / c26 / boundary O107| O67
+  O136 -.->|same object / call argument transfer / 0..64 to 0..64 / c28 / boundary O124| O89
+  O161 -.->|same object / call argument transfer / 0..64 to 0..64 / c29 / boundary O149| O238
+  O175 -.->|same object / call argument transfer / 0..64 to 0..64 / c30 / boundary O173| O14
+  O200 -.->|same object / call argument transfer / 0..64 to 0..64 / c31 / boundary O188| O101
+  O258 -.->|same object / call argument transfer / 0..64 to 0..64 / c32 / boundary O251| O114
+  O317 -.->|same object / call argument transfer / 0..64 to 0..64 / c34 / boundary O305| O238
+  O342 -.->|same object / call argument transfer / 0..64 to 0..64 / c35 / boundary O330| O89
   O14 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O15
-  O35 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O24| O31
-  O57 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O43| O50
-  O51 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O45| O52
-  O57 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O47| O54
-  O72 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O64| O69
-  O94 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O78| O88
-  O87 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O84| O91
-  O119 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O103| O113
-  O112 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c7 / boundary O109| O116
-  O136 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O130| O134
-  O170 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c9 / boundary O142| O156
-  O170 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O144| O158
-  O159 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O146| O160
-  O170 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c9 / boundary O150| O162
-  O170 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c9 / boundary O153| O166
-  O166 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c9 / boundary O153| O167
-  O190 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c10 / boundary O182| O187
-  O211 -->|subobject / delta +96 bytes / address calculation / unspecified to unspecified / c11 / boundary O196| O204
-  O211 -->|subobject / delta +112 bytes / address calculation / unspecified to unspecified / c11 / boundary O201| O209
-  O227 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c12 / boundary O222| O226
-  O249 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O233| O243
-  O242 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c14 / boundary O239| O246
-  O274 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c15 / boundary O258| O268
-  O267 -->|subobject / delta +36 bytes / address calculation / unspecified to unspecified / c16 / boundary O264| O271
-  O18 -->|address expression / delta +40 bytes / address calculation / unspecified to unspecified / c28 / boundary O7| O13
+  O47 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O31| O41
+  O40 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c2 / boundary O37| O44
+  O67 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O56| O63
+  O89 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O75| O82
+  O83 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O77| O84
+  O89 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O79| O86
+  O114 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O106| O111
+  O136 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O120| O130
+  O129 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c7 / boundary O126| O133
+  O161 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O145| O155
+  O154 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c9 / boundary O151| O158
+  O178 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O172| O176
+  O200 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c11 / boundary O184| O194
+  O193 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c12 / boundary O190| O197
+  O238 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O210| O224
+  O238 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c13 / boundary O212| O226
+  O227 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O214| O228
+  O238 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c13 / boundary O218| O230
+  O238 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c13 / boundary O221| O234
+  O234 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O221| O235
+  O258 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c14 / boundary O250| O255
+  O279 -->|subobject / delta +96 bytes / address calculation / unspecified to unspecified / c15 / boundary O264| O272
+  O279 -->|subobject / delta +112 bytes / address calculation / unspecified to unspecified / c15 / boundary O269| O277
+  O295 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c16 / boundary O290| O294
+  O317 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c17 / boundary O301| O311
+  O310 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c18 / boundary O307| O314
+  O342 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O326| O336
+  O335 -->|subobject / delta +36 bytes / address calculation / unspecified to unspecified / c20 / boundary O332| O339
+  O101 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O97| O99
+  O18 -->|address expression / delta +40 bytes / address calculation / unspecified to unspecified / c36 / boundary O7| O13
   O14 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O15
-  O35 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O31
-  O35 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c18 / boundary O23| O31
-  O35 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O23| O31
-  O57 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O42| O50
-  O57 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c21 / boundary O42| O50
-  O57 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c27 / boundary O42| O50
-  O51 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O44| O52
-  O57 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O46| O54
-  O57 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c21 / boundary O46| O54
-  O57 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c27 / boundary O46| O54
-  O72 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O63| O69
-  O72 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c19 / boundary O63| O69
-  O72 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c24 / boundary O63| O69
-  O94 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O77| O88
-  O94 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c21 / boundary O77| O88
-  O87 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c37 / boundary O83| O91
-  O119 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O102| O113
-  O119 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O102| O113
-  O112 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c40 / boundary O108| O116
-  O136 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O129| O134
-  O170 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c9 / boundary O141| O156
-  O170 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c22 / boundary O141| O156
-  O170 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c26 / boundary O141| O156
-  O170 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O143| O158
-  O170 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c22 / boundary O143| O158
-  O170 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c26 / boundary O143| O158
-  O159 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O145| O160
-  O170 -->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c9 / boundary O147| O162
-  O170 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c22 / boundary O147| O162
-  O170 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c26 / boundary O147| O162
-  O170 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c9 / boundary O151| O166
-  O170 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c22 / boundary O151| O166
-  O170 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c26 / boundary O151| O166
-  O166 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c9 / boundary O152| O167
-  O166 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O152| O167
-  O166 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O152| O167
-  O190 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c10 / boundary O181| O187
-  O190 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c18 / boundary O181| O187
-  O190 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c24 / boundary O181| O187
-  O211 -->|address expression / delta +96 bytes / address calculation / unspecified to unspecified / c11 / boundary O195| O204
-  O211 -->|address expression / delta +112 bytes / address calculation / unspecified to unspecified / c11 / boundary O200| O209
-  O227 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c12 / boundary O219| O224
-  O227 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c12 / boundary O221| O226
-  O249 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O232| O243
-  O249 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O232| O243
-  O242 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c55 / boundary O238| O246
-  O274 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c15 / boundary O257| O268
-  O274 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c27 / boundary O257| O268
-  O267 -->|address expression / delta +36 bytes / address calculation / unspecified to unspecified / c58 / boundary O263| O271
-  O18 -->|subobject / delta +40 bytes / address calculation / unspecified to unspecified / c28 / boundary O7| O13
+  O47 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O30| O41
+  O47 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c23 / boundary O30| O41
+  O40 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c40 / boundary O36| O44
+  O67 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O55| O63
+  O67 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c24 / boundary O55| O63
+  O67 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O55| O63
+  O89 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O74| O82
+  O89 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c28 / boundary O74| O82
+  O89 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c35 / boundary O74| O82
+  O83 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O76| O84
+  O89 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O78| O86
+  O89 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c28 / boundary O78| O86
+  O89 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c35 / boundary O78| O86
+  O101 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O95| O99
+  O101 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c31 / boundary O95| O99
+  O114 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O105| O111
+  O114 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c26 / boundary O105| O111
+  O114 -.->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c32 / boundary O105| O111
+  O136 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O119| O130
+  O136 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c28 / boundary O119| O130
+  O129 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c49 / boundary O125| O133
+  O161 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O144| O155
+  O161 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c29 / boundary O144| O155
+  O154 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c52 / boundary O150| O158
+  O178 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O171| O176
+  O200 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c11 / boundary O183| O194
+  O200 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c31 / boundary O183| O194
+  O193 -->|address expression / delta +88 bytes / address calculation / unspecified to unspecified / c56 / boundary O189| O197
+  O238 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O209| O224
+  O238 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c22 / boundary O209| O224
+  O238 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c25 / boundary O209| O224
+  O238 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c29 / boundary O209| O224
+  O238 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c34 / boundary O209| O224
+  O238 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c13 / boundary O211| O226
+  O238 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c22 / boundary O211| O226
+  O238 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O211| O226
+  O238 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c29 / boundary O211| O226
+  O238 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c34 / boundary O211| O226
+  O227 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O213| O228
+  O238 -->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c13 / boundary O215| O230
+  O238 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c22 / boundary O215| O230
+  O238 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c25 / boundary O215| O230
+  O238 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c29 / boundary O215| O230
+  O238 -.->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c34 / boundary O215| O230
+  O238 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c13 / boundary O219| O234
+  O238 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c22 / boundary O219| O234
+  O238 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c25 / boundary O219| O234
+  O238 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c29 / boundary O219| O234
+  O238 -.->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c34 / boundary O219| O234
+  O234 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O220| O235
+  O234 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O220| O235
+  O234 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c25 / boundary O220| O235
+  O234 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c29 / boundary O220| O235
+  O234 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c34 / boundary O220| O235
+  O258 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c14 / boundary O249| O255
+  O258 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c24 / boundary O249| O255
+  O258 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c32 / boundary O249| O255
+  O279 -->|address expression / delta +96 bytes / address calculation / unspecified to unspecified / c15 / boundary O263| O272
+  O279 -->|address expression / delta +112 bytes / address calculation / unspecified to unspecified / c15 / boundary O268| O277
+  O295 -->|address expression / delta +0 bytes / address calculation / unspecified to unspecified / c16 / boundary O287| O292
+  O295 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c16 / boundary O289| O294
+  O317 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c17 / boundary O300| O311
+  O317 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c34 / boundary O300| O311
+  O310 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c70 / boundary O306| O314
+  O342 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O325| O336
+  O342 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c35 / boundary O325| O336
+  O335 -->|address expression / delta +36 bytes / address calculation / unspecified to unspecified / c73 / boundary O331| O339
+  O18 -->|subobject / delta +40 bytes / address calculation / unspecified to unspecified / c36 / boundary O7| O13
   O14 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O15
-  O35 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O23| O31
-  O35 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c18 / boundary O23| O31
-  O35 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O23| O31
-  O57 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O42| O50
-  O57 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c21 / boundary O42| O50
-  O57 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c27 / boundary O42| O50
-  O51 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O44| O52
-  O57 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O46| O54
-  O57 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c21 / boundary O46| O54
-  O57 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c27 / boundary O46| O54
-  O72 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O63| O69
-  O72 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c19 / boundary O63| O69
-  O72 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c24 / boundary O63| O69
-  O94 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O77| O88
-  O94 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c21 / boundary O77| O88
-  O87 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c37 / boundary O83| O91
-  O119 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O102| O113
-  O119 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O102| O113
-  O112 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c40 / boundary O108| O116
-  O136 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c8 / boundary O129| O134
-  O170 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c9 / boundary O141| O156
-  O170 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c22 / boundary O141| O156
-  O170 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c26 / boundary O141| O156
-  O170 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O143| O158
-  O170 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c22 / boundary O143| O158
-  O170 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c26 / boundary O143| O158
-  O159 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c9 / boundary O145| O160
-  O170 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c9 / boundary O147| O162
-  O170 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c22 / boundary O147| O162
-  O170 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c26 / boundary O147| O162
-  O170 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c9 / boundary O151| O166
-  O170 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c22 / boundary O151| O166
-  O170 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c26 / boundary O151| O166
-  O166 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c9 / boundary O152| O167
-  O166 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O152| O167
-  O166 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O152| O167
-  O190 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c10 / boundary O181| O187
-  O190 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c18 / boundary O181| O187
-  O190 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c24 / boundary O181| O187
-  O211 -->|subobject / delta +96 bytes / address calculation / unspecified to unspecified / c11 / boundary O195| O204
-  O211 -->|subobject / delta +112 bytes / address calculation / unspecified to unspecified / c11 / boundary O200| O209
-  O227 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c12 / boundary O221| O226
-  O249 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O232| O243
-  O249 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O232| O243
-  O242 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c55 / boundary O238| O246
-  O274 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c15 / boundary O257| O268
-  O274 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c27 / boundary O257| O268
-  O267 -->|subobject / delta +36 bytes / address calculation / unspecified to unspecified / c58 / boundary O263| O271
+  O47 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O30| O41
+  O47 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c23 / boundary O30| O41
+  O40 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c40 / boundary O36| O44
+  O67 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O55| O63
+  O67 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c24 / boundary O55| O63
+  O67 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c26 / boundary O55| O63
+  O89 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O74| O82
+  O89 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c28 / boundary O74| O82
+  O89 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c35 / boundary O74| O82
+  O83 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O76| O84
+  O89 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O78| O86
+  O89 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c28 / boundary O78| O86
+  O89 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c35 / boundary O78| O86
+  O101 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O95| O99
+  O101 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c31 / boundary O95| O99
+  O114 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O105| O111
+  O114 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c26 / boundary O105| O111
+  O114 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c32 / boundary O105| O111
+  O136 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O119| O130
+  O136 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c28 / boundary O119| O130
+  O129 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c49 / boundary O125| O133
+  O161 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O144| O155
+  O161 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c29 / boundary O144| O155
+  O154 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c52 / boundary O150| O158
+  O178 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c10 / boundary O171| O176
+  O200 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c11 / boundary O183| O194
+  O200 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c31 / boundary O183| O194
+  O193 -->|subobject / delta +88 bytes / address calculation / unspecified to unspecified / c56 / boundary O189| O197
+  O238 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c13 / boundary O209| O224
+  O238 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c22 / boundary O209| O224
+  O238 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c25 / boundary O209| O224
+  O238 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c29 / boundary O209| O224
+  O238 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c34 / boundary O209| O224
+  O238 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c13 / boundary O211| O226
+  O238 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c22 / boundary O211| O226
+  O238 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O211| O226
+  O238 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c29 / boundary O211| O226
+  O238 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c34 / boundary O211| O226
+  O227 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c13 / boundary O213| O228
+  O238 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c13 / boundary O215| O230
+  O238 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c22 / boundary O215| O230
+  O238 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c25 / boundary O215| O230
+  O238 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c29 / boundary O215| O230
+  O238 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c34 / boundary O215| O230
+  O238 -->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c13 / boundary O219| O234
+  O238 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c22 / boundary O219| O234
+  O238 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c25 / boundary O219| O234
+  O238 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c29 / boundary O219| O234
+  O238 -.->|subobject / delta +48 bytes / address calculation / unspecified to unspecified / c34 / boundary O219| O234
+  O234 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c13 / boundary O220| O235
+  O234 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c22 / boundary O220| O235
+  O234 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c25 / boundary O220| O235
+  O234 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c29 / boundary O220| O235
+  O234 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c34 / boundary O220| O235
+  O258 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c14 / boundary O249| O255
+  O258 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c24 / boundary O249| O255
+  O258 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c32 / boundary O249| O255
+  O279 -->|subobject / delta +96 bytes / address calculation / unspecified to unspecified / c15 / boundary O263| O272
+  O279 -->|subobject / delta +112 bytes / address calculation / unspecified to unspecified / c15 / boundary O268| O277
+  O295 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c16 / boundary O289| O294
+  O317 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c17 / boundary O300| O311
+  O317 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c34 / boundary O300| O311
+  O310 -->|subobject / delta +80 bytes / address calculation / unspecified to unspecified / c70 / boundary O306| O314
+  O342 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c19 / boundary O325| O336
+  O342 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c35 / boundary O325| O336
+  O335 -->|subobject / delta +36 bytes / address calculation / unspecified to unspecified / c73 / boundary O331| O339
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 10 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 24 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 43 |
-| address expression / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 45 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 47 |
-| address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 64 |
-| address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 78 |
-| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 84 |
-| address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 103 |
-| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 109 |
-| address expression / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 130 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 142 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 144 |
-| address expression / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 146 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 150 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 153 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 153 |
-| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 182 |
-| address expression / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 196 |
-| address expression / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 201 |
-| address expression / delta +0 bytes | address calculation | O227 | unspecified | O224 | unspecified | 12 | `true` | must | 220 |
-| address expression / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 222 |
-| address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 233 |
-| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 239 |
-| address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 258 |
-| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 264 |
-| exact bits | exact identity | O135 | [0,64) | O133 | [0,64) | - | `true` | must | 128 |
-| exact bits | extraction | O205 | [32,64) | O206 | [0,32) | - | `true` | must | 197 |
-| exact bits | composition | O205 | [0,32) | O208 | [0,32) | - | `true` | must | 199 |
-| exact bits | composition | O205 | [64,128) | O208 | [64,128) | - | `true` | must | 199 |
-| computed dependency | computed | O206 | [0,32) | O207 | [0,32) | - | `true` | must | 198 |
-| exact bits | composition | O207 | [0,32) | O208 | [32,64) | - | `true` | must | 199 |
-| exact bits | exact identity | O207 | [0,32) | O210 | [0,32) | - | `true` | must | 202 |
-| exact bits | exact identity | O208 | [0,32) | O201 | [0,32) | - | `true` | must | 201 |
-| exact bits | exact identity | O208 | [32,64) | O201 | [32,64) | - | `true` | must | 201 |
-| exact bits | exact identity | O208 | [64,128) | O201 | [64,128) | - | `true` | must | 201 |
-| computed dependency | computed | O215 | [0,32) | O207 | [0,32) | - | `true` | must | 198 |
+| address expression / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 1 | `true` | must | 31 |
+| address expression / delta +80 bytes | address calculation | O40 | unspecified | O44 | unspecified | 2 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 37 |
+| address expression / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 3 | `true` | must | 56 |
+| address expression / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 4 | `true` | must | 75 |
+| address expression / delta +32 bytes | address calculation | O83 | unspecified | O84 | unspecified | 4 | `true` | must | 77 |
+| address expression / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 4 | `true` | must | 79 |
+| address expression / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 5 | `true` | must | 106 |
+| address expression / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 6 | `true` | must | 120 |
+| address expression / delta +32 bytes | address calculation | O129 | unspecified | O133 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 126 |
+| address expression / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 8 | `true` | must | 145 |
+| address expression / delta +88 bytes | address calculation | O154 | unspecified | O158 | unspecified | 9 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 151 |
+| address expression / delta +32 bytes | address calculation | O178 | unspecified | O176 | unspecified | 10 | `true` | must | 172 |
+| address expression / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 11 | `true` | must | 184 |
+| address expression / delta +88 bytes | address calculation | O193 | unspecified | O197 | unspecified | 12 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 190 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 13 | `true` | must | 210 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 13 | `true` | must | 212 |
+| address expression / delta +32 bytes | address calculation | O227 | unspecified | O228 | unspecified | 13 | `true` | must | 214 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 13 | `true` | must | 218 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 13 | `true` | must | 221 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 13 | `true` | must | 221 |
+| address expression / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 14 | `true` | must | 250 |
+| address expression / delta +96 bytes | address calculation | O279 | unspecified | O272 | unspecified | 15 | `true` | must | 264 |
+| address expression / delta +112 bytes | address calculation | O279 | unspecified | O277 | unspecified | 15 | `true` | must | 269 |
+| address expression / delta +0 bytes | address calculation | O295 | unspecified | O292 | unspecified | 16 | `true` | must | 288 |
+| address expression / delta +8 bytes | address calculation | O295 | unspecified | O294 | unspecified | 16 | `true` | must | 290 |
+| address expression / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 17 | `true` | must | 301 |
+| address expression / delta +80 bytes | address calculation | O310 | unspecified | O314 | unspecified | 18 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 307 |
+| address expression / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 19 | `true` | must | 326 |
+| address expression / delta +36 bytes | address calculation | O335 | unspecified | O339 | unspecified | 20 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 332 |
+| exact bits | exact identity | O177 | [0,64) | O175 | [0,64) | - | `true` | must | 170 |
+| exact bits | extraction | O273 | [32,64) | O274 | [0,32) | - | `true` | must | 265 |
+| exact bits | composition | O273 | [0,32) | O276 | [0,32) | - | `true` | must | 267 |
+| exact bits | composition | O273 | [64,128) | O276 | [64,128) | - | `true` | must | 267 |
+| computed dependency | computed | O274 | [0,32) | O275 | [0,32) | - | `true` | must | 266 |
+| exact bits | composition | O275 | [0,32) | O276 | [32,64) | - | `true` | must | 267 |
+| exact bits | exact identity | O275 | [0,32) | O278 | [0,32) | - | `true` | must | 270 |
+| exact bits | exact identity | O276 | [0,32) | O269 | [0,32) | - | `true` | must | 269 |
+| exact bits | exact identity | O276 | [32,64) | O269 | [32,64) | - | `true` | must | 269 |
+| exact bits | exact identity | O276 | [64,128) | O269 | [64,128) | - | `true` | must | 269 |
+| computed dependency | computed | O283 | [0,32) | O275 | [0,32) | - | `true` | must | 266 |
 | exact bits | exact identity | O4 | [0,64) | O3 | [0,64) | - | `true` | must | 0 |
 | computed dependency | address calculation | O18 | unspecified | O13 | unspecified | - | `true` | may | 7 |
 | computed dependency | address calculation | O19 | unspecified | O13 | unspecified | - | `true` | may | 7 |
@@ -1811,301 +2281,388 @@ flowchart LR
 | computed dependency | memory load | O20 | unspecified | O16 | unspecified | - | `true` | may | 10 |
 | computed dependency | memory load | O15 | unspecified | O16 | unspecified | - | `true` | may | 10 |
 | exact bits | exact identity | O16 | [0,64) | O17 | [0,64) | - | `true` | must | 11 |
-| computed dependency | address calculation | O35 | unspecified | O31 | unspecified | - | `true` | may | 23 |
-| computed dependency | address calculation | O36 | unspecified | O31 | unspecified | - | `true` | may | 23 |
-| computed dependency | memory load | O37 | unspecified | O32 | unspecified | - | `true` | may | 24 |
-| computed dependency | memory load | O31 | unspecified | O32 | unspecified | - | `true` | may | 24 |
-| computed dependency | computed | O32 | unspecified | O33 | unspecified | - | `true` | may | 25 |
-| computed dependency | computed | O38 | unspecified | O33 | unspecified | - | `true` | may | 25 |
-| exact bits | exact identity | O41 | [0,64) | O34 | [0,64) | - | `true` | must | 29 |
-| computed dependency | address calculation | O57 | unspecified | O50 | unspecified | - | `true` | may | 42 |
-| computed dependency | address calculation | O58 | unspecified | O50 | unspecified | - | `true` | may | 42 |
-| computed dependency | address calculation | O59 | unspecified | O51 | unspecified | - | `true` | may | 43 |
-| computed dependency | address calculation | O50 | unspecified | O51 | unspecified | - | `true` | may | 43 |
-| computed dependency | address calculation | O51 | unspecified | O52 | unspecified | - | `true` | may | 44 |
-| computed dependency | address calculation | O60 | unspecified | O52 | unspecified | - | `true` | may | 44 |
-| computed dependency | memory load | O59 | unspecified | O53 | unspecified | - | `true` | may | 45 |
-| computed dependency | memory load | O52 | unspecified | O53 | unspecified | - | `true` | may | 45 |
-| computed dependency | address calculation | O57 | unspecified | O54 | unspecified | - | `true` | may | 46 |
-| computed dependency | address calculation | O61 | unspecified | O54 | unspecified | - | `true` | may | 46 |
-| computed dependency | memory load | O59 | unspecified | O55 | unspecified | - | `true` | may | 47 |
-| computed dependency | memory load | O54 | unspecified | O55 | unspecified | - | `true` | may | 47 |
-| exact bits | exact identity | O55 | [0,64) | O56 | [0,64) | - | `true` | must | 48 |
-| computed dependency | address calculation | O72 | unspecified | O69 | unspecified | - | `true` | may | 63 |
-| computed dependency | address calculation | O73 | unspecified | O69 | unspecified | - | `true` | may | 63 |
-| computed dependency | memory load | O74 | unspecified | O70 | unspecified | - | `true` | may | 64 |
-| computed dependency | memory load | O69 | unspecified | O70 | unspecified | - | `true` | may | 64 |
-| exact bits | exact identity | O68 | [0,64) | O71 | [0,64) | - | `true` | must | 66 |
-| computed dependency | address calculation | O94 | unspecified | O88 | unspecified | - | `true` | may | 77 |
-| computed dependency | address calculation | O95 | unspecified | O88 | unspecified | - | `true` | may | 77 |
-| computed dependency | memory load | O96 | unspecified | O89 | unspecified | - | `true` | may | 78 |
-| computed dependency | memory load | O88 | unspecified | O89 | unspecified | - | `true` | may | 78 |
-| computed dependency | computed | O89 | unspecified | O90 | unspecified | - | `true` | may | 79 |
-| computed dependency | computed | O97 | unspecified | O90 | unspecified | - | `true` | may | 79 |
-| computed dependency | address calculation | O87 | unspecified | O91 | unspecified | - | `true` | may | 83 |
-| computed dependency | address calculation | O101 | unspecified | O91 | unspecified | - | `true` | may | 83 |
-| computed dependency | memory load | O96 | unspecified | O92 | unspecified | - | `true` | may | 84 |
-| computed dependency | memory load | O91 | unspecified | O92 | unspecified | - | `true` | may | 84 |
-| computed dependency | computed | O92 | unspecified | O93 | unspecified | - | `true` | may | 85 |
-| semantic quantity | computed | O92 | unspecified | O93 | unspecified | - | `true` | hypothesis | 85 |
-| computed dependency | computed | O96 | unspecified | O93 | unspecified | - | `true` | may | 85 |
-| computed dependency | address calculation | O119 | unspecified | O113 | unspecified | - | `true` | may | 102 |
-| computed dependency | address calculation | O120 | unspecified | O113 | unspecified | - | `true` | may | 102 |
-| computed dependency | memory load | O121 | unspecified | O114 | unspecified | - | `true` | may | 103 |
-| computed dependency | memory load | O113 | unspecified | O114 | unspecified | - | `true` | may | 103 |
-| computed dependency | computed | O114 | unspecified | O115 | unspecified | - | `true` | may | 104 |
-| computed dependency | computed | O122 | unspecified | O115 | unspecified | - | `true` | may | 104 |
-| computed dependency | address calculation | O112 | unspecified | O116 | unspecified | - | `true` | may | 108 |
-| computed dependency | address calculation | O126 | unspecified | O116 | unspecified | - | `true` | may | 108 |
-| computed dependency | memory load | O121 | unspecified | O117 | unspecified | - | `true` | may | 109 |
-| computed dependency | memory load | O116 | unspecified | O117 | unspecified | - | `true` | may | 109 |
-| computed dependency | computed | O117 | unspecified | O118 | unspecified | - | `true` | may | 110 |
-| semantic quantity | computed | O117 | unspecified | O118 | unspecified | - | `true` | hypothesis | 110 |
-| computed dependency | computed | O127 | unspecified | O118 | unspecified | - | `true` | may | 110 |
-| computed dependency | address calculation | O136 | unspecified | O134 | unspecified | - | `true` | may | 129 |
-| computed dependency | address calculation | O137 | unspecified | O134 | unspecified | - | `true` | may | 129 |
-| computed dependency | address calculation | O170 | unspecified | O156 | unspecified | - | `true` | may | 141 |
-| computed dependency | address calculation | O171 | unspecified | O156 | unspecified | - | `true` | may | 141 |
-| computed dependency | memory load | O172 | unspecified | O157 | unspecified | - | `true` | may | 142 |
-| computed dependency | memory load | O156 | unspecified | O157 | unspecified | - | `true` | may | 142 |
-| computed dependency | address calculation | O170 | unspecified | O158 | unspecified | - | `true` | may | 143 |
-| computed dependency | address calculation | O173 | unspecified | O158 | unspecified | - | `true` | may | 143 |
-| computed dependency | address calculation | O172 | unspecified | O159 | unspecified | - | `true` | may | 144 |
-| computed dependency | address calculation | O158 | unspecified | O159 | unspecified | - | `true` | may | 144 |
-| computed dependency | address calculation | O159 | unspecified | O160 | unspecified | - | `true` | may | 145 |
-| computed dependency | address calculation | O174 | unspecified | O160 | unspecified | - | `true` | may | 145 |
-| computed dependency | memory load | O172 | unspecified | O161 | unspecified | - | `true` | may | 146 |
-| computed dependency | memory load | O160 | unspecified | O161 | unspecified | - | `true` | may | 146 |
-| computed dependency | address calculation | O170 | unspecified | O162 | unspecified | - | `true` | may | 147 |
-| computed dependency | address calculation | O175 | unspecified | O162 | unspecified | - | `true` | may | 147 |
-| computed dependency | address calculation | O176 | unspecified | O163 | unspecified | - | `true` | may | 148 |
-| computed dependency | address calculation | O177 | unspecified | O163 | unspecified | - | `true` | may | 148 |
-| computed dependency | address calculation | O162 | unspecified | O164 | unspecified | - | `true` | may | 149 |
-| computed dependency | address calculation | O163 | unspecified | O164 | unspecified | - | `true` | may | 149 |
-| computed dependency | memory load | O172 | unspecified | O165 | unspecified | - | `true` | may | 150 |
-| computed dependency | memory load | O164 | unspecified | O165 | unspecified | - | `true` | may | 150 |
-| computed dependency | address calculation | O170 | unspecified | O166 | unspecified | - | `true` | may | 151 |
-| computed dependency | address calculation | O178 | unspecified | O166 | unspecified | - | `true` | may | 151 |
-| computed dependency | address calculation | O166 | unspecified | O167 | unspecified | - | `true` | may | 152 |
-| computed dependency | address calculation | O179 | unspecified | O167 | unspecified | - | `true` | may | 152 |
-| computed dependency | memory load | O172 | unspecified | O168 | unspecified | - | `true` | may | 153 |
-| computed dependency | memory load | O167 | unspecified | O168 | unspecified | - | `true` | may | 153 |
-| exact bits | exact identity | O157 | [0,64) | O169 | [0,64) | - | `true` | must | 154 |
-| computed dependency | address calculation | O190 | unspecified | O187 | unspecified | - | `true` | may | 181 |
-| computed dependency | address calculation | O191 | unspecified | O187 | unspecified | - | `true` | may | 181 |
-| computed dependency | memory load | O192 | unspecified | O188 | unspecified | - | `true` | may | 182 |
-| computed dependency | memory load | O187 | unspecified | O188 | unspecified | - | `true` | may | 182 |
-| exact bits | exact identity | O186 | [0,64) | O189 | [0,64) | - | `true` | must | 184 |
-| computed dependency | address calculation | O211 | unspecified | O204 | unspecified | - | `true` | may | 195 |
-| computed dependency | address calculation | O212 | unspecified | O204 | unspecified | - | `true` | may | 195 |
-| computed dependency | memory load | O213 | unspecified | O205 | unspecified | - | `true` | may | 196 |
-| computed dependency | memory load | O204 | unspecified | O205 | unspecified | - | `true` | may | 196 |
-| computed dependency | extraction | O205 | unspecified | O206 | unspecified | - | `true` | may | 197 |
-| computed dependency | extraction | O214 | unspecified | O206 | unspecified | - | `true` | may | 197 |
-| computed dependency | computed | O206 | unspecified | O207 | unspecified | - | `true` | may | 198 |
-| computed dependency | computed | O215 | unspecified | O207 | unspecified | - | `true` | may | 198 |
-| computed dependency | composition | O205 | unspecified | O208 | unspecified | - | `true` | may | 199 |
-| computed dependency | composition | O207 | unspecified | O208 | unspecified | - | `true` | may | 199 |
-| computed dependency | composition | O216 | unspecified | O208 | unspecified | - | `true` | may | 199 |
-| computed dependency | address calculation | O211 | unspecified | O209 | unspecified | - | `true` | may | 200 |
-| computed dependency | address calculation | O217 | unspecified | O209 | unspecified | - | `true` | may | 200 |
-| computed dependency | address calculation | O227 | unspecified | O224 | unspecified | - | `true` | may | 219 |
-| computed dependency | address calculation | O228 | unspecified | O224 | unspecified | - | `true` | may | 219 |
-| computed dependency | memory load | O229 | unspecified | O225 | unspecified | - | `true` | may | 220 |
-| computed dependency | memory load | O224 | unspecified | O225 | unspecified | - | `true` | may | 220 |
-| computed dependency | address calculation | O227 | unspecified | O226 | unspecified | - | `true` | may | 221 |
-| computed dependency | address calculation | O230 | unspecified | O226 | unspecified | - | `true` | may | 221 |
-| computed dependency | address calculation | O249 | unspecified | O243 | unspecified | - | `true` | may | 232 |
-| computed dependency | address calculation | O250 | unspecified | O243 | unspecified | - | `true` | may | 232 |
-| computed dependency | memory load | O251 | unspecified | O244 | unspecified | - | `true` | may | 233 |
-| computed dependency | memory load | O243 | unspecified | O244 | unspecified | - | `true` | may | 233 |
-| computed dependency | computed | O244 | unspecified | O245 | unspecified | - | `true` | may | 234 |
-| computed dependency | computed | O252 | unspecified | O245 | unspecified | - | `true` | may | 234 |
-| computed dependency | address calculation | O242 | unspecified | O246 | unspecified | - | `true` | may | 238 |
-| computed dependency | address calculation | O256 | unspecified | O246 | unspecified | - | `true` | may | 238 |
-| computed dependency | memory load | O251 | unspecified | O247 | unspecified | - | `true` | may | 239 |
-| computed dependency | memory load | O246 | unspecified | O247 | unspecified | - | `true` | may | 239 |
-| computed dependency | computed | O247 | unspecified | O248 | unspecified | - | `true` | may | 240 |
-| semantic quantity | computed | O247 | unspecified | O248 | unspecified | - | `true` | hypothesis | 240 |
-| computed dependency | computed | O251 | unspecified | O248 | unspecified | - | `true` | may | 240 |
-| computed dependency | address calculation | O274 | unspecified | O268 | unspecified | - | `true` | may | 257 |
-| computed dependency | address calculation | O275 | unspecified | O268 | unspecified | - | `true` | may | 257 |
-| computed dependency | memory load | O276 | unspecified | O269 | unspecified | - | `true` | may | 258 |
-| computed dependency | memory load | O268 | unspecified | O269 | unspecified | - | `true` | may | 258 |
-| computed dependency | computed | O269 | unspecified | O270 | unspecified | - | `true` | may | 259 |
-| computed dependency | computed | O277 | unspecified | O270 | unspecified | - | `true` | may | 259 |
-| computed dependency | address calculation | O267 | unspecified | O271 | unspecified | - | `true` | may | 263 |
-| computed dependency | address calculation | O281 | unspecified | O271 | unspecified | - | `true` | may | 263 |
-| computed dependency | memory load | O276 | unspecified | O272 | unspecified | - | `true` | may | 264 |
-| computed dependency | memory load | O271 | unspecified | O272 | unspecified | - | `true` | may | 264 |
-| computed dependency | computed | O272 | unspecified | O273 | unspecified | - | `true` | may | 265 |
-| semantic quantity | computed | O272 | unspecified | O273 | unspecified | - | `true` | hypothesis | 265 |
-| computed dependency | computed | O282 | unspecified | O273 | unspecified | - | `true` | may | 265 |
-| call argument | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
-| exact bits | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
-| call argument | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
-| exact bits | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
-| call argument | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
-| exact bits | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
-| call return | call return transfer | O34 | [0,64) | O68 | [0,64) | 20 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 65 |
-| exact bits | call return transfer | O34 | [0,64) | O68 | [0,64) | 20 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 65 |
-| call argument | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
-| exact bits | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
-| call argument | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
-| exact bits | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
-| call argument | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
-| exact bits | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
-| call argument | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
-| exact bits | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
-| call return | call return transfer | O34 | [0,64) | O186 | [0,64) | 25 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 183 |
-| exact bits | call return transfer | O34 | [0,64) | O186 | [0,64) | 25 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 183 |
-| call argument | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
-| exact bits | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
-| call argument | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
-| exact bits | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
-| same object | exact identity | O135 | [0,64) | O133 | [0,64) | - | `true` | must | 128 |
-| same object | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
-| same object | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
-| same object | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
-| same object | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
-| same object | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
-| same object | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | must | 131 |
-| same object | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
-| same object | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
-| same object | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
+| exact bits | exact identity | O27 | [0,64) | O26 | [0,64) | - | `true` | must | 23 |
+| computed dependency | address calculation | O47 | unspecified | O41 | unspecified | - | `true` | may | 30 |
+| computed dependency | address calculation | O48 | unspecified | O41 | unspecified | - | `true` | may | 30 |
+| computed dependency | memory load | O49 | unspecified | O42 | unspecified | - | `true` | may | 31 |
+| computed dependency | memory load | O41 | unspecified | O42 | unspecified | - | `true` | may | 31 |
+| computed dependency | computed | O42 | unspecified | O43 | unspecified | - | `true` | may | 32 |
+| computed dependency | computed | O50 | unspecified | O43 | unspecified | - | `true` | may | 32 |
+| computed dependency | address calculation | O40 | unspecified | O44 | unspecified | - | `true` | may | 36 |
+| computed dependency | address calculation | O54 | unspecified | O44 | unspecified | - | `true` | may | 36 |
+| computed dependency | memory load | O49 | unspecified | O45 | unspecified | - | `true` | may | 37 |
+| computed dependency | memory load | O44 | unspecified | O45 | unspecified | - | `true` | may | 37 |
+| computed dependency | computed | O45 | unspecified | O46 | unspecified | - | `true` | may | 38 |
+| semantic quantity | computed | O45 | unspecified | O46 | unspecified | - | `true` | hypothesis | 38 |
+| computed dependency | computed | O49 | unspecified | O46 | unspecified | - | `true` | may | 38 |
+| computed dependency | address calculation | O67 | unspecified | O63 | unspecified | - | `true` | may | 55 |
+| computed dependency | address calculation | O68 | unspecified | O63 | unspecified | - | `true` | may | 55 |
+| computed dependency | memory load | O69 | unspecified | O64 | unspecified | - | `true` | may | 56 |
+| computed dependency | memory load | O63 | unspecified | O64 | unspecified | - | `true` | may | 56 |
+| computed dependency | computed | O64 | unspecified | O65 | unspecified | - | `true` | may | 57 |
+| computed dependency | computed | O70 | unspecified | O65 | unspecified | - | `true` | may | 57 |
+| exact bits | exact identity | O73 | [0,64) | O66 | [0,64) | - | `true` | must | 61 |
+| computed dependency | address calculation | O89 | unspecified | O82 | unspecified | - | `true` | may | 74 |
+| computed dependency | address calculation | O90 | unspecified | O82 | unspecified | - | `true` | may | 74 |
+| computed dependency | address calculation | O91 | unspecified | O83 | unspecified | - | `true` | may | 75 |
+| computed dependency | address calculation | O82 | unspecified | O83 | unspecified | - | `true` | may | 75 |
+| computed dependency | address calculation | O83 | unspecified | O84 | unspecified | - | `true` | may | 76 |
+| computed dependency | address calculation | O92 | unspecified | O84 | unspecified | - | `true` | may | 76 |
+| computed dependency | memory load | O91 | unspecified | O85 | unspecified | - | `true` | may | 77 |
+| computed dependency | memory load | O84 | unspecified | O85 | unspecified | - | `true` | may | 77 |
+| computed dependency | address calculation | O89 | unspecified | O86 | unspecified | - | `true` | may | 78 |
+| computed dependency | address calculation | O93 | unspecified | O86 | unspecified | - | `true` | may | 78 |
+| computed dependency | memory load | O91 | unspecified | O87 | unspecified | - | `true` | may | 79 |
+| computed dependency | memory load | O86 | unspecified | O87 | unspecified | - | `true` | may | 79 |
+| exact bits | exact identity | O87 | [0,64) | O88 | [0,64) | - | `true` | must | 80 |
+| computed dependency | address calculation | O101 | unspecified | O99 | unspecified | - | `true` | may | 95 |
+| computed dependency | address calculation | O102 | unspecified | O99 | unspecified | - | `true` | may | 95 |
+| exact bits | exact identity | O99 | [0,64) | O100 | [0,64) | - | `true` | must | 96 |
+| computed dependency | address calculation | O114 | unspecified | O111 | unspecified | - | `true` | may | 105 |
+| computed dependency | address calculation | O115 | unspecified | O111 | unspecified | - | `true` | may | 105 |
+| computed dependency | memory load | O116 | unspecified | O112 | unspecified | - | `true` | may | 106 |
+| computed dependency | memory load | O111 | unspecified | O112 | unspecified | - | `true` | may | 106 |
+| exact bits | exact identity | O110 | [0,64) | O113 | [0,64) | - | `true` | must | 108 |
+| computed dependency | address calculation | O136 | unspecified | O130 | unspecified | - | `true` | may | 119 |
+| computed dependency | address calculation | O137 | unspecified | O130 | unspecified | - | `true` | may | 119 |
+| computed dependency | memory load | O138 | unspecified | O131 | unspecified | - | `true` | may | 120 |
+| computed dependency | memory load | O130 | unspecified | O131 | unspecified | - | `true` | may | 120 |
+| computed dependency | computed | O131 | unspecified | O132 | unspecified | - | `true` | may | 121 |
+| computed dependency | computed | O139 | unspecified | O132 | unspecified | - | `true` | may | 121 |
+| computed dependency | address calculation | O129 | unspecified | O133 | unspecified | - | `true` | may | 125 |
+| computed dependency | address calculation | O143 | unspecified | O133 | unspecified | - | `true` | may | 125 |
+| computed dependency | memory load | O138 | unspecified | O134 | unspecified | - | `true` | may | 126 |
+| computed dependency | memory load | O133 | unspecified | O134 | unspecified | - | `true` | may | 126 |
+| computed dependency | computed | O134 | unspecified | O135 | unspecified | - | `true` | may | 127 |
+| semantic quantity | computed | O134 | unspecified | O135 | unspecified | - | `true` | hypothesis | 127 |
+| computed dependency | computed | O138 | unspecified | O135 | unspecified | - | `true` | may | 127 |
+| computed dependency | address calculation | O161 | unspecified | O155 | unspecified | - | `true` | may | 144 |
+| computed dependency | address calculation | O162 | unspecified | O155 | unspecified | - | `true` | may | 144 |
+| computed dependency | memory load | O163 | unspecified | O156 | unspecified | - | `true` | may | 145 |
+| computed dependency | memory load | O155 | unspecified | O156 | unspecified | - | `true` | may | 145 |
+| computed dependency | computed | O156 | unspecified | O157 | unspecified | - | `true` | may | 146 |
+| computed dependency | computed | O164 | unspecified | O157 | unspecified | - | `true` | may | 146 |
+| computed dependency | address calculation | O154 | unspecified | O158 | unspecified | - | `true` | may | 150 |
+| computed dependency | address calculation | O168 | unspecified | O158 | unspecified | - | `true` | may | 150 |
+| computed dependency | memory load | O163 | unspecified | O159 | unspecified | - | `true` | may | 151 |
+| computed dependency | memory load | O158 | unspecified | O159 | unspecified | - | `true` | may | 151 |
+| computed dependency | computed | O159 | unspecified | O160 | unspecified | - | `true` | may | 152 |
+| semantic quantity | computed | O159 | unspecified | O160 | unspecified | - | `true` | hypothesis | 152 |
+| computed dependency | computed | O169 | unspecified | O160 | unspecified | - | `true` | may | 152 |
+| computed dependency | address calculation | O178 | unspecified | O176 | unspecified | - | `true` | may | 171 |
+| computed dependency | address calculation | O179 | unspecified | O176 | unspecified | - | `true` | may | 171 |
+| computed dependency | address calculation | O200 | unspecified | O194 | unspecified | - | `true` | may | 183 |
+| computed dependency | address calculation | O201 | unspecified | O194 | unspecified | - | `true` | may | 183 |
+| computed dependency | memory load | O202 | unspecified | O195 | unspecified | - | `true` | may | 184 |
+| computed dependency | memory load | O194 | unspecified | O195 | unspecified | - | `true` | may | 184 |
+| computed dependency | computed | O195 | unspecified | O196 | unspecified | - | `true` | may | 185 |
+| computed dependency | computed | O203 | unspecified | O196 | unspecified | - | `true` | may | 185 |
+| computed dependency | address calculation | O193 | unspecified | O197 | unspecified | - | `true` | may | 189 |
+| computed dependency | address calculation | O207 | unspecified | O197 | unspecified | - | `true` | may | 189 |
+| computed dependency | memory load | O202 | unspecified | O198 | unspecified | - | `true` | may | 190 |
+| computed dependency | memory load | O197 | unspecified | O198 | unspecified | - | `true` | may | 190 |
+| computed dependency | computed | O198 | unspecified | O199 | unspecified | - | `true` | may | 191 |
+| semantic quantity | computed | O198 | unspecified | O199 | unspecified | - | `true` | hypothesis | 191 |
+| computed dependency | computed | O208 | unspecified | O199 | unspecified | - | `true` | may | 191 |
+| computed dependency | address calculation | O238 | unspecified | O224 | unspecified | - | `true` | may | 209 |
+| computed dependency | address calculation | O239 | unspecified | O224 | unspecified | - | `true` | may | 209 |
+| computed dependency | memory load | O240 | unspecified | O225 | unspecified | - | `true` | may | 210 |
+| computed dependency | memory load | O224 | unspecified | O225 | unspecified | - | `true` | may | 210 |
+| computed dependency | address calculation | O238 | unspecified | O226 | unspecified | - | `true` | may | 211 |
+| computed dependency | address calculation | O241 | unspecified | O226 | unspecified | - | `true` | may | 211 |
+| computed dependency | address calculation | O240 | unspecified | O227 | unspecified | - | `true` | may | 212 |
+| computed dependency | address calculation | O226 | unspecified | O227 | unspecified | - | `true` | may | 212 |
+| computed dependency | address calculation | O227 | unspecified | O228 | unspecified | - | `true` | may | 213 |
+| computed dependency | address calculation | O242 | unspecified | O228 | unspecified | - | `true` | may | 213 |
+| computed dependency | memory load | O240 | unspecified | O229 | unspecified | - | `true` | may | 214 |
+| computed dependency | memory load | O228 | unspecified | O229 | unspecified | - | `true` | may | 214 |
+| computed dependency | address calculation | O238 | unspecified | O230 | unspecified | - | `true` | may | 215 |
+| computed dependency | address calculation | O243 | unspecified | O230 | unspecified | - | `true` | may | 215 |
+| computed dependency | address calculation | O244 | unspecified | O231 | unspecified | - | `true` | may | 216 |
+| computed dependency | address calculation | O245 | unspecified | O231 | unspecified | - | `true` | may | 216 |
+| computed dependency | address calculation | O230 | unspecified | O232 | unspecified | - | `true` | may | 217 |
+| computed dependency | address calculation | O231 | unspecified | O232 | unspecified | - | `true` | may | 217 |
+| computed dependency | memory load | O240 | unspecified | O233 | unspecified | - | `true` | may | 218 |
+| computed dependency | memory load | O232 | unspecified | O233 | unspecified | - | `true` | may | 218 |
+| computed dependency | address calculation | O238 | unspecified | O234 | unspecified | - | `true` | may | 219 |
+| computed dependency | address calculation | O246 | unspecified | O234 | unspecified | - | `true` | may | 219 |
+| computed dependency | address calculation | O234 | unspecified | O235 | unspecified | - | `true` | may | 220 |
+| computed dependency | address calculation | O247 | unspecified | O235 | unspecified | - | `true` | may | 220 |
+| computed dependency | memory load | O240 | unspecified | O236 | unspecified | - | `true` | may | 221 |
+| computed dependency | memory load | O235 | unspecified | O236 | unspecified | - | `true` | may | 221 |
+| exact bits | exact identity | O225 | [0,64) | O237 | [0,64) | - | `true` | must | 222 |
+| computed dependency | address calculation | O258 | unspecified | O255 | unspecified | - | `true` | may | 249 |
+| computed dependency | address calculation | O259 | unspecified | O255 | unspecified | - | `true` | may | 249 |
+| computed dependency | memory load | O260 | unspecified | O256 | unspecified | - | `true` | may | 250 |
+| computed dependency | memory load | O255 | unspecified | O256 | unspecified | - | `true` | may | 250 |
+| exact bits | exact identity | O254 | [0,64) | O257 | [0,64) | - | `true` | must | 252 |
+| computed dependency | address calculation | O279 | unspecified | O272 | unspecified | - | `true` | may | 263 |
+| computed dependency | address calculation | O280 | unspecified | O272 | unspecified | - | `true` | may | 263 |
+| computed dependency | memory load | O281 | unspecified | O273 | unspecified | - | `true` | may | 264 |
+| computed dependency | memory load | O272 | unspecified | O273 | unspecified | - | `true` | may | 264 |
+| computed dependency | extraction | O273 | unspecified | O274 | unspecified | - | `true` | may | 265 |
+| computed dependency | extraction | O282 | unspecified | O274 | unspecified | - | `true` | may | 265 |
+| computed dependency | computed | O274 | unspecified | O275 | unspecified | - | `true` | may | 266 |
+| computed dependency | computed | O283 | unspecified | O275 | unspecified | - | `true` | may | 266 |
+| computed dependency | composition | O273 | unspecified | O276 | unspecified | - | `true` | may | 267 |
+| computed dependency | composition | O275 | unspecified | O276 | unspecified | - | `true` | may | 267 |
+| computed dependency | composition | O284 | unspecified | O276 | unspecified | - | `true` | may | 267 |
+| computed dependency | address calculation | O279 | unspecified | O277 | unspecified | - | `true` | may | 268 |
+| computed dependency | address calculation | O285 | unspecified | O277 | unspecified | - | `true` | may | 268 |
+| computed dependency | address calculation | O295 | unspecified | O292 | unspecified | - | `true` | may | 287 |
+| computed dependency | address calculation | O296 | unspecified | O292 | unspecified | - | `true` | may | 287 |
+| computed dependency | memory load | O297 | unspecified | O293 | unspecified | - | `true` | may | 288 |
+| computed dependency | memory load | O292 | unspecified | O293 | unspecified | - | `true` | may | 288 |
+| computed dependency | address calculation | O295 | unspecified | O294 | unspecified | - | `true` | may | 289 |
+| computed dependency | address calculation | O298 | unspecified | O294 | unspecified | - | `true` | may | 289 |
+| computed dependency | address calculation | O317 | unspecified | O311 | unspecified | - | `true` | may | 300 |
+| computed dependency | address calculation | O318 | unspecified | O311 | unspecified | - | `true` | may | 300 |
+| computed dependency | memory load | O319 | unspecified | O312 | unspecified | - | `true` | may | 301 |
+| computed dependency | memory load | O311 | unspecified | O312 | unspecified | - | `true` | may | 301 |
+| computed dependency | computed | O312 | unspecified | O313 | unspecified | - | `true` | may | 302 |
+| computed dependency | computed | O320 | unspecified | O313 | unspecified | - | `true` | may | 302 |
+| computed dependency | address calculation | O310 | unspecified | O314 | unspecified | - | `true` | may | 306 |
+| computed dependency | address calculation | O324 | unspecified | O314 | unspecified | - | `true` | may | 306 |
+| computed dependency | memory load | O319 | unspecified | O315 | unspecified | - | `true` | may | 307 |
+| computed dependency | memory load | O314 | unspecified | O315 | unspecified | - | `true` | may | 307 |
+| computed dependency | computed | O315 | unspecified | O316 | unspecified | - | `true` | may | 308 |
+| semantic quantity | computed | O315 | unspecified | O316 | unspecified | - | `true` | hypothesis | 308 |
+| computed dependency | computed | O319 | unspecified | O316 | unspecified | - | `true` | may | 308 |
+| computed dependency | address calculation | O342 | unspecified | O336 | unspecified | - | `true` | may | 325 |
+| computed dependency | address calculation | O343 | unspecified | O336 | unspecified | - | `true` | may | 325 |
+| computed dependency | memory load | O344 | unspecified | O337 | unspecified | - | `true` | may | 326 |
+| computed dependency | memory load | O336 | unspecified | O337 | unspecified | - | `true` | may | 326 |
+| computed dependency | computed | O337 | unspecified | O338 | unspecified | - | `true` | may | 327 |
+| computed dependency | computed | O345 | unspecified | O338 | unspecified | - | `true` | may | 327 |
+| computed dependency | address calculation | O335 | unspecified | O339 | unspecified | - | `true` | may | 331 |
+| computed dependency | address calculation | O349 | unspecified | O339 | unspecified | - | `true` | may | 331 |
+| computed dependency | memory load | O344 | unspecified | O340 | unspecified | - | `true` | may | 332 |
+| computed dependency | memory load | O339 | unspecified | O340 | unspecified | - | `true` | may | 332 |
+| computed dependency | computed | O340 | unspecified | O341 | unspecified | - | `true` | may | 333 |
+| semantic quantity | computed | O340 | unspecified | O341 | unspecified | - | `true` | hypothesis | 333 |
+| computed dependency | computed | O350 | unspecified | O341 | unspecified | - | `true` | may | 333 |
+| call argument | call argument transfer | O4 | [0,64) | O238 | [0,64) | 21 | `true` | may | 1 |
+| exact bits | call argument transfer | O4 | [0,64) | O238 | [0,64) | 21 | `true` | may | 1 |
+| call argument | call argument transfer | O27 | [0,64) | O238 | [0,64) | 22 | `true` | may | 24 |
+| exact bits | call argument transfer | O27 | [0,64) | O238 | [0,64) | 22 | `true` | may | 24 |
+| call argument | call argument transfer | O47 | [0,64) | O27 | [0,64) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
+| exact bits | call argument transfer | O47 | [0,64) | O27 | [0,64) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
+| call argument | call argument transfer | O67 | [0,64) | O258 | [0,64) | 24 | `value:v2[unique:slot1:4] != const:0:4` | may | 59 |
+| exact bits | call argument transfer | O67 | [0,64) | O258 | [0,64) | 24 | `value:v2[unique:slot1:4] != const:0:4` | may | 59 |
+| call argument | call argument transfer | O100 | [0,64) | O238 | [0,64) | 25 | `true` | may | 97 |
+| exact bits | call argument transfer | O100 | [0,64) | O238 | [0,64) | 25 | `true` | may | 97 |
+| address expression / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 25 | `true` | may | 97 |
+| call argument | call argument transfer | O114 | [0,64) | O67 | [0,64) | 26 | `true` | may | 107 |
+| exact bits | call argument transfer | O114 | [0,64) | O67 | [0,64) | 26 | `true` | may | 107 |
+| call return | call return transfer | O66 | [0,64) | O110 | [0,64) | 27 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 107 |
+| exact bits | call return transfer | O66 | [0,64) | O110 | [0,64) | 27 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 107 |
+| call argument | call argument transfer | O136 | [0,64) | O89 | [0,64) | 28 | `value:v3[unique:slot1:4] == const:3:4` | may | 124 |
+| exact bits | call argument transfer | O136 | [0,64) | O89 | [0,64) | 28 | `value:v3[unique:slot1:4] == const:3:4` | may | 124 |
+| call argument | call argument transfer | O161 | [0,64) | O238 | [0,64) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
+| exact bits | call argument transfer | O161 | [0,64) | O238 | [0,64) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
+| call argument | call argument transfer | O175 | [0,64) | O14 | [0,64) | 30 | `true` | must | 173 |
+| exact bits | call argument transfer | O175 | [0,64) | O14 | [0,64) | 30 | `true` | must | 173 |
+| call argument | call argument transfer | O200 | [0,64) | O101 | [0,64) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
+| exact bits | call argument transfer | O200 | [0,64) | O101 | [0,64) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
+| call argument | call argument transfer | O258 | [0,64) | O114 | [0,64) | 32 | `true` | may | 251 |
+| exact bits | call argument transfer | O258 | [0,64) | O114 | [0,64) | 32 | `true` | may | 251 |
+| call return | call return transfer | O66 | [0,64) | O254 | [0,64) | 33 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 251 |
+| exact bits | call return transfer | O66 | [0,64) | O254 | [0,64) | 33 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 251 |
+| call argument | call argument transfer | O317 | [0,64) | O238 | [0,64) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
+| exact bits | call argument transfer | O317 | [0,64) | O238 | [0,64) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
+| call argument | call argument transfer | O342 | [0,64) | O89 | [0,64) | 35 | `value:v3[unique:slot1:4] == const:4:4` | may | 330 |
+| exact bits | call argument transfer | O342 | [0,64) | O89 | [0,64) | 35 | `value:v3[unique:slot1:4] == const:4:4` | may | 330 |
+| same object | exact identity | O177 | [0,64) | O175 | [0,64) | - | `true` | must | 170 |
+| same object | exact identity | O27 | [0,64) | O26 | [0,64) | - | `true` | must | 23 |
+| same object | exact identity | O99 | [0,64) | O100 | [0,64) | - | `true` | must | 96 |
+| same object | call argument transfer | O4 | [0,64) | O238 | [0,64) | 21 | `true` | may | 1 |
+| same object | call argument transfer | O27 | [0,64) | O238 | [0,64) | 22 | `true` | may | 24 |
+| same object | call argument transfer | O47 | [0,64) | O27 | [0,64) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
+| same object | call argument transfer | O67 | [0,64) | O258 | [0,64) | 24 | `value:v2[unique:slot1:4] != const:0:4` | may | 59 |
+| same object | call argument transfer | O100 | [0,64) | O238 | [0,64) | 25 | `true` | may | 97 |
+| same object | call argument transfer | O114 | [0,64) | O67 | [0,64) | 26 | `true` | may | 107 |
+| same object | call argument transfer | O136 | [0,64) | O89 | [0,64) | 28 | `value:v3[unique:slot1:4] == const:3:4` | may | 124 |
+| same object | call argument transfer | O161 | [0,64) | O238 | [0,64) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
+| same object | call argument transfer | O175 | [0,64) | O14 | [0,64) | 30 | `true` | must | 173 |
+| same object | call argument transfer | O200 | [0,64) | O101 | [0,64) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
+| same object | call argument transfer | O258 | [0,64) | O114 | [0,64) | 32 | `true` | may | 251 |
+| same object | call argument transfer | O317 | [0,64) | O238 | [0,64) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
+| same object | call argument transfer | O342 | [0,64) | O89 | [0,64) | 35 | `value:v3[unique:slot1:4] == const:4:4` | may | 330 |
 | subobject / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 10 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 24 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 43 |
-| subobject / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 45 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 47 |
-| subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 64 |
-| subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 78 |
-| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 84 |
-| subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 103 |
-| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 109 |
-| subobject / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 130 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 142 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 144 |
-| subobject / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 146 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 150 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 153 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 153 |
-| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 182 |
-| subobject / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 196 |
-| subobject / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 201 |
-| subobject / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 222 |
-| subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 233 |
-| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 239 |
-| subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 258 |
-| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 264 |
-| address expression / delta +40 bytes | address calculation | O18 | unspecified | O13 | unspecified | 28 | `true` | must | 7 |
+| subobject / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 1 | `true` | must | 31 |
+| subobject / delta +80 bytes | address calculation | O40 | unspecified | O44 | unspecified | 2 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 37 |
+| subobject / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 3 | `true` | must | 56 |
+| subobject / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 4 | `true` | must | 75 |
+| subobject / delta +32 bytes | address calculation | O83 | unspecified | O84 | unspecified | 4 | `true` | must | 77 |
+| subobject / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 4 | `true` | must | 79 |
+| subobject / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 5 | `true` | must | 106 |
+| subobject / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 6 | `true` | must | 120 |
+| subobject / delta +32 bytes | address calculation | O129 | unspecified | O133 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 126 |
+| subobject / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 8 | `true` | must | 145 |
+| subobject / delta +88 bytes | address calculation | O154 | unspecified | O158 | unspecified | 9 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 151 |
+| subobject / delta +32 bytes | address calculation | O178 | unspecified | O176 | unspecified | 10 | `true` | must | 172 |
+| subobject / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 11 | `true` | must | 184 |
+| subobject / delta +88 bytes | address calculation | O193 | unspecified | O197 | unspecified | 12 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 190 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 13 | `true` | must | 210 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 13 | `true` | must | 212 |
+| subobject / delta +32 bytes | address calculation | O227 | unspecified | O228 | unspecified | 13 | `true` | must | 214 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 13 | `true` | must | 218 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 13 | `true` | must | 221 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 13 | `true` | must | 221 |
+| subobject / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 14 | `true` | must | 250 |
+| subobject / delta +96 bytes | address calculation | O279 | unspecified | O272 | unspecified | 15 | `true` | must | 264 |
+| subobject / delta +112 bytes | address calculation | O279 | unspecified | O277 | unspecified | 15 | `true` | must | 269 |
+| subobject / delta +8 bytes | address calculation | O295 | unspecified | O294 | unspecified | 16 | `true` | must | 290 |
+| subobject / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 17 | `true` | must | 301 |
+| subobject / delta +80 bytes | address calculation | O310 | unspecified | O314 | unspecified | 18 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 307 |
+| subobject / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 19 | `true` | must | 326 |
+| subobject / delta +36 bytes | address calculation | O335 | unspecified | O339 | unspecified | 20 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 332 |
+| subobject / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 25 | `true` | may | 97 |
+| address expression / delta +40 bytes | address calculation | O18 | unspecified | O13 | unspecified | 36 | `true` | must | 7 |
 | address expression / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 9 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 23 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 23 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 23 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 42 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 42 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 42 |
-| address expression / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 44 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 46 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 46 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 46 |
-| address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 63 |
-| address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 63 |
-| address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 63 |
-| address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 77 |
-| address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 77 |
-| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 37 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 83 |
-| address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 102 |
-| address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 102 |
-| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 40 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 108 |
-| address expression / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 129 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 141 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 141 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 141 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 143 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 143 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 143 |
-| address expression / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 145 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 147 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 147 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 147 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 151 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 151 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 151 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 152 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 152 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 152 |
-| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 181 |
-| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 181 |
-| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 181 |
-| address expression / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 195 |
-| address expression / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 200 |
-| address expression / delta +0 bytes | address calculation | O227 | unspecified | O224 | unspecified | 12 | `true` | must | 219 |
-| address expression / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 221 |
-| address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 232 |
-| address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 232 |
-| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 55 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 238 |
-| address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 257 |
-| address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 257 |
-| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 58 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 263 |
-| subobject / delta +40 bytes | address calculation | O18 | unspecified | O13 | unspecified | 28 | `true` | must | 7 |
+| address expression / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 1 | `true` | must | 30 |
+| address expression / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 23 | `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 30 |
+| address expression / delta +80 bytes | address calculation | O40 | unspecified | O44 | unspecified | 40 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 36 |
+| address expression / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 3 | `true` | must | 55 |
+| address expression / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 24 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 55 |
+| address expression / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 26 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 55 |
+| address expression / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 4 | `true` | must | 74 |
+| address expression / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 74 |
+| address expression / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 74 |
+| address expression / delta +32 bytes | address calculation | O83 | unspecified | O84 | unspecified | 4 | `true` | must | 76 |
+| address expression / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 4 | `true` | must | 78 |
+| address expression / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 78 |
+| address expression / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 78 |
+| address expression / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 95 |
+| address expression / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 31 | `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 95 |
+| address expression / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 5 | `true` | must | 105 |
+| address expression / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 26 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 105 |
+| address expression / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 32 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 105 |
+| address expression / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 6 | `true` | must | 119 |
+| address expression / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 119 |
+| address expression / delta +32 bytes | address calculation | O129 | unspecified | O133 | unspecified | 49 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 125 |
+| address expression / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 8 | `true` | must | 144 |
+| address expression / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 144 |
+| address expression / delta +88 bytes | address calculation | O154 | unspecified | O158 | unspecified | 52 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 150 |
+| address expression / delta +32 bytes | address calculation | O178 | unspecified | O176 | unspecified | 10 | `true` | must | 171 |
+| address expression / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 11 | `true` | must | 183 |
+| address expression / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 31 | `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 183 |
+| address expression / delta +88 bytes | address calculation | O193 | unspecified | O197 | unspecified | 56 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 189 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 13 | `true` | must | 209 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 209 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 209 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 209 |
+| address expression / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 209 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 13 | `true` | must | 211 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 211 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 211 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 211 |
+| address expression / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 211 |
+| address expression / delta +32 bytes | address calculation | O227 | unspecified | O228 | unspecified | 13 | `true` | must | 213 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 13 | `true` | must | 215 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 215 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 215 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 215 |
+| address expression / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 215 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 13 | `true` | must | 219 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 219 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 219 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 219 |
+| address expression / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 219 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 13 | `true` | must | 220 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 220 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 220 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 220 |
+| address expression / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 220 |
+| address expression / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 14 | `true` | must | 249 |
+| address expression / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 24 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 249 |
+| address expression / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 32 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 249 |
+| address expression / delta +96 bytes | address calculation | O279 | unspecified | O272 | unspecified | 15 | `true` | must | 263 |
+| address expression / delta +112 bytes | address calculation | O279 | unspecified | O277 | unspecified | 15 | `true` | must | 268 |
+| address expression / delta +0 bytes | address calculation | O295 | unspecified | O292 | unspecified | 16 | `true` | must | 287 |
+| address expression / delta +8 bytes | address calculation | O295 | unspecified | O294 | unspecified | 16 | `true` | must | 289 |
+| address expression / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 17 | `true` | must | 300 |
+| address expression / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 300 |
+| address expression / delta +80 bytes | address calculation | O310 | unspecified | O314 | unspecified | 70 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 306 |
+| address expression / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 19 | `true` | must | 325 |
+| address expression / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 325 |
+| address expression / delta +36 bytes | address calculation | O335 | unspecified | O339 | unspecified | 73 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 331 |
+| subobject / delta +40 bytes | address calculation | O18 | unspecified | O13 | unspecified | 36 | `true` | must | 7 |
 | subobject / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 9 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 23 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 23 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 23 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 42 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 42 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 42 |
-| subobject / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 44 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 46 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 46 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 46 |
-| subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 63 |
-| subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 63 |
-| subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 63 |
-| subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 77 |
-| subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 77 |
-| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 37 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 83 |
-| subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 102 |
-| subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 102 |
-| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 40 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 108 |
-| subobject / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 129 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 141 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 141 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 141 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 143 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 143 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 143 |
-| subobject / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 145 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 147 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 147 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 147 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 151 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 151 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 151 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 152 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 152 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 152 |
-| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 181 |
-| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 181 |
-| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 181 |
-| subobject / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 195 |
-| subobject / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 200 |
-| subobject / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 221 |
-| subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 232 |
-| subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 232 |
-| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 55 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 238 |
-| subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 257 |
-| subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 257 |
-| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 58 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 263 |
+| subobject / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 1 | `true` | must | 30 |
+| subobject / delta +8 bytes | address calculation | O47 | unspecified | O41 | unspecified | 23 | `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 30 |
+| subobject / delta +80 bytes | address calculation | O40 | unspecified | O44 | unspecified | 40 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 36 |
+| subobject / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 3 | `true` | must | 55 |
+| subobject / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 24 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 55 |
+| subobject / delta +8 bytes | address calculation | O67 | unspecified | O63 | unspecified | 26 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 55 |
+| subobject / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 4 | `true` | must | 74 |
+| subobject / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 74 |
+| subobject / delta +16 bytes | address calculation | O89 | unspecified | O82 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 74 |
+| subobject / delta +32 bytes | address calculation | O83 | unspecified | O84 | unspecified | 4 | `true` | must | 76 |
+| subobject / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 4 | `true` | must | 78 |
+| subobject / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 78 |
+| subobject / delta +24 bytes | address calculation | O89 | unspecified | O86 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 78 |
+| subobject / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 95 |
+| subobject / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 31 | `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 95 |
+| subobject / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 5 | `true` | must | 105 |
+| subobject / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 26 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 105 |
+| subobject / delta +32 bytes | address calculation | O114 | unspecified | O111 | unspecified | 32 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 105 |
+| subobject / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 6 | `true` | must | 119 |
+| subobject / delta +8 bytes | address calculation | O136 | unspecified | O130 | unspecified | 28 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 119 |
+| subobject / delta +32 bytes | address calculation | O129 | unspecified | O133 | unspecified | 49 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 125 |
+| subobject / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 8 | `true` | must | 144 |
+| subobject / delta +8 bytes | address calculation | O161 | unspecified | O155 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 144 |
+| subobject / delta +88 bytes | address calculation | O154 | unspecified | O158 | unspecified | 52 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 150 |
+| subobject / delta +32 bytes | address calculation | O178 | unspecified | O176 | unspecified | 10 | `true` | must | 171 |
+| subobject / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 11 | `true` | must | 183 |
+| subobject / delta +8 bytes | address calculation | O200 | unspecified | O194 | unspecified | 31 | `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 183 |
+| subobject / delta +88 bytes | address calculation | O193 | unspecified | O197 | unspecified | 56 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 189 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 13 | `true` | must | 209 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 209 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 209 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 209 |
+| subobject / delta +24 bytes | address calculation | O238 | unspecified | O224 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 209 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 13 | `true` | must | 211 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 211 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 211 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 211 |
+| subobject / delta +16 bytes | address calculation | O238 | unspecified | O226 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 211 |
+| subobject / delta +32 bytes | address calculation | O227 | unspecified | O228 | unspecified | 13 | `true` | must | 213 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 13 | `true` | must | 215 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 215 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 215 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 215 |
+| subobject / delta +64 bytes | address calculation | O238 | unspecified | O230 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 215 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 13 | `true` | must | 219 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 219 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 219 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 219 |
+| subobject / delta +48 bytes | address calculation | O238 | unspecified | O234 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 219 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 13 | `true` | must | 220 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 22 | `callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | may | 220 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 25 | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | may | 220 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 29 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 220 |
+| subobject / delta +8 bytes | address calculation | O234 | unspecified | O235 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 220 |
+| subobject / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 14 | `true` | must | 249 |
+| subobject / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 24 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 249 |
+| subobject / delta +24 bytes | address calculation | O258 | unspecified | O255 | unspecified | 32 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 249 |
+| subobject / delta +96 bytes | address calculation | O279 | unspecified | O272 | unspecified | 15 | `true` | must | 263 |
+| subobject / delta +112 bytes | address calculation | O279 | unspecified | O277 | unspecified | 15 | `true` | must | 268 |
+| subobject / delta +8 bytes | address calculation | O295 | unspecified | O294 | unspecified | 16 | `true` | must | 289 |
+| subobject / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 17 | `true` | must | 300 |
+| subobject / delta +8 bytes | address calculation | O317 | unspecified | O311 | unspecified | 34 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 300 |
+| subobject / delta +80 bytes | address calculation | O310 | unspecified | O314 | unspecified | 70 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 306 |
+| subobject / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 19 | `true` | must | 325 |
+| subobject / delta +8 bytes | address calculation | O342 | unspecified | O336 | unspecified | 35 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 325 |
+| subobject / delta +36 bytes | address calculation | O335 | unspecified | O339 | unspecified | 73 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 331 |
 
 ## Independent machine oracle
 
 ### MUST
 
-- All fourteen independent machine bodies are indexed without source declarations or caller-selected roots.
+- All eighteen independent machine bodies are indexed without source declarations or caller-selected roots.
 - The shared guarded Entity reader exposes direct, embedded-subobject, nested-pointer, and affine-array accesses with their physical offsets.
+- The Vehicle discriminator crosses an exact caller-to-relay-to-reader route, while an adjusted child receiver does not inherit its parent's Ped guard.
 - Two independent discriminator families preserve Vehicle/Ped and Weapon/Tool field alternatives at offsets +0x50, +0x58, +0x20, and +0x24.
 - Both hierarchies independently expose a +0x10 pointer slot and a separate pointee view with a +0x20 field.
 - The independently owned +0x20 pointee views share one observed-layout shape candidate with exact support rows.
@@ -2133,14 +2690,33 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **no_caller_for_implicit_entry** at `psm_standalone_configuration/O4` / context C12: Backward transparent value flow could not reach a complete source for the stored value.
-- **call_depth_or_cycle** at `psm_recursive_C/V1` / context C20 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **no_caller_for_implicit_entry** at `psm_standalone_configuration/O4` / context C16: Backward transparent value flow could not reach a complete source for the stored value.
+- **storage_is_not_a_return_register** at `psm_vehicle_relay_guarded_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
+- **call_depth_or_cycle** at `psm_recursive_C/V1` / context C27 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **storage_is_not_a_return_register** at `psm_weapon_guarded_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **storage_is_not_a_return_register** at `psm_ped_guarded_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
-- **call_depth_or_cycle** at `psm_recursive_B/V1` / context C25 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **storage_is_not_a_return_register** at `psm_ped_adjusted_relay_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
+- **call_depth_or_cycle** at `psm_recursive_B/V1` / context C33 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **storage_is_not_a_return_register** at `psm_vehicle_guarded_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **storage_is_not_a_return_register** at `psm_tool_guarded_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
-- **stale_local_discriminator_evidence** at `psm_weapon_guarded_caller/V1` / G6: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `psm_ped_guarded_caller/V1` / G8: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `psm_vehicle_guarded_caller/V1` / G16: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `psm_tool_guarded_caller/V1` / G18: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_vehicle_relay_guarded_caller/V1` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_weapon_guarded_caller/V1` / G8: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_ped_guarded_caller/V1` / G10: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_ped_adjusted_relay_caller/V1` / G13: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_vehicle_guarded_caller/V1` / G20: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `psm_tool_guarded_caller/V1` / G22: Same-object discriminator and caller-context analysis returned an open frontier.
+
+
+## Transitive invocation-context routes
+
+Routes are shown outermost-caller first. Exact complete routes combine only their own typed contexts; an adjusted value route is shown as incomplete provenance and does not inherit the parent's guard.
+
+| Queried field | Call route | Guard context chain | Route status |
+|---|---|---|---|
+| O2 / +0x18 | psm_unknown_guard_caller -> psm_shared_object_reader | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | exact mapping, may |
+| O2 / +0x18 | psm_vehicle_relay_guarded_caller -> psm_shared_object_relay -> psm_shared_object_reader | `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4) AND callsite(psm-function-sha256-v1-2e9d79189f70ed425312efdb7246bc8ff2279e2ed53699510cd9b46506bf176a,op=2) && (true)` | exact mapping, may |
+| O2 / +0x18 | psm_adjusted_object_relay -> psm_shared_object_reader | `callsite(psm-function-sha256-v1-4efe71646aea44003e8a5b068c778277d77dbeb8710faaafc4b0c74bd5709255,op=3) && (true)` | incomplete: unfollowed_local_value_dependency |
+| O2 / +0x18 | psm_ped_guarded_caller -> psm_shared_object_reader | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | exact mapping, may |
+| O2 / +0x18 | psm_vehicle_guarded_caller -> psm_shared_object_reader | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | exact mapping, may |
+| O2 / +0x18 | psm_vehicle_relay_guarded_caller -> psm_shared_object_relay | `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | exact mapping, may |
+| O2 / +0x18 | psm_ped_adjusted_relay_caller -> psm_adjusted_object_relay | `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | exact mapping, may |

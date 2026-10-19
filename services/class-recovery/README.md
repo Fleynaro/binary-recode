@@ -12,7 +12,13 @@ LOAD. Exact value and call-boundary relations also propagate type-use interpreta
 callsite alternatives context-qualified and declining to infer nominal type equality.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
-client can project a guard through the matched actual/formal edge without scanning or conflating shared-callee calls.
+client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
+also returns bounded caller-to-callee argument routes for object views. It follows complete full-range argument
+mappings whose certainty is must or may, keeps each call path as an independent view, and places route contexts in
+the view's context list only when every hop is exactly mapped. The route retains its weakest certainty and projection
+never upgrades a may binding. It stops at adjusted/computed actuals, partial mappings, recursion cycles, or the
+64-hop / 256-route search bounds; incomplete paths remain available as provenance and never project outer guards.
+Route count and incomplete-search state are reported on the query span.
 Exact constant-address call projections include zero-adjustment routes and guarded callee fields. Bounded transitive
 projection preserves one callsite-qualified provenance row per hop and cuts repeated circulation inside recursive
 call components. A normalized affine actual such as `base + index * stride` can also rebase a callee field while

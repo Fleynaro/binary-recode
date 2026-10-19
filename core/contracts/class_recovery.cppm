@@ -2160,6 +2160,21 @@ struct ClassRecoveryBuildPolicy final {
 /// Caps iterative static target discovery independently from the general semantic work-item budget.
 inline constexpr std::uint32_t semantic_static_dispatch_feedback_round_limit{64U};
 
+/// Records one exact or explicitly incomplete sequence of argument bindings from callers to a queried callee.
+struct SemanticInvocationContextRoute final {
+    /// Call-argument relation rows ordered from the outermost represented caller toward the queried function.
+    std::vector<std::uint32_t> call_binding_relation_indexes;
+    /// Guard contexts aligned with the binding rows; UINT32_MAX denotes a binding with no known guard context.
+    std::vector<std::uint32_t> context_ids;
+    /// Weakest evidence among the represented argument bindings.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// True only when every hop preserves one complete bit range and no cycle, unmapped value, or budget cut occurred.
+    /// The strength field separately retains whether this exact route is must, may, or weaker evidence.
+    bool exact_complete{};
+    /// Stable bounded reason when the route cannot safely project every caller predicate to the queried object.
+    std::string incomplete_reason;
+};
+
 /// Returns every contextual interpretation associated with one stable source node.
 struct SemanticNodeViews final {
     /// Stable source identity that was queried.
@@ -2170,8 +2185,18 @@ struct SemanticNodeViews final {
     std::optional<std::uint32_t> semantic_domain;
     /// Object/type views associated with this value occurrence.
     std::vector<std::uint32_t> object_groups;
-    /// Context facts that jointly qualify this view; separate vector rows returned by the query are alternatives.
+    /// Context facts that qualify this view; separate vector rows returned by the query are alternatives.
+    /// Exact invocation routes include their ordered caller contexts plus local field contexts, while route strength
+    /// retains whether this alternative is must or may.
     std::vector<std::uint32_t> contexts;
+    /// One alternative caller-to-callee route, when this object view is reached through argument boundaries.
+    /// Fully mapped routes may jointly apply their ordered contexts; incomplete routes are provenance only and their
+    /// outer predicates must not be projected onto this node. The route strength is never upgraded by projection.
+    std::optional<SemanticInvocationContextRoute> invocation_route;
+    /// True when every discovered invocation-route alternative fit within the query's bounded route search.
+    bool invocation_route_alternatives_complete{true};
+    /// Bounded reason explaining why additional invocation alternatives may have been omitted.
+    std::string invocation_route_incomplete_reason;
     /// Relation-table rows whose endpoint or boundary is this source occurrence.
     std::vector<std::uint32_t> relation_indexes;
     /// Field-table rows whose operation or contents endpoint is this source occurrence.
@@ -2427,7 +2452,9 @@ public:
     /// Resolves one durable node reference to all supported contexts and semantic views.
     /// @param model Immutable model generation that owns the requested result.
     /// @param node Stable identity previously issued for this program input.
-    /// @return Every matching view, or an empty vector when the body/content anchor is not in this model.
+    /// @return Context-separated views with exact caller-to-callee route provenance, or an empty vector when the
+    ///         body/content anchor is not in this model. Incomplete routes remain provenance and do not project
+    ///         outer caller contexts onto the queried object.
     /// @errors Returns invalid_argument for malformed digests and resource_exhausted for an invalid page limit.
     [[nodiscard]] virtual Result<std::vector<SemanticNodeViews>> find_node_views(
         const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
