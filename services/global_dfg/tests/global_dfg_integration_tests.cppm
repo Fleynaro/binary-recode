@@ -1339,7 +1339,7 @@ TEST(GlobalDfgReturnRelaySummaries, PreservesGuardedBranchReturnsThroughTransitR
         return std::get<std::int64_t>(attribute->value);
     };
     EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.frame_count"), 1);
-    EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.reconvergent_branch_count"), 3);
+    EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.branch_operation_count"), 3);
     EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.local_proof_work_item_count"), 16);
 
     const GlobalDfgSliceOrigin return_origin{
@@ -1427,9 +1427,9 @@ uint64_t guarded_return_relay(uint64_t value) {
         false, {}, {}, {return_origin});
 }
 
-/// Keeps post-call branch guards on the reference path when a branch could contribute caller-visible context.
-/// This negative case prevents the pre-call diamond proof from erasing predicates after a value already exists.
-TEST(GlobalDfgReturnRelaySummaries, PreservesPostCallDiamondGuardsOnReferencePath) {
+/// Summarizes a post-call diamond without losing the local conditions selecting its RETURN route.
+/// The two edge predicates become one exact disjunctive guard on the unchanged child result.
+TEST(GlobalDfgReturnRelaySummaries, SummarizesPostCallDiamondGuards) {
     constexpr std::uint64_t caller_entry = 0x2f3000U;
     constexpr std::uint64_t relay_entry = 0x2f3100U;
     constexpr std::uint64_t leaf_entry = 0x2f3200U;
@@ -1444,7 +1444,7 @@ TEST(GlobalDfgReturnRelaySummaries, PreservesPostCallDiamondGuardsOnReferencePat
     caller.return_from_function();
     const auto caller_input = caller.finish();
 
-    // Unlike a reconvergent pre-call diamond, these guards arise after the child value exists and remain contextual.
+    // Both post-call routes return the child result, so the summary retains their disjunction on that value.
     LowPcodeFixture relay{"post_call_diamond_relay", relay_entry};
     relay.call(leaf_entry);
     relay.cbranch("alternate_route", rcx);
@@ -1481,10 +1481,30 @@ TEST(GlobalDfgReturnRelaySummaries, PreservesPostCallDiamondGuardsOnReferencePat
     const auto reference = service.resolve_call_output(caller_call->id, return_location, reference_policy);
     ASSERT_TRUE(reference);
     EXPECT_EQ(actual->has_unresolved_remainder, reference->has_unresolved_remainder);
-    EXPECT_EQ(actual->alternatives.size(), reference->alternatives.size());
+    ASSERT_EQ(actual->alternatives.size(), 1U);
+    ASSERT_EQ(reference->alternatives.size(), 2U);
+    const auto relay_summary_span = std::ranges::find(summary_spans.spans(),
+                                                       "global_dfg.solve_return_relay_chain",
+                                                       &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(relay_summary_span, summary_spans.spans().end())
+        << "A post-call diamond with independent guards is now an exact relay-summary case.";
+    EXPECT_EQ(relay_summary_span->outcome, "ok");
+    const auto span_integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(relay_summary_span->attributes, key, &telemetry::Field::key);
+        if (attribute == relay_summary_span->attributes.end() ||
+            !std::holds_alternative<std::int64_t>(attribute->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(attribute->value);
+    };
+    EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.return_site_count"), 1);
+    EXPECT_EQ(span_integer_attribute("recode.global_dfg.return_relay.post_call_route_count"), 2);
+
+    const auto& summary_guard = actual->alternatives.front().guard;
+    EXPECT_NE(summary_guard.find("value:v1 != 0"), std::string::npos) << summary_guard;
+    EXPECT_NE(summary_guard.find("value:v1 == 0"), std::string::npos) << summary_guard;
     EXPECT_FALSE(std::ranges::any_of(summary_spans.spans(), [](const auto& captured) {
-        return captured.name == "global_dfg.solve_return_relay_chain";
-    })) << "A branch after the child call must stay on the reference resolver path.";
+        return captured.name == "global_dfg.solve_return_relay_chain" && captured.outcome != "ok";
+    })) << "A rejected summary attempt must not be mistaken for an exact result.";
 
     bool saw_nonzero_relay_route{};
     bool saw_zero_relay_route{};
@@ -1493,31 +1513,236 @@ TEST(GlobalDfgReturnRelaySummaries, PreservesPostCallDiamondGuardsOnReferencePat
                alternative.value.graph_version == (*leaf_graph)->graph_version &&
                alternative.value.storage == rax;
     };
-    for (const auto& alternative : actual->alternatives) {
-        ASSERT_TRUE(leaf_value_exists(alternative))
-            << "Both post-call branch routes should preserve the concrete leaf RAX result.";
+    for (const auto& alternative : reference->alternatives) {
+        ASSERT_TRUE(leaf_value_exists(alternative));
         saw_nonzero_relay_route = saw_nonzero_relay_route ||
                                   alternative.guard.find("value:v1 != 0") != std::string::npos;
         saw_zero_relay_route = saw_zero_relay_route ||
                                alternative.guard.find("value:v1 == 0") != std::string::npos;
-        EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [&](const auto& reference_alternative) {
-            return reference_alternative.value.kind == alternative.value.kind &&
-                   reference_alternative.value.function == alternative.value.function &&
-                   reference_alternative.value.graph_version == alternative.value.graph_version &&
-                   reference_alternative.value.value_id == alternative.value.value_id &&
-                   reference_alternative.value.storage == alternative.value.storage &&
-                   reference_alternative.value.constant_value == alternative.value.constant_value &&
-                   reference_alternative.value.detail == alternative.value.detail &&
-                   reference_alternative.value.memory_reaches_entry == alternative.value.memory_reaches_entry &&
-                   reference_alternative.certainty == alternative.certainty &&
-                   reference_alternative.guard == alternative.guard &&
-                   reference_alternative.provenance == alternative.provenance;
-        })) << "Post-call relay alternatives must remain identical to the recursive reference.";
+        EXPECT_EQ(alternative.value.kind, actual->alternatives.front().value.kind);
+        EXPECT_EQ(alternative.value.value_id, actual->alternatives.front().value.value_id);
+        EXPECT_EQ(alternative.certainty, actual->alternatives.front().certainty);
+        EXPECT_EQ(alternative.provenance, actual->alternatives.front().provenance);
     }
-    EXPECT_TRUE(saw_nonzero_relay_route) << "Post-call alternatives: "
-                                        << (actual->alternatives.empty() ? "none" : actual->alternatives.front().guard);
-    EXPECT_TRUE(saw_zero_relay_route) << "Post-call alternatives: "
-                                     << (actual->alternatives.empty() ? "none" : actual->alternatives.back().guard);
+    EXPECT_TRUE(saw_nonzero_relay_route);
+    EXPECT_TRUE(saw_zero_relay_route);
+}
+
+/// Rejects a post-call branch summary when the condition reads the returned register itself.
+/// The output value controls whether the function reaches one RETURN or another, so leaf-independent guards are unsafe.
+TEST(GlobalDfgReturnRelaySummaries, KeepsReturnDependentPostCallBranchOnReferencePath) {
+    constexpr std::uint64_t caller_entry = 0x2f4000U;
+    constexpr std::uint64_t relay_entry = 0x2f4100U;
+    constexpr std::uint64_t leaf_entry = 0x2f4200U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto caller_result = storage("unique", 0x20U, 8U);
+
+    // Observe the relay result in the caller so the query traverses the full return boundary.
+    LowPcodeFixture caller{"return_dependent_branch_caller", caller_entry};
+    caller.call(relay_entry);
+    caller.emit(operation(PcodeOpcode::copy, caller_result, {rax}));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    // Both arms return the same implicit child result, but branch reachability depends on that result's bits.
+    LowPcodeFixture relay{"return_dependent_branch_relay", relay_entry};
+    relay.call(leaf_entry);
+    relay.cbranch("nonzero_return", rax);
+    relay.return_from_function();
+    relay.label("nonzero_return");
+    relay.return_from_function();
+    const auto relay_input = relay.finish();
+
+    LowPcodeFixture leaf{"return_dependent_branch_leaf", leaf_entry};
+    leaf.emit(operation(PcodeOpcode::copy, rax, {storage("const", 0x7dU, 8U)}));
+    leaf.return_from_function();
+    const auto leaf_input = leaf.finish();
+
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(leaf_input));
+    ASSERT_TRUE(service.build_function(relay_input));
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph);
+    const auto caller_call = find_direct_call(**caller_graph, relay_entry);
+    ASSERT_NE(caller_call, nullptr);
+
+    telemetry::SpanCaptureScope summary_spans;
+    const GlobalDfgLocation return_location{rax, false, {}};
+    const auto actual = service.resolve_call_output(caller_call->id, return_location);
+    ASSERT_TRUE(actual);
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(caller_call->id, return_location, reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_EQ(actual->has_unresolved_remainder, reference->has_unresolved_remainder);
+    EXPECT_EQ(actual->incomplete_reason, reference->incomplete_reason);
+    EXPECT_EQ(actual->alternatives.size(), reference->alternatives.size());
+    EXPECT_FALSE(std::ranges::any_of(summary_spans.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain";
+    })) << "A result-dependent branch cannot be summarized by leaf-independent relay guards.";
+}
+
+/// Retains both branch-selected RETURN sites while resolving the child value through an iterative relay summary.
+/// The report includes the local CFG and query-time RAX traversal so the two exit routes are visible together.
+TEST(GlobalDfgReturnRelaySummaries, SummarizesGuardedMultipleReturnSitesThroughTransitRelay) {
+    constexpr std::uint64_t caller_entry = 0x2f5000U;
+    constexpr std::uint64_t relay_entry = 0x2f5100U;
+    constexpr std::uint64_t leaf_entry = 0x2f5200U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto caller_result = storage("unique", 0x20U, 8U);
+    const auto saved_condition = storage("unique", 0x28U, 8U);
+
+    // Materialize the call result as a local SSA value so both traversal and report generation have a real origin.
+    LowPcodeFixture caller{"multiple_return_caller", caller_entry};
+    caller.call(relay_entry);
+    caller.emit(operation(PcodeOpcode::copy, caller_result, {rax}));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    // Snapshot RCX before the call so this route condition is independent of every child return register.
+    LowPcodeFixture relay{"multiple_return_relay", relay_entry};
+    relay.emit(operation(PcodeOpcode::copy, saved_condition, {rcx}));
+    relay.branch("child_call");
+    relay.label("child_call");
+    relay.call(leaf_entry);
+    relay.cbranch("nonzero_return", saved_condition);
+    relay.return_from_function();
+    relay.label("nonzero_return");
+    relay.return_from_function();
+    const auto relay_input = relay.finish();
+
+    // The leaf supplies one concrete value that both local return sites forward unchanged.
+    LowPcodeFixture leaf{"multiple_return_leaf", leaf_entry};
+    leaf.emit(operation(PcodeOpcode::copy, rax, {storage("const", 0x91U, 8U)}));
+    leaf.return_from_function();
+    const auto leaf_input = leaf.finish();
+
+    GlobalDataFlowService service;
+    const auto leaf_graph = service.build_function(leaf_input);
+    ASSERT_TRUE(leaf_graph);
+    const auto relay_graph = service.build_function(relay_input);
+    ASSERT_TRUE(relay_graph);
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_EQ(std::ranges::count_if((*relay_graph)->operations, [](const auto& candidate) {
+                  return candidate.low_pcode.opcode == PcodeOpcode::return_op;
+              }),
+              2U);
+    const auto caller_call = find_direct_call(**caller_graph, relay_entry);
+    const auto relay_call = find_direct_call(**relay_graph, leaf_entry);
+    ASSERT_NE(caller_call, nullptr);
+    ASSERT_NE(relay_call, nullptr);
+
+    const auto call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == caller_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(call_effect, (*caller_graph)->values.end());
+
+    telemetry::SpanCaptureScope summary_spans;
+    const GlobalDfgLocation return_location{rax, false, {}};
+    const auto summarized = service.resolve_call_output(caller_call->id, return_location);
+    ASSERT_TRUE(summarized);
+    EXPECT_FALSE(summarized->has_unresolved_remainder) << summarized->incomplete_reason;
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(caller_call->id, return_location, reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_FALSE(reference->has_unresolved_remainder) << reference->incomplete_reason;
+    ASSERT_EQ(summarized->alternatives.size(), 1U);
+    ASSERT_EQ(reference->alternatives.size(), 2U);
+
+    const auto summary = std::ranges::find(summary_spans.spans(), "global_dfg.solve_return_relay_chain",
+                                           &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(summary, summary_spans.spans().end());
+    EXPECT_EQ(summary->outcome, "ok");
+    // Span counters are optional in the test helper so a telemetry regression reports an assertion, not a crash.
+    const auto integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(summary->attributes, key, &telemetry::Field::key);
+        if (attribute == summary->attributes.end() || !std::holds_alternative<std::int64_t>(attribute->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(attribute->value);
+    };
+    EXPECT_EQ(integer_attribute("recode.global_dfg.return_relay.return_site_count"), 2);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.return_relay.post_call_route_count"), 2);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.return_relay.transparent_unique_copy_count"), 1);
+
+    // Locate the exact constant-producing COPY so a nearby RAX definition cannot satisfy the return oracle.
+    const auto leaf_value = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax &&
+               value.defining_operation && std::ranges::any_of((*leaf_graph)->operations, [&](const auto& op) {
+                   return op.id == *value.defining_operation && op.low_pcode.opcode == PcodeOpcode::copy &&
+                          !op.low_pcode.inputs.empty() && op.low_pcode.inputs.front().space.name() == "const" &&
+                          op.low_pcode.inputs.front().offset == 0x91U;
+               });
+    });
+    ASSERT_NE(leaf_value, (*leaf_graph)->values.end());
+    const auto& actual = summarized->alternatives.front();
+    EXPECT_EQ(actual.value.function, std::optional<FunctionKey>{leaf_input.function.key});
+    EXPECT_EQ(actual.value.graph_version, (*leaf_graph)->graph_version);
+    EXPECT_EQ(actual.value.value_id, leaf_value->id);
+    const auto& guard = actual.guard;
+    EXPECT_NE(guard.find("register:8:8 != 0"), std::string::npos) << guard;
+    EXPECT_NE(guard.find("register:8:8 == 0"), std::string::npos) << guard;
+    bool saw_nonzero_route{};
+    bool saw_zero_route{};
+    for (const auto& expected_route : reference->alternatives) {
+        EXPECT_EQ(expected_route.value.function, actual.value.function);
+        EXPECT_EQ(expected_route.value.graph_version, actual.value.graph_version);
+        EXPECT_EQ(expected_route.value.value_id, actual.value.value_id);
+        EXPECT_EQ(expected_route.certainty, actual.certainty);
+        EXPECT_EQ(expected_route.provenance, actual.provenance);
+        saw_nonzero_route = saw_nonzero_route || expected_route.guard.find("register:8:8 != 0") != std::string::npos;
+        saw_zero_route = saw_zero_route || expected_route.guard.find("register:8:8 == 0") != std::string::npos;
+    }
+    EXPECT_TRUE(saw_nonzero_route);
+    EXPECT_TRUE(saw_zero_route);
+
+    const GlobalDfgSliceOrigin return_origin{
+        caller_input.function.key, call_effect->id, false, (*caller_graph)->graph_version};
+    const auto backward = service.backward_slice(return_origin);
+    const auto forward = service.forward_slice(return_origin);
+    EXPECT_FALSE(backward.incomplete) << backward.incomplete_reason;
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == relay_input.function.key && node.id == relay_call->operation && node.is_operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == leaf_input.function.key && node.id == leaf_value->id && !node.is_operation;
+    }));
+
+    // Keep one compact report focused on route shape, return-site guards, and query-time interprocedural traversal.
+    report::verify_function_report(
+        service, "GuardedMultipleReturnSitesThroughTransitRelay",
+        "A transit relay calls one leaf, then uses RCX to choose between two RETURN sites that forward the same implicit RAX value.",
+        {{caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t multiple_return_relay(uint64_t value);
+
+void multiple_return_caller(uint64_t value) {
+    uint64_t observed = multiple_return_relay(value);
+    (void)observed;
+})c"},
+         {relay_input, *relay_graph, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t multiple_return_leaf(void);
+
+uint64_t multiple_return_relay(uint64_t value) {
+    uint64_t saved_condition = value;
+    uint64_t child_result = multiple_return_leaf();
+    if (saved_condition != 0U) {
+        return child_result;
+    }
+    return child_result;
+})c"},
+         {leaf_input, *leaf_graph, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t multiple_return_leaf(uint64_t value) {
+    return UINT64_C(0x91);
+})c"}},
+        {"Both local RETURN sites forward the exact same concrete leaf RAX definition.",
+         "The two RCX branch routes remain a disjunction on the summarized RAX result.",
+         "The backward traversal reaches the leaf producer through the relay and caller call effects.",
+         "The traversal is complete because this fixture has closed direct targets and an acyclic relay body."},
+        false, {}, {}, {return_origin});
 }
 
 /// Proves that a long exact return-relay route is resolved iteratively and remains matched to each caller site.

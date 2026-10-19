@@ -9108,18 +9108,26 @@ private:
         const GlobalDfgCallBoundary* boundary{};
         /// Number of exact-width unique temporaries that read but do not modify the returned register.
         std::uint64_t transparent_unique_copy_count{};
-        /// Number of local branch operations in an acyclic diamond that reconverges before the sole call.
-        std::uint64_t reconvergent_branch_count{};
+        /// Number of local branch operations whose route predicates were exactly modeled.
+        std::uint64_t branch_operation_count{};
         /// Bounded block, edge, and operation rows inspected to establish the local relay proof.
         std::uint64_t local_proof_work_item_count{};
+        /// Number of reachable CFG RETURN sites accepted by the local relay shape proof.
+        std::uint64_t return_site_count{};
+        /// Number of terminal post-call CFG routes visited before identical guard rows are deduplicated.
+        std::uint64_t post_call_route_count{};
+        /// Bounded CFG work items consumed while deriving the disjunctive post-call guard.
+        std::uint64_t post_call_route_work_item_count{};
+        /// Exact disjunction of local edge predicates that reaches a RETURN after the nested call.
+        std::string post_call_guard{"true"};
     };
 
     /// Finds the sole call whose register result reaches every finite, modeled return route without local mutation.
     /// @param graph Immutable candidate callee whose post-call state may be returned unchanged.
     /// @param location Register slice requested by the caller; memory results are intentionally excluded.
     /// @return The call boundary and proof counters for a linear relay or an acyclic branch-only diamond.
-    /// @post Every reachable route executes the call exactly once and reaches one RETURN; rejected effects, cycles,
-    ///       exceptional transfers, unresolved edges, and alternative return sites use the general resolver.
+    /// @post Every reachable route executes the call exactly once and reaches a modeled RETURN; post-call path
+    ///       conditions are retained as a disjunction, while rejected effects, cycles, and uncertain guards fall back.
     [[nodiscard]] std::optional<ProvenReturnRelay> proven_return_relay_locked(
         const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location) const {
         // A bounded local-shape allowance keeps summary recognition from scanning an arbitrarily large function.
@@ -9167,20 +9175,20 @@ private:
                                                       &GlobalDfgOperation::id);
         const auto call_block = std::ranges::find(graph.blocks, boundary.block, &GlobalDfgBlock::id);
         const auto reachable_blocks = reachable_block_ids(graph);
-        const auto return_count = static_cast<std::size_t>(std::ranges::count_if(
-            graph.operations, [](const auto& candidate) {
-                return candidate.low_pcode.opcode == PcodeOpcode::return_op;
-            }));
-        if (return_count != 1U || reachable_blocks.size() != graph.blocks.size())
+        std::unordered_set<GlobalDfgId> return_operation_ids;
+        std::unordered_set<GlobalDfgId> return_block_ids;
+        for (const auto& operation : graph.operations) {
+            if (operation.low_pcode.opcode != PcodeOpcode::return_op)
+                continue;
+            const auto block = std::ranges::find(graph.blocks, operation.parent_block, &GlobalDfgBlock::id);
+            if (block == graph.blocks.end() || block->operations.empty() ||
+                block->operations.back() != operation.id || !block->successors.empty() ||
+                !return_operation_ids.insert(operation.id).second ||
+                !return_block_ids.insert(block->id).second)
+                return std::nullopt;
+        }
+        if (return_operation_ids.empty() || reachable_blocks.size() != graph.blocks.size())
             return std::nullopt;
-        const auto return_operation = std::ranges::find_if(graph.operations, [](const auto& candidate) {
-            return candidate.low_pcode.opcode == PcodeOpcode::return_op;
-        });
-        if (return_operation == graph.operations.end())
-            return std::nullopt;
-        const auto return_block = std::ranges::find_if(graph.blocks, [&](const auto& candidate) {
-            return std::ranges::find(candidate.operations, return_operation->id) != candidate.operations.end();
-        });
 
         // A single synthetic entry edge gives one root for the all-path call and return proof below.
         std::optional<GlobalDfgId> entry_block_id;
@@ -9197,12 +9205,10 @@ private:
         // silently treating a path that may never return as an ordinary relay continuation.
         std::unordered_map<GlobalDfgId, std::size_t> indegree;
         std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> local_successors;
-        std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> local_predecessors;
         std::unordered_map<GlobalDfgId, const GlobalDfgBlock*> blocks_by_id;
         std::unordered_map<GlobalDfgId, const GlobalDfgCfgEdge*> edges_by_id;
         indegree.reserve(reachable_blocks.size());
         local_successors.reserve(reachable_blocks.size());
-        local_predecessors.reserve(reachable_blocks.size());
         blocks_by_id.reserve(graph.blocks.size());
         edges_by_id.reserve(graph.cfg_edges.size());
         for (const auto& block : graph.blocks)
@@ -9221,7 +9227,6 @@ private:
                 edge.transfer_kind != GlobalDfgControlTransferKind::normal)
                 return std::nullopt;
             local_successors[edge.source].push_back(*edge.destination);
-            local_predecessors[*edge.destination].push_back(edge.source);
             ++indegree[*edge.destination];
         }
         for (const auto& block : graph.blocks) {
@@ -9262,20 +9267,17 @@ private:
               call_operation->low_pcode.opcode == PcodeOpcode::call) ||
              (boundary.kind == GlobalDfgCallKind::indirect &&
               call_operation->low_pcode.opcode == PcodeOpcode::call_ind));
-        if (call_operation == graph.operations.end() || call_block == graph.blocks.end() ||
-            return_block == graph.blocks.end() || !entry_block_id ||
-            call_block == return_block || call_block->operations.size() != 1U ||
+        if (call_operation == graph.operations.end() || call_block == graph.blocks.end() || !entry_block_id ||
+            return_block_ids.contains(call_block->id) || call_block->operations.size() != 1U ||
             call_block->operations.front() != boundary.operation || call_block->successors.size() != 1U ||
-            return_block->operations.empty() || return_block->operations.back() != return_operation->id ||
-            !return_block->successors.empty() || boundary.operation != call_operation->id ||
-            !is_supported_call_boundary)
+            boundary.operation != call_operation->id || !is_supported_call_boundary)
             return std::nullopt;
 
-        // A finite DAG with one reachable sink proves every maximal local route converges on the same return.
+        // A finite DAG with only RETURN-ending sinks proves every maximal local route terminates at a modeled exit.
         for (const auto& block : graph.blocks) {
             if (!reachable_blocks.contains(block.id))
                 continue;
-            if (block.successors.empty() != (block.id == return_block->id))
+            if (block.successors.empty() != return_block_ids.contains(block.id))
                 return std::nullopt;
         }
 
@@ -9288,46 +9290,104 @@ private:
             bypass_worklist.pop_front();
             if (block_id == call_block->id || !bypass_visited.insert(block_id).second)
                 continue;
-            if (block_id == return_block->id)
+            if (return_block_ids.contains(block_id))
                 return std::nullopt;
             if (const auto successors = local_successors.find(block_id); successors != local_successors.end())
                 bypass_worklist.insert(bypass_worklist.end(), successors->second.begin(), successors->second.end());
         }
 
-        // Branches may choose different pre-call routes, but all must converge before the one call. This prevents
-        // dropping a branch predicate that actually controls whether the nested result is produced.
-        std::unordered_set<GlobalDfgId> blocks_that_reach_call{call_block->id};
-        std::deque<GlobalDfgId> predecessor_worklist{call_block->id};
-        while (!predecessor_worklist.empty()) {
-            const auto block_id = predecessor_worklist.front();
-            predecessor_worklist.pop_front();
-            if (const auto predecessors = local_predecessors.find(block_id);
-                predecessors != local_predecessors.end())
-                for (const auto predecessor : predecessors->second)
-                    if (blocks_that_reach_call.insert(predecessor).second)
-                        predecessor_worklist.push_back(predecessor);
+        // Branch conditions after the child call must not depend on its returned value: that would require
+        // substituting each leaf value into local control flow, which this value-only relay does not do.
+        std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values_by_id;
+        std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations_by_id;
+        values_by_id.reserve(graph.values.size());
+        operations_by_id.reserve(graph.operations.size());
+        for (const auto& value : graph.values)
+            if (!values_by_id.emplace(value.id, &value).second)
+                return std::nullopt;
+        for (const auto& operation : graph.operations)
+            if (!operations_by_id.emplace(operation.id, &operation).second)
+                return std::nullopt;
+
+        std::unordered_set<GlobalDfgId> blocks_after_call;
+        std::deque<GlobalDfgId> after_call_worklist;
+        for (const auto edge_id : call_block->successors) {
+            const auto edge = edges_by_id.find(edge_id);
+            if (edge == edges_by_id.end() || !edge->second->destination)
+                return std::nullopt;
+            after_call_worklist.push_back(*edge->second->destination);
+        }
+        while (!after_call_worklist.empty()) {
+            const auto block_id = after_call_worklist.front();
+            after_call_worklist.pop_front();
+            if (!blocks_after_call.insert(block_id).second)
+                continue;
+            if (const auto successors = local_successors.find(block_id); successors != local_successors.end())
+                after_call_worklist.insert(after_call_worklist.end(), successors->second.begin(),
+                                           successors->second.end());
         }
 
-        // Read-only copies into unique space preserve the queried machine register. They are accepted even under
-        // branch guards because their only writes stay in temporary storage and all control routes reconverge.
+        /// Traces a branch operand through local SSA so a summary never ignores control that depends on its result.
+        /// @param initial_value SSA value consumed as the CBRANCH condition.
+        /// @return True when the value is missing, exceeds the proof bound, or depends on this call's returned slice.
+        const auto depends_on_returned_call_effect = [&](GlobalDfgId initial_value) {
+            std::vector<GlobalDfgId> pending{initial_value};
+            std::unordered_set<GlobalDfgId> visited_values;
+            std::unordered_set<GlobalDfgId> visited_operations;
+            while (!pending.empty()) {
+                const auto value_id = pending.back();
+                pending.pop_back();
+                if (!visited_values.insert(value_id).second)
+                    continue;
+                const auto value = values_by_id.find(value_id);
+                if (value == values_by_id.end())
+                    return true;
+                if (value->second->kind == GlobalDfgValueKind::call_effect &&
+                    value->second->call_site == std::optional<GlobalDfgCallSiteId>{boundary.id} &&
+                    value->second->storage && storage_overlaps(*value->second->storage, location.storage))
+                    return true;
+                pending.insert(pending.end(), value->second->inputs.begin(), value->second->inputs.end());
+                if (value->second->defining_operation) {
+                    const auto definition = operations_by_id.find(*value->second->defining_operation);
+                    if (definition == operations_by_id.end())
+                        return true;
+                    if (visited_operations.insert(definition->first).second)
+                        pending.insert(pending.end(), definition->second->inputs.begin(),
+                                       definition->second->inputs.end());
+                }
+                if (visited_values.size() + visited_operations.size() > maximum_return_relay_proof_items)
+                    return true;
+            }
+            return false;
+        };
+
+        // Read-only copies into unique space preserve the queried machine register. Their SSA links also let the
+        // guard-dependency proof distinguish harmless local conditions from tests of the child return value.
         std::uint64_t transparent_unique_copy_count{};
-        std::uint64_t reconvergent_branch_count{};
+        std::uint64_t branch_operation_count{};
         for (const auto& operation : graph.operations) {
-            if (operation.id == boundary.operation || operation.id == return_operation->id)
+            if (operation.id == boundary.operation || return_operation_ids.contains(operation.id))
                 continue;
             switch (operation.low_pcode.opcode) {
                 case PcodeOpcode::branch:
                 case PcodeOpcode::cbranch:
-                    if (!blocks_that_reach_call.contains(operation.parent_block))
+                    if (operation.low_pcode.opcode == PcodeOpcode::cbranch &&
+                        blocks_after_call.contains(operation.parent_block) &&
+                        (operation.inputs.size() < 2U || depends_on_returned_call_effect(operation.inputs[1])))
                         return std::nullopt;
-                    ++reconvergent_branch_count;
+                    ++branch_operation_count;
                     break;
                 case PcodeOpcode::copy:
                     if (!operation.low_pcode.output || operation.low_pcode.output->space.name() != "unique" ||
                         operation.low_pcode.inputs.size() != 1U ||
                         operation.low_pcode.inputs.front().size != operation.low_pcode.output->size ||
-                        std::ranges::any_of(return_operation->low_pcode.inputs, [&](const StorageLocation& input) {
-                            return storage_overlaps(input, *operation.low_pcode.output);
+                        std::ranges::any_of(return_operation_ids, [&](GlobalDfgId return_id) {
+                            const auto return_operation = operations_by_id.find(return_id);
+                            return return_operation == operations_by_id.end() ||
+                                std::ranges::any_of(return_operation->second->low_pcode.inputs,
+                                    [&](const StorageLocation& input) {
+                                        return storage_overlaps(input, *operation.low_pcode.output);
+                                    });
                         }) ||
                         std::ranges::any_of(call_operation->low_pcode.inputs, [&](const StorageLocation& input) {
                             return storage_overlaps(input, *operation.low_pcode.output);
@@ -9340,10 +9400,93 @@ private:
             }
         }
 
+        // Enumerate only the post-call CFG suffix. Pre-call predicates do not select among return values because
+        // every entry route executes this call; post-call predicates are retained for each exact RETURN route.
+        std::unordered_map<GlobalDfgId, std::vector<const GlobalDfgCfgEdge*>> outgoing_edges;
+        outgoing_edges.reserve(local_successors.size());
+        for (const auto& edge : graph.cfg_edges)
+            if (edge.source != 0U)
+                outgoing_edges[edge.source].push_back(&edge);
+        struct PostCallRouteState final {
+            /// Next local block whose post-call continuation is being inspected.
+            GlobalDfgId block{};
+            /// Conjunction of exact local edge guards accumulated since the nested call.
+            std::string guard{"true"};
+        };
+        std::vector<PostCallRouteState> post_call_routes;
+        const auto first_call_edge = edges_by_id.find(call_block->successors.front());
+        if (first_call_edge == edges_by_id.end() || !first_call_edge->second->destination ||
+            first_call_edge->second->guard_expression.starts_with("unknown"))
+            return std::nullopt;
+        post_call_routes.push_back(PostCallRouteState{
+            *first_call_edge->second->destination, first_call_edge->second->guard_expression});
+        std::vector<std::string> return_route_guards;
+        std::size_t route_work_item_count{};
+        constexpr std::size_t maximum_post_call_route_work_items = 256U;
+        constexpr std::size_t maximum_post_call_route_alternatives = 8U;
+        while (!post_call_routes.empty()) {
+            if (++route_work_item_count > maximum_post_call_route_work_items)
+                return std::nullopt;
+            auto route = std::move(post_call_routes.back());
+            post_call_routes.pop_back();
+            if (route.guard == "false")
+                continue;
+            if (return_block_ids.contains(route.block)) {
+                return_route_guards.push_back(std::move(route.guard));
+                if (return_route_guards.size() > maximum_post_call_route_alternatives)
+                    return std::nullopt;
+                continue;
+            }
+            const auto edges = outgoing_edges.find(route.block);
+            if (edges == outgoing_edges.end() || edges->second.empty())
+                return std::nullopt;
+            for (auto edge = edges->second.rbegin(); edge != edges->second.rend(); ++edge) {
+                const auto& guard = (*edge)->guard_expression;
+                if (guard.starts_with("unknown"))
+                    return std::nullopt;
+                if (guard == "false")
+                    continue;
+                auto next_guard = guard == "true" ? route.guard
+                                                   : route.guard == "true"
+                                                         ? guard
+                                                         : conjoin_guard_expressions(route.guard + " && " + guard);
+                if (next_guard.starts_with("unknown"))
+                    return std::nullopt;
+                post_call_routes.push_back(PostCallRouteState{*(*edge)->destination, std::move(next_guard)});
+                if (post_call_routes.size() + return_route_guards.size() > maximum_post_call_route_alternatives)
+                    return std::nullopt;
+            }
+        }
+        if (return_route_guards.empty())
+            return std::nullopt;
+        const auto post_call_route_count = return_route_guards.size();
+        std::ranges::sort(return_route_guards);
+        return_route_guards.erase(std::unique(return_route_guards.begin(), return_route_guards.end()),
+                                  return_route_guards.end());
+        std::string post_call_guard{"true"};
+        if (!std::ranges::contains(return_route_guards, "true")) {
+            if (return_route_guards.size() == 1U) {
+                post_call_guard = return_route_guards.front();
+            } else {
+                post_call_guard = "(";
+                for (const auto& guard : return_route_guards) {
+                    if (post_call_guard.size() + guard.size() + 4U > 512U)
+                        return std::nullopt;
+                    if (post_call_guard.size() > 1U)
+                        post_call_guard += " || ";
+                    post_call_guard += guard;
+                }
+                post_call_guard += ")";
+            }
+        }
+
         // The rendered operation guards can remain unknown after a syntactically complete branch diamond. The
-        // structural proof above is stronger here: every complete CFG path executes this call and the sole return.
-        return ProvenReturnRelay{&boundary, transparent_unique_copy_count, reconvergent_branch_count,
-                                 static_cast<std::uint64_t>(proof_work_item_count)};
+        // structural proof and exact post-call edge enumeration cover each return route without erasing guards.
+        return ProvenReturnRelay{&boundary, transparent_unique_copy_count, branch_operation_count,
+                                 static_cast<std::uint64_t>(proof_work_item_count),
+                                 static_cast<std::uint64_t>(return_operation_ids.size()),
+                                 static_cast<std::uint64_t>(post_call_route_count),
+                                 static_cast<std::uint64_t>(route_work_item_count), std::move(post_call_guard)};
     }
 
     /// Resolves a complete chain of exact call/return relays without recursive host-stack growth.
@@ -9381,12 +9524,20 @@ private:
             LocatedCall continuation;
             /// Sole exhaustive target selected at this exact boundary.
             std::string target_key;
+            /// Post-call guard that selects the local RETURN route for this target body.
+            std::string post_call_guard{"true"};
         };
         std::vector<ReturnRelayFrame> frames;
-        frames.push_back(ReturnRelayFrame{call, initial_targets.front()});
+        frames.push_back(ReturnRelayFrame{call, initial_targets.front(), first_relay->post_call_guard});
         std::uint64_t transparent_unique_copy_count = first_relay->transparent_unique_copy_count;
-        std::uint64_t reconvergent_branch_count = first_relay->reconvergent_branch_count;
+        std::uint64_t branch_operation_count = first_relay->branch_operation_count;
         std::uint64_t local_proof_work_item_count = first_relay->local_proof_work_item_count;
+        std::uint64_t return_site_count = first_relay->return_site_count;
+        std::uint64_t post_call_route_count = first_relay->post_call_route_count;
+        std::uint64_t post_call_route_work_item_count = first_relay->post_call_route_work_item_count;
+        std::size_t return_route_guard_bytes = first_relay->post_call_guard == "true"
+                                                   ? 0U
+                                                   : first_relay->post_call_guard.size() + 7U;
         std::set<std::string> visited_call_sites{call.boundary->id};
         LocatedCall current = locate_call_locked(first_relay->boundary->id);
         std::size_t work_states = 1U;
@@ -9425,7 +9576,8 @@ private:
             std::vector<bool> compact_guard_routes;
             compact_guard_routes.reserve(result.alternatives.size());
             for (const auto& alternative : result.alternatives) {
-                const auto leaf_guard_bytes = alternative.guard == "true" ? 0U : alternative.guard.size() + 4U;
+                const auto leaf_guard_bytes = return_route_guard_bytes +
+                    (alternative.guard == "true" ? 0U : alternative.guard.size() + 4U);
                 const bool compact_this_guard = target_route_exceeds_render_budget ||
                     leaf_guard_bytes > maximum_rendered_guard_bytes ||
                     rendered_target_guard_bytes > maximum_rendered_guard_bytes -
@@ -9436,6 +9588,11 @@ private:
             for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
                 for (std::size_t index = 0U; index < result.alternatives.size(); ++index) {
                     auto& alternative = result.alternatives[index];
+                    if (frame->post_call_guard != "true")
+                        alternative.guard = alternative.guard == "true"
+                                                ? frame->post_call_guard
+                                                : conjoin_guard_expressions(alternative.guard + " && " +
+                                                                            frame->post_call_guard);
                     if (!compact_guard_routes[index]) {
                         const auto target_guard = "target(" + frame->target_key + ")";
                         alternative.guard = alternative.guard == "true"
@@ -9483,10 +9640,16 @@ private:
                            static_cast<std::int64_t>(frames.size()));
             span.attribute("recode.global_dfg.return_relay.transparent_unique_copy_count",
                            static_cast<std::int64_t>(transparent_unique_copy_count));
-            span.attribute("recode.global_dfg.return_relay.reconvergent_branch_count",
-                           static_cast<std::int64_t>(reconvergent_branch_count));
+            span.attribute("recode.global_dfg.return_relay.branch_operation_count",
+                           static_cast<std::int64_t>(branch_operation_count));
             span.attribute("recode.global_dfg.return_relay.local_proof_work_item_count",
                            static_cast<std::int64_t>(local_proof_work_item_count));
+            span.attribute("recode.global_dfg.return_relay.return_site_count",
+                           static_cast<std::int64_t>(return_site_count));
+            span.attribute("recode.global_dfg.return_relay.post_call_route_count",
+                           static_cast<std::int64_t>(post_call_route_count));
+            span.attribute("recode.global_dfg.return_relay.post_call_route_work_item_count",
+                           static_cast<std::int64_t>(post_call_route_work_item_count));
             span.attribute("recode.global_dfg.return_relay.work_states", static_cast<std::int64_t>(work_states));
             span.attribute("recode.global_dfg.return_relay.guard_route_compacted", guard_route_compacted);
             span.attribute("recode.global_dfg.return_relay.outcome", outcome);
@@ -9499,10 +9662,16 @@ private:
                                                        static_cast<std::int64_t>(frames.size())},
                                       telemetry::Field{"recode.global_dfg.return_relay.transparent_unique_copy_count",
                                                        static_cast<std::int64_t>(transparent_unique_copy_count)},
-                                      telemetry::Field{"recode.global_dfg.return_relay.reconvergent_branch_count",
-                                                       static_cast<std::int64_t>(reconvergent_branch_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.branch_operation_count",
+                                                       static_cast<std::int64_t>(branch_operation_count)},
                                       telemetry::Field{"recode.global_dfg.return_relay.local_proof_work_item_count",
                                                        static_cast<std::int64_t>(local_proof_work_item_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.return_site_count",
+                                                       static_cast<std::int64_t>(return_site_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.post_call_route_count",
+                                                       static_cast<std::int64_t>(post_call_route_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.post_call_route_work_item_count",
+                                                       static_cast<std::int64_t>(post_call_route_work_item_count)},
                                       telemetry::Field{"recode.global_dfg.return_relay.work_states",
                                                        static_cast<std::int64_t>(work_states)},
                                       telemetry::Field{"recode.global_dfg.return_relay.outcome",
@@ -9511,6 +9680,36 @@ private:
                                                        result.incomplete_reason.empty() ? "complete"
                                                                                         : result.incomplete_reason}});
             return std::optional<GlobalDfgResolutionResult>{std::move(result)};
+        };
+
+        /// Records why an otherwise valid summary declined to compose its readable local return guards.
+        /// @param outcome Stable bounded reason identifying the guard-composition limit.
+        /// @return Empty optional so the general recursive-reference resolver can preserve its own result.
+        const auto fallback_for_guard_budget = [&](std::string_view outcome)
+            -> std::optional<GlobalDfgResolutionResult> {
+            span.attribute("recode.global_dfg.return_relay.frame_count",
+                           static_cast<std::int64_t>(frames.size()));
+            span.attribute("recode.global_dfg.return_relay.return_site_count",
+                           static_cast<std::int64_t>(return_site_count));
+            span.attribute("recode.global_dfg.return_relay.post_call_route_count",
+                           static_cast<std::int64_t>(post_call_route_count));
+            span.attribute("recode.global_dfg.return_relay.post_call_route_work_item_count",
+                           static_cast<std::int64_t>(post_call_route_work_item_count));
+            span.attribute("recode.global_dfg.return_relay.outcome", outcome);
+            span.result("fallback");
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Iterative return-relay summary yielded to the reference resolver",
+                           std::array{telemetry::Field{"recode.global_dfg.return_relay.frame_count",
+                                                       static_cast<std::int64_t>(frames.size())},
+                                      telemetry::Field{"recode.global_dfg.return_relay.return_site_count",
+                                                       static_cast<std::int64_t>(return_site_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.post_call_route_count",
+                                                       static_cast<std::int64_t>(post_call_route_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.post_call_route_work_item_count",
+                                                       static_cast<std::int64_t>(post_call_route_work_item_count)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.outcome",
+                                                       std::string{outcome}}});
+            return std::nullopt;
         };
 
         while (true) {
@@ -9549,11 +9748,21 @@ private:
                 const auto candidate = functions_.find(targets.front());
                 if (candidate != functions_.end()) {
                     if (const auto nested_relay = proven_return_relay_locked(*candidate->second, location)) {
+                        const auto nested_guard_bytes = nested_relay->post_call_guard == "true"
+                                                            ? 0U
+                                                            : nested_relay->post_call_guard.size() + 7U;
+                        if (nested_guard_bytes > 512U -
+                                                     std::min(return_route_guard_bytes, std::size_t{512U}))
+                            return fallback_for_guard_budget("return_guard_route_budget");
+                        return_route_guard_bytes += nested_guard_bytes;
                         visited_call_sites.insert(current.boundary->id);
-                        frames.push_back(ReturnRelayFrame{current, targets.front()});
+                        frames.push_back(ReturnRelayFrame{current, targets.front(), nested_relay->post_call_guard});
                         transparent_unique_copy_count += nested_relay->transparent_unique_copy_count;
-                        reconvergent_branch_count += nested_relay->reconvergent_branch_count;
+                        branch_operation_count += nested_relay->branch_operation_count;
                         local_proof_work_item_count += nested_relay->local_proof_work_item_count;
+                        return_site_count += nested_relay->return_site_count;
+                        post_call_route_count += nested_relay->post_call_route_count;
+                        post_call_route_work_item_count += nested_relay->post_call_route_work_item_count;
                         ++work_states;
                         current = locate_call_locked(nested_relay->boundary->id);
                         continue;
@@ -9575,6 +9784,12 @@ private:
                 leaf_active_calls.insert(frame.continuation.boundary->id);
             leaf_active_calls.insert(current.boundary->id);
             auto leaf = resolve_call_output_locked(current, location, leaf_policy, leaf_active_calls, 0U);
+            if (std::ranges::any_of(leaf.alternatives, [&](const auto& alternative) {
+                    const auto leaf_guard_bytes = alternative.guard == "true" ? 0U : alternative.guard.size() + 4U;
+                    return leaf_guard_bytes > 512U -
+                                                 std::min(return_route_guard_bytes, std::size_t{512U});
+                }))
+                return fallback_for_guard_budget("return_guard_expression_budget");
             const GlobalDfgNodeRef leaf_boundary{current.graph->function, current.graph->graph_version,
                                                  current.boundary->operation, true};
             for (auto& alternative : leaf.alternatives) {

@@ -1715,6 +1715,20 @@ companion: it requires the post-call branch predicates and exact recursive-refer
 general resolver path. This adds a narrow nonrecursive branch-summary case; it does not implement branch-specific
 returns, the shared recursive value/memory SCC lattice, widening, or certification invalidation, so P8 remains open.
 
+2026-10-19 P8 continuation: the bounded return-relay proof now also handles acyclic post-call routing and multiple
+terminal RETURN sites when the requested return slice is not read by any post-call branch condition. It enumerates
+the exact local CFG suffix after the unique nested call, rejects unresolved edges and route-budget overflow, and
+retains the OR of every returning route's edge guards on the returned value. All relay effects remain restricted to
+branch operations and full-width writes to unique space; an SSA dependency from a post-call condition to this call's
+return value declines the summary and preserves the recursive-reference path. The focused fixtures differentially
+check one reconvergent post-call diamond, two guarded RETURN sites, the result-dependent negative, exact leaf identity,
+matched provenance, and span route counters. The multi-return case generates a dedicated local/interprocedural
+report. This is still a bounded acyclic relay optimization, not G06's shared recursive value/memory SCC solver,
+widening, or certification invalidation; P8 remains open. This supersedes the preceding note's reference-only
+post-call-diamond boundary: independent post-call predicates are now summarized exactly, while a branch that reads
+the requested returned register remains on the general resolver path. The multi-return fixture snapshots RCX to a
+unique temporary before CALL so its two terminal guards are demonstrably independent of the child result.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections
