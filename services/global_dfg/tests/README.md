@@ -38,6 +38,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental
   publication, no-return state changes, removal, a typed no-return edge, and telemetry; `BatchNoReturnTargetsAreOrderIndependentAndAliasConservative`
   checks complete-catalog batch building, portable reload, and a returning alias that must keep continuation open.
+  `KnownNoReturnCallRetainsExceptionalHandlerWithoutNormalContinuation` also requires aggregate batch telemetry to
+  count its separately typed exceptional and terminal no-return edges; target-driven caller rebuilds report the
+  rebuilt no-return edge count on the enclosing `build_function` span, where per-function stage spans are suppressed.
   Context tests distinguish incomplete predicate
   interpretation from missing CFG route coverage: known tag atoms on an enumerated path can reject an incompatible
   caller, while an untyped disjunction remains Unknown. The scale case builds more than one million combined

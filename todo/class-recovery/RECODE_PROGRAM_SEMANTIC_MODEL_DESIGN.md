@@ -1631,7 +1631,17 @@ Relevant test anchors include `VtableDiscoveryUnlocksMoreDiscovery`, `NewMayTarg
 - [ ] Differential-test raw versus generated summaries.
 - [ ] Add deterministic widening/certification invalidation and no cyclic self-support.
 - [x] Derive alias-safe no-return CFG routes for direct `CALL` and exact constant-target `CALLIND`; computed indirect targets and open target sets remain conservative.
-- [ ] Add explicit exceptional/noreturn capability G10 and conservative unsupported transfers.
+- [x] Add explicit exceptional/noreturn capability G10 and conservative unsupported transfers for the modeled transfer subset.
+
+2026-10-19 P8/G10 capability checkpoint: the bounded transfer contract is covered across Global DFG and semantic-model
+fixtures. Provider-supplied exceptional successors retain an explicit `exceptional` edge beside a normal call
+continuation; installed exact no-return targets suppress only normal returns and produce typed terminal edges; direct
+and exact constant-target indirect updates rebuild dependent callers; computed targets and conflicting aliases retain
+fallthrough. Unsupported terminal operations remain open CFG frontiers, and relay summaries decline exceptional/tail
+transfer shapes. Aggregate-only batch and dependent-rebuild spans now retain exceptional/no-return edge counts without
+per-function stage-span fan-out. Focused Global DFG tests and S3.8 semantic report tests pass in VERIFY mode. This
+closes only the explicit capability and conservative-frontier subitem: language-specific unwind reasoning, unknown
+handler predicates, and general machine-alias transfer profiles remain unsupported and must stay conservative.
 
 2026-10-19 P8 progress: the existing exact relay accelerator now also recognizes unguarded, full-width `COPY` reads into
 unique temporaries after the sole nested call. It admits only two-block CALL/RETURN bodies with no additional blocks,

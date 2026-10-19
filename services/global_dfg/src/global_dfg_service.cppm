@@ -1971,6 +1971,7 @@ public:
         auto graph = std::make_shared<const GlobalDfgLocalGraph>(std::move(*built));
         std::vector<GlobalDfgFunctionInput> revised_dependent_inputs;
         std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> revised_dependent_graphs;
+        std::size_t no_return_dependent_terminal_edge_count{};
         revised_dependent_inputs.reserve(dependent_inputs.size());
         revised_dependent_graphs.reserve(dependent_inputs.size());
         for (auto dependent_input : dependent_inputs) {
@@ -1986,6 +1987,11 @@ public:
                                           dependent_graph.error());
                 return std::unexpected(dependent_graph.error());
             }
+            // Dependent graphs suppress detailed stage spans, so retain the route count on this publication span.
+            no_return_dependent_terminal_edge_count += static_cast<std::size_t>(std::ranges::count_if(
+                dependent_graph->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+                    return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+                }));
             revised_dependent_inputs.push_back(std::move(dependent_input));
             revised_dependent_graphs.push_back(
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
@@ -2020,6 +2026,8 @@ public:
                        static_cast<std::int64_t>(invalidated_target_set_count));
         span.attribute("recode.global_dfg.no_return_dependent_graph_count",
                        static_cast<std::int64_t>(revised_dependent_graphs.size()));
+        span.attribute("recode.global_dfg.no_return_dependent_terminal_edge_count",
+                       static_cast<std::int64_t>(no_return_dependent_terminal_edge_count));
         span.attribute("recode.global_dfg.calling_convention_profile",
                        graph->calling_convention_profile
                            ? bounded_telemetry_label(graph->calling_convention_profile->id)
@@ -2036,6 +2044,8 @@ public:
                                                    static_cast<std::int64_t>(invalidated_target_set_count)},
                                   telemetry::Field{"recode.global_dfg.no_return_dependent_graph_count",
                                                    static_cast<std::int64_t>(revised_dependent_graphs.size())},
+                                  telemetry::Field{"recode.global_dfg.no_return_dependent_terminal_edge_count",
+                                                   static_cast<std::int64_t>(no_return_dependent_terminal_edge_count)},
                                   telemetry::Field{"recode.global_dfg.calling_convention_profile",
                                                    graph->calling_convention_profile
                                                        ? bounded_telemetry_label(graph->calling_convention_profile->id)
@@ -2074,6 +2084,20 @@ public:
         }
         staged_inputs.reserve(inputs.size());
         staged_graphs.reserve(inputs.size());
+        std::size_t batch_exceptional_control_edge_count{};
+        std::size_t batch_non_returning_edge_count{};
+        /// Accumulates only the bounded transfer categories needed to explain aggregate-only batch publication.
+        /// @param graph Newly staged or dependent graph whose local transfer facts are being summarized.
+        /// @return No value; updates the counters that will be emitted once on the enclosing batch span and log.
+        const auto accumulate_transfer_edge_counts = [&](const GlobalDfgLocalGraph& graph) {
+            // One edge pass keeps aggregate observability proportional to graph construction, not a second scan.
+            for (const auto& edge : graph.cfg_edges) {
+                if (edge.transfer_kind == GlobalDfgControlTransferKind::exceptional)
+                    ++batch_exceptional_control_edge_count;
+                else if (edge.transfer_kind == GlobalDfgControlTransferKind::non_returning)
+                    ++batch_non_returning_edge_count;
+            }
+        };
         for (const auto& input : inputs) {
             const auto key = function_key(input.function.key);
             if (!staged_keys.insert(key).second) {
@@ -2128,6 +2152,7 @@ public:
                                           built.error());
                 return std::unexpected(built.error());
             }
+            accumulate_transfer_edge_counts(*built);
             staged_inputs.push_back(std::move(revision_input));
             staged_graphs.push_back(std::make_shared<const GlobalDfgLocalGraph>(std::move(*built)));
         }
@@ -2147,6 +2172,7 @@ public:
                                           dependent_graph.error());
                 return std::unexpected(dependent_graph.error());
             }
+            accumulate_transfer_edge_counts(*dependent_graph);
             revised_dependent_inputs.push_back(std::move(dependent_input));
             revised_dependent_graphs.push_back(
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
@@ -2182,6 +2208,10 @@ public:
                        static_cast<std::int64_t>(invalidated_target_set_count));
         span.attribute("recode.global_dfg.no_return_dependent_graph_count",
                        static_cast<std::int64_t>(revised_dependent_graphs.size()));
+        span.attribute("recode.global_dfg.batch_exceptional_control_edge_count",
+                       static_cast<std::int64_t>(batch_exceptional_control_edge_count));
+        span.attribute("recode.global_dfg.batch_non_returning_edge_count",
+                       static_cast<std::int64_t>(batch_non_returning_edge_count));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(target_snapshot_version_));
         span.attribute("recode.global_dfg.batch_result", "published");
@@ -2191,6 +2221,10 @@ public:
                                                    static_cast<std::int64_t>(staged_graphs.size())},
                                   telemetry::Field{"recode.global_dfg.no_return_dependent_graph_count",
                                                    static_cast<std::int64_t>(revised_dependent_graphs.size())},
+                                  telemetry::Field{"recode.global_dfg.batch_exceptional_control_edge_count",
+                                                   static_cast<std::int64_t>(batch_exceptional_control_edge_count)},
+                                  telemetry::Field{"recode.global_dfg.batch_non_returning_edge_count",
+                                                   static_cast<std::int64_t>(batch_non_returning_edge_count)},
                                   telemetry::Field{"recode.global_dfg.invalidated_call_target_set_count",
                                                    static_cast<std::int64_t>(invalidated_target_set_count)}});
         return staged_graphs;

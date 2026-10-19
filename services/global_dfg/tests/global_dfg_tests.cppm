@@ -1222,21 +1222,34 @@ TEST(GlobalDfgLocalGraph, KnownNoReturnCallRetainsExceptionalHandlerWithoutNorma
     EXPECT_TRUE((*caller_graph)->has_unmodeled_control_flow)
         << "The unknown exception condition must remain visible as an unresolved control fact.";
 
-    // Aggregate CFG telemetry must count both the exceptional route and the call's non-returning target evidence.
-    const auto cfg_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
-        return span.name == "global_dfg.build_cfg" &&
-               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
-                   return field.key == "recode.global_dfg.non_returning_call_count" &&
-                          std::holds_alternative<std::int64_t>(field.value) &&
-                          std::get<std::int64_t>(field.value) == 1;
-               });
+    // Batch publication deliberately suppresses per-function stage spans, so verify its bounded aggregate instead.
+    const auto batch_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        if (span.name != "global_dfg.service.build_functions")
+            return false;
+        const bool aggregate_stage_policy = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.batch_stage_telemetry" &&
+                   std::holds_alternative<std::string>(field.value) &&
+                   std::get<std::string>(field.value) == "aggregate_only";
+        });
+        const bool published_both_graphs = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.batch_graph_count" &&
+                   std::holds_alternative<std::int64_t>(field.value) &&
+                   std::get<std::int64_t>(field.value) == 2;
+        });
+        const bool counted_exception_and_terminal_edges =
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.batch_exceptional_control_edge_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.batch_non_returning_edge_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+        return aggregate_stage_policy && published_both_graphs && counted_exception_and_terminal_edges;
     });
-    ASSERT_NE(cfg_span, spans.spans().end());
-    EXPECT_TRUE(std::ranges::any_of(cfg_span->attributes, [](const telemetry::Field& field) {
-        return field.key == "recode.global_dfg.exceptional_control_edge_count" &&
-               std::holds_alternative<std::int64_t>(field.value) &&
-               std::get<std::int64_t>(field.value) == 1;
-    }));
+    ASSERT_NE(batch_span, spans.spans().end())
+        << "Batch telemetry must summarize exceptional and terminal routes without emitting one CFG span per graph.";
 
     const auto snapshot = service.save_portable_snapshot();
     ASSERT_TRUE(snapshot);
@@ -1527,15 +1540,24 @@ TEST(GlobalDfgLocalGraph, KnownConstantIndirectNoReturnTargetRebuildsCallerConse
     });
     ASSERT_NE(terminal, (*rebuilt)->cfg_edges.end());
     ASSERT_NE(std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-                  if (span.name != "global_dfg.build_cfg")
+                  if (span.name != "global_dfg.service.build_function")
                       return false;
-                  return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
-                      return field.key == "recode.global_dfg.non_returning_call_count" &&
-                             std::holds_alternative<std::int64_t>(field.value) &&
-                             std::get<std::int64_t>(field.value) == 1;
-                  });
+                  const bool rebuilt_one_caller = std::ranges::any_of(
+                      span.attributes, [](const telemetry::Field& field) {
+                          return field.key == "recode.global_dfg.no_return_dependent_graph_count" &&
+                                 std::holds_alternative<std::int64_t>(field.value) &&
+                                 std::get<std::int64_t>(field.value) == 1;
+                      });
+                  const bool counted_one_terminal_route = std::ranges::any_of(
+                      span.attributes, [](const telemetry::Field& field) {
+                          return field.key == "recode.global_dfg.no_return_dependent_terminal_edge_count" &&
+                                 std::holds_alternative<std::int64_t>(field.value) &&
+                                 std::get<std::int64_t>(field.value) == 1;
+                      });
+                  return rebuilt_one_caller && counted_one_terminal_route;
               }),
-              spans.spans().end()) << "The indirect terminal transfer must remain visible in the CFG build span.";
+              spans.spans().end())
+        << "The target update must aggregate the rebuilt caller and its terminal route without restoring per-function CFG spans.";
 
     noreturn.function.no_return = false;
     ASSERT_TRUE(service.build_function(noreturn));

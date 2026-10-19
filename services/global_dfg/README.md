@@ -10,7 +10,10 @@ once after atomic publication. Direct calls can resolve regardless of batch inpu
 `recode.global_dfg.batch_result` to distinguish an empty successful no-op from a batch that published graph bodies;
 both outcomes retain the bounded success class for metric aggregation. Batch construction records one aggregate
 `global_dfg.service.build_functions` span and suppresses per-function stage spans/logs so trace volume stays bounded;
-single-function construction keeps detailed builder-stage instrumentation for diagnosis. Consumers can use
+the aggregate span reports `batch_exceptional_control_edge_count` and `batch_non_returning_edge_count` across staged
+and dependent graphs. Single-function construction keeps detailed builder-stage instrumentation for diagnosis, while
+a target-driven dependent rebuild reports `no_return_dependent_terminal_edge_count` on the enclosing publication span.
+Consumers can use
 `get_function_inventory_page`
 to enumerate bounded function metadata without copying
 or retaining graph-body handles. The first page captures target and machine-data revisions; its continuation cursor
@@ -75,6 +78,8 @@ byte provenance. Graphs also derive a typed non-returning call edge when an exac
 installed, every function identity
 at that entry is explicitly marked no-return, and no residual target remains. Batch loads and target returnability
 updates re-evaluate direct callers atomically; indirect calls and ambiguous entry aliases keep their normal route.
+Aggregate publication telemetry retains the exceptional and non-returning route counts even when per-function CFG
+stage spans are suppressed for a batch or target-driven dependent rebuild.
 When a decoded instruction is explicitly terminal but its flow kind has no supported transfer model, the graph keeps
 an `unknown_terminal_transfer` CFG frontier, marks the CFG incomplete, and emits the bounded
 `recode.global_dfg.unsupported_terminal_transfer_count` span attribute plus an aggregate debug log. A disconnected
