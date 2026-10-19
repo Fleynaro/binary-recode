@@ -17,6 +17,9 @@ iterative summary with the recursive reference and documents the accepted-copy c
 The paired [fallback report](interprocedural/UnsafeReturnRelayAliasesStayOnGeneralResolver.md) shows why partial-width
 copies, computed temporary values, and writes to RAX stay on the general resolver; each result is compared with the
 recursive reference and visualized from the caller's observed return effect.
+The [body-replacement report](interprocedural/ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition.md)
+captures a same-identity callee replacement: a previously eligible full-width unique COPY relay is replaced by a
+body that writes RAX, and the unchanged caller resolves the new graph revision without reusing the stale summary.
 
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a

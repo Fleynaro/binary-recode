@@ -1649,6 +1649,16 @@ that none emits the iterative relay-summary span. Its report starts from each re
 show the returned values and the fallback route. The P8 shared recursive value/memory SCC solver and remaining gate
 are still open.
 
+2026-10-19 P8 continuation: `ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition` now verifies source-graph
+revision invalidation for the return-relay proof. It first queries a wrapper with a harmless full-width COPY into
+unique space, then republishes the same function identity with an RAX write. The unchanged caller resolves the new
+revision's exact RAX producer through the general resolver, emits no relay-summary span, and matches the
+`recursive_reference` result. The paired
+[`ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition`](../../services/global_dfg/tests/reports/interprocedural/ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition.md)
+report renders the post-replacement DFG and both traversal directions. This adds direct graph-revision invalidation
+coverage alongside existing call-target-overlay invalidation; it does not implement general recursive value/memory
+SCC solving or widening, so P8 remains open.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

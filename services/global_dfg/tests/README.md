@@ -123,6 +123,10 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   Its negative companion rejects partial-width copies, computed aliases and local RAX writes from the shortcut;
   each result remains on the general resolver and is compared field-for-field with the recursive reference. See
   [the fallback report](reports/interprocedural/UnsafeReturnRelayAliasesStayOnGeneralResolver.md).
+  `ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition` first proves a full-width temporary-copy relay,
+  replaces its body at the same function identity with a local RAX write, and verifies that the unchanged caller
+  resolves the new graph revision and no longer emits the stale summary. Its [report](reports/interprocedural/ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition.md)
+  shows the post-mutation route and exact producer.
   Target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
   compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
   CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for

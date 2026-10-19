@@ -1825,6 +1825,168 @@ TEST(GlobalDfgReturnRelaySummaries, RejectsPartialComputedAndRegisterWritingCopy
         false, {}, {}, std::move(return_origins), true);
 }
 
+/// Ensures replacing a callee body invalidates the proof shape used by an earlier return-relay query.
+/// The first wrapper revision is a valid transparent unique-copy relay; the replacement writes RAX after its child
+/// returns. Re-querying the unchanged caller must expose the replacement definition and must not reuse stale proof.
+TEST(GlobalDfgReturnRelaySummaries, ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition) {
+    constexpr std::uint64_t leaf_entry = 0x2f1800U;
+    constexpr std::uint64_t relay_entry = 0x2f1900U;
+    constexpr std::uint64_t caller_entry = 0x2f1a00U;
+    constexpr std::uint64_t leaf_constant = 0x6b2dU;
+    constexpr std::uint64_t replacement_constant = 0x7719U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto relay_temporary = storage("unique", relay_entry + 0x20U, 8U);
+    const auto caller_observation = storage("unique", caller_entry + 0x20U, 8U);
+
+    /// Rebuilds the exact same function identity with either a transparent read or a real architectural return write.
+    /// @param overwrite_return Whether this revision writes the child result's RAX after the call.
+    /// @return Portable Low P-code input for the requested relay revision.
+    const auto make_relay = [&](bool overwrite_return) {
+        LowPcodeFixture relay{"revisioned_return_relay", relay_entry};
+        relay.call(leaf_entry);
+        relay.emit(operation(PcodeOpcode::copy, relay_temporary, {rax}));
+        if (overwrite_return)
+            relay.emit(operation(PcodeOpcode::copy, rax, {storage("const", replacement_constant, 8U)}));
+        relay.return_from_function();
+        return relay.finish();
+    };
+
+    LowPcodeFixture leaf_fixture{"revisioned_return_leaf", leaf_entry};
+    leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", leaf_constant, 8U)}));
+    leaf_fixture.return_from_function();
+    const auto leaf_input = leaf_fixture.finish();
+    const auto initial_relay_input = make_relay(false);
+    LowPcodeFixture caller_fixture{"revisioned_return_caller", caller_entry};
+    caller_fixture.call(relay_entry);
+    caller_fixture.emit(operation(PcodeOpcode::copy, caller_observation, {rax}));
+    caller_fixture.return_from_function();
+    const auto caller_input = caller_fixture.finish();
+
+    GlobalDataFlowService service;
+    const std::array initial_functions{leaf_input, initial_relay_input, caller_input};
+    const auto initial_publication = service.build_functions(initial_functions);
+    ASSERT_TRUE(initial_publication);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    const auto initial_relay_graph = service.get_local_graph(initial_relay_input.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(initial_relay_graph);
+    const auto* caller_call = find_direct_call(**caller_graph, relay_entry);
+    ASSERT_NE(caller_call, nullptr);
+
+    std::optional<GlobalDfgResolutionResult> initial_result;
+    bool initial_summary_observed{};
+    {
+        telemetry::SpanCaptureScope summary_capture;
+        const auto result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+        ASSERT_TRUE(result);
+        initial_result = *result;
+        initial_summary_observed = std::ranges::any_of(summary_capture.spans(), [](const auto& captured) {
+            return captured.name == "global_dfg.solve_return_relay_chain" && captured.outcome == "ok";
+        });
+    }
+    ASSERT_TRUE(initial_summary_observed)
+        << "The original CALL/COPY-unique/RETURN body must be certified as a safe transparent relay.";
+    ASSERT_FALSE(initial_result->has_unresolved_remainder) << initial_result->incomplete_reason;
+    ASSERT_EQ(initial_result->alternatives.size(), 1U);
+    EXPECT_EQ(initial_result->alternatives.front().value.function,
+              std::optional<FunctionKey>{leaf_input.function.key});
+    const auto previous_revision = (*initial_relay_graph)->graph_version;
+
+    // Replacing the graph at the same entry keeps the caller boundary stable but must retract the old relay proof.
+    const auto replacement_relay_input = make_relay(true);
+    const auto replacement_publication = service.build_function(replacement_relay_input);
+    ASSERT_TRUE(replacement_publication);
+    const auto replacement_relay_graph = service.get_local_graph(replacement_relay_input.function.key);
+    const auto current_leaf_graph = service.get_local_graph(leaf_input.function.key);
+    ASSERT_TRUE(replacement_relay_graph);
+    ASSERT_TRUE(current_leaf_graph);
+    EXPECT_NE((*replacement_relay_graph)->graph_version, previous_revision);
+    const auto replacement_output = std::ranges::find_if((*replacement_relay_graph)->values,
+                                                          [&](const auto& value) {
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rax ||
+            !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*replacement_relay_graph)->operations,
+                                                  *value.defining_operation, &GlobalDfgOperation::id);
+        return definition != (*replacement_relay_graph)->operations.end() &&
+               definition->low_pcode.opcode == PcodeOpcode::copy &&
+               definition->low_pcode.inputs.size() == 1U &&
+               definition->low_pcode.inputs.front().space.name() == "const" &&
+               definition->low_pcode.inputs.front().offset == replacement_constant;
+    });
+    ASSERT_NE(replacement_output, (*replacement_relay_graph)->values.end());
+
+    std::optional<GlobalDfgResolutionResult> replacement_result;
+    bool stale_summary_observed{};
+    {
+        telemetry::SpanCaptureScope summary_capture;
+        const auto result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+        ASSERT_TRUE(result);
+        replacement_result = *result;
+        stale_summary_observed = std::ranges::any_of(summary_capture.spans(), [](const auto& captured) {
+            return captured.name == "global_dfg.solve_return_relay_chain";
+        });
+    }
+    ASSERT_FALSE(stale_summary_observed)
+        << "A changed return-state definition must invalidate the previous exact relay shape certificate.";
+    ASSERT_FALSE(replacement_result->has_unresolved_remainder) << replacement_result->incomplete_reason;
+    ASSERT_EQ(replacement_result->alternatives.size(), 1U);
+    const auto& replacement_value = replacement_result->alternatives.front().value;
+    EXPECT_EQ(replacement_value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(replacement_value.function, std::optional<FunctionKey>{replacement_relay_input.function.key});
+    EXPECT_EQ(replacement_value.graph_version, (*replacement_relay_graph)->graph_version);
+    EXPECT_EQ(replacement_value.value_id, std::optional<GlobalDfgId>{replacement_output->id});
+    EXPECT_NE(replacement_value.function, initial_result->alternatives.front().value.function)
+        << "The old leaf result must not survive as the replacement body's returned value.";
+
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(reference);
+    ASSERT_EQ(reference->alternatives.size(), replacement_result->alternatives.size());
+    EXPECT_EQ(reference->has_unresolved_remainder, replacement_result->has_unresolved_remainder);
+    EXPECT_EQ(reference->incomplete_reason, replacement_result->incomplete_reason);
+    EXPECT_EQ(reference->alternatives.front().value.function, replacement_value.function);
+    EXPECT_EQ(reference->alternatives.front().value.graph_version, replacement_value.graph_version);
+    EXPECT_EQ(reference->alternatives.front().value.value_id, replacement_value.value_id);
+    EXPECT_EQ(reference->alternatives.front().guard, replacement_result->alternatives.front().guard);
+    EXPECT_EQ(reference->alternatives.front().certainty, replacement_result->alternatives.front().certainty);
+    EXPECT_EQ(reference->alternatives.front().provenance, replacement_result->alternatives.front().provenance);
+
+    const auto current_caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(current_caller_graph);
+    const auto* current_caller_call = find_direct_call(**current_caller_graph, relay_entry);
+    ASSERT_NE(current_caller_call, nullptr);
+    const auto call_effect = std::ranges::find_if((*current_caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == current_caller_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(call_effect, (*current_caller_graph)->values.end());
+    const std::array traversal_origins{GlobalDfgSliceOrigin{
+        caller_input.function.key, call_effect->id, false, (*current_caller_graph)->graph_version}};
+    report::verify_function_report(
+        service, "ReplacedRelayBodyInvalidatesSummaryAndUsesNewReturnDefinition",
+        "The caller first resolves a CALL/COPY-unique/RETURN wrapper whose full-width temporary read qualifies for "
+        "an iterative relay summary. The wrapper body is then replaced at the same function identity with a real "
+        "RAX write after its nested call. The unchanged caller call site must use the new graph revision, retract "
+        "the stale relay proof, and resolve the replacement RAX producer exactly.",
+        {{caller_input, *current_caller_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t revisioned_return_caller(void) {\n    return revisioned_return_relay();\n}"},
+         {replacement_relay_input, *replacement_relay_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t revisioned_return_relay(void) {\n    (void)revisioned_return_leaf();\n"
+          "    // The replacement body writes its own return register after the child call.\n"
+          "    return 0x7719;\n}"},
+         {leaf_input, *current_leaf_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t revisioned_return_leaf(void) { return 0x6b2d; }"}},
+        {"The first graph revision qualifies for a full-width unique-copy relay summary.",
+         "The replacement retains the same function identity but has a distinct graph revision.",
+         "The replacement's RAX COPY is the exact result returned to the unchanged caller.",
+         "The accelerated query matches the recursive reference after graph replacement.",
+         "No stale iterative relay span is emitted for the replacement body."},
+        false, {}, {}, std::vector<GlobalDfgSliceOrigin>{traversal_origins.front()}, true);
+}
+
 /// Ensures an exact call/return cycle without any grounded producer remains Unknown instead of supporting itself.
 TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicSelfSupport) {
     constexpr std::uint64_t function_a_entry = 0x2f0000U;
