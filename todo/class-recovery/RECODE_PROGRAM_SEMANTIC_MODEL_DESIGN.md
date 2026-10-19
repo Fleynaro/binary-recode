@@ -1659,6 +1659,15 @@ report renders the post-replacement DFG and both traversal directions. This adds
 coverage alongside existing call-target-overlay invalidation; it does not implement general recursive value/memory
 SCC solving or widening, so P8 remains open.
 
+2026-10-19 P8 continuation: the recursive memory-preservation cache now has a complementary source-revision
+invalidation regression. A two-function no-write SCC first proves that caller bytes survive under a shallow call-depth
+policy and reuses its completed cache entry. The test then republishes one SCC member at the same function identity
+with a reachable STORE, verifies that the dependency signature causes a fresh non-cache-hit solve, and requires an
+explicit Unknown memory effect instead of the previous exact preservation answer. The existing target-overlay
+mutation assertion remains after this source-body mutation, so both sources of SCC dependency change are covered.
+This validates invalidation of the current boolean memory-preservation certificate; it does not implement the
+missing shared recursive value/memory output lattice or general recursive-value fixed point.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

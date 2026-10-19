@@ -5359,8 +5359,8 @@ TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
 }
 
 /// Verifies recursive call cycles preserve caller memory only when every reachable SCC member is write-free.
-/// The positive case must converge despite a shallow call-depth bound; the negative case rejects a cycle containing
-/// one local STORE so an apparent recursive fixed point cannot justify reusing caller bytes.
+/// The positive case must converge despite a shallow call-depth bound; source replacement and target mutation must
+/// invalidate that proof, while a cycle containing one local STORE cannot reuse caller bytes.
 TEST(GlobalDfgMemory, RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown) {
     constexpr std::uint64_t read_first_entry = 0x4b00U;
     constexpr std::uint64_t read_second_entry = 0x4b10U;
@@ -5473,6 +5473,33 @@ TEST(GlobalDfgMemory, RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUn
     EXPECT_FALSE(cached_preserved->has_unresolved_remainder) << cached_preserved->incomplete_reason;
     EXPECT_GT(cached_preserved->summary_cache_hits, 0U)
         << "A completed recursive no-write fact should be reused under the same graph and target revisions";
+
+    const auto previous_second_member = service.get_local_graph(inputs[1U].function.key);
+    ASSERT_TRUE(previous_second_member);
+    // A body edit inside the already summarized closure must change its dependency signature even though all
+    // callers and call-target rows stay fixed. The rebuilt member writes the queried bytes before recurring.
+    const auto revised_second_member = make_member("recursive_read_second", read_second_entry,
+                                                   read_first_entry, true);
+    ASSERT_TRUE(service.build_function(revised_second_member));
+    const auto updated_second_member = service.get_local_graph(revised_second_member.function.key);
+    ASSERT_TRUE(updated_second_member);
+    EXPECT_NE((*updated_second_member)->graph_version, (*previous_second_member)->graph_version);
+    telemetry::SpanCaptureScope source_revision_spans;
+    const auto after_body_change = service.resolve_call_output(read_call, memory_location, shallow_policy);
+    ASSERT_TRUE(after_body_change);
+    EXPECT_TRUE(after_body_change->has_unresolved_remainder)
+        << "A STORE introduced in the revised SCC member must retract the cached exact caller-memory result.";
+    EXPECT_TRUE(std::ranges::any_of(after_body_change->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The changed recursive writer must leave an explicit possible-clobber alternative.";
+    EXPECT_TRUE(std::ranges::any_of(source_revision_spans.spans(), [](const auto& span) {
+        if (span.name != "global_dfg.solve_recursive_memory_preservation")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.memory_summary.cache_hit" &&
+                   std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+        });
+    })) << "The mutated closure must be re-solved instead of accepting its prior cached certificate.";
 
     const auto clobbered = service.resolve_call_output(write_call, memory_location, shallow_policy);
     ASSERT_TRUE(clobbered);

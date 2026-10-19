@@ -29,6 +29,9 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   keeps both the unresolved clobber and old-value route, and interprocedural caller/callee stores compose through one
   revision-pinned overlay. `GlobalDfgMemory.DiamondJoinRetainsBothGuardedStores` runs the same two-path memory query
   with semantic region coordinates and requires both values to retain their distinct CFG predicates.
+  `GlobalDfgMemory.RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown` also replaces a member body in
+  an already cached no-write SCC with a reachable STORE and requires the graph-revision dependency signature to
+  invalidate the prior preservation result before separately checking call-target mutation.
   `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
   through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
