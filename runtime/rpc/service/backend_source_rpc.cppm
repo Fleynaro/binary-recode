@@ -223,6 +223,7 @@ public:
     /// @return Canonical generated file inventory and current function-generation progress.
     [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false) {
         telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        const auto source_tree_started_at = std::chrono::steady_clock::now();
         if (!context_.project_state.facade) {
             span.result("no_project");
             return object({{"rootRelativePath", "recode"},
@@ -472,7 +473,15 @@ public:
                     context_.source_state.repository.set_generated_global_symbols(symbols);
                     return generated_global_file(symbols);
                 }};
+        const auto inventory_prepare_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                       std::chrono::steady_clock::now() - source_tree_started_at)
+                                                       .count();
+        const auto publish_started_at = std::chrono::steady_clock::now();
         const auto tree = source::GeneratedSourceTreeService::publish(context);
+        const auto publish_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - publish_started_at)
+                                            .count();
+        const auto finalize_started_at = std::chrono::steady_clock::now();
         if (function_generation_allowed && manifest_current) {
             for (const auto& function : context_.query_state.functions)
                 context_.source_state.materialized_function_ids.insert(function.key.entity.value());
@@ -493,7 +502,35 @@ public:
             for (const auto& function : context_.query_state.functions)
                 context_.source_state.materialized_function_ids.insert(function.key.entity.value());
         }
+        const auto finalize_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - finalize_started_at)
+                                             .count();
+        const auto total_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - source_tree_started_at)
+                                          .count();
+        const auto output_file_count = static_cast<std::int64_t>(tree.at("files").array().size());
+        span.attribute("recode.source.tree.inventory_prepare_elapsed_us", inventory_prepare_elapsed_us);
+        span.attribute("recode.source.tree.publish_elapsed_us", publish_elapsed_us);
+        span.attribute("recode.source.tree.finalize_elapsed_us", finalize_elapsed_us);
+        span.attribute("recode.source.tree.total_elapsed_us", total_elapsed_us);
+        span.attribute("recode.source.tree.output_file_count", output_file_count);
         span.result(generation_state);
+        // Preserve aggregate phase timings in logs because a source-tree trace can exceed the collector's span budget.
+        telemetry::log(telemetry::Severity::debug, "source",
+                       "Generated source tree request completed",
+                       std::array{telemetry::Field{"recode.source.tree.inventory_prepare_elapsed_us",
+                                                   inventory_prepare_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.publish_elapsed_us", publish_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.finalize_elapsed_us", finalize_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.total_elapsed_us", total_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.function_count",
+                                                   static_cast<std::int64_t>(context_.query_state.functions.size())},
+                                  telemetry::Field{"recode.source.tree.type_count",
+                                                   static_cast<std::int64_t>(types.size())},
+                                  telemetry::Field{"recode.source.tree.type_file_count",
+                                                   static_cast<std::int64_t>(type_files.size())},
+                                  telemetry::Field{"recode.source.tree.output_file_count", output_file_count},
+                                  telemetry::Field{"recode.source.tree.generation_state", generation_state}});
         return tree;
     }
 
@@ -1612,18 +1649,12 @@ public:
         return signature;
     }
 
-    /// Resolves the same analyzed-or-decompiled prototype for metadata and snapshot schema preparation.
-    /// @param function Canonical analyzed function whose ABI is required by a consumer.
-    /// @return Stored signature, recovered signature from decompiler C, or no value when neither is available.
-    /// @throws Exceptions propagated by the project's decompiler future when source recovery fails unexpectedly.
+    /// Returns an already stored ABI without making a metadata lookup wait for native decompilation.
+    /// @param function Canonical function snapshot whose known signature is requested.
+    /// @return An analyzed or user-assigned signature, or no value when the function ABI is unknown.
     [[nodiscard]] std::optional<core::FunctionSignature>
-    effective_function_signature(const core::FunctionSnapshot& function) const {
-        if (function.signature || !context_.project_state.facade)
-            return function.signature;
-        const auto decompiled = context_.project_state.facade->decompile(function.key).get();
-        if (!decompiled || decompiled->c_source.empty())
-            return std::nullopt;
-        return function_signature_for_source(function, decompiled->c_source);
+    known_function_signature(const core::FunctionSnapshot& function) const {
+        return function.signature;
     }
 
     /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.

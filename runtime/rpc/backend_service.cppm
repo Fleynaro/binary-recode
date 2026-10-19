@@ -561,8 +561,8 @@ private:
                 .validated_snapshot_trace = [this](std::string_view value) {
                     return validated_snapshot_trace(value);
                 },
-                .effective_function_signature = [this](const core::FunctionSnapshot& function) {
-                    return source_rpc_.effective_function_signature(function);
+                .known_function_signature = [this](const core::FunctionSnapshot& function) {
+                    return source_rpc_.known_function_signature(function);
                 },
                 .instruction_processor_context = [this] { return instruction_processor_context(); },
             }}
@@ -918,12 +918,17 @@ private:
         });
     }
 
-    /// Converts one native function into metadata used by source, listing, and prototype editing views.
+    /// Converts one native function into fast metadata for source, listing, and prototype editing views.
     /// @param function Canonical function snapshot to describe.
-    /// @return JSON metadata whose parameter names include active process-local rename overlays.
+    /// @return JSON metadata whose parameter names include active process-local rename overlays and whose unknown ABI
+    /// is represented by an ephemeral zero-parameter void prototype.
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
+        telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "rpc"};
         auto result = function_summary(function).object();
-        auto signature = source_rpc_.effective_function_signature(function);
+        auto signature = source_rpc_.known_function_signature(function);
+        const bool signature_is_known = signature.has_value();
+        span.attribute("recode.function.signature_status", signature_is_known ? "known" : "default_void");
         // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
@@ -932,8 +937,11 @@ private:
                     rename != source_state_.variable_renames.end())
                     signature->parameters[index].name = rename->second.second;
             }
-        result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
-        result.emplace("returnType", signature ? source_rpc_.type_name_for_id(signature->return_type.value()) : "unknown");
+        const std::string function_name = function.name.empty() ? function.key.entity.value() : function.name;
+        result.emplace("signature", signature ? function_signature_text(function_name, *signature)
+                                              : "void " + function_name + "()");
+        result.emplace("returnType",
+                       signature ? source_rpc_.type_name_for_id(signature->return_type.value()) : std::string{"void"});
         result.emplace("namespace", function.namespace_name);
         if (signature) {
             result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
@@ -959,6 +967,19 @@ private:
                             {"displayType", source_rpc_.type_name_for_id(parameter.type.value())}}));
             }
             result.emplace("prototype", function_prototype_value(*signature));
+        } else {
+            // Metadata display must stay nonblocking when analysis has no ABI; keep this placeholder out of project
+            // state so it cannot masquerade as an analyzed or user-assigned signature later.
+            result.emplace("prototype", object({{"returnTypeId", "type.void"},
+                                                 {"returnTypeName", "void"},
+                                                 {"parameters", JsonValue::Array{}},
+                                                 {"comment", ""},
+                                                 {"callingConvention", "unknown"},
+                                                 {"compilerSpecId", ""},
+                                                 {"varargs", false},
+                                                 {"noReturn", false},
+                                                 {"inline", false},
+                                                 {"thisCall", false}}));
         }
         result.emplace("parameters", std::move(parameters));
         JsonValue::Array locals;
@@ -968,6 +989,9 @@ private:
                                      {"typeId", variable.type.value()},
                                      {"displayType", source_rpc_.type_name_for_id(variable.type.value())}}));
         result.emplace("locals", std::move(locals));
+        span.attribute("recode.function.metadata.parameter_count",
+                       static_cast<std::int64_t>(signature ? signature->parameters.size() : 0U));
+        span.result(signature_is_known ? "known_signature" : "default_void_signature");
         return JsonValue{std::move(result)};
     }
 

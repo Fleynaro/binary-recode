@@ -376,10 +376,11 @@ public:
         append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                           root, root / "types", type_extensions, active_type_paths, true));
         span.attribute("recode.source_tree.type_count", static_cast<std::int64_t>(type_count));
-        span.attribute("recode.source_tree.type_stage_duration_ms",
-                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        const auto type_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                std::chrono::steady_clock::now() - type_stage_started_at)
-                                               .count()));
+                                               .count();
+        span.attribute("recode.source_tree.type_stage_duration_ms",
+                       static_cast<double>(type_stage_elapsed_us) / 1000.0);
 
         const auto globals_root = root / "globals";
         const auto global_stage_started_at = std::chrono::steady_clock::now();
@@ -410,6 +411,9 @@ public:
                                 {"entityId", "global-file.default"},
                                 {"entityName", "default"},
                                 {"language", "cpp"}}));
+        const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - global_stage_started_at)
+                                                 .count();
 
         std::set<std::string> active_function_paths;
         std::size_t function_files_reused{};
@@ -488,20 +492,22 @@ public:
                                     {"entityName", function.name},
                                     {"language", "cpp"}}));
         }
-
+        const auto function_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                   std::chrono::steady_clock::now() - function_stage_started_at)
+                                                   .count();
         span.attribute("recode.source_tree.global_stage_duration_ms",
-                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                               std::chrono::steady_clock::now() - global_stage_started_at)
-                                               .count()));
+                       static_cast<double>(global_stage_elapsed_us) / 1000.0);
         span.attribute("recode.source_tree.function_stage_duration_ms",
-                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                               std::chrono::steady_clock::now() - function_stage_started_at)
-                                               .count()));
+                       static_cast<double>(function_stage_elapsed_us) / 1000.0);
 
+        const auto manifest_stage_started_at = std::chrono::steady_clock::now();
         if (!context.function_materialization_pending && context.function_generation.errors.empty()) {
             failure_stage = "manifest";
             GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions);
         }
+        const auto manifest_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                   std::chrono::steady_clock::now() - manifest_stage_started_at)
+                                                   .count();
 
         JsonValue::Array generation_errors;
         for (const auto& generation_error : context.function_generation.errors)
@@ -524,13 +530,34 @@ public:
         span.attribute("recode.source_tree.file_count", static_cast<std::int64_t>(files.size()));
         span.attribute("recode.source_tree.function_generation_error_count",
                        static_cast<std::int64_t>(context.function_generation.errors.size()));
-        span.attribute("recode.source_tree.total_duration_ms",
-                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                               std::chrono::steady_clock::now() - started_at)
-                                               .count()));
+        const auto total_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - started_at)
+                                          .count();
+        span.attribute("recode.source_tree.manifest_stage_duration_ms",
+                       static_cast<double>(manifest_stage_elapsed_us) / 1000.0);
+        span.attribute("recode.source_tree.total_duration_ms", static_cast<double>(total_elapsed_us) / 1000.0);
         span.result(!context.function_generation.errors.empty() ? "partial"
                       : context.function_materialization_pending      ? "pending"
                                                                       : "complete");
+        // Keep phase totals queryable when thousands of nested model reads crowd detailed spans out of a trace.
+        telemetry::log(telemetry::Severity::debug, "source",
+                       "Generated source tree publication stages completed",
+                       std::array{telemetry::Field{"recode.source.tree.type_stage_elapsed_us", type_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.global_stage_elapsed_us", global_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.function_stage_elapsed_us",
+                                                   function_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.manifest_stage_elapsed_us",
+                                                   manifest_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.total_elapsed_us", total_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.type_count", static_cast<std::int64_t>(type_count)},
+                                  telemetry::Field{"recode.source.tree.type_file_count",
+                                                   static_cast<std::int64_t>(context.type_files.size())},
+                                  telemetry::Field{"recode.source.tree.function_count",
+                                                   static_cast<std::int64_t>(context.functions.size())},
+                                  telemetry::Field{"recode.source.tree.output_file_count",
+                                                   static_cast<std::int64_t>(files.size())},
+                                  telemetry::Field{"recode.source.tree.removed_file_count",
+                                                   static_cast<std::int64_t>(removed_files.size())}});
         return object({{"rootRelativePath", "recode"},
                        {"rootPath", root.generic_string()},
                        {"sourceVersion", static_cast<std::int64_t>(context.source_version)},

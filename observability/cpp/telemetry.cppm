@@ -109,7 +109,7 @@ struct CapturedSpanRecord final {
     std::string outcome;
     /// Monotonic wall-clock duration in milliseconds.
     double duration_ms{};
-    /// Decompiler, function, result, and error attributes retained under a fixed per-span cap.
+    /// RPC, decompiler, function, result, and error attributes retained under a fixed per-span cap.
     std::vector<Field> attributes;
 };
 
@@ -1252,13 +1252,14 @@ struct SpanState {
     }
 };
 
-/// Retains only bounded decompiler-facing fields while an in-memory span test is active.
+/// Retains only bounded RPC and analysis diagnostics while an in-memory span test is active.
 /// @param span Span state that owns the record until its destructor captures it.
 /// @param field Attribute to retain for the test assertion.
 void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
     if (!span.capture_enabled || active_span_capture_state == nullptr)
         return;
-    if (!(field.key.starts_with("recode.decompiler.") || field.key.starts_with("recode.function.") ||
+    if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.decompiler.") ||
+          field.key.starts_with("recode.function.") ||
           field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
         return;
     try {

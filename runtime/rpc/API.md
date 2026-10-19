@@ -70,13 +70,14 @@ The JSON boundary accepts only the four JSON whitespace bytes (space, tab, carri
     "__recode": {
       "operation_id": "op_example",
       "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-      "tracestate": "vendor=value"
+      "tracestate": "vendor=value",
+      "client_send_unix_ms": 1792434225791
     }
   }
 }
 ```
 
-The optional `tracestate` is omitted when empty. The local `rpc-agent.bat` client sends an operation ID without inventing a `traceparent`, so the real backend emits a visible root `rpc.server` span. Instrumented callers should pass their actual W3C `traceparent`/`tracestate`; backend spans then remain children of the caller's exported trace. The response keeps the typed method payload in `result` and adds a bounded `recode` envelope extension:
+The optional `tracestate` is omitted when empty. Instrumented extension callers also send `client_send_unix_ms`; the backend compares it with its wall clock and records a bounded client-to-backend elapsed time on the RPC span and completion log. This diagnostic timestamp is optional, ignored by method handlers, and excluded when it is malformed, in the future, or more than one day old. The local `rpc-agent.bat` client sends an operation ID without inventing a `traceparent` or client timestamp, so the real backend emits a visible root `rpc.server` span. Instrumented callers should pass their actual W3C `traceparent`/`tracestate`; backend spans then remain children of the caller's exported trace. The response keeps the typed method payload in `result` and adds a bounded `recode` envelope extension:
 
 ```json
 {

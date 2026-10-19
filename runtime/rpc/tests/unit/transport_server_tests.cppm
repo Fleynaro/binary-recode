@@ -1,5 +1,5 @@
-// Module purpose: Checks framed transport separation, request dispatch errors, write classification, and operation telemetry metadata.
-// It covers the stdio transport and server boundary complementary to HTTP parsing and authentication tests.
+// Module purpose: This test module verifies framed stdio transport behavior and the shared JSON-RPC dispatch boundary,
+// including response correlation, error mapping, mutation notifications, and bounded request telemetry.
 module;
 
 #include <gtest/gtest.h>
@@ -7,6 +7,7 @@ module;
 export module recode.runtime.rpc.tests.transport_server;
 
 import recode.runtime.rpc.tests;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -203,6 +204,47 @@ TEST(RuntimeRpcServer, DirectDispatchReturnsTelemetryMetadata) {
     EXPECT_EQ(failure->at("recode").at("operation_id").string(), "op_rpc_http_test");
     EXPECT_EQ(failure->at("recode").at("trace_id").string(), "4bf92f3577b34da6a3ce929d0e0e4736");
     EXPECT_TRUE(output.str().empty());
+}
+
+/// Confirms an older client timestamp becomes bounded dispatch-age telemetry without changing the RPC result.
+/// The test creates a timestamp 500 ms in the past and captures the shared HTTP-style server span directly, avoiding
+/// any real transport wait; the assertion proves callers can separate caller-to-backend delay from handler time.
+TEST(RuntimeRpcServer, MeasuresClientToBackendDispatchAgeFromReservedMetadata) {
+    std::istringstream input;
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    Server server{transport, [](std::string_view method, const JsonValue&) -> JsonValue {
+                      if (method != "echo")
+                          throw RpcError{-32601, "unknown method"};
+                      return object({{"ready", true}});
+                  }};
+    const auto client_send_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count() -
+                                    500;
+    const auto request = object(
+        {{"jsonrpc", "2.0"},
+         {"id", std::int64_t{17}},
+         {"method", "echo"},
+         {"params", object({{"__recode", object({{"client_send_unix_ms", client_send_unix_ms}})}})}});
+
+    recode::observability::telemetry::SpanCaptureScope captured_spans;
+    const auto response = server.process(request, "http");
+
+    ASSERT_TRUE(response.has_value());
+    EXPECT_TRUE(response->at("result").at("ready").boolean());
+    const auto server_span = std::ranges::find_if(captured_spans.spans(), [](const auto& captured) {
+        return captured.name == "rpc.server";
+    });
+    ASSERT_NE(server_span, captured_spans.spans().end());
+    const auto elapsed_attribute = std::ranges::find_if(server_span->attributes, [](const auto& field) {
+        return field.key == "recode.rpc.client_to_backend_elapsed_ms";
+    });
+    ASSERT_NE(elapsed_attribute, server_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(elapsed_attribute->value));
+    EXPECT_GE(std::get<std::int64_t>(elapsed_attribute->value), 400);
+    EXPECT_LT(std::get<std::int64_t>(elapsed_attribute->value), 5'000);
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests
