@@ -102,6 +102,22 @@ private:
         context_.refresh_model(preserve_source_artifacts);
     }
 
+    /// Selects the model query whose SQLite readers are already pinned for this backend revision.
+    /// @return Current immutable project query, or the live facade query before the backend has built a current pin.
+    /// A matching revision lets Listing reuse its existing SQLite readers; a stale pin must not hide recent type edits.
+    [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> type_lookup_query() const {
+        const auto& pinned_query = context_.query_state.project_query;
+        if (pinned_query) {
+            if (!context_.project_state.facade)
+                return pinned_query;
+            const auto live_query = context_.project_state.facade->query();
+            if (!live_query || live_query->current_revision() != pinned_query->current_revision())
+                return live_query;
+            return pinned_query;
+        }
+        return context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+    }
+
     /// Reads one durable entity timestamp while keeping project query ownership in BackendService.
     /// @param id Stable canonical entity identity whose last-modified timestamp is requested.
     /// @return Durable timestamp, or zero for legacy/non-projected entities as defined by the backend callback.
@@ -1906,8 +1922,9 @@ public:
     /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        const auto query = type_lookup_query();
+        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return query ? query->data_type(type_id) : std::nullopt;
         };
         return TypeRendering::source_spelling(id, resolver);
     }
@@ -1917,8 +1934,9 @@ public:
     /// @param declarator Name or abstract declarator to place in the generated declaration.
     /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
     [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        const auto query = type_lookup_query();
+        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return query ? query->data_type(type_id) : std::nullopt;
         };
         return TypeRendering::source_declaration(id, std::move(declarator), resolver);
     }
@@ -1926,8 +1944,9 @@ public:
     /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        const auto query = type_lookup_query();
+        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return query ? query->data_type(type_id) : std::nullopt;
         };
         return TypeRendering::display_name(id, resolver);
     }

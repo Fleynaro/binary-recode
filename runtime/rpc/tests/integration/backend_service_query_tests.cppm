@@ -22,6 +22,7 @@ import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
+import recode.observability.telemetry;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
 import recode.runtime.storage.cache_budget;
@@ -491,6 +492,27 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "does not identify");
     expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
                      "require");
+}
+
+/// Verifies rendering one bounded Listing page reuses its pinned SQLite query for function data-type names.
+TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTypeNames) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    recode::observability::telemetry::SpanCaptureScope captured_spans;
+    const auto page = service().handle(
+        "listing/range", object({{"imageId", image_id()}, {"startPosition", std::int64_t{0}},
+                                 {"count", std::int64_t{512}}}));
+
+    ASSERT_FALSE(page.at("entries").array().empty());
+    const auto function_header_count = std::ranges::count_if(page.at("entries").array(), [](const auto& entry) {
+        return entry.at("kind").string() == "function-header";
+    });
+    ASSERT_GT(function_header_count, 0U) << "the page must exercise function return-type rendering";
+    const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_projection.query_snapshot";
+    });
+    // A fresh snapshot per rendered function serializes Listing against other RPCs; the pinned revision needs none.
+    EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
 }
 
 /// Verifies dense analyzed binaries retain instruction rows when concurrent work consumes part of the listing cache.

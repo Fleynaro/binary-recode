@@ -1264,14 +1264,26 @@ private:
 
     /// Converts one native function into a listing function metadata object.
     /// @param function Function identity or snapshot to process.
-    [[nodiscard]] JsonValue listing_function(const core::FunctionSnapshot& function) const {
+    /// @param type_name_cache Request-scoped names shared by the function headers in one bounded Listing page.
+    [[nodiscard]] JsonValue listing_function(
+        const core::FunctionSnapshot& function,
+        std::unordered_map<std::string, std::string>& type_name_cache) const {
+        std::string return_type{"unknown"};
+        if (function.signature) {
+            const auto& type_id = function.signature->return_type.value();
+            const auto [cached, inserted] = type_name_cache.try_emplace(type_id);
+            // Listing pages commonly repeat a small set of return types; hydrate each stable type identity once.
+            if (inserted)
+                cached->second = source_rpc_.type_name_for_id(type_id);
+            return_type = cached->second;
+        }
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
             {"signature",
              function.signature ? function_signature_text(function.name, *function.signature) : function.name},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
-            {"returnType", function.signature ? source_rpc_.type_name_for_id(function.signature->return_type.value()) : "unknown"},
+            {"returnType", std::move(return_type)},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},
@@ -2080,6 +2092,7 @@ private:
     /// Builds listing endpoints from pinned canonical snapshots, process-local state, and bounded query callbacks.
     /// @return Request-local Listing service whose callbacks stay on the currently pinned project revision.
     [[nodiscard]] ListingRpcService listing_rpc_service() {
+        std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
             query_state_.instruction_positions, query_state_.instruction_index_by_address,
@@ -2089,7 +2102,9 @@ private:
             [this](const JsonValue& params) { source_rpc_.validate_image(params); },
             [](std::string_view value) { return parse_address(value); },
             [](const core::Address& value) { return address_string(value); },
-            [this](const core::FunctionSnapshot& function) { return listing_function(function); },
+            [this, type_name_cache = std::move(type_name_cache)](const core::FunctionSnapshot& function) mutable {
+                return listing_function(function, type_name_cache);
+            },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
                 return instruction_value(instruction, owner);
             },
