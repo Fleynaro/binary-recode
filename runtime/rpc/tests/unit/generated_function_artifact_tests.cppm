@@ -41,12 +41,16 @@ namespace {
     std::map<std::string, std::string> parameter_symbol_names;
     std::map<std::string, std::string> local_symbol_names;
 
-    // Identity descriptors let the test exercise declaration rendering without a project type database.
-    const auto find_type = [](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-        core::DataTypeDescriptor type;
-        type.id = type_id;
-        type.name = type.id;
-        return type;
+    // Stable test descriptors preserve the production builder's borrowed lookup lifetime without a project database.
+    auto synthetic_types = std::make_shared<std::unordered_map<std::string, core::DataTypeDescriptor>>();
+    const auto find_type = [synthetic_types](std::string_view type_id) -> const core::DataTypeDescriptor* {
+        const auto key = std::string{type_id};
+        auto [entry, inserted] = synthetic_types->try_emplace(key);
+        if (inserted) {
+            entry->second.id = key;
+            entry->second.name = key;
+        }
+        return std::addressof(entry->second);
     };
     // The generated declaration only needs a predictable type token for these scalar test descriptors.
     const auto source_type_declaration = [](std::string_view type_id, std::string declarator) {

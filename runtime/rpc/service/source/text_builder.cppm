@@ -15,8 +15,9 @@ namespace core = recode::core;
 struct GeneratedSourceTextContext final {
     /// Generated files that contain projected data type declarations.
     std::vector<core::DataTypeFileBinding> data_type_files;
-    /// Callback that resolves a data-type identity to its descriptor.
-    std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
+    /// Callback that resolves a data-type identity to a descriptor borrowed from the active query snapshot.
+    /// Returned pointers stay valid only while the snapshot or renderer-owned lookup cache remains alive.
+    std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
     /// Callback that resolves the source-language spelling of a data type.
     std::function<std::string(std::string_view)> source_type_spelling;
     /// Callback that builds a declaration for the selected data type.
@@ -451,7 +452,7 @@ public:
         });
         for (const auto* symbol : ordered_symbols) {
             result += "// <recode-global id=\"" + symbol->id + "\">\nextern ";
-            const auto type = symbol->type_id.empty() ? std::nullopt : context.find_type(symbol->type_id);
+            const auto* type = symbol->type_id.empty() ? nullptr : context.find_type(symbol->type_id);
             if (type && type->kind == core::DataTypeKind::array) {
                 result += context.source_type_spelling(type->element_type) + " " + symbol->name + "[" +
                           std::to_string(type->element_count) + "]";
@@ -517,7 +518,7 @@ public:
         for (const auto& referenced_id : referenced_types) {
             std::set<std::string> visited;
             auto type_id = referenced_id;
-            std::optional<core::DataTypeDescriptor> type;
+            const core::DataTypeDescriptor* type = nullptr;
             // Pointer and array wrapper descriptors have no emitted header; resolve them to the declaration they use.
             while (!type_id.empty() && visited.insert(type_id).second) {
                 type = context.find_type(type_id);

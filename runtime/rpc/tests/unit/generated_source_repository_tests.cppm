@@ -205,7 +205,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, RemovesOnlyStaleFilesAndKeepsActivePat
     EXPECT_FALSE(error) << error.message();
 }
 
-/// Verifies published contents and permissions, plus write, directory, and publication failure diagnostics.
+/// Verifies published contents and permissions, skips identical bytes without opening a temporary file, and reports
+/// write, directory, and publication failures.
 TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFailures) {
     const auto root =
         std::filesystem::temp_directory_path() /
@@ -225,6 +226,27 @@ TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFail
     EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
               std::filesystem::perms::none);
     ASSERT_FALSE(error);
+
+    const auto blocked_temporary_directory = path.string() + ".tmp";
+    std::filesystem::create_directory(blocked_temporary_directory, error);
+    ASSERT_FALSE(error);
+    source::GeneratedSourceRepository::write_generated(path, "int sample() { return 7; }\n", error);
+    EXPECT_FALSE(error) << error.message();
+    EXPECT_TRUE(std::filesystem::is_directory(blocked_temporary_directory));
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::none);
+    ASSERT_FALSE(error);
+    std::filesystem::remove(blocked_temporary_directory, error);
+    ASSERT_FALSE(error);
+
+    source::GeneratedSourceRepository::write_generated(path, "int sample() { return 8; }\n", error);
+    ASSERT_FALSE(error) << error.message();
+    std::ifstream updated_input(path, std::ios::binary);
+    ASSERT_TRUE(updated_input);
+    const std::string updated_contents{std::istreambuf_iterator<char>{updated_input},
+                                       std::istreambuf_iterator<char>()};
+    EXPECT_EQ(updated_contents, "int sample() { return 8; }\n");
+    updated_input.close();
 
     source::GeneratedSourceRepository::make_generated_writable(path, error);
     ASSERT_FALSE(error);

@@ -479,6 +479,26 @@ public:
         if (std::filesystem::exists(path, error)) {
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            // Repeated source-tree reads often produce identical headers; skip their temporary-file and permission
+            // churn when the canonical bytes already match, while preserving the generated-readonly contract.
+            if (generated_file_matches(path, text, error)) {
+                if (error)
+                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+                const auto existing_permissions = std::filesystem::status(path, error).permissions();
+                if (error)
+                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+                constexpr auto writable_permissions = std::filesystem::perms::owner_write |
+                                                     std::filesystem::perms::group_write |
+                                                     std::filesystem::perms::others_write;
+                if ((existing_permissions & writable_permissions) != std::filesystem::perms::none) {
+                    make_generated_readonly(path, error);
+                    if (error)
+                        throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+                }
+                return;
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
             make_generated_writable(path, error);
             if (error)
                 throw RpcError{-32001, "Unable to make generated source writable: " + path.string()};
@@ -640,6 +660,50 @@ public:
     }
 
 private:
+    /// Compares candidate source bytes with an existing generated file using fixed memory regardless of file size.
+    /// @param path Existing generated file whose bytes are checked.
+    /// @param text Candidate UTF-8 contents that would replace the file.
+    /// @param error Receives file-size, open, or read errors; a byte mismatch leaves it clear.
+    /// @return True only when the complete file and candidate contents are identical.
+    [[nodiscard]] static bool generated_file_matches(const std::filesystem::path& path, std::string_view text,
+                                                     std::error_code& error) {
+        error.clear();
+        const auto existing_size = std::filesystem::file_size(path, error);
+        if (error || existing_size != text.size())
+            return false;
+
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            error = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+
+        // A bounded buffer prevents an unchanged large generated function from becoming a duplicate RAM allocation.
+        std::array<char, 16U * 1024U> buffer{};
+        std::size_t offset{};
+        while (offset < text.size()) {
+            const auto chunk_size = std::min(buffer.size(), text.size() - offset);
+            input.read(buffer.data(), static_cast<std::streamsize>(chunk_size));
+            if (input.gcount() != static_cast<std::streamsize>(chunk_size)) {
+                if (input.bad())
+                    error = std::make_error_code(std::errc::io_error);
+                return false;
+            }
+            const auto buffer_end = buffer.begin() + static_cast<std::ptrdiff_t>(chunk_size);
+            const auto text_begin = text.begin() + static_cast<std::ptrdiff_t>(offset);
+            if (!std::equal(buffer.begin(), buffer_end, text_begin))
+                return false;
+            offset += chunk_size;
+        }
+        if (input.peek() != std::char_traits<char>::eof())
+            return false;
+        if (input.bad()) {
+            error = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+        return true;
+    }
+
     /// Couples one immutable artifact to its shared budget charge and optional LRU position.
     /// The shared control block is aliased by returned handles so evicted artifacts remain accounted while in use.
     struct CachedArtifact final {

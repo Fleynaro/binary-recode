@@ -106,9 +106,9 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     ped_pointer.element_type = ped.id;
     types.emplace(ped_pointer.id, ped_pointer);
 
-    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
-        return found == types.end() ? std::nullopt : std::optional{found->second};
+        return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
         core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true,
@@ -261,9 +261,9 @@ TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedField
     host_pointer.element_type = host.id;
     types.emplace(host_pointer.id, host_pointer);
 
-    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
-        return found == types.end() ? std::nullopt : std::optional{found->second};
+        return found == types.end() ? nullptr : std::addressof(found->second);
     };
     const std::vector<core::DataTypeFileBinding> bindings{
         core::DataTypeFileBinding{"type-file.pdb.crt-cached-ptd-host",

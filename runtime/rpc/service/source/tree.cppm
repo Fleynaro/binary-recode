@@ -344,6 +344,10 @@ public:
         JsonValue::Array removed_files;
         std::set<std::string> active_type_paths;
         std::size_t type_count{};
+        std::int64_t type_render_elapsed_us{};
+        std::int64_t type_write_elapsed_us{};
+        std::int64_t type_content_bytes{};
+        std::int64_t type_write_file_count{};
         const auto type_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "type_files";
         for (const auto& file : context.type_files) {
@@ -356,8 +360,20 @@ public:
             }
             active_type_paths.insert(binding.relative_path);
             const auto source_path = root / binding.relative_path;
-            GeneratedSourceRepository::write_generated(
-                source_path, context.render_type_file(file.types, binding.relative_path), error);
+            // Separate deterministic C++ rendering from filesystem publication so one slow boundary cannot hide the
+            // actual source-tree bottleneck inside the aggregate type stage.
+            const auto render_started_at = std::chrono::steady_clock::now();
+            const auto source_text = context.render_type_file(file.types, binding.relative_path);
+            type_render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - render_started_at)
+                                          .count();
+            type_content_bytes += static_cast<std::int64_t>(source_text.size());
+            const auto write_started_at = std::chrono::steady_clock::now();
+            GeneratedSourceRepository::write_generated(source_path, source_text, error);
+            type_write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - write_started_at)
+                                         .count();
+            ++type_write_file_count;
             JsonValue::Array type_ids;
             for (const auto& type : file.types)
                 type_ids.emplace_back(type.id);
@@ -543,6 +559,10 @@ public:
         telemetry::log(telemetry::Severity::debug, "source",
                        "Generated source tree publication stages completed",
                        std::array{telemetry::Field{"recode.source.tree.type_stage_elapsed_us", type_stage_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.type_render_elapsed_us", type_render_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.type_write_elapsed_us", type_write_elapsed_us},
+                                  telemetry::Field{"recode.source.tree.type_content_bytes", type_content_bytes},
+                                  telemetry::Field{"recode.source.tree.type_write_file_count", type_write_file_count},
                                   telemetry::Field{"recode.source.tree.global_stage_elapsed_us", global_stage_elapsed_us},
                                   telemetry::Field{"recode.source.tree.function_stage_elapsed_us",
                                                    function_stage_elapsed_us},

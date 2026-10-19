@@ -304,6 +304,26 @@ public:
             type_files.push_back(source::SourceTreeTypeFile{binding, std::move(bound_types)});
         }
 
+        // The publication pass renders every type file synchronously from this immutable inventory. Borrowed pointers
+        // let every header share one ID index instead of reopening the project query for each referenced field.
+        std::unordered_map<std::string_view, const core::DataTypeDescriptor*> source_tree_types_by_id;
+        source_tree_types_by_id.reserve(types.size());
+        for (const auto& type : types)
+            source_tree_types_by_id.emplace(type.id, &type);
+        const auto find_source_tree_type = [&source_tree_types_by_id](std::string_view id) {
+            const auto found = source_tree_types_by_id.find(id);
+            return found == source_tree_types_by_id.end() ? nullptr : found->second;
+        };
+        const source::GeneratedSourceTextContext source_tree_text_context{
+            .data_type_files = bindings,
+            .find_type = find_source_tree_type,
+            .source_type_spelling = [find_source_tree_type](std::string_view id) {
+                return TypeRendering::source_spelling(id, find_source_tree_type);
+            },
+            .source_type_declaration = [find_source_tree_type](std::string_view id, std::string declarator) {
+                return TypeRendering::source_declaration(id, std::move(declarator), find_source_tree_type);
+            }};
+
         if (manifest_current && !context_.source_state.generation_worker_running) {
             context_.source_state.generation_pending = false;
             context_.source_state.generation_complete = true;
@@ -426,8 +446,9 @@ public:
                                                     context_.source_state.generation_errors.empty(),
             .function_generation = generation,
             .render_type_file =
-                [this](const auto& bound_types, std::string_view relative_path) {
-                    return generated_type_file(bound_types, relative_path);
+                [&source_tree_text_context](const auto& bound_types, std::string_view relative_path) {
+                    return source::GeneratedSourceTextBuilder::render_type_file(
+                        bound_types, relative_path, source_tree_text_context);
                 },
             .prepare_function_artifacts =
                 [this, &pending_functions, &pending_keys, defer_function_materialization, manifest_current] {
@@ -757,17 +778,26 @@ public:
     /// Builds synchronous type lookups for generated-source rendering from the current canonical query.
     [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context() const {
         const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        auto type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
+        type_cache->reserve(64U);
+        const auto find_type = [query, type_cache](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto key = std::string{id};
+            if (const auto found = type_cache->find(key); found != type_cache->end())
+                return found->second ? std::addressof(*found->second) : nullptr;
+            auto descriptor = query ? query->data_type(id) : std::optional<core::DataTypeDescriptor>{};
+            const auto [inserted, unused] = type_cache->emplace(key, std::move(descriptor));
+            static_cast<void>(unused);
+            return inserted->second ? std::addressof(*inserted->second) : nullptr;
+        };
         return source::GeneratedSourceTextContext{
             .data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{},
-            .find_type =
-                [query](std::string_view id) {
-                    return query ? query->data_type(id) : std::optional<core::DataTypeDescriptor>{};
-                },
-            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); },
-            .source_type_declaration =
-                [this](std::string_view id, std::string declarator) {
-                    return source_type_declaration_for_id(id, std::move(declarator));
-                }};
+            .find_type = find_type,
+            .source_type_spelling = [find_type](std::string_view id) {
+                return TypeRendering::source_spelling(id, find_type);
+            },
+            .source_type_declaration = [find_type](std::string_view id, std::string declarator) {
+                return TypeRendering::source_declaration(id, std::move(declarator), find_type);
+            }};
     }
 
     /// Renders all types bound to one readonly header in stable binding order.
@@ -803,14 +833,14 @@ public:
         type_cache->reserve(types.size() + 32U);
         for (const auto& type : types)
             type_cache->try_emplace(type.id, type);
-        const auto find_type = [query, type_cache](std::string_view id)
-            -> std::optional<core::DataTypeDescriptor> {
+        const auto find_type = [query, type_cache](std::string_view id) -> const core::DataTypeDescriptor* {
             const std::string key{id};
             if (const auto found = type_cache->find(key); found != type_cache->end())
-                return found->second;
+                return found->second ? std::addressof(*found->second) : nullptr;
             auto selected = query->data_type(id);
-            type_cache->emplace(key, selected);
-            return selected;
+            const auto [inserted, unused] = type_cache->emplace(key, std::move(selected));
+            static_cast<void>(unused);
+            return inserted->second ? std::addressof(*inserted->second) : nullptr;
         };
 
         std::vector<std::string> pending_type_ids;
