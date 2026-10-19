@@ -3788,6 +3788,24 @@ public:
         std::set<std::string> active_calls;
         auto result = resolve_call_output_locked(call, caller_location, policy, active_calls, 0U);
         apply_unknown_remainder_policy(result, policy);
+        const auto invocation_guard = std::ranges::find_if(
+            result.alternatives, [&](const auto& alternative) {
+                return std::ranges::any_of(alternative.call_context_guards, [&](const auto& context) {
+                    return context.call_site == call.boundary->id;
+                });
+            });
+        const bool caller_guard_available = invocation_guard != result.alternatives.end();
+        const bool caller_guard_complete = caller_guard_available &&
+            std::ranges::any_of(invocation_guard->call_context_guards, [&](const auto& context) {
+                return context.call_site == call.boundary->id && !context.expression.starts_with("unknown");
+            });
+        const bool caller_guard_applied = caller_guard_complete &&
+            std::ranges::any_of(invocation_guard->call_context_guards, [&](const auto& context) {
+                return context.call_site == call.boundary->id && context.expression != "true";
+            });
+        span.attribute("recode.global_dfg.call_context_guard.available", caller_guard_available);
+        span.attribute("recode.global_dfg.call_context_guard.complete", caller_guard_complete);
+        span.attribute("recode.global_dfg.call_context_guard.applied", caller_guard_applied);
         result.graph_version = call.graph->graph_version;
         result.target_snapshot_version = target_snapshot_version_;
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(result.graph_version));
@@ -3795,11 +3813,27 @@ public:
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.alternative_count",
                        static_cast<std::int64_t>(result.alternatives.size()));
+        const auto guarded_invocation_alternative_count = std::ranges::count_if(
+            result.alternatives, [&](const auto& alternative) {
+                return std::ranges::any_of(alternative.call_context_guards, [&](const auto& context) {
+                    return context.call_site == call.boundary->id;
+                });
+            });
+        span.attribute("recode.global_dfg.call_context_guard.alternative_count",
+                       static_cast<std::int64_t>(guarded_invocation_alternative_count));
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result.visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result.summary_cache_hits));
         span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
         span.attribute("recode.global_dfg.unresolved", result.has_unresolved_remainder);
+        if (!caller_guard_complete) {
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Call output retains an unresolved caller path context",
+                           std::array{telemetry::Field{"recode.global_dfg.query.memory_contents",
+                                                       caller_location.memory_contents},
+                                      telemetry::Field{"recode.global_dfg.result_category",
+                                                       std::string{"caller_call_guard_incomplete"}}});
+        }
         const bool convention_filtered = result.incomplete_reason == "storage_is_not_a_return_register";
         span.attribute("recode.global_dfg.calling_convention.filter_applied", convention_filtered);
         span.result(result.has_unresolved_remainder ? "partial" : "ok");
@@ -7084,7 +7118,8 @@ private:
                    current.value.storage == alternative.value.storage && current.guard == alternative.guard &&
                    current.value.detail == alternative.value.detail &&
                    current.value.memory_components == alternative.value.memory_components &&
-                   current.value.memory_reaches_entry == alternative.value.memory_reaches_entry;
+                   current.value.memory_reaches_entry == alternative.value.memory_reaches_entry &&
+                   current.call_context_guards == alternative.call_context_guards;
         });
         if (duplicate == result.alternatives.end())
             result.alternatives.push_back(std::move(alternative));
@@ -11330,9 +11365,71 @@ private:
             result.incomplete_reason = "missing_call_owner";
             return result;
         }
+
+        /// Conjoins a callee-side condition with the caller path that selected this exact invocation.
+        /// @param first Existing guard accumulated from a target, callee path, or caller memory alternative.
+        /// @param second Caller-side path condition at the call boundary.
+        /// @return Bounded readable conjunction with duplicate atoms removed.
+        const auto combine_call_guard = [](std::string_view first, std::string_view second) {
+            if (first.empty() || first == "true")
+                return std::string{second.empty() ? "true" : second};
+            if (second.empty() || second == "true")
+                return std::string{first};
+            return conjoin_guard_expressions(std::string{first} + " && " + std::string{second});
+        };
+
+        /// Attaches the local caller path to every result without collapsing invocation-specific alternatives.
+        /// @param output Candidate-specific register values or memory fragment maps produced for this call.
+        /// @sideeffects Records typed invocation guards, composes complete guards, and marks missing context unresolved.
+        const auto attach_call_context_guard = [&](GlobalDfgResolutionResult& output) {
+            const auto guard = call.graph->operation_guards.find(call.boundary->operation);
+            bool complete = guard != call.graph->operation_guards.end() && guard->second.complete &&
+                            !guard->second.expression.starts_with("unknown");
+            std::string expression = complete ? guard->second.expression : "unknown(call_context_guard)";
+            if (!complete && call.boundary->kind == GlobalDfgCallKind::tail) {
+                const auto entry_block = std::ranges::find_if(call.graph->blocks, [&](const auto& block) {
+                    return std::ranges::any_of(block.instructions, [&](const auto& instruction) {
+                        return instruction.space.name() == call.graph->function.entry.space.name() &&
+                               instruction.offset == call.graph->function.entry.offset;
+                    });
+                });
+                const bool entry_has_only_synthetic_predecessor = entry_block != call.graph->blocks.end() &&
+                    std::ranges::none_of(call.graph->cfg_edges, [&](const auto& edge) {
+                        return edge.destination == entry_block->id && edge.source != 0U;
+                    });
+                if (entry_block != call.graph->blocks.end() && call.boundary->block == entry_block->id &&
+                    entry_has_only_synthetic_predecessor) {
+                    // The entry block executes without a caller-side branch predicate. An unresolved terminal
+                    // BRANCHIND target makes the graph edge incomplete, but does not make this tail transfer itself
+                    // conditional; target-set uncertainty is handled separately by the call resolver.
+                    complete = true;
+                    expression = "true";
+                }
+            }
+            for (auto& alternative : output.alternatives) {
+                const GlobalDfgInvocationGuard context{call.boundary->id, expression};
+                if (std::ranges::find(alternative.call_context_guards, context) ==
+                    alternative.call_context_guards.end())
+                    alternative.call_context_guards.push_back(context);
+                if (complete)
+                    alternative.guard = combine_call_guard(alternative.guard, expression);
+                else
+                    alternative.guard = "unknown(call_context_guard)";
+            }
+            if (!complete) {
+                // A missing path condition is not equivalent to an unconditional call. Replace the rendered route
+                // with an explicit frontier while the typed invocation record retains this call-site context.
+                output.has_unresolved_remainder = true;
+                if (output.incomplete_reason.empty())
+                    output.incomplete_reason = "caller_call_guard_incomplete";
+            }
+        };
+
         if (policy.return_resolution_mode == GlobalDfgReturnResolutionMode::iterative_relay_summaries) {
-            if (auto relay_result = resolve_return_relay_chain_locked(call, location, policy, active_calls, call_depth))
+            if (auto relay_result = resolve_return_relay_chain_locked(call, location, policy, active_calls, call_depth)) {
+                attach_call_context_guard(*relay_result);
                 return std::move(*relay_result);
+            }
         }
         const auto [target_keys, residual, target_version] =
             target_keys_locked(call.boundary->id, *call.boundary, &policy);
@@ -11425,6 +11522,11 @@ private:
                 composed.provenance = caller_alternative.provenance;
                 composed.provenance.insert(composed.provenance.end(), callee_alternative.provenance.begin(),
                                            callee_alternative.provenance.end());
+                composed.call_context_guards = caller_alternative.call_context_guards;
+                for (const auto& context : callee_alternative.call_context_guards)
+                    if (std::ranges::find(composed.call_context_guards, context) ==
+                        composed.call_context_guards.end())
+                        composed.call_context_guards.push_back(context);
                 composed.provenance.push_back(
                     GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                      call.boundary->operation, true});
@@ -11872,20 +11974,9 @@ private:
                 append_alternative(result, unknown_alternative(call.graph->function, location.storage,
                                                                "an unresolved target may modify memory"));
             }
+            attach_call_context_guard(result);
             return result;
         }
-
-        /// Conjoins call-target and local-path predicates without adding redundant true terms.
-        /// @param first Existing guard accumulated from an outer boundary or CFG edge.
-        /// @param second New guard contributed by this callee exit or caller binding.
-        /// @return Bounded readable conjunction preserving both path conditions.
-        const auto combine_call_guard = [](std::string_view first, std::string_view second) {
-            if (first.empty() || first == "true")
-                return std::string{second.empty() ? "true" : second};
-            if (second.empty() || second == "true")
-                return std::string{first};
-            return conjoin_guard_expressions(std::string{first} + " && " + std::string{second});
-        };
 
         bool every_candidate_preserves = !target_keys.empty();
         for (const auto& target_key : target_keys) {
@@ -12153,6 +12244,7 @@ private:
         }
         if (every_candidate_preserves && !residual && !result.has_unresolved_remainder)
             result.incomplete_reason.clear();
+        attach_call_context_guard(result);
         return result;
     }
 

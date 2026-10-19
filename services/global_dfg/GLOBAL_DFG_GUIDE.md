@@ -240,6 +240,12 @@ graph values, symbolic entry values, memory fragments, or explicit unknowns. A s
 `has_unresolved_remainder == true`: that is a sound query result with incomplete knowledge. A failed `Result` means
 the requested graph/call/node is invalid or absent. Callers should handle these two cases separately.
 
+Each call-output alternative also carries `call_context_guards`, a list of exact call-site IDs and the caller CFG
+predicate that selected each invocation. This structured context remains available when the combined display `guard`
+must stay `unknown` because a callee effect or alias is unresolved. An incomplete caller CFG records an explicit
+unknown invocation predicate and keeps the overall result partial. Consumers can therefore distinguish two calls to
+the same static callee without turning an uncertain memory relation into an exact one.
+
 ### Input example: RCX through A to B
 
 If A writes `RCX = 7` and calls B, a query of B's entry `RCX` at that call can resolve to A's SSA value (and then to
@@ -379,6 +385,9 @@ For call output, exact callee write fragments can be composed with caller pre-ca
 Fragments are address ordered and preserve their source `GlobalDfgNodeRef`; they are not reinterpreted as an
 endianness-sensitive integer or float by the resolver. Composition is bounded to 4096 bytes. A residual target,
 unknown write, dynamic alias, or missing byte keeps an explicit unknown remainder.
+The caller's exact CFG condition is retained per call site in `GlobalDfgInvocationGuard`, independently of the memory
+map guard. This matters when one helper is called by several guarded paths: its byte fragments stay linked to the
+correct invocation, while an Unknown effect remains visibly Unknown.
 
 The exact local record types are [`GlobalDfgMemoryAccess`](../../core/contracts/global_dfg.cppm#L346),
 [`GlobalDfgMemoryComponent`](../../core/contracts/global_dfg.cppm#L373), and

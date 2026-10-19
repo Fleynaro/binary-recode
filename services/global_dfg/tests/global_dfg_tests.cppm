@@ -5376,6 +5376,209 @@ TEST(GlobalDfgMemory, OverlappingCalleeStoresComposeCallerMemoryBytes) {
               direct_output->alternatives.front().value.memory_components);
 }
 
+/// Verifies one shared callee's partial memory effect retains the distinct caller guard for each invocation.
+/// A call boundary carries its own reachability condition even when the caller's memory seed predates the branch.
+TEST(GlobalDfgMemory, CallOutputMemoryAlternativesRetainCallerGuards) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t callee_entry = 0x4a48U;
+    constexpr std::uint64_t first_caller_entry = 0x4a58U;
+    constexpr std::uint64_t second_caller_entry = 0x4a68U;
+    constexpr std::uint64_t memory_address = 0x5380U;
+    const auto memory_location = GlobalDfgLocation{storage("const", memory_address, 2U), true,
+                                                   memory_space("ram")};
+    const auto callee = function_input(
+        "guarded_memory_shared_callee", "ram", callee_entry,
+        {one_operation_instruction("guarded_memory_shared_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address + 1U),
+                                              storage("const", 0xaaU, 1U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("guarded_memory_shared_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+
+    /// Builds a caller that reaches the shared callee only after comparing one argument with a distinct tag.
+    /// @param name Stable caller identity used to derive distinct graph and operation IDs.
+    /// @param entry Entry address separating this caller's local graph.
+    /// @param tag Constant whose equality predicate selects the call block.
+    /// @param initial_word Two caller-owned bytes that the callee's one-byte STORE must preserve partially.
+    /// @return Function snapshot containing an unconditional seed, guarded CALL, and both branch exits.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint64_t tag,
+                                 std::uint64_t initial_word) {
+        const auto condition = storage("unique", entry + 0x20U, 1U);
+        FlowInfo branch_flow;
+        branch_flow.kind = FlowKind::conditional_branch;
+        branch_flow.target = Address{AddressSpaceId{"ram"}, entry + 4U};
+        branch_flow.has_fallthrough = true;
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+        call_flow.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::store, std::nullopt,
+                                                 {storage("const", 1U), storage("const", memory_address),
+                                                  storage("const", initial_word, 2U)},
+                                                 memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::int_equal, condition,
+                                                 {storage("register", 0x90U, 1U), storage("const", tag, 1U)})),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 4U), condition}), branch_flow),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}),
+                                       return_flow()),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", callee_entry)}),
+                                       call_flow),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}),
+                                       return_flow())});
+    };
+
+    const auto first_caller = make_caller("guarded_memory_vehicle", first_caller_entry, 1U, 0x1122U);
+    const auto second_caller = make_caller("guarded_memory_ped", second_caller_entry, 2U, 0x3344U);
+    GlobalDataFlowService service;
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph) << (callee_graph ? std::string{} : callee_graph.error().message);
+    const auto first_graph = service.build_function(first_caller);
+    ASSERT_TRUE(first_graph) << (first_graph ? std::string{} : first_graph.error().message);
+    const auto second_graph = service.build_function(second_caller);
+    ASSERT_TRUE(second_graph) << (second_graph ? std::string{} : second_graph.error().message);
+
+    /// Checks that the resolved map and its caller path belong to exactly one invocation.
+    /// @param graph Caller graph whose exact call-site guard defines this invocation.
+    /// @param caller_function Function snapshot used to retrieve that graph's stable call-site identity.
+    /// @param expected_guard_fragment Semantic predicate text that must remain after redundant `true` removal.
+    /// @param forbidden_guard Other caller's predicate, which must not leak into this result.
+    /// @return No value; assertions protect composition, provenance, guard ownership, and exact query telemetry.
+    const auto expect_invocation = [&](const std::shared_ptr<const GlobalDfgLocalGraph>& graph,
+                                      const GlobalDfgFunctionInput& caller_function,
+                                      std::string_view expected_guard_fragment,
+                                      std::string_view forbidden_guard) {
+        ASSERT_EQ(graph->call_boundaries.size(), 1U);
+        const auto& call = graph->call_boundaries.front();
+        const auto operation_guard = graph->operation_guards.find(call.operation);
+        ASSERT_NE(operation_guard, graph->operation_guards.end());
+        ASSERT_TRUE(operation_guard->second.complete);
+        ASSERT_NE(operation_guard->second.expression, "true");
+        const auto output = service.resolve_call_output(call.id, memory_location);
+        ASSERT_TRUE(output) << (output ? std::string{} : output.error().message);
+        ASSERT_FALSE(output->has_unresolved_remainder) << output->incomplete_reason;
+        ASSERT_EQ(output->alternatives.size(), 1U);
+        const auto& alternative = output->alternatives.front();
+        ASSERT_EQ(alternative.value.kind, GlobalDfgValueKind::memory_result);
+        ASSERT_EQ(alternative.certainty, GlobalDfgProofState::must);
+        ASSERT_EQ(alternative.value.memory_components.size(), 2U);
+        EXPECT_EQ(alternative.value.memory_components[0].destination_byte_offset, 0U);
+        EXPECT_EQ(alternative.value.memory_components[0].source_value.function, caller_function.function.key);
+        EXPECT_EQ(alternative.value.memory_components[1].destination_byte_offset, 1U);
+        EXPECT_EQ(alternative.value.memory_components[1].source_value.function, callee.function.key);
+        EXPECT_NE(alternative.guard.find(expected_guard_fragment), std::string::npos)
+            << "The memory map must be qualified by the exact caller path that reached this call; result guard="
+            << alternative.guard << "; caller guard=" << operation_guard->second.expression;
+        const auto invocation_guard = std::ranges::find_if(
+            alternative.call_context_guards, [&](const auto& context) { return context.call_site == call.id; });
+        ASSERT_NE(invocation_guard, alternative.call_context_guards.end());
+        EXPECT_EQ(invocation_guard->expression, operation_guard->second.expression)
+            << "The structured invocation context must keep the full local guard before display normalization.";
+        EXPECT_EQ(alternative.guard.find(forbidden_guard), std::string::npos)
+            << "The shared callee must not import another invocation's path condition.";
+
+        const auto captured_spans = spans.spans();
+        const auto query_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+            return span.name == "global_dfg.query.resolve_call_output";
+        });
+        ASSERT_NE(query_span, captured_spans.end());
+        const auto applied = std::ranges::find(query_span->attributes,
+                                               "recode.global_dfg.call_context_guard.applied",
+                                               &telemetry::Field::key);
+        ASSERT_NE(applied, query_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(applied->value));
+        EXPECT_TRUE(std::get<bool>(applied->value));
+        const auto context_count = std::ranges::find(query_span->attributes,
+                                                     "recode.global_dfg.call_context_guard.alternative_count",
+                                                     &telemetry::Field::key);
+        ASSERT_NE(context_count, query_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_count->value));
+        EXPECT_EQ(std::get<std::int64_t>(context_count->value), 1);
+    };
+
+    const auto first_guard = (*first_graph)->operation_guards.at((*first_graph)->call_boundaries.front().operation)
+                                 .expression;
+    const auto second_guard = (*second_graph)->operation_guards.at((*second_graph)->call_boundaries.front().operation)
+                                  .expression;
+    ASSERT_NE(first_guard, second_guard);
+    expect_invocation(*first_graph, first_caller, "register:144:1 == const:1:1", "register:144:1 == const:2:1");
+    expect_invocation(*second_graph, second_caller, "register:144:1 == const:2:1", "register:144:1 == const:1:1");
+}
+
+/// Verifies an unresolved callee body does not become a concrete guarded memory result.
+/// The known caller condition qualifies the Unknown effect but cannot repair a missing interprocedural binding.
+TEST(GlobalDfgMemory, UnresolvedCallOutputMemoryRetainsGuardedUnknown) {
+    constexpr std::uint64_t entry = 0x4a78U;
+    constexpr std::uint64_t missing_callee_entry = 0x4a98U;
+    constexpr std::uint64_t memory_address = 0x5390U;
+    const auto condition = storage("unique", entry + 0x20U, 1U);
+    FlowInfo branch_flow;
+    branch_flow.kind = FlowKind::conditional_branch;
+    branch_flow.target = Address{AddressSpaceId{"ram"}, entry + 4U};
+    branch_flow.has_fallthrough = true;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, missing_callee_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "guarded_unknown_memory_call", "ram", entry,
+        {one_operation_instruction("guarded_unknown_memory_call", "ram", entry,
+                                   operation(PcodeOpcode::int_equal, condition,
+                                             {storage("register", 0x90U, 1U), storage("const", 7U, 1U)})),
+         one_operation_instruction("guarded_unknown_memory_call", "ram", entry + 1U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 4U), condition}), branch_flow),
+         one_operation_instruction("guarded_unknown_memory_call", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("guarded_unknown_memory_call", "ram", entry + 4U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", missing_callee_entry)}),
+                                   call_flow),
+         one_operation_instruction("guarded_unknown_memory_call", "ram", entry + 5U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(caller);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    ASSERT_EQ((*graph)->call_boundaries.size(), 1U);
+    const auto& call = (*graph)->call_boundaries.front();
+    const auto call_guard = (*graph)->operation_guards.find(call.operation);
+    ASSERT_NE(call_guard, (*graph)->operation_guards.end());
+    ASSERT_TRUE(call_guard->second.complete);
+    const auto output = service.resolve_call_output(
+        call.id, GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    ASSERT_TRUE(output) << (output ? std::string{} : output.error().message);
+    EXPECT_TRUE(output->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [&](const auto& alternative) {
+        const auto invocation_guard = std::ranges::find_if(
+            alternative.call_context_guards, [&](const auto& context) { return context.call_site == call.id; });
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               invocation_guard != alternative.call_context_guards.end() &&
+               invocation_guard->expression == call_guard->second.expression;
+    })) << "The missing callee remains Unknown while its exact caller invocation guard is retained; caller guard="
+         << call_guard->second.expression << "; alternatives=" << output->alternatives.size();
+    EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result;
+    })) << "A caller guard cannot substitute for an unavailable callee memory summary.";
+}
+
 /// Verifies graph memory metadata remains linear in access count instead of retaining every prior access per row.
 /// The ID-position index and one-predecessor chain are the compact representation used by larger function graphs.
 TEST(GlobalDfgMemory, MemoryIndexStoresLinearPredecessorLinks) {

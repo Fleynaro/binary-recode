@@ -952,6 +952,17 @@ struct GlobalDfgSymbolicValue final {
     bool memory_reaches_entry{};
 };
 
+/// Records the caller-side CFG condition associated with one exact interprocedural invocation.
+struct GlobalDfgInvocationGuard final {
+    /// Call-site identity whose caller block selected this callee invocation.
+    GlobalDfgCallSiteId call_site;
+    /// Complete readable caller predicate, or an explicit unknown marker when the caller CFG is incomplete.
+    std::string expression{"unknown"};
+
+    /// Compares invocation context by both call identity and its recorded reachability condition.
+    friend bool operator==(const GlobalDfgInvocationGuard&, const GlobalDfgInvocationGuard&) = default;
+};
+
 /// One guarded value alternative returned by a resolver or slice query.
 struct GlobalDfgResolutionAlternative final {
     /// Symbolic value that may reach the requested point.
@@ -962,6 +973,9 @@ struct GlobalDfgResolutionAlternative final {
     GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
     /// Ordered stable graph nodes that explain how the alternative was derived.
     std::vector<GlobalDfgNodeRef> provenance;
+    /// Exact caller path predicates retained separately from `guard` so an unknown callee/effect guard cannot erase
+    /// a known invocation context. Nested entries are accumulated as the resolver unwinds toward the root caller.
+    std::vector<GlobalDfgInvocationGuard> call_context_guards;
 };
 
 /// Returns one or more reaching values and explicitly signals any unresolved remainder.

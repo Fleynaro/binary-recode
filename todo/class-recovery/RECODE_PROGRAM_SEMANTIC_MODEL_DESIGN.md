@@ -1546,6 +1546,17 @@ The two affected memory-epoch report snapshots were reviewed and refreshed. This
 strong-update certainty case; it does not establish general byte/bit memory epochs, interprocedural guard
 substitution, loop/join proof completeness, or unknown-call clobber coverage. P4/G07 remains open.
 
+2026-10-19 continuation: Global DFG call-output alternatives now retain a typed `GlobalDfgInvocationGuard` for each
+exact call-site ID. Caller CFG predicates remain distinct across separate calls to one shared callee; exact byte-map
+composition carries nested invocation records, and an unknown callee/effect continues to expose an unknown combined
+guard without erasing the exact caller predicate. Missing caller path conditions remain explicit and partial. An
+unconditional entry-block tail transfer is not downgraded merely because its outgoing target edge was unresolved;
+target uncertainty remains handled by the call resolver. Focused tests cover two guarded callers, unresolved callee
+bodies, existing call-boundary behavior, and Class Recovery memory epochs; call-output spans record bounded context
+counts. This closes invocation-guard retention at the Global DFG call-output boundary only. Typed argument/guard
+substitution, general memory epochs/lifetime, alias-driven strong/weak updates, and opaque clobber coverage remain open;
+P4/G07 is not complete.
+
 ### P5 — Scalar, pointer and recursive type constraints
 
 - [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.
