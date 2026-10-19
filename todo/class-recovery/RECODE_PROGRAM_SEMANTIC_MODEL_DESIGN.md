@@ -145,6 +145,16 @@ The report starts traversal at the shared RAM region and shows both writers and 
 preserving the separate unknown global execution-order frontier. This validates conservative mixed alternatives, not
 the still-missing general recursive value/memory SCC solver.
 
+The 2026-10-19 exact-range follow-up extends the same bounded recursive memory summary for an exact absolute
+constant-space query: a reachable STORE is accepted as preserving only when the shared checked address normalizer
+proves its half-open byte interval disjoint from the queried interval. The memory-summary cache now includes the
+absolute range, and aggregate span/log fields expose whether the query was exact plus the count of disjoint stores
+examined. `RecursiveMemorySummaryPreservesExactDisjointConstantRange` verifies adjacent four-byte intervals,
+range-specific cache separation, and the overlapping-write fallback beside the existing grounded recursive writer
+case; its categorized report shows both raw memory traversals and labels their `global_memory_order_unknown` frontier.
+This remains a constant-address proof, not symbolic points-to analysis or completion of G06's shared recursive
+value/memory SCC lattice.
+
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
 G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.

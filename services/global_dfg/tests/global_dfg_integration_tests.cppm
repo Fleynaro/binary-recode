@@ -4521,6 +4521,186 @@ void recursive_memory_caller(void) {
         false, {}, {}, {memory_origin});
 }
 
+/// Verifies recursive memory summaries distinguish exact adjacent byte ranges from overlapping writes.
+/// The disjoint four-byte query must converge through a self-recursive call, while querying the written range must
+/// retain the recursive uncertainty instead of reusing the preserved result from a different range.
+TEST(GlobalDfgLowPcodeReports, RecursiveMemorySummaryPreservesExactDisjointConstantRange) {
+    constexpr std::uint64_t recursive_entry = 0x13a00U;
+    constexpr std::uint64_t caller_entry = 0x13b00U;
+    constexpr std::uint64_t preserved_slot = 0x7820U;
+    constexpr std::uint64_t adjacent_slot = preserved_slot + 4U;
+    constexpr std::uint64_t preserved_value = 0x77U;
+    constexpr std::uint64_t adjacent_seed = 0x33U;
+    constexpr std::uint64_t adjacent_write = 0x99U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto condition = storage("unique", 0x20U, 1U);
+    const auto preserved_load = storage("unique", 0x28U, 4U);
+    const auto adjacent_load = storage("unique", 0x30U, 4U);
+    const GlobalDfgLocation preserved_location{storage("const", preserved_slot, 4U), true,
+                                               AddressSpaceId{"ram"}};
+    const GlobalDfgLocation adjacent_location{storage("const", adjacent_slot, 4U), true,
+                                              AddressSpaceId{"ram"}};
+
+    LowPcodeFixture recursive{"recursive_disjoint_memory_update", recursive_entry};
+    recursive.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+    recursive.cbranch("base_case", condition);
+    // The recursive call closes the summary SCC; the following exact STORE is adjacent to the queried range.
+    recursive.call(recursive_entry);
+    recursive.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), storage("const", adjacent_slot, 8U),
+                              storage("const", adjacent_write, 4U)}, memory_space("ram")));
+    recursive.return_from_function();
+    recursive.label("base_case");
+    recursive.return_from_function();
+    const auto recursive_input = recursive.finish();
+
+    LowPcodeFixture caller{"recursive_disjoint_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", preserved_slot, 8U),
+                           storage("const", preserved_value, 4U)}, memory_space("ram")));
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", adjacent_slot, 8U),
+                           storage("const", adjacent_seed, 4U)}, memory_space("ram")));
+    const auto call_address = caller.call(recursive_entry);
+    caller.emit(operation(PcodeOpcode::load, preserved_load,
+                          {storage("const", 1U, 8U), storage("const", preserved_slot, 8U)}, memory_space("ram")));
+    caller.emit(operation(PcodeOpcode::load, adjacent_load,
+                          {storage("const", 1U, 8U), storage("const", adjacent_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{recursive_input, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto recursive_graph = service.get_local_graph(recursive_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(recursive_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto* call = find_direct_call(**caller_graph, recursive_entry);
+    ASSERT_NE(call, nullptr);
+    const auto call_operation = std::ranges::find((*caller_graph)->operations, call->operation,
+                                                 &GlobalDfgOperation::id);
+    ASSERT_NE(call_operation, (*caller_graph)->operations.end());
+    EXPECT_EQ(call_operation->instruction_address.offset, call_address);
+
+    // The half-open ranges [slot, slot + 4) and [slot + 4, slot + 8) touch but do not overlap.
+    const auto preserved = service.resolve_call_output(call->id, preserved_location);
+    ASSERT_TRUE(preserved);
+    EXPECT_FALSE(preserved->has_unresolved_remainder) << preserved->incomplete_reason;
+    ASSERT_EQ(preserved->alternatives.size(), 1U);
+    EXPECT_EQ(preserved->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(preserved->alternatives.front().value.constant_value,
+              std::optional<std::uint64_t>{preserved_value});
+
+    // Repeating the identical query must use its range-specific cache entry, not another address's summary.
+    const auto cached_preserved = service.resolve_call_output(call->id, preserved_location);
+    ASSERT_TRUE(cached_preserved);
+    EXPECT_FALSE(cached_preserved->has_unresolved_remainder);
+    ASSERT_EQ(cached_preserved->alternatives.size(), 1U);
+    EXPECT_EQ(cached_preserved->alternatives.front().value.constant_value,
+              std::optional<std::uint64_t>{preserved_value});
+
+    // Querying the adjacent interval sees the recursive STORE and cannot borrow the preserved-range proof.
+    const auto changed = service.resolve_call_output(call->id, adjacent_location);
+    ASSERT_TRUE(changed);
+    EXPECT_TRUE(changed->has_unresolved_remainder)
+        << "The unchanged recursive predicate leaves an unbounded return path for the written interval.";
+    EXPECT_TRUE(std::ranges::any_of(changed->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == adjacent_write;
+    })) << "The reachable post-recursion STORE must remain visible for its own byte interval.";
+
+    /// Reads an integer span attribute without depending on the order of other captured fields.
+    /// @param span Captured operation span that owns the attribute.
+    /// @param key Fully qualified telemetry attribute name.
+    /// @return Integer value when present with the expected type, otherwise no value.
+    const auto integer_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (found == span.attributes.end() || !std::holds_alternative<std::int64_t>(found->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(found->value);
+    };
+    /// Reads a boolean span attribute without coercing integer counters into flags.
+    /// @param span Captured operation span that owns the attribute.
+    /// @param key Fully qualified telemetry attribute name.
+    /// @return Boolean value when present with the expected type, otherwise no value.
+    const auto boolean_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key) -> std::optional<bool> {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (found == span.attributes.end() || !std::holds_alternative<bool>(found->value))
+            return std::nullopt;
+        return std::get<bool>(found->value);
+    };
+    const auto& captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const auto& span) {
+        return span.name == "global_dfg.solve_recursive_memory_preservation" &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.exact_constant_range") == true &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.preserves") == true &&
+               integer_attribute(span, "recode.global_dfg.memory_summary.range_size_bytes") == 4 &&
+               integer_attribute(span, "recode.global_dfg.memory_summary.disjoint_store_count") == 1;
+    })) << "The successful proof should expose one exact disjoint store in structured tracing.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const auto& span) {
+        return span.name == "global_dfg.solve_recursive_memory_preservation" &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.exact_constant_range") == true &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.preserves") == false &&
+               integer_attribute(span, "recode.global_dfg.memory_summary.disjoint_store_count") == 0;
+    })) << "The adjacent-slot query must get a separate overlapping-write summary.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const auto& span) {
+        return span.name == "global_dfg.solve_recursive_memory_preservation" &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.cache_hit") == true &&
+               boolean_attribute(span, "recode.global_dfg.memory_summary.preserves") == true &&
+               integer_attribute(span, "recode.global_dfg.memory_summary.disjoint_store_count") == 1;
+    })) << "An identical exact-range query should be served by its own summary cache key.";
+
+    GlobalDfgSliceOrigin preserved_origin{};
+    preserved_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", preserved_slot, 4U};
+    GlobalDfgSliceOrigin adjacent_origin{};
+    adjacent_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", adjacent_slot, 4U};
+    const std::vector traversal_origins{preserved_origin, adjacent_origin};
+    report::verify_function_report(
+        service, "RecursiveMemorySummaryPreservesExactDisjointConstantRange",
+        "The caller seeds two adjacent four-byte RAM ranges and invokes a recursive function. Every returning "
+        "recursive route writes only the second range. A query for the first range should therefore preserve its "
+        "seed exactly; a query for the written second range must retain the recursive uncertainty and concrete "
+        "0x99 STORE. The report includes both address-specific global-memory traversals.",
+        {{recursive_input, *recursive_graph,
+          {{"register:0x8:8", "RCX"}, {"unique:0x20:1", "zero comparison"}},
+          R"c(void recursive_disjoint_memory_update(void) {
+    extern uint32_t adjacent_slot;
+    if (RCX == 0U) {
+        return;
+    }
+    // This recursion intentionally has no ranking argument; its post-call write is exactly four bytes.
+    recursive_disjoint_memory_update();
+    adjacent_slot = 0x99U;
+})c"},
+         {caller_input, *caller_graph,
+          {{"unique:0x28:4", "preserved range read"}, {"unique:0x30:4", "written range read"}},
+          R"c(void recursive_disjoint_memory_update(void);
+extern uint32_t preserved_slot;
+extern uint32_t adjacent_slot; // exactly four bytes after preserved_slot
+
+void recursive_disjoint_memory_caller(void) {
+    preserved_slot = 0x77U;
+    adjacent_slot = 0x33U;
+    recursive_disjoint_memory_update();
+    volatile uint32_t first = preserved_slot;
+    volatile uint32_t second = adjacent_slot;
+    (void)first;
+    (void)second;
+})c"}},
+        {"The recursive function contains one reachable self-call and has a grounded RCX == 0 return path.",
+         "Its only write is [adjacent_slot, adjacent_slot + 4), exactly adjacent to the queried preserved interval.",
+         "The exact-range call-output query returns complete constant 0x77 for preserved_slot across the recursive closure.",
+         "A second query uses [adjacent_slot, adjacent_slot + 4), has a separate cache entry, and stays partial with the concrete 0x99 STORE.",
+         "The recursive function's local memory-index row marks the STORE as having an unknown prior effect because a call precedes it; the summary resolves that complete recursive call closure before accepting the STORE's exact address.",
+         "The raw global-memory traversals for both ranges remain partial with global_memory_order_unknown; they visualize observed accesses, while the exact call-output result above comes from the range-aware recursive summary."},
+        false, {}, {}, traversal_origins, true);
+}
+
 /// Verifies a two-arm diamond joins distinct definitions through a PHI indexed by both incoming CFG edges.
 /// The report keeps the edge slots visible so the merge can be checked against the true and false predecessor paths.
 TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {

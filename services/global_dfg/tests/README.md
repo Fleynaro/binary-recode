@@ -161,6 +161,12 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   exit: call-output resolution retains the caller's 0x77 seed and the returning recursive 0x99 store under separate
   guards, while the result remains partial for the unbounded self-call. Its graph-only memory traversal connects
   both writers and the caller's post-call load, with the global execution-order frontier still explicit.
+  `RecursiveMemorySummaryPreservesExactDisjointConstantRange` complements it with adjacent four-byte absolute
+  intervals: a recursive exact STORE to the second interval preserves the first interval's caller seed, while querying
+  the written interval remains partial and retains the concrete STORE. The test checks range-specific cache identity
+  and summary-span attributes; its [memory report](reports/memory/RecursiveMemorySummaryPreservesExactDisjointConstantRange.md)
+  shows both address-specific traversals and their explicit `global_memory_order_unknown` frontiers. This is exact
+  constant-address preservation only; symbolic aliases and may-overlap writes remain conservative.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

@@ -141,11 +141,14 @@ clients reconstruct the exact call-site path with `materialize_slice_call_contex
 Edge/frontier deduplication includes the context ID so two invocations of one static callee cannot collapse merely
 because their endpoints and omitted compatibility chains match. Nested recursive call-summary expansion has a
 stack-safety ceiling of 256; an explicit slice worklist can still follow a deeper route and marks unresolved
-return-summary branches partial. Call-output memory queries also solve a bounded, revision-pinned no-write summary
+return-summary branches partial. Call-output memory queries also solve a bounded, revision-pinned preservation summary
 over the complete reachable callee closure. A recursive component with complete targets and no writes or unknown
-effects in the queried P-code memory space can return the caller's pre-call bytes without unrolling its cycle. A local
-STORE, volatile access, unresolved target, non-returning function, incomplete CFG, or opaque effect prevents that
-shortcut; the ordinary memory resolver keeps its prior conservative behavior.
+effects in the queried P-code memory space can return the caller's pre-call bytes without unrolling its cycle. For an
+exact absolute constant-space address and nonzero query width, the summary may additionally allow exact
+constant-address STOREs whose checked half-open byte ranges are disjoint from the query; the cache key includes that
+exact range. Overlapping stores, symbolic or overflowing addresses, volatile/atomic accesses, unresolved targets,
+non-returning functions, incomplete CFGs, and opaque effects remain clobbers or incomplete frontiers, so the ordinary
+memory resolver stays conservative.
 For register returns, an exact direct-call chain whose callee bodies each contain one unconditional `CALL`, one
 `RETURN`, and optionally unguarded full-width `COPY` reads into unique temporaries is summarized iteratively. Those
 copies cannot overlap the requested return register or feed the RETURN target; the aggregate span and log report how

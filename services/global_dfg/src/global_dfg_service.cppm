@@ -8621,12 +8621,22 @@ private:
     struct TargetPreservationSummary final {
         /// True only when every reachable candidate and modeled path preserves the requested slice.
         bool preserves{};
-        /// Number of distinct function summaries examined for this query or zero on a cache hit.
+        /// Function-summary work states charged to this query; a cache hit is charged as one root state.
         std::size_t visited_functions{};
+        /// Number of reachable stores proven disjoint from an exact constant-address memory query.
+        std::size_t disjoint_store_count{};
         /// True when the versioned summary cache supplied the result.
         bool cache_hit{};
         /// Stable reason when the analysis could not prove preservation within its state budget.
         std::string incomplete_reason;
+    };
+
+    /// Retains the result fields needed to explain an exact or whole-space memory-preservation cache hit.
+    struct MemoryPreservationCacheEntry final {
+        /// Whether every reachable known callee preserves the cache key's requested memory scope.
+        bool preserves{};
+        /// Number of exact STOREs proven disjoint when the cached fact was computed.
+        std::size_t disjoint_store_count{};
     };
 
     /// Solves call-target storage preservation with a finite descending worklist over its reachable call graph.
@@ -8785,31 +8795,47 @@ private:
         return result;
     }
 
-    /// Solves whether a complete known call closure can change any byte in one P-code memory space.
-    /// A descending function worklist lets a no-write recursive SCC prove preservation while any local write,
-    /// unknown effect, incomplete CFG, or unresolved call target retracts the fact before it reaches callers.
+    /// Solves whether a complete known call closure can change the requested memory contents.
+    /// A descending function worklist proves either whole-space preservation or, for an exact absolute query,
+    /// preservation of that one byte interval while allowing independently proven disjoint constant stores.
     /// @param function Candidate callee whose post-call memory relation is being summarized.
-    /// @param memory_space Requested P-code address space; no value asks for preservation across every space.
+    /// @param location Requested memory space and byte range; only a constant-space address with a known P-code
+    ///        memory space and nonzero width enables range-specific store disjointness.
     /// @param maximum_visited_functions Shared query-state allowance for distinct reachable function summaries.
     /// @param query_policy Target view whose closure and cache identity must remain consistent for this summary.
     /// @return Revision-keyed preservation fact, bounded work cost, cache status, and any incompleteness reason.
     [[nodiscard]] TargetPreservationSummary target_preserves_memory_space_locked(
-        const FunctionKey& function, const std::optional<AddressSpaceId>& memory_space,
+        const FunctionKey& function, const GlobalDfgLocation& location,
         std::size_t maximum_visited_functions, const GlobalDfgQueryPolicy& query_policy) const {
         struct FunctionSummary final {
             /// True only when this function has no reachable memory write or unresolved memory effect.
             bool locally_preserving{};
-            /// Known complete callees whose memory effects must also preserve the queried address space.
+            /// Known complete callees whose memory effects must also preserve the requested memory scope.
             std::vector<std::string> callees;
+            /// Exact stores this function proves disjoint from the queried absolute byte interval.
+            std::size_t disjoint_store_count{};
         };
         TargetPreservationSummary result;
         telemetry::Span span{"global_dfg.solve_recursive_memory_preservation", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
-        span.attribute("recode.global_dfg.memory_summary.memory_space_known", memory_space.has_value());
+        span.attribute("recode.global_dfg.memory_summary.memory_space_known", location.memory_space.has_value());
+        const auto query_end = location.storage.offset <=
+                                       std::numeric_limits<std::uint64_t>::max() - location.storage.size
+                                   ? std::optional<std::uint64_t>{location.storage.offset + location.storage.size}
+                                   : std::nullopt;
+        const bool exact_constant_range = location.memory_contents && location.memory_space &&
+                                          !location.memory_base && !location.semantic_memory_range &&
+                                          location.storage.space.name() == "const" &&
+                                          location.storage.size != 0U && query_end.has_value();
+        span.attribute("recode.global_dfg.memory_summary.exact_constant_range", exact_constant_range);
+        span.attribute("recode.global_dfg.memory_summary.range_size_bytes",
+                       exact_constant_range ? static_cast<std::int64_t>(location.storage.size) : std::int64_t{0});
         // One finalizer keeps span fields and lifecycle logs consistent across cache, budget, and fixed-point paths.
         const auto finish = [&](std::string_view outcome) {
             span.attribute("recode.global_dfg.memory_summary.visited_functions",
                            static_cast<std::int64_t>(result.visited_functions));
+            span.attribute("recode.global_dfg.memory_summary.disjoint_store_count",
+                           static_cast<std::int64_t>(result.disjoint_store_count));
             span.attribute("recode.global_dfg.memory_summary.cache_hit", result.cache_hit);
             span.attribute("recode.global_dfg.memory_summary.preserves", result.preserves);
             span.attribute("recode.global_dfg.memory_summary.incomplete_reason",
@@ -8826,6 +8852,10 @@ private:
                                                        result.cache_hit},
                                       telemetry::Field{"recode.global_dfg.memory_summary.visited_functions",
                                                        static_cast<std::int64_t>(result.visited_functions)},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.disjoint_store_count",
+                                                       static_cast<std::int64_t>(result.disjoint_store_count)},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.exact_constant_range",
+                                                       exact_constant_range},
                                       telemetry::Field{"recode.global_dfg.memory_summary.incomplete_reason",
                                                        result.incomplete_reason.empty() ? "none"
                                                                                         : result.incomplete_reason}});
@@ -8846,18 +8876,47 @@ private:
         // The dependency signature pins body revisions and exact target overlays so a changed SCC cannot reuse a
         // stale no-write fact. The dedicated memory cache keeps its key domain disjoint from register-slice keys.
         const auto dependency_signature = target_dependency_signature_locked(*root->second, query_policy);
-        const auto memory_space_key = memory_space ? memory_space->name() : std::string{"*"};
-        const auto cache_key = root_key + "/memory-space:" + memory_space_key + "/" + dependency_signature;
+        const auto memory_space_key = location.memory_space ? location.memory_space->name() : std::string{"*"};
+        const auto query_scope_key = exact_constant_range
+                                         ? "/absolute-range:" + std::to_string(location.storage.offset) + ":" +
+                                               std::to_string(location.storage.size)
+                                         : "/whole-space";
+        const auto cache_key = root_key + "/memory-space:" + memory_space_key + query_scope_key + "/" +
+                               dependency_signature;
         {
             std::lock_guard cache_lock{memory_preservation_cache_mutex_};
             const auto cached = memory_preservation_cache_.find(cache_key);
             if (cached != memory_preservation_cache_.end()) {
-                result.preserves = cached->second;
+                result.preserves = cached->second.preserves;
+                result.disjoint_store_count = cached->second.disjoint_store_count;
                 result.visited_functions = 1U;
                 result.cache_hit = true;
                 return finish("ok");
             }
         }
+
+        /// Proves one STORE cannot overlap the selected absolute query range.
+        /// @param graph Immutable function graph owning the store and its normalized memory-access row.
+        /// @param operation Store operation whose address, width, and memory space are checked.
+        /// @return True only for an exact constant-space address with checked nonoverlapping byte intervals.
+        const auto store_is_proven_disjoint = [&](const GlobalDfgLocalGraph& graph,
+                                                  const GlobalDfgOperation& operation) {
+            if (!exact_constant_range || operation.low_pcode.opcode != PcodeOpcode::store ||
+                operation.low_pcode.memory_space != location.memory_space)
+                return false;
+            const auto access = std::ranges::find(graph.memory_accesses, operation.id,
+                                                  &GlobalDfgMemoryAccess::operation);
+            if (access == graph.memory_accesses.end() || !access->is_write || access->size_bytes == 0U ||
+                access->memory_space != location.memory_space || !access->normalized_base ||
+                access->normalized_base->space.name() != "const" || !access->normalized_offset)
+                return false;
+            // Reuse the shared checked interval conversion so this proof follows the exact same normalization and
+            // overflow rules as global-memory indexing and alias classification.
+            const auto store_interval = absolute_memory_interval(*access);
+            if (!store_interval)
+                return false;
+            return store_interval->second <= location.storage.offset || *query_end <= store_interval->first;
+        };
 
         std::unordered_map<std::string, FunctionSummary> summaries;
         std::deque<std::string> pending{root_key};
@@ -8919,8 +8978,8 @@ private:
                     continue;
                 const auto boundary = calls_by_operation.find(operation.id);
                 const bool known_call = boundary != calls_by_operation.end() && semantics.effects.may_call;
-                const bool memory_space_matches = !memory_space || !operation.low_pcode.memory_space ||
-                                                  operation.low_pcode.memory_space == memory_space;
+                const bool memory_space_matches = !location.memory_space || !operation.low_pcode.memory_space ||
+                                                  operation.low_pcode.memory_space == location.memory_space;
 
                 // Volatile and atomic accesses can observe or mutate memory outside a stable sequential summary.
                 // Keep the barrier local when the provider identifies another address space precisely.
@@ -8930,8 +8989,14 @@ private:
                 // opaque effect bit as an unknown write here would prevent every recursive call SCC from converging.
                 if (known_call)
                     continue;
+                bool write_is_disjoint{};
+                if (semantics.effects.writes_memory && memory_space_matches)
+                    write_is_disjoint = store_is_proven_disjoint(local, operation);
+                if (write_is_disjoint)
+                    ++summary.disjoint_store_count;
                 if (semantics.effects.unknown_effect ||
-                    (semantics.effects.writes_memory && memory_space_matches) || semantics.effects.may_call)
+                    (semantics.effects.writes_memory && memory_space_matches && !write_is_disjoint) ||
+                    semantics.effects.may_call)
                     summary.locally_preserving = false;
             }
 
@@ -8954,6 +9019,11 @@ private:
                 }
             }
             summaries.emplace(std::move(current_key), std::move(summary));
+        }
+
+        for (const auto& [current_key, summary] : summaries) {
+            static_cast<void>(current_key);
+            result.disjoint_store_count += summary.disjoint_store_count;
         }
 
         // Preservation is a greatest fixed point: each graph starts with its local no-write fact, then an unsafe
@@ -8997,7 +9067,8 @@ private:
                 }
                 memory_preservation_cache_order_.push_back(cache_key);
             }
-            memory_preservation_cache_.insert_or_assign(cache_key, result.preserves);
+            memory_preservation_cache_.insert_or_assign(
+                cache_key, MemoryPreservationCacheEntry{result.preserves, result.disjoint_store_count});
         }
         return finish("ok");
     }
@@ -9984,7 +10055,7 @@ private:
                 const auto remaining_summary_states = policy.maximum_visited_states -
                     std::min(result.visited_states, policy.maximum_visited_states);
                 auto memory_preservation = target_preserves_memory_space_locked(
-                    target->second->function, location.memory_space, remaining_summary_states, policy);
+                    target->second->function, location, remaining_summary_states, policy);
                 accumulate_nested_cost(memory_preservation.visited_functions);
                 if (memory_preservation.cache_hit)
                     ++result.summary_cache_hits;
@@ -13769,10 +13840,10 @@ private:
     mutable std::unordered_map<std::string, bool> target_preservation_cache_;
     /// FIFO eviction order for preservation facts whose dependency signatures are no longer queried.
     mutable std::deque<std::string> target_preservation_cache_order_;
-    /// Serializes access to complete recursive memory-space summaries.
+    /// Serializes access to complete recursive memory-space or exact-range summaries.
     mutable std::mutex memory_preservation_cache_mutex_;
-    /// Bounded no-write facts keyed by memory space and reachable graph/target revisions.
-    mutable std::unordered_map<std::string, bool> memory_preservation_cache_;
+    /// Bounded preservation facts keyed by memory space/range and reachable graph/target revisions.
+    mutable std::unordered_map<std::string, MemoryPreservationCacheEntry> memory_preservation_cache_;
     /// FIFO eviction order for memory summaries whose dependency signatures are no longer queried.
     mutable std::deque<std::string> memory_preservation_cache_order_;
     /// Process-local monotonically increasing graph revision allocator.
