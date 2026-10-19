@@ -42,7 +42,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   target, or opaque effect keeps the conservative resolver path. Value-specific output and other MemorySSA queries
   still use bounded recursive resolution, except exact CALL/RETURN register relays with optional unguarded
   full-width COPY reads into unique temporaries; those temporary reads cannot write the queried return slice or
-  determine the RETURN target and their accepted count is recorded in the summary span/log. Global slices preserve
+  determine the RETURN target and their accepted count is recorded in the summary span/log. Grounded recursive
+  constant-base return components also admit exact closed singleton CALLIND edges from the pinned target view;
+  open or multi-target edges and computed return transforms retain the bounded resolver's Unknown frontier.
+  Global slices preserve
   storage/call/guard context and return typed
   dependency edges. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through

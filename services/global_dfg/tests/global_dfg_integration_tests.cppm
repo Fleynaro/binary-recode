@@ -3610,6 +3610,421 @@ TEST(GlobalDfgLowPcodeReports, ReplacedRecursiveComponentMemberUsesNewGroundedRe
         query_observations, false, {}, {}, {traversal_origin}, true, {}, {}, traversal_policy);
 }
 
+/// Verifies that a target-overlay revision rebuilds the call SCC and enables a newly closed grounded component.
+/// The first query has an unresolved C continuation; closing C -> A must replace that open frontier with a complete
+/// three-member fixed point, and the generated snapshot documents the final caller-to-producer routes.
+TEST(GlobalDfgLowPcodeReports, ClosingTargetOverlayBuildsGroundedRecursiveReturnComponent) {
+    constexpr std::uint64_t function_a_entry = 0x2f5000U;
+    constexpr std::uint64_t function_b_entry = 0x2f5100U;
+    constexpr std::uint64_t function_c_entry = 0x2f5200U;
+    constexpr std::uint64_t caller_entry = 0x2f5300U;
+    constexpr std::array<std::uint64_t, 3U> terminal_constants{0xa1U, 0xb2U, 0xc3U};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto indirect_target = storage("register", 0x50U, 8U);
+    const auto condition = storage("unique", 0x20U, 1U);
+    const auto observed = storage("unique", 0x40U, 8U);
+
+    /// Builds one guarded indirect-call member whose target relation can be revised without changing its body.
+    /// @param name Stable function name used for graph identity and the generated report.
+    /// @param entry Entry address assigned to the function body.
+    /// @param terminal_value Independent RAX value returned on the finite base path.
+    /// @return Low P-code function and the address of its indirect call instruction.
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t terminal_value) {
+        LowPcodeFixture fixture{std::move(name), entry};
+        fixture.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+        fixture.cbranch("base_case", condition);
+        const auto call_address = fixture.indirect_call(indirect_target);
+        fixture.return_from_function();
+        fixture.label("base_case");
+        fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", terminal_value, 8U)}));
+        fixture.return_from_function();
+        return std::pair{fixture.finish(), call_address};
+    };
+
+    // Before C's target is known, the service sees an open A -> B -> C chain and must retain its frontier.
+    const auto member_a = make_member("overlay_cycle_A", function_a_entry, terminal_constants[0]);
+    const auto member_b = make_member("overlay_cycle_B", function_b_entry, terminal_constants[1]);
+    const auto member_c = make_member("overlay_cycle_C", function_c_entry, terminal_constants[2]);
+    LowPcodeFixture caller_fixture{"overlay_cycle_caller", caller_entry};
+    const auto caller_call_address = caller_fixture.call(function_a_entry);
+    const auto caller_observer_address = caller_fixture.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    caller_fixture.return_from_function();
+    const auto caller_input = caller_fixture.finish();
+
+    GlobalDataFlowService service;
+    const std::array inputs{member_a.first, member_b.first, member_c.first, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto graph_a = service.get_local_graph(member_a.first.function.key);
+    const auto graph_b = service.get_local_graph(member_b.first.function.key);
+    const auto graph_c = service.get_local_graph(member_c.first.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(graph_a);
+    ASSERT_TRUE(graph_b);
+    ASSERT_TRUE(graph_c);
+    ASSERT_TRUE(caller_graph);
+
+    /// Finds the only indirect boundary in a member and reports an end iterator when the fixture is malformed.
+    /// @param graph Immutable local graph that owns one member's indirect call.
+    /// @return Iterator to its indirect call boundary, or the graph boundary end.
+    const auto find_indirect_call = [](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::find(graph.call_boundaries, GlobalDfgCallKind::indirect,
+                                 &GlobalDfgCallBoundary::kind);
+    };
+    const auto call_a_to_b = find_indirect_call(**graph_a);
+    const auto call_b_to_c = find_indirect_call(**graph_b);
+    const auto call_c_open = find_indirect_call(**graph_c);
+    const auto* caller_call = find_direct_call(**caller_graph, function_a_entry);
+    ASSERT_NE(call_a_to_b, (*graph_a)->call_boundaries.end());
+    ASSERT_NE(call_b_to_c, (*graph_b)->call_boundaries.end());
+    ASSERT_NE(call_c_open, (*graph_c)->call_boundaries.end());
+    ASSERT_NE(caller_call, nullptr);
+    /// Checks that a boundary resolves back to the instruction address recorded while building its fixture.
+    /// @param graph Local graph owning the call operation.
+    /// @param boundary Call boundary whose operation identity must be checked.
+    /// @param expected_address Instruction address returned by the fixture builder.
+    /// @return True when the graph operation exists and carries the expected address.
+    const auto boundary_matches_address = [](const GlobalDfgLocalGraph& graph, const GlobalDfgCallBoundary& boundary,
+                                             std::uint64_t expected_address) {
+        const auto operation = std::ranges::find(graph.operations, boundary.operation, &GlobalDfgOperation::id);
+        return operation != graph.operations.end() && operation->instruction_address.offset == expected_address;
+    };
+    EXPECT_TRUE(boundary_matches_address(**graph_a, *call_a_to_b, member_a.second));
+    EXPECT_TRUE(boundary_matches_address(**graph_b, *call_b_to_c, member_b.second));
+    EXPECT_TRUE(boundary_matches_address(**graph_c, *call_c_open, member_c.second));
+    EXPECT_TRUE(boundary_matches_address(**caller_graph, *caller_call, caller_call_address));
+
+    const std::string target_producer{"test.grounded_recursive_return.targets"};
+    const auto open_target_revision = service.replace_analysis_call_targets(
+        target_producer,
+        {{call_a_to_b->id, {member_b.first.function.key}, {}, false},
+         {call_b_to_c->id, {member_c.first.function.key}, {}, false},
+         {call_c_open->id, {}, {}, true}});
+    ASSERT_TRUE(open_target_revision);
+
+    /// Looks up the caller's RAX call effect so both the report and traversal start from the actual call result.
+    /// @param graph Caller graph containing the direct A call.
+    /// @param call_id Stable call-site identity for that boundary.
+    /// @return Iterator to the RAX call-effect value, or the graph value end when it is absent.
+    const auto find_caller_effect = [&](const GlobalDfgLocalGraph& graph, const GlobalDfgCallSiteId& call_id) {
+        return std::ranges::find_if(graph.values, [&](const auto& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+                   value.call_site == std::optional<GlobalDfgCallSiteId>{call_id};
+        });
+    };
+    const auto caller_call_effect = find_caller_effect(**caller_graph, caller_call->id);
+    ASSERT_NE(caller_call_effect, (*caller_graph)->values.end());
+    const auto caller_observer = std::ranges::find_if((*caller_graph)->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == caller_observer_address;
+    });
+    ASSERT_NE(caller_observer, (*caller_graph)->operations.end());
+
+    // The first query observes a genuinely open path, proving the later result is caused by the target revision.
+    const auto open_result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(open_result);
+    EXPECT_TRUE(open_result->has_unresolved_remainder) << open_result->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(open_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    // Closing C -> A changes only derived target state; the immutable function bodies and graph revisions stay fixed.
+    const auto closed_target_revision = service.replace_analysis_call_targets(
+        target_producer,
+        {{call_a_to_b->id, {member_b.first.function.key}, {}, false},
+         {call_b_to_c->id, {member_c.first.function.key}, {}, false},
+         {call_c_open->id, {member_a.first.function.key}, {}, false}});
+    ASSERT_TRUE(closed_target_revision);
+    const auto final_targets = service.get_call_targets(call_c_open->id);
+    ASSERT_TRUE(final_targets);
+    EXPECT_FALSE(final_targets->residual_unknown);
+    EXPECT_EQ(final_targets->functions, (std::vector<FunctionKey>{member_a.first.function.key}));
+
+    const GlobalDfgSliceOrigin traversal_origin{caller_input.function.key, caller_call_effect->id, false,
+                                                (*caller_graph)->graph_version};
+    GlobalDfgResolutionResult summarized;
+    {
+        telemetry::SpanCaptureScope component_spans;
+        const auto result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+        ASSERT_TRUE(result);
+        summarized = *result;
+        EXPECT_FALSE(summarized.has_unresolved_remainder) << summarized.incomplete_reason;
+        EXPECT_GT(summarized.target_snapshot_version, open_result->target_snapshot_version);
+        EXPECT_GT(*closed_target_revision, *open_target_revision);
+        ASSERT_EQ(summarized.alternatives.size(), terminal_constants.size());
+
+        const std::array expected_members{
+            std::pair{member_a.first.function.key, *graph_a},
+            std::pair{member_b.first.function.key, *graph_b},
+            std::pair{member_c.first.function.key, *graph_c}};
+        for (const auto& [expected_function, expected_graph] : expected_members) {
+            const auto terminal_operation = std::ranges::find_if(expected_graph->operations, [&](const auto& operation) {
+                if (operation.low_pcode.opcode != PcodeOpcode::copy ||
+                    operation.low_pcode.inputs.size() != 1U ||
+                    operation.low_pcode.inputs.front().space.name() != "const")
+                    return false;
+                return std::ranges::find(terminal_constants, operation.low_pcode.inputs.front().offset) !=
+                       terminal_constants.end();
+            });
+            ASSERT_NE(terminal_operation, expected_graph->operations.end());
+            const auto terminal_value = std::ranges::find_if(expected_graph->values, [&](const auto& value) {
+                return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax &&
+                       value.defining_operation == std::optional<GlobalDfgId>{terminal_operation->id};
+            });
+            ASSERT_NE(terminal_value, expected_graph->values.end());
+            EXPECT_TRUE(std::ranges::any_of(summarized.alternatives, [&](const auto& alternative) {
+                return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+                       alternative.value.function == std::optional<FunctionKey>{expected_function} &&
+                       alternative.value.graph_version == expected_graph->graph_version &&
+                       alternative.value.value_id == std::optional<GlobalDfgId>{terminal_value->id};
+            })) << "Every newly reachable member's finite producer must be present in the rebuilt SCC result.";
+        }
+        EXPECT_TRUE(std::ranges::none_of(summarized.alternatives, [](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::unknown;
+        }));
+
+        const auto component_span = std::ranges::find_if(component_spans.spans(), [](const auto& captured) {
+            return captured.name == "global_dfg.solve_grounded_recursive_return_component";
+        });
+        ASSERT_NE(component_span, component_spans.spans().end());
+        EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_return.outcome" &&
+                   std::holds_alternative<std::string>(attribute.value) &&
+                   std::get<std::string>(attribute.value) == "complete";
+        }));
+        EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.recursive_return.component_member_count" &&
+                   std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == 3;
+        }));
+    }
+
+    GlobalDfgQueryPolicy reference_policy;
+    reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_TRUE(reference->has_unresolved_remainder)
+        << "The raw recursive reference must preserve its explicit cycle frontier.";
+    EXPECT_FALSE(summarized.has_unresolved_remainder)
+        << "The generated summary may discharge only the cycle frontier proved by all finite member exits.";
+    EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    EXPECT_EQ(std::ranges::count_if(reference->alternatives, [](const auto& alternative) {
+                  return alternative.value.kind != GlobalDfgValueKind::unknown;
+              }),
+              summarized.alternatives.size())
+        << "The raw resolver and fixed point must enumerate the same finite concrete producers.";
+    for (const auto& raw : reference->alternatives) {
+        if (raw.value.kind == GlobalDfgValueKind::unknown)
+            continue;
+        EXPECT_TRUE(std::ranges::any_of(summarized.alternatives, [&](const auto& fixed_point) {
+            return raw.value.function == fixed_point.value.function &&
+                   raw.value.graph_version == fixed_point.value.graph_version &&
+                   raw.value.value_id == fixed_point.value.value_id;
+        })) << "The raw resolver must not contribute a concrete producer absent from the fixed point.";
+    }
+    for (const auto& actual : summarized.alternatives) {
+        EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [&](const auto& expected) {
+            return actual.value.kind == expected.value.kind && actual.value.function == expected.value.function &&
+                   actual.value.graph_version == expected.value.graph_version &&
+                   actual.value.value_id == expected.value.value_id;
+        })) << "Every concrete fixed-point producer must also be visible to the raw recursive reference.";
+    }
+
+    GlobalDfgQueryPolicy traversal_policy;
+    traversal_policy.maximum_call_depth = 8U;
+    traversal_policy.maximum_visited_states = 512U;
+    const auto backward = service.backward_slice(traversal_origin, traversal_policy);
+    const auto forward = service.forward_slice(traversal_origin, traversal_policy);
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == member_a.first.function.key || node.function == member_b.first.function.key ||
+               node.function == member_c.first.function.key;
+    }));
+    EXPECT_TRUE(std::ranges::find(forward.nodes,
+                                  GlobalDfgNodeRef{caller_input.function.key, (*caller_graph)->graph_version,
+                                                   caller_observer->id, true}) != forward.nodes.end());
+
+    const std::vector<std::string> query_observations{
+        "The first target snapshot contains a grounded A -> B -> C chain with C's indirect continuation unresolved.",
+        "Replacing the analysis-owned target facts to close C -> A advances the target snapshot without rebuilding any local graph.",
+        "The rebuilt call-component index recognizes one three-member recursive SCC and resolves all three exact base producers.",
+        "The raw recursive reference retains an explicit cycle frontier; the fixed-point result has the same concrete producers and removes only that proved frontier.",
+        "Backward traversal from the caller's RAX call effect reaches the recursive component, and forward traversal reaches the caller's local RAX observer."};
+    report::verify_function_report(
+        service, "ClosingTargetOverlayBuildsGroundedRecursiveReturnComponent",
+        "A, B, and C each return a distinct constant on a finite base path. Their indirect calls initially form an open A -> B -> C chain; an analysis-owned target update later closes C -> A. The recursive-return solver must rebuild its call-component index for the new target snapshot and resolve all grounded exits without reusing the earlier Unknown frontier.",
+        {{caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_A(uint64_t value);\n"
+          "uint64_t overlay_cycle_caller(void) {\n"
+          "    uint64_t result = overlay_cycle_A(unknown_input);\n"
+          "    return result;\n"
+          "}"},
+         {member_a.first, *graph_a, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_B(uint64_t value);\n"
+          "uint64_t overlay_cycle_A(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xa1);\n"
+          "    return overlay_cycle_B(value);\n"
+          "}"},
+         {member_b.first, *graph_b, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_C(uint64_t value);\n"
+          "uint64_t overlay_cycle_B(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xb2);\n"
+          "    return overlay_cycle_C(value);\n"
+          "}"},
+         {member_c.first, *graph_c, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_A(uint64_t value);\n"
+          "uint64_t overlay_cycle_C(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xc3);\n"
+          "    return overlay_cycle_A(value);\n"
+          "}"}},
+        query_observations, false, {}, {}, {traversal_origin}, true, {}, {}, traversal_policy);
+}
+
+/// Verifies exact indirect-call SCC edges still cannot support a return value without an independent producer.
+/// The members stage different RAX constants before their CALLIND instructions, but those call effects overwrite the
+/// staged values; the component solver must reject this cyclic self-support and preserve Unknown.
+TEST(GlobalDfgLowPcodeReports, UngroundedIndirectRecursiveReturnComponentRemainsUnknown) {
+    constexpr std::uint64_t function_a_entry = 0x2f6000U;
+    constexpr std::uint64_t function_b_entry = 0x2f6100U;
+    constexpr std::uint64_t caller_entry = 0x2f6200U;
+    constexpr std::array<std::uint64_t, 2U> staged_constants{0xd1U, 0xe2U};
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto indirect_target = storage("register", 0x50U, 8U);
+    const auto observed = storage("unique", 0x40U, 8U);
+
+    /// Builds a function whose only apparent constant return is overwritten by an exact recursive CALLIND.
+    /// @param name Stable function name used for graph identity and the generated report.
+    /// @param entry Machine entry address assigned to this member.
+    /// @param staged_value Constant written before the recursive call; it must not count as an exit value.
+    /// @return Low P-code function and the instruction address of its indirect recursive call.
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t staged_value) {
+        LowPcodeFixture fixture{std::move(name), entry};
+        fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", staged_value, 8U)}));
+        const auto recursive_call_address = fixture.indirect_call(indirect_target);
+        fixture.return_from_function();
+        return std::pair{fixture.finish(), recursive_call_address};
+    };
+    const auto member_a = make_member("ungrounded_indirect_A", function_a_entry, staged_constants[0]);
+    const auto member_b = make_member("ungrounded_indirect_B", function_b_entry, staged_constants[1]);
+    LowPcodeFixture caller_fixture{"ungrounded_indirect_caller", caller_entry};
+    const auto caller_call_address = caller_fixture.call(function_a_entry);
+    const auto observer_address = caller_fixture.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    caller_fixture.return_from_function();
+    const auto caller_input = caller_fixture.finish();
+
+    telemetry::SpanCaptureScope component_spans;
+    GlobalDataFlowService service;
+    const std::array inputs{member_a.first, member_b.first, caller_input};
+    ASSERT_TRUE(service.build_functions(inputs));
+    const auto graph_a = service.get_local_graph(member_a.first.function.key);
+    const auto graph_b = service.get_local_graph(member_b.first.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(graph_a);
+    ASSERT_TRUE(graph_b);
+    ASSERT_TRUE(caller_graph);
+
+    /// Finds the single indirect recursive edge in one member's immutable local graph.
+    /// @param graph Member graph containing exactly one CALLIND fixture operation.
+    /// @return The boundary iterator, or graph.call_boundaries.end() if the body is malformed.
+    const auto find_indirect_call = [](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::find(graph.call_boundaries, GlobalDfgCallKind::indirect,
+                                 &GlobalDfgCallBoundary::kind);
+    };
+    const auto call_a_to_b = find_indirect_call(**graph_a);
+    const auto call_b_to_a = find_indirect_call(**graph_b);
+    const auto* caller_call = find_direct_call(**caller_graph, function_a_entry);
+    ASSERT_NE(call_a_to_b, (*graph_a)->call_boundaries.end());
+    ASSERT_NE(call_b_to_a, (*graph_b)->call_boundaries.end());
+    ASSERT_NE(caller_call, nullptr);
+
+    /// Verifies one boundary's operation identity points to the fixture's recorded machine address.
+    /// @param graph Graph that owns the boundary operation.
+    /// @param boundary Call boundary whose operation is checked.
+    /// @param expected_address Address returned by the fixture builder.
+    /// @return True when the call operation exists at the expected address.
+    const auto boundary_matches_address = [](const GlobalDfgLocalGraph& graph,
+                                             const GlobalDfgCallBoundary& boundary,
+                                             std::uint64_t expected_address) {
+        const auto operation = std::ranges::find(graph.operations, boundary.operation, &GlobalDfgOperation::id);
+        return operation != graph.operations.end() && operation->instruction_address.offset == expected_address;
+    };
+    EXPECT_TRUE(boundary_matches_address(**graph_a, *call_a_to_b, member_a.second));
+    EXPECT_TRUE(boundary_matches_address(**graph_b, *call_b_to_a, member_b.second));
+    EXPECT_TRUE(boundary_matches_address(**caller_graph, *caller_call, caller_call_address));
+
+    const auto target_revision = service.replace_analysis_call_targets(
+        "test.ungrounded_indirect_recursive_return.targets",
+        {{call_a_to_b->id, {member_b.first.function.key}, {}, false},
+         {call_b_to_a->id, {member_a.first.function.key}, {}, false}});
+    ASSERT_TRUE(target_revision);
+    const auto caller_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == std::optional<GlobalDfgCallSiteId>{caller_call->id};
+    });
+    ASSERT_NE(caller_effect, (*caller_graph)->values.end());
+    const auto observer = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation) {
+        return operation.instruction_address.offset == observer_address;
+    });
+    ASSERT_NE(observer, (*caller_graph)->operations.end());
+
+    const auto result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->has_unresolved_remainder) << result->incomplete_reason;
+    ASSERT_EQ(result->alternatives.size(), 1U);
+    EXPECT_EQ(result->alternatives.front().value.kind, GlobalDfgValueKind::unknown);
+    const auto component_span = std::ranges::find_if(component_spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_return_component";
+    });
+    ASSERT_NE(component_span, component_spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recursive_return.outcome" &&
+               std::holds_alternative<std::string>(attribute.value) &&
+               std::get<std::string>(attribute.value) == "ungrounded_component";
+    }));
+    EXPECT_TRUE(std::ranges::none_of(component_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recursive_return.grounded_alternative_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) != 0;
+    }));
+
+    const GlobalDfgSliceOrigin traversal_origin{caller_input.function.key, caller_effect->id, false,
+                                                (*caller_graph)->graph_version};
+    const auto backward = service.backward_slice(traversal_origin);
+    const auto forward = service.forward_slice(traversal_origin);
+    EXPECT_TRUE(backward.incomplete) << backward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(forward.nodes,
+                                  GlobalDfgNodeRef{caller_input.function.key, (*caller_graph)->graph_version,
+                                                   observer->id, true}) != forward.nodes.end());
+
+    const std::vector<std::string> query_observations{
+        "A and B form one exact two-member CALLIND component after the producer publishes closed target facts.",
+        "Each member writes a constant before CALLIND, but the call effect replaces RAX before RETURN.",
+        "The fixed-point proof reports ungrounded_component and emits no concrete terminal producer.",
+        "The caller retains one Unknown cycle frontier; backward traversal stops conservatively while forward traversal reaches its local RAX consumer."};
+    report::verify_function_report(
+        service, "UngroundedIndirectRecursiveReturnComponentRemainsUnknown",
+        "Two functions form an exact recursive CALLIND cycle using closed analysis-owned target facts. Each writes a different RAX constant before its call, but the call effect overwrites that state. Neither function has an independent return producer, so the solver must not treat the constants or the recursive edges as a grounded value.",
+        {{caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t ungrounded_indirect_A(void);\n"
+          "uint64_t ungrounded_indirect_caller(void) {\n"
+          "    return ungrounded_indirect_A();\n"
+          "}"},
+         {member_a.first, *graph_a, {{"register:0x0:8", "RAX"}},
+          "uint64_t ungrounded_indirect_B(void);\n"
+          "uint64_t ungrounded_indirect_A(void) {\n"
+          "    // The staged constant is overwritten by CALLIND before RETURN.\n"
+          "    return ungrounded_indirect_B();\n"
+          "}"},
+         {member_b.first, *graph_b, {{"register:0x0:8", "RAX"}},
+          "uint64_t ungrounded_indirect_A(void);\n"
+          "uint64_t ungrounded_indirect_B(void) {\n"
+          "    // The staged constant is overwritten by CALLIND before RETURN.\n"
+          "    return ungrounded_indirect_A();\n"
+          "}"}},
+        query_observations, false, {}, {}, {traversal_origin}, true);
+}
+
 /// Verifies a multi-function recursive SCC without any finite base producer cannot support a return value by itself.
 /// Both members relay the other member's RAX forever; the component solver must decline and preserve an explicit
 /// Unknown cycle frontier for the caller.

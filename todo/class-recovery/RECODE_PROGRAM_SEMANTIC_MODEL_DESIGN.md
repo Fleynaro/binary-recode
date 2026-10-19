@@ -1806,6 +1806,18 @@ no old B producer may appear in the result or traversal. The report renders the 
 This verifies graph-revision/index refresh for this bounded constant-base solver, not general may-fact epochs or
 certification invalidation when new target/alias alternatives appear; deterministic widening and full G06 remain open.
 
+2026-10-19 P8 continuation: the grounded constant-base component proof now accepts indirect recursive edges only
+when the pinned Global DFG target view contains one closed in-component candidate. ClosingTargetOverlayBuildsGroundedRecursiveReturnComponent
+first queries an open A -> B -> C chain, then atomically replaces analysis-owned target facts to close C -> A without
+changing any local graph revision. The rebuilt three-member SCC fixed point returns the same concrete producers as
+recursive_reference while discharging only its explicit cycle frontier. UngroundedIndirectRecursiveReturnComponentRemainsUnknown
+is the negative companion: exact A <-> B CALLIND edges whose call effects overwrite pre-call constants have no
+independent terminal value, so the solver returns Unknown. Both tests validate telemetry and publish categorized
+call-graph, local DFG/CFG, and traversal reports; the Mermaid validator accepts the reports. This closes only exact
+closed indirect edges for constant-base identity equations. Open/multiple target sets, computed return transforms,
+recursive MemorySSA outputs, deterministic widening, and general certification invalidation remain open; G06 and P8
+are not complete.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

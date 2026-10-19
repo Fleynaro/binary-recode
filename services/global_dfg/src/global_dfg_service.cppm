@@ -9756,9 +9756,13 @@ private:
         for (const auto& boundary : graph.call_boundaries) {
             const auto call_operation = operations_by_id.find(boundary.operation);
             const auto call_block = blocks_by_id.find(boundary.block);
-            if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target ||
-                call_operation == operations_by_id.end() || call_block == blocks_by_id.end() ||
-                call_operation->second->low_pcode.opcode != PcodeOpcode::call ||
+            const bool is_direct_call = boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target &&
+                                        call_operation != operations_by_id.end() &&
+                                        call_operation->second->low_pcode.opcode == PcodeOpcode::call;
+            const bool is_indirect_call = boundary.kind == GlobalDfgCallKind::indirect &&
+                                          call_operation != operations_by_id.end() &&
+                                          call_operation->second->low_pcode.opcode == PcodeOpcode::call_ind;
+            if ((!is_direct_call && !is_indirect_call) || call_block == blocks_by_id.end() ||
                 call_block->second->operations.empty() ||
                 call_block->second->operations.back() != boundary.operation ||
                 call_block->second->successors.size() != 1U)
@@ -9766,6 +9770,8 @@ private:
             const auto [recursive_targets, residual_target, target_revision] =
                 target_keys_locked(boundary.id, boundary, &policy);
             static_cast<void>(target_revision);
+            // A CALLIND participates only when the pinned target view proves exactly one in-component callee.
+            // Computed or open indirect targets stay outside the return equation because they may add effects or exits.
             if (residual_target || recursive_targets.size() != 1U ||
                 !component_member_keys.contains(recursive_targets.front()))
                 return std::nullopt;

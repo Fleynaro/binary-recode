@@ -195,12 +195,22 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   component solver to return A's grounded base as a May value without a false Unknown frontier. Its
   [report](reports/interprocedural/GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn.md) shows the
   merged CFG, fixed-point outcome, and traversal from the caller's RAX effect. Computed transforms after recursive
-  calls, indirect/open component edges, local loops, and more complex recursive SCCs remain on the bounded reference path.
+  calls, open or multi-target indirect edges, local loops, and more complex recursive SCCs remain on the bounded
+  reference path. Exact closed singleton CALLIND edges can participate in the grounded constant-base component proof.
   `ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer` queries a grounded A/B component, replaces B in the
   same service under a new graph revision, and checks that the fixed-point span, result, recursive-reference result,
   and caller-rooted traversal all use the replacement producer. Its
   [report](reports/interprocedural/ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer.md) shows the current
   call graph and terminal paths; assertions compare the pre/post producer identities and reject the stale revision.
+  ClosingTargetOverlayBuildsGroundedRecursiveReturnComponent begins with an open A -> B -> C chain, then atomically
+  replaces analysis-owned target facts to close C -> A. It checks target-snapshot/SCC-index invalidation, exact finite
+  producer agreement with recursive_reference, and removal of only the proved cycle frontier. Its
+  [report](reports/interprocedural/ClosingTargetOverlayBuildsGroundedRecursiveReturnComponent.md) renders the final
+  three-function cycle and both traversal directions. UngroundedIndirectRecursiveReturnComponentRemainsUnknown is
+  the negative counterpart: exact A <-> B CALLIND edges overwrite each member's staged RAX constant, so no
+  independent terminal producer exists and the result must remain Unknown. Its
+  [report](reports/interprocedural/UngroundedIndirectRecursiveReturnComponentRemainsUnknown.md) shows the unresolved
+  cycle frontier and caller-side route.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the
