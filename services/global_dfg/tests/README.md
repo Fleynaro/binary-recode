@@ -178,8 +178,16 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   pairs it with an `INT_ADD` after the recursive call; the ordinary computed RAX output remains symbolic and the
   fixed-point span is absent. Its
   [fallback report](reports/interprocedural/RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint.md) shows
-  that computed route. Pure ungrounded cycles, indirect recursion, multi-function output SCCs, and other post-call
-  transforms retain the bounded reference behavior.
+  that computed route. `GroundedMutualRecursiveReturnComponentUsesAllTerminalValues` uses the pinned call-component
+  index for A -> B -> C -> A, joins three independent RAX constants, compares all producers with
+  `recursive_reference`, and checks backward traversal from the caller's return effect reaches every member while
+  forward traversal reaches its RAX consumer. Its
+  [interprocedural report](reports/interprocedural/GroundedMutualRecursiveReturnComponentUsesAllTerminalValues.md)
+  renders the component and both traversal directions. `UngroundedMutualRecursiveReturnComponentRemainsUnknown`
+  stages constants before calls that overwrite RAX and verifies a two-function cycle still yields only Unknown; its
+  [report](reports/interprocedural/UngroundedMutualRecursiveReturnComponentRemainsUnknown.md) keeps the open cycle
+  frontier visible. Computed post-call transforms, indirect/open component edges, and more complex recursive SCCs
+  remain on the bounded reference path.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

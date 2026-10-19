@@ -166,8 +166,16 @@ open targets, unsupported exits, and local loops decline the summary. The query 
 activation-local guards to `true` with `May` certainty, and records the recursive call edge once in provenance.
 Non-returning recursive executions contribute no post-call value; a cycle with no grounded return remains explicit
 `Unknown`. The `global_dfg.solve_grounded_recursive_return_fixed_point` span and structured log report bounded proof
-work, grounded alternatives, recursive frontiers, outcome, and fallback category. This is a narrow value fixed point,
-not the general register-value/MemorySSA SCC lattice.
+work, grounded alternatives, recursive frontiers, outcome, and fallback category. For a multi-function SCC, the
+same proof can solve a simple direct-call cycle when every member has exactly one closed direct call to the next SCC
+member, every recursive return relays the requested register unchanged, and at least one member supplies an
+independent literal or exact full-width `COPY`-from-constant return. The existing versioned call-component index
+selects the candidate members; the fixed point cuts their internal call boundaries together and returns the finite
+union of grounded producers with finite source-to-caller provenance. The
+`global_dfg.solve_grounded_recursive_return_component` span reports member count and bounded proof/query work. A
+multi-member cycle without a terminal producer remains `Unknown`, as does a component with transforms, multiple local
+calls, open/indirect edges, incomplete CFGs, or other unsupported shapes. These special cases still do not form the
+general register-value/MemorySSA SCC lattice.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods

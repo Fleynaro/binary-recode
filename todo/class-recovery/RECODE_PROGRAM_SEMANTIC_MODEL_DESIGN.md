@@ -1765,6 +1765,22 @@ frontiers, and fallback outcomes. This only solves `R = terminal_values union R`
 identity-return shape; multi-function output SCCs, transformed recurrence equations, widening/certification
 invalidation, and a shared recursive value/memory lattice remain open, so the P8 gate is not complete.
 
+2026-10-19 P8 continuation: grounded return solving now also accepts a simple multi-function direct-call SCC. The
+versioned call-component snapshot retains members only for multi-function cycles, so ordinary acyclic singleton
+queries do not rescan or allocate per-component member lists. Each accepted member has exactly one reachable,
+closed direct call to the next SCC member; its complete local CFG is acyclic, and its recursive continuation contains
+only branch/RETURN routing after the CALL while relaying the requested register unchanged. Pre-call argument
+preparation remains part of the local body. The solver cuts all component call boundaries
+together, enumerates each member's local exits under the same bounded query budget, rejects every Unknown not
+provenance-linked to an exact SCC edge, and requires at least one independent literal or exact full-width
+COPY-from-constant terminal producer. The resulting finite union carries May certainty, widens activation-local
+guards, and records only the finite call path from each producer to the requested member. A three-member A -> B -> C
+-> A report verifies all three producers against `recursive_reference` and shows backward traversal from the caller's
+RAX effect to every member plus forward traversal to a local consumer. A two-member ungrounded cycle confirms the
+solver returns only Unknown. The component proof is capped at 256 aggregate member rows; transformed calls,
+multi-call SCC members, open/indirect targets, and the shared recursive value/MemorySSA lattice remain unsupported,
+so this does not close G06 or P8.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections
