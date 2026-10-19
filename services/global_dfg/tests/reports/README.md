@@ -21,6 +21,11 @@ The [body-replacement report](interprocedural/ReplacedRelayBodyInvalidatesSummar
 captures a same-identity callee replacement: a previously eligible full-width unique COPY relay is replaced by a
 body that writes RAX, and the unchanged caller resolves the new graph revision without reusing the stale summary.
 
+The [stack-address translation report](interprocedural/CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate.md)
+shows two calls passing distinct `RSP`-relative objects to one callee. Exact query-time rebasing maps caller offsets
+`+0x104` and `+0x204` onto callee `RCX+0x4`, with separate callsite routes and traversal diagrams. These static
+coordinates do not establish runtime frame activation identity.
+
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a
 separate report set under [`../simple_class_recovery/reports/class_recovery/`](../simple_class_recovery/reports/class_recovery/).

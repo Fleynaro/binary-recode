@@ -236,6 +236,14 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   storage. The aggregate-return case uses a hidden RCX result pointer, checks the returned address in RAX, queries
   all three callee-written Ped fields, and confirms that the caller materializes and reads the stack-local value.
   Each fixture asserts resolver behavior and emits CFG/DFG and two-way traversal diagrams.
+- `GlobalDfgMemory.ExactStackAddressCallTranslationKeepsCallsiteOffsetsSeparate` verifies bounded exact address
+  rebasing through full-width COPY and constant displacement: two caller `RSP`-relative objects at `+0x100` and
+  `+0x200` pass through separate calls to one `RCX`-based writer at `+4`. The resolver maps the caller ranges
+  `RSP+0x104` and `RSP+0x204` to callee `RCX+0x4` without merging the callsite contexts, and asserts the aggregate
+  query span; the service also emits a bounded structured debug log for exact and unresolved rebase outcomes. The paired
+  [interprocedural report](reports/interprocedural/CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate.md)
+  renders both local CFG/DFGs, call-input evidence, and forward/backward traversals from each pointer. This is a
+  static address translation proof; it does not identify a runtime stack activation.
 - [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
   ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
 - [simple_class_recovery/](simple_class_recovery/) is a test-only applied analysis example. It owns the illustrative

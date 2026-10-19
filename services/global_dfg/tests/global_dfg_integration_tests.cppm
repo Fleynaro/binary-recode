@@ -8784,4 +8784,163 @@ TEST(GlobalDfgLowPcodeReports, IndirectCallAddressTargetsTwoFunctionsAndTraverse
         {argument_origin, return_origin});
 }
 
+/// Verifies two calls to one writer rebase distinct caller stack objects to the same callee pointer offset.
+/// The report renders both local DFG/CFGs, both ABI argument resolutions, and a traversal from each object address.
+TEST(GlobalDfgLowPcodeReports, CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate) {
+    constexpr std::uint64_t caller_entry = 0x4a80U;
+    constexpr std::uint64_t callee_entry = 0x4a90U;
+    constexpr std::uint64_t first_call_address = caller_entry + 2U;
+    constexpr std::uint64_t second_call_address = caller_entry + 7U;
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto first_object = storage("unique", 0x780U, 8U);
+    const auto first_read_address = storage("unique", 0x788U, 8U);
+    const auto first_read = storage("unique", 0x790U, 4U);
+    const auto second_object = storage("unique", 0x798U, 8U);
+    const auto second_read_address = storage("unique", 0x7a0U, 8U);
+    const auto second_read = storage("unique", 0x7a8U, 4U);
+    const auto field_address = storage("unique", 0x7b0U, 8U);
+
+    const std::string callee_name{"stack_address_writer"};
+    const auto callee = function_input(callee_name, "ram", callee_entry, {
+        one_operation_instruction(callee_name, "ram", callee_entry,
+            operation(PcodeOpcode::int_add, field_address, {rcx, storage("const", 4U, 8U)})),
+        one_operation_instruction(callee_name, "ram", callee_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, storage("const", 0x42U, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(callee_name, "ram", callee_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string caller_name{"stack_address_caller"};
+    const auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::int_add, first_object, {rsp, storage("const", 0x100U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, rcx, {first_object})),
+        one_operation_instruction(caller_name, "ram", first_call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::int_add, first_read_address, {rsp, storage("const", 0x104U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::load, first_read,
+                      {storage("const", 1U, 8U), first_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::int_add, second_object, {rsp, storage("const", 0x200U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::copy, rcx, {second_object})),
+        one_operation_instruction(caller_name, "ram", second_call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::int_add, second_read_address, {rsp, storage("const", 0x204U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::load, second_read,
+                      {storage("const", 1U, 8U), second_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const auto abi_profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_profile) << abi_profile.error().message;
+    ASSERT_TRUE(*abi_profile);
+    GlobalDfgServiceOptions options;
+    options.default_calling_convention_profile = **abi_profile;
+    GlobalDataFlowService service{std::move(options)};
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph) << callee_graph.error().message;
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+
+    /// Finds the call boundary at one of the two machine addresses without relying on vector ordering.
+    /// @param instruction_address Machine address of the expected Low P-code CALL instruction.
+    /// @return Matching call boundary or the caller graph's end iterator.
+    const auto find_call_at = [&](std::uint64_t instruction_address) {
+        return std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
+            const auto operation = std::ranges::find((*caller_graph)->operations, boundary.operation,
+                                                      &GlobalDfgOperation::id);
+            return operation != (*caller_graph)->operations.end() &&
+                   operation->instruction_address.offset == instruction_address;
+        });
+    };
+
+    std::vector<report::GlobalDfgCallInputReportObservation> call_input_observations;
+    for (const auto& [call_address, caller_offset, callee_offset] : {
+             std::tuple{first_call_address, std::int64_t{0x104}, std::int64_t{4}},
+             std::tuple{second_call_address, std::int64_t{0x204}, std::int64_t{4}}}) {
+        const auto call = find_call_at(call_address);
+        ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+        // Directly query the caller-relative field range so the callee output is bound at the translated offset.
+        GlobalDfgLocation field_range{storage("unique", 0U, 4U), true, memory_space("ram")};
+        field_range.memory_base = rsp;
+        field_range.memory_offset = caller_offset;
+        const auto rebased_output = service.resolve_call_output(call->id, field_range);
+        ASSERT_TRUE(rebased_output) << (rebased_output ? std::string{} : rebased_output.error().message);
+        ASSERT_FALSE(rebased_output->has_unresolved_remainder) << rebased_output->incomplete_reason;
+        ASSERT_EQ(rebased_output->alternatives.size(), 1U);
+        const auto& alternative = rebased_output->alternatives.front();
+        ASSERT_TRUE(alternative.value.storage);
+        EXPECT_EQ(*alternative.value.storage, storage("const", 0x42U, 4U));
+        ASSERT_EQ(alternative.call_context_guards.size(), 1U);
+        const auto& route = alternative.call_context_guards.front();
+        EXPECT_EQ(route.caller_memory_base, std::optional<StorageLocation>{rsp});
+        EXPECT_EQ(route.caller_memory_offset, caller_offset);
+        EXPECT_EQ(route.callee_memory_base, std::optional<StorageLocation>{rcx});
+        EXPECT_EQ(route.callee_memory_offset, callee_offset);
+
+        const auto call_input = service.resolve_call_input(call->id, GlobalDfgLocation{rcx, false, {}});
+        ASSERT_TRUE(call_input) << (call_input ? std::string{} : call_input.error().message);
+        ASSERT_FALSE(call_input->has_unresolved_remainder) << call_input->incomplete_reason;
+        EXPECT_EQ(call_input->alternatives.size(), 1U);
+        call_input_observations.push_back(report::GlobalDfgCallInputReportObservation{
+            call->id, callee_name, GlobalDfgLocation{rcx, false, {}}, *call_input, std::nullopt});
+    }
+
+    /// Finds the persistent SSA value written by one exact RSP-relative pointer construction.
+    /// @param storage_location Unique-space output assigned by the fixture's INT_ADD operation.
+    /// @return The persistent output value or the graph value collection's end iterator.
+    const auto find_pointer_value = [&](const StorageLocation& storage_location) {
+        return std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output && value.storage == storage_location;
+        });
+    };
+    const auto first_pointer = find_pointer_value(first_object);
+    const auto second_pointer = find_pointer_value(second_object);
+    ASSERT_NE(first_pointer, (*caller_graph)->values.end());
+    ASSERT_NE(second_pointer, (*caller_graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversals{
+        {caller.function.key, first_pointer->id, false, (*caller_graph)->graph_version},
+        {caller.function.key, second_pointer->id, false, (*caller_graph)->graph_version},
+    };
+    report::verify_function_report(
+        service, "CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate",
+        "Two callsites pass different RSP-relative objects to one writer. The callee stores at RCX+4; exact query-time "
+        "address rebasing maps RSP+0x104 and RSP+0x204 to that same callee range while preserving each call identity.",
+        {{caller, *caller_graph,
+          {{"register:0x20:8", "RSP"}, {"register:0x8:8", "RCX"},
+           {"unique:0x780:8", "first object"}, {"unique:0x798:8", "second object"},
+           {"unique:0x790:4", "first field read"}, {"unique:0x7a8:4", "second field read"}},
+          R"c(void stack_address_caller(void) {
+    void stack_address_writer(uint8_t *object);
+    uint8_t frame[0x300];
+    uint8_t *first_object = &frame[0x100];
+    stack_address_writer(first_object);
+    uint32_t first = *(uint32_t *)&frame[0x104];
+    uint8_t *second_object = &frame[0x200];
+    stack_address_writer(second_object);
+    uint32_t second = *(uint32_t *)&frame[0x204];
+})c"},
+         {callee, *callee_graph, {{"register:0x8:8", "RCX"}},
+          R"c(void stack_address_writer(uint8_t *object) {
+    *(uint32_t *)(object + 4) = 0x42;
+})c"}},
+        {"First invocation resolves caller RSP+0x104 to callee RCX+0x4 and returns the writer's exact 0x42 value.",
+         "Second invocation keeps caller RSP+0x204 separate while mapping the same callee RCX+0x4 STORE.",
+         "Both call-input observations preserve the distinct argument-producing SSA chains and their callsite identities.",
+         "Backward and forward DFG traversals start from each caller object pointer and show its own CALL boundary."},
+        false, {}, call_input_observations, traversals);
+}
+
 } // namespace recode::services::global_dfg::tests

@@ -2083,3 +2083,17 @@ validation; paired semantic and raw Global DFG reports are snapshot-verified, in
 Class Recovery VERIFY passes (147 cases and both CTest entries). This closes only the tested local CFG packed
 current-memory projection subset; general interprocedural fragment composition, alias-driven strong/weak updates,
 lifetime/activation state, opaque-call effects, and broader P4/G07 work remain open.
+
+2026-10-20 continuation: The Global DFG call-output resolver now rebases an exact caller memory query onto the
+callee's passed pointer when both addresses reduce to one root plus a checked signed displacement through full-width
+COPY and constant INT_ADD/INT_SUB chains. A post-call stack-pointer alias is accepted only when the prior direct
+targets are complete and their ABI profiles prove that register is preserved; its pre-call value must also resolve
+uniquely within the remaining query budget. Two callsites passing `RSP+0x100` and `RSP+0x200` to the same writer,
+which stores at `RCX+4`, independently resolve reads at `RSP+0x104` and `RSP+0x204` to that callee range. Each
+invocation guard carries the callsite plus caller/callee storage and offsets. Class Recovery schema v36 persists both
+displacements, requires both offsets alongside the exact full-width base pair before marking a memory route complete,
+and leaves schemas through v35 with no fabricated offsets. The focused raw-DFG report renders the two call inputs,
+local graphs, and traversals; the Class Recovery paired report checks the persisted route and aggregate span counters.
+This is a static root-relative address translation only: dynamic arithmetic, PHIs, ambiguous roots, incomplete target
+sets, nested/open mappings, and recursive activation ambiguity remain unresolved. It provides no runtime stack-frame
+identity, so it advances one exact P4/G07 boundary without closing the gate or the stack-region export/lifetime work.

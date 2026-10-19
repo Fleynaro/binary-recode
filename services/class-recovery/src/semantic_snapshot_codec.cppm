@@ -391,7 +391,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 }
 
 /// Decodes exact STORE-value-to-memory intervals while allowing identity mappings as explicit evidence.
-/// @param encoded JSON array from a schema-v35 memory-state alternative.
+/// @param encoded JSON array from a schema-v35-or-newer memory-state alternative.
 /// @return Ordered bit-coordinate pairs; access-width validation is performed with the owning state fact.
 /// @errors Returns invalid_argument when an interval is empty or source and memory widths differ.
 [[nodiscard]] Result<std::vector<SemanticMemoryValueBitMapping>> decode_memory_bit_mappings(
@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 35U},
+    Json root{{"schema", 36U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -811,8 +811,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                   {"guard", route.guard},
                                                   {"caller_memory_base", route.caller_memory_base
                                                        ? encode_storage(*route.caller_memory_base) : Json(nullptr)},
+                                                  {"caller_memory_offset", route.caller_memory_offset
+                                                       ? Json(*route.caller_memory_offset) : Json(nullptr)},
                                                   {"callee_memory_base", route.callee_memory_base
                                                        ? encode_storage(*route.callee_memory_base) : Json(nullptr)},
+                                                  {"callee_memory_offset", route.callee_memory_offset
+                                                       ? Json(*route.callee_memory_offset) : Json(nullptr)},
                                                   {"bindings", route.argument_relation_indexes},
                                                   {"complete", route.binding_complete}});
             alternatives.push_back(Json{{"source_operation", alternative.source_operation_occurrence},
@@ -1830,12 +1834,16 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 const auto& route = alternative.invocation_routes[route_index];
                 const bool has_caller_memory_base = route.caller_memory_base.has_value();
                 const bool has_callee_memory_base = route.callee_memory_base.has_value();
+                const bool has_caller_memory_offset = route.caller_memory_offset.has_value();
+                const bool has_callee_memory_offset = route.callee_memory_offset.has_value();
                 const bool exact_memory_base_binding = has_caller_memory_base && has_callee_memory_base &&
                     route.caller_memory_base->size != 0U &&
                     route.caller_memory_base->size == route.callee_memory_base->size;
                 if (route.guard.empty() ||
                     has_caller_memory_base != has_callee_memory_base ||
                     (has_caller_memory_base && !exact_memory_base_binding) ||
+                    has_caller_memory_offset != has_callee_memory_offset ||
+                    (has_caller_memory_offset && !exact_memory_base_binding) ||
                     (route.call_occurrence &&
                      (*route.call_occurrence >= model.occurrences.size() ||
                       model.occurrences[*route.call_occurrence].kind != SemanticNodeKind::operation)) ||
@@ -2290,7 +2298,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 28U && root.value("schema", 0U) != 29U &&
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
                                   root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
-                                  root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U))
+                                  root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
+                                  root.value("schema", 0U) != 36U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2840,10 +2849,24 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                     return std::unexpected(storage.error());
                                 callee_memory_base = std::move(*storage);
                             }
-                            alternative.invocation_routes.push_back(SemanticMemoryInvocationRoute{
-                                *call_occurrence, route_row.at("guard").get<std::string>(),
-                                std::move(caller_memory_base), std::move(callee_memory_base), relation_indexes,
-                                route_row.at("complete").get<bool>()});
+                            std::optional<std::int64_t> caller_memory_offset;
+                            std::optional<std::int64_t> callee_memory_offset;
+                            if (schema >= 36U) {
+                                if (!route_row.at("caller_memory_offset").is_null())
+                                    caller_memory_offset = route_row.at("caller_memory_offset").get<std::int64_t>();
+                                if (!route_row.at("callee_memory_offset").is_null())
+                                    callee_memory_offset = route_row.at("callee_memory_offset").get<std::int64_t>();
+                            }
+                            SemanticMemoryInvocationRoute route;
+                            route.call_occurrence = *call_occurrence;
+                            route.guard = route_row.at("guard").get<std::string>();
+                            route.caller_memory_base = std::move(caller_memory_base);
+                            route.caller_memory_offset = caller_memory_offset;
+                            route.callee_memory_base = std::move(callee_memory_base);
+                            route.callee_memory_offset = callee_memory_offset;
+                            route.argument_relation_indexes = relation_indexes;
+                            route.binding_complete = route_row.at("complete").get<bool>();
+                            alternative.invocation_routes.push_back(std::move(route));
                         }
                         alternative.invocation_routes_complete =
                             alternative_row.at("invocation_routes_complete").get<bool>();

@@ -1240,11 +1240,16 @@ struct SemanticMemoryInvocationRoute final {
     std::string guard{"unknown"};
     /// Exact source object-base storage when a full-width identity-preserving memory argument was resolved.
     std::optional<recode::core::StorageLocation> caller_memory_base;
+    /// Caller-relative byte displacement of the queried memory range, when exact address arithmetic was resolved.
+    std::optional<std::int64_t> caller_memory_offset;
     /// Exact destination argument/access-base storage paired with caller_memory_base.
     std::optional<recode::core::StorageLocation> callee_memory_base;
+    /// Callee-relative byte displacement translated to the same queried memory address.
+    std::optional<std::int64_t> callee_memory_offset;
     /// Exact call-argument relation rows that bind this hop to the next function in the memory route.
     std::vector<std::uint32_t> argument_relation_indexes;
-    /// True when an exact full-width base substitution exists or a direct leaf callee is proven to perform no writes.
+    /// True when an exact full-width base-and-offset substitution exists, or when a direct leaf callee is proven to
+    /// perform no writes.
     bool binding_complete{};
 
     /// Compares the call identity, path predicate, binding rows, and their completeness as one route hop.

@@ -1695,7 +1695,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         });
     if (has_memory_invocation_routes) {
         output << "\n## Interprocedural current-memory routes\n\n"
-                  "Each route starts at the field access and follows exact call-argument substitutions toward the "
+                  "Each route starts at the field access and follows exact call-argument/address substitutions toward the "
                   "STORE that established the current bytes. Caller guards remain attached to their own call "
                   "hops; an incomplete row is a retained frontier, not an unconditional binding.\n\n"
                   "| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | "
@@ -1726,9 +1726,13 @@ export [[nodiscard]] std::string render_semantic_model_report(
                     if (route.caller_memory_base && route.callee_memory_base) {
                         output << "memory base `"
                                << escape_markdown_table_cell(storage_binding_label(*route.caller_memory_base))
-                               << "` &rarr; `"
+                               << "` + " << (route.caller_memory_offset
+                                                  ? std::format("{:+#x}", *route.caller_memory_offset) : "unknown")
+                               << " &rarr; `"
                                << escape_markdown_table_cell(storage_binding_label(*route.callee_memory_base))
-                               << "` (exact identity)";
+                               << "` + " << (route.callee_memory_offset
+                                                  ? std::format("{:+#x}", *route.callee_memory_offset) : "unknown")
+                               << " (same exact address)";
                         emitted_binding = true;
                     }
                     for (const auto relation_index : route.argument_relation_indexes) {
@@ -3312,10 +3316,17 @@ guarded_callee_memory_state_fixture(
 }
 
 /// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
-/// @param snapshot Deterministic schema-v35 JSON emitted by the current encoder, or an older snapshot passed through
+/// @param snapshot Deterministic schema-v36 JSON emitted by the current encoder, or an older snapshot passed through
 ///        by a chained migration helper. This fixture only downgrades models with no memory-state facts.
-/// @return Schema-v31 bytes without fabricated bit-coordinate mappings, or no value for malformed current metadata.
+/// @return Schema-v31 bytes without fabricated bit-coordinate mappings or address offsets, or no value for malformed metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
+    constexpr std::string_view schema_v36_marker{"\"schema\":36"};
+    if (const auto current_schema = snapshot.find(schema_v36_marker); current_schema != std::string::npos) {
+        // Schema v36 adds invocation address offsets; an empty memory-state table has no routes to strip.
+        if (snapshot.find("\"memory_state_facts\":[]") == std::string::npos)
+            return std::nullopt;
+        snapshot.replace(current_schema, schema_v36_marker.size(), "\"schema\":35");
+    }
     constexpr std::string_view schema_v35_marker{"\"schema\":35"};
     if (const auto current_schema = snapshot.find(schema_v35_marker); current_schema != std::string::npos) {
         // Schema v35 can only be relabeled as v34 when its new memory-state bit maps are absent.
@@ -4520,7 +4531,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4810,7 +4821,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4959,7 +4970,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -5148,7 +5159,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -5428,7 +5439,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -5994,7 +6005,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -6090,7 +6101,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -6738,7 +6749,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -6949,6 +6960,9 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
         EXPECT_EQ(*route.callee_memory_base,
                   recode::services::global_dfg::tests::storage("register", 0x08U, 8U))
             << "The exact base substitution must survive even if a transit-only formal has no local SSA value.";
+        EXPECT_EQ(route.caller_memory_offset, std::optional<std::int64_t>{4});
+        EXPECT_EQ(route.callee_memory_offset, std::optional<std::int64_t>{4})
+            << "The durable hop must identify the same byte address at caller offset +4 and callee offset +4.";
         EXPECT_TRUE(std::ranges::all_of(route.argument_relation_indexes, [&](std::uint32_t relation_index) {
             if (relation_index >= model.relations.size())
                 return false;
@@ -6963,7 +6977,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
@@ -6984,6 +6998,10 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
     ASSERT_NE(build_span, spans.spans().end());
     EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
         return field.key == "class_recovery.memory_state_invocation_route_count" &&
+               std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) >= 1;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_invocation_exact_address_route_count" &&
                std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) >= 1;
     }));
     EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
@@ -7192,7 +7210,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -7327,7 +7345,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":36"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -7633,7 +7651,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":36"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -10561,7 +10579,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

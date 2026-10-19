@@ -960,10 +960,14 @@ struct GlobalDfgInvocationGuard final {
     std::string expression{"unknown"};
     /// Exact caller-side symbolic object base used by a memory query, when this call forwards that object.
     std::optional<StorageLocation> caller_memory_base;
-    /// Exact callee-side argument or access base matched to caller_memory_base by full-width value identity.
+    /// Byte displacement of the requested range from caller_memory_base, when the exact range was translated.
+    std::optional<std::int64_t> caller_memory_offset;
+    /// Exact callee-side argument or access base whose passed pointer expression names the same address.
     std::optional<StorageLocation> callee_memory_base;
+    /// Translated byte displacement from callee_memory_base to the same queried address.
+    std::optional<std::int64_t> callee_memory_offset;
 
-    /// Compares invocation context by call identity, reachability condition, and any exact memory-base substitution.
+    /// Compares invocation context by call identity, reachability condition, and any exact memory-address binding.
     friend bool operator==(const GlobalDfgInvocationGuard&, const GlobalDfgInvocationGuard&) = default;
 };
 

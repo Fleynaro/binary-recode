@@ -41,6 +41,9 @@ set "GTEST_FILTER="
 set "RUN_TESTS=0"
 set "CTEST_PARALLEL_ARGUMENT=--parallel"
 if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
+rem Preserve CMake's standard parallel-level override while keeping parallel builds as the default.
+set "BUILD_PARALLEL_ARGUMENT=--parallel"
+if defined CMAKE_BUILD_PARALLEL_LEVEL set "BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
 set "FULL_BUILD=0"
 set "PROFILE_TESTS=0"
 set "PROFILE_HAS_TESTS=1"
@@ -528,15 +531,15 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
 )
 
 if "%FULL_BUILD%"=="1" (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" %BUILD_PARALLEL_ARGUMENT%
 ) else (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% %BUILD_PARALLEL_ARGUMENT%
 )
 if errorlevel 1 exit /b 1
 
 if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     rem Test executables are intentionally opt-in feature targets and must be built before full CTest discovery.
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables %BUILD_PARALLEL_ARGUMENT%
     if errorlevel 1 exit /b 1
 )
 

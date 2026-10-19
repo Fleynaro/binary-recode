@@ -7,7 +7,7 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-5687accc59ace067ae2c29d6a12094ec86c05e10431ea5635ce6f507581ab973` |
+| Model identity | `psm-model-sha256-v20-194d685fe40b9799238316cc89c3cff077a91569fe2603e3d505a8cd9f972915` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -237,12 +237,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
 
 | Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | memory base `register:0x38:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | memory base `register:0x8:8` &rarr; `register:0x8:8` (exact identity) | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
 
 ## Type-use evidence
 

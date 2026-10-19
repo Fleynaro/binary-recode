@@ -367,7 +367,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
 
     const auto encoded = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":35"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":36"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if(
@@ -377,7 +377,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         });
     ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
     EXPECT_EQ(*decoded_fact, *state_fact)
-        << "Schema-v35 must round-trip selected packed bits, guarded source alternatives, and source mappings.";
+        << "Schema-v36 must round-trip selected packed bits, guarded source alternatives, and source mappings.";
     auto split_source_mapping = model;
     auto split_fact = std::ranges::find_if(
         split_source_mapping.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
@@ -446,7 +446,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         "STORE-value-to-container mapping from the computed producer, and the raw report shows both guarded paths.",
         report_functions, model,
         {"The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.",
-         "The packed state fact selects container bits [3,6) and survives schema-v35 round-trip.",
+         "The packed state fact selects container bits [3,6) and survives schema-v36 round-trip.",
          "Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits."},
         {"Each branch's STORE operand is the computed INT_OR output, not a copy of the prior LOAD."},
         {"The selected three-bit range is widened into an unsupported whole-byte semantic field.",

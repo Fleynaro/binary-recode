@@ -345,7 +345,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                                 [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
 }
 
-/// Rebinds retained Global DFG memory-call hops to canonical call rows, exact bases, or proven no-write hops.
+/// Rebinds retained Global DFG memory-call hops to canonical call rows, exact base/offset maps, or proven no-write hops.
 /// @param model Staging model whose relations have already been canonicalized.
 /// @param work Immutable graph inventory for verifying effect-free direct call targets.
 /// @return Number of STORE alternatives whose complete invocation route could not be rebound.
@@ -381,10 +381,11 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                 }
                 const bool has_caller_memory_base = route.caller_memory_base.has_value();
                 const bool has_callee_memory_base = route.callee_memory_base.has_value();
-                const bool exact_memory_base_binding = has_caller_memory_base && has_callee_memory_base &&
+                const bool exact_memory_range_binding = has_caller_memory_base && has_callee_memory_base &&
                     route.caller_memory_base->size != 0U &&
-                    route.caller_memory_base->size == route.callee_memory_base->size;
-                if (!exact_memory_base_binding && is_proven_no_write_leaf_hop(route, model, work)) {
+                    route.caller_memory_base->size == route.callee_memory_base->size &&
+                    route.caller_memory_offset && route.callee_memory_offset;
+                if (!exact_memory_range_binding && is_proven_no_write_leaf_hop(route, model, work)) {
                     // This hop preserves caller memory by having no memory effect, even if the resolver exposes only
                     // one side of a base pair or no base pair at all.
                     route.binding_complete = true;
@@ -423,8 +424,8 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                     route.argument_relation_indexes.push_back(relation_index);
                 }
                 // An unrelated scalar argument relation cannot prove that this memory object crosses the call.
-                // Require the resolver's exact full-width base substitution; relation rows remain supplemental.
-                route.binding_complete = exact_memory_base_binding;
+                // Require the resolver's exact full-width address-range substitution; argument rows remain supplemental.
+                route.binding_complete = exact_memory_range_binding;
                 route_complete = route_complete && route.binding_complete;
             }
 
@@ -2476,6 +2477,16 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                             identity.component((*storage)->space.name());
                             identity.integer((*storage)->offset);
                             identity.integer((*storage)->size);
+                        }
+                    }
+                    if (route.caller_memory_offset || route.callee_memory_offset) {
+                        // Schemas through v35 had no address displacements; keep their content identities stable
+                        // while qualifying newly persisted exact caller-to-callee address translations.
+                        identity.component("memory-invocation-address-offset.v1");
+                        for (const auto* offset : {&route.caller_memory_offset, &route.callee_memory_offset}) {
+                            identity.integer(offset->has_value() ? 1U : 0U);
+                            if (*offset)
+                                identity.integer(**offset);
                         }
                     }
                     identity.integer(route.argument_relation_indexes.size());
@@ -11069,7 +11080,9 @@ public:
                                     SemanticMemoryInvocationRoute route;
                                     route.guard = invocation->expression;
                                     route.caller_memory_base = invocation->caller_memory_base;
+                                    route.caller_memory_offset = invocation->caller_memory_offset;
                                     route.callee_memory_base = invocation->callee_memory_base;
+                                    route.callee_memory_offset = invocation->callee_memory_offset;
                                     for (const auto& caller_work : work) {
                                         const auto boundary = std::ranges::find(
                                             caller_work.graph->call_boundaries, invocation->call_site,
@@ -12171,19 +12184,29 @@ public:
         // memory-state rows alone without emitting high-cardinality occurrence or context identifiers.
         std::size_t memory_state_source_context_alternative_count{};
         std::size_t memory_state_invocation_route_count{};
+        std::size_t memory_state_invocation_exact_address_route_count{};
         std::size_t memory_state_invocation_binding_count{};
         for (const auto& fact : model->memory_state_facts)
             for (const auto& alternative : fact.alternatives) {
                 memory_state_source_context_alternative_count +=
                     alternative.context_id != std::numeric_limits<std::uint32_t>::max() ? 1U : 0U;
                 memory_state_invocation_route_count += alternative.invocation_routes.size();
-                for (const auto& route : alternative.invocation_routes)
+                for (const auto& route : alternative.invocation_routes) {
+                    memory_state_invocation_exact_address_route_count +=
+                        route.caller_memory_base && route.callee_memory_base &&
+                                route.caller_memory_base->size != 0U &&
+                                route.caller_memory_base->size == route.callee_memory_base->size &&
+                                route.caller_memory_offset && route.callee_memory_offset
+                            ? 1U : 0U;
                     memory_state_invocation_binding_count += route.argument_relation_indexes.size();
+                }
             }
         span.attribute("class_recovery.memory_state_source_context_alternative_count",
                        static_cast<std::int64_t>(memory_state_source_context_alternative_count));
         span.attribute("class_recovery.memory_state_invocation_route_count",
                        static_cast<std::int64_t>(memory_state_invocation_route_count));
+        span.attribute("class_recovery.memory_state_invocation_exact_address_route_count",
+                       static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count));
         span.attribute("class_recovery.memory_state_invocation_binding_count",
                        static_cast<std::int64_t>(memory_state_invocation_binding_count));
         span.attribute("class_recovery.incomplete_memory_state_invocation_route_count",
@@ -12259,7 +12282,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 56>{
+            std::array<telemetry::Field, 57>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -12293,6 +12316,8 @@ public:
                                  static_cast<std::int64_t>(memory_state_source_context_alternative_count)},
                 telemetry::Field{"memory_state_invocation_route_count",
                                  static_cast<std::int64_t>(memory_state_invocation_route_count)},
+                telemetry::Field{"memory_state_invocation_exact_address_route_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count)},
                 telemetry::Field{"memory_state_invocation_binding_count",
                                  static_cast<std::int64_t>(memory_state_invocation_binding_count)},
                 telemetry::Field{"incomplete_memory_state_invocation_route_count",

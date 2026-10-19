@@ -32,6 +32,8 @@ semantic model.
   the distinction between memory addresses and values, call targets and arguments, branch destinations and conditions,
   plus relation-backed call returns, PHI alternatives, and configured callback bindings.
   Exact reaching stores can also publish context-qualified current-memory-state facts beside historical guard paths.
+  Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; unsupported
+  address expressions remain incomplete rather than being treated as object identity.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
   INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed
   in that lane. Computed arithmetic remains a dependency boundary and never becomes an exact copy. Structured
@@ -101,8 +103,9 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v35 value-only model
-  generations and reads schemas v2-v35 independently of source graph residency. Schema v35 persists selected packed
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v36 value-only model
+  generations and reads schemas v2-v36 independently of source graph residency. Schema v36 persists exact caller and
+  callee byte displacements on interprocedural current-memory routes; schema v35 persists selected packed
   bit ranges on current-memory facts and exact STORE-value-to-byte-container bit mappings for each reaching route.
   Schema v34 persists ordered
   interprocedural current-memory routes with exact call occurrences, canonical argument-relation indexes, and
@@ -134,7 +137,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v35 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

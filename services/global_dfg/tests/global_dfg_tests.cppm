@@ -606,8 +606,7 @@ TEST(GlobalDfgCallBoundary, ExternalAddressTargetsIndirectTailJump) {
         << "A terminal BRANCHIND without recovered local successors must remain externally resolvable.";
     const auto& tail_call = (*caller_graph)->call_boundaries.front();
     EXPECT_EQ(tail_call.kind, GlobalDfgCallKind::tail);
-    const auto callee_graph = service.build_function(callee);
-    ASSERT_TRUE(callee_graph);
+    ASSERT_TRUE(service.build_function(callee));
 
     const Address call_address{AddressSpaceId{"ram"}, caller_entry};
     const auto update = service.update_call_targets_at(caller.function.key, call_address,
@@ -2267,7 +2266,8 @@ TEST(GlobalDfgCallBoundary, TargetSetCanGrowAndShrinkWithoutRebuilding) {
                                              {storage("const", 0U)}),
                                    return_flow())});
     GlobalDataFlowService service;
-    ASSERT_TRUE(service.build_function(callee));
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
     const auto caller_graph = service.build_function(caller);
     ASSERT_TRUE(caller_graph);
     const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [](const auto& boundary) {
@@ -5303,6 +5303,314 @@ TEST(GlobalDfgMemory, SemanticRegionOverlayComposesInterproceduralPartialWrites)
     ASSERT_FALSE(after_call->has_unresolved_remainder) << after_call->incomplete_reason;
     ASSERT_EQ(after_call->alternatives.size(), 1U);
     EXPECT_EQ(after_call->alternatives.front().value.memory_components, components);
+}
+
+/// Verifies exact frame-relative caller addresses are rebased onto the callee's passed pointer per callsite.
+/// Two calls reuse one writer body for different RSP-relative objects; each query must select the same callee STORE
+/// while retaining its own caller offset and the translated callee offset, so stack frames cannot cross-contaminate.
+TEST(GlobalDfgMemory, ExactStackAddressCallTranslationKeepsCallsiteOffsetsSeparate) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x4a80U;
+    constexpr std::uint64_t callee_entry = 0x4a90U;
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto first_object = storage("unique", 0x780U, 8U);
+    const auto first_read_address = storage("unique", 0x788U, 8U);
+    const auto first_read = storage("unique", 0x790U, 4U);
+    const auto second_object = storage("unique", 0x798U, 8U);
+    const auto second_read_address = storage("unique", 0x7a0U, 8U);
+    const auto second_read = storage("unique", 0x7a8U, 4U);
+    const auto field_address = storage("unique", 0x7b0U, 8U);
+
+    const std::string callee_name{"stack_address_writer"};
+    auto callee = function_input(callee_name, "ram", callee_entry, {
+        one_operation_instruction(callee_name, "ram", callee_entry,
+            operation(PcodeOpcode::int_add, field_address, {rcx, storage("const", 4U, 8U)})),
+        one_operation_instruction(callee_name, "ram", callee_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, storage("const", 0x42U, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(callee_name, "ram", callee_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string caller_name{"stack_address_caller"};
+    const auto first_call = caller_entry + 2U;
+    const auto second_call = caller_entry + 7U;
+    const auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::int_add, first_object, {rsp, storage("const", 0x100U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, rcx, {first_object})),
+        one_operation_instruction(caller_name, "ram", first_call,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::int_add, first_read_address, {rsp, storage("const", 0x104U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::load, first_read,
+                      {storage("const", 1U, 8U), first_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::int_add, second_object, {rsp, storage("const", 0x200U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::copy, rcx, {second_object})),
+        one_operation_instruction(caller_name, "ram", second_call,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::int_add, second_read_address, {rsp, storage("const", 0x204U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::load, second_read,
+                      {storage("const", 1U, 8U), second_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const auto abi_profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_profile) << abi_profile.error().message;
+    ASSERT_TRUE(*abi_profile);
+    GlobalDfgServiceOptions service_options;
+    service_options.default_calling_convention_profile = **abi_profile;
+    GlobalDataFlowService service{std::move(service_options)};
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto snapshot = service.get_function_inventory_snapshot();
+
+    /// Finds the newest call-output span so each invocation assertion inspects its own aggregate rebase outcome.
+    /// @return Pointer to the latest completed resolver span, or null before any call-output query completes.
+    const auto latest_call_output_span = [&]() -> const telemetry::CapturedSpanRecord* {
+        for (auto span = spans.spans().rbegin(); span != spans.spans().rend(); ++span)
+            if (span->name == "global_dfg.query.resolve_call_output")
+                return &*span;
+        return nullptr;
+    };
+
+    /// Queries the bytes read by one caller LOAD immediately before the operation executes.
+    /// @param output Exact Low P-code LOAD output used as the query's result storage label.
+    /// @param caller_offset Expected frame-relative caller displacement used for the same field bytes.
+    /// @return Resolved memory alternatives, or an error if the selected access has no exact normalized address.
+    const auto resolve_load = [&](const StorageLocation& output, std::int64_t caller_offset) {
+        const auto operation = std::ranges::find_if((*caller_graph)->operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::load && candidate.low_pcode.output == output;
+        });
+        if (operation == (*caller_graph)->operations.end())
+            return Result<GlobalDfgResolutionResult>{std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable, "Fixture LOAD operation was not emitted"))};
+        const auto access = std::ranges::find_if((*caller_graph)->memory_accesses, [&](const auto& candidate) {
+            return candidate.operation == operation->id;
+        });
+        if (access == (*caller_graph)->memory_accesses.end() || !access->normalized_base ||
+            access->normalized_offset != caller_offset)
+            return Result<GlobalDfgResolutionResult>{std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument, "Fixture LOAD did not retain its expected frame-relative address"))};
+        GlobalDfgLocation location{output, true, memory_space("ram")};
+        location.memory_base = access->normalized_base;
+        location.memory_offset = access->normalized_offset;
+        GlobalDfgQueryPolicy policy;
+        policy.expected_graph_version = (*caller_graph)->graph_version;
+        policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+        return service.resolve_value_at(
+            caller.function.key,
+            GlobalDfgProgramPoint{operation->id, GlobalDfgPointPosition::before,
+                                  (*caller_graph)->graph_version},
+            location, policy);
+    };
+
+    for (const auto& [output, caller_offset, expected_argument_offset, expected_call] : {
+             std::tuple{first_read, std::int64_t{0x104}, std::uint64_t{0x100}, first_call},
+             std::tuple{second_read, std::int64_t{0x204}, std::uint64_t{0x200}, second_call}}) {
+        const auto expected_boundary = std::ranges::find_if((*caller_graph)->call_boundaries,
+            [&](const GlobalDfgCallBoundary& boundary) {
+                const auto call_operation = std::ranges::find((*caller_graph)->operations, boundary.operation,
+                                                               &GlobalDfgOperation::id);
+                return boundary.direct_target == std::optional<std::uint64_t>{callee_entry} &&
+                       call_operation != (*caller_graph)->operations.end() &&
+                       call_operation->instruction_address.offset == expected_call;
+            });
+        ASSERT_NE(expected_boundary, (*caller_graph)->call_boundaries.end());
+
+        // Confirm that each reused callsite resolves its pointer from the current caller definition.
+        const auto passed_pointer = service.resolve_call_input(
+            expected_boundary->id, GlobalDfgLocation{rcx, false, {}});
+        ASSERT_TRUE(passed_pointer);
+        ASSERT_FALSE(passed_pointer->has_unresolved_remainder) << passed_pointer->incomplete_reason;
+        ASSERT_EQ(passed_pointer->alternatives.size(), 1U);
+        EXPECT_EQ(passed_pointer->alternatives.front().value.function,
+                  std::optional<FunctionKey>{caller.function.key});
+        ASSERT_TRUE(passed_pointer->alternatives.front().value.value_id);
+        const auto passed_value = std::ranges::find((*caller_graph)->values,
+            *passed_pointer->alternatives.front().value.value_id, &GlobalDfgValue::id);
+        ASSERT_NE(passed_value, (*caller_graph)->values.end());
+        ASSERT_TRUE(passed_value->defining_operation);
+        const auto copy_definition = std::ranges::find((*caller_graph)->operations,
+            *passed_value->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(copy_definition, (*caller_graph)->operations.end());
+        ASSERT_EQ(copy_definition->low_pcode.opcode, PcodeOpcode::copy);
+        ASSERT_EQ(copy_definition->inputs.size(), 1U);
+        const auto pointer_value = std::ranges::find((*caller_graph)->values, copy_definition->inputs.front(),
+                                                       &GlobalDfgValue::id);
+        ASSERT_NE(pointer_value, (*caller_graph)->values.end());
+        ASSERT_TRUE(pointer_value->defining_operation);
+        const auto add_definition = std::ranges::find((*caller_graph)->operations,
+            *pointer_value->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(add_definition, (*caller_graph)->operations.end());
+        ASSERT_EQ(add_definition->low_pcode.opcode, PcodeOpcode::int_add);
+        EXPECT_TRUE(std::ranges::any_of(add_definition->inputs, [&](GlobalDfgId input_id) {
+            const auto input = std::ranges::find((*caller_graph)->values, input_id, &GlobalDfgValue::id);
+            return input != (*caller_graph)->values.end() && input->storage == rsp;
+        }));
+        EXPECT_TRUE(std::ranges::any_of(add_definition->inputs, [&](GlobalDfgId input_id) {
+            const auto input = std::ranges::find((*caller_graph)->values, input_id, &GlobalDfgValue::id);
+            return input != (*caller_graph)->values.end() && input->constant_value == expected_argument_offset;
+        })) << "The selected callsite must retain its own exact RSP-relative pointer displacement";
+        ASSERT_EQ((*callee_graph)->memory_accesses.size(), 1U);
+        EXPECT_EQ((*callee_graph)->memory_accesses.front().memory_space, std::optional<AddressSpaceId>{AddressSpaceId{"ram"}});
+        EXPECT_EQ((*callee_graph)->memory_accesses.front().normalized_base, std::optional<StorageLocation>{rcx});
+        EXPECT_EQ((*callee_graph)->memory_accesses.front().normalized_offset, 4);
+        const auto caller_stack = service.resolve_value_at(
+            caller.function.key,
+            GlobalDfgProgramPoint{expected_boundary->operation, GlobalDfgPointPosition::before,
+                                  (*caller_graph)->graph_version},
+            GlobalDfgLocation{rsp, false, {}},
+            GlobalDfgQueryPolicy{.expected_graph_version = (*caller_graph)->graph_version});
+        GlobalDfgLocation call_memory{output, true, memory_space("ram")};
+        call_memory.memory_base = rsp;
+        call_memory.memory_offset = caller_offset;
+        const auto direct_call_result = service.resolve_call_output(expected_boundary->id, call_memory);
+        ASSERT_TRUE(direct_call_result);
+        ASSERT_FALSE(direct_call_result->has_unresolved_remainder) << direct_call_result->incomplete_reason;
+        const auto* call_output_span = latest_call_output_span();
+        ASSERT_NE(call_output_span, nullptr);
+        const auto exact_rebase_count = std::ranges::find(
+            call_output_span->attributes, "recode.global_dfg.memory_rebase.exact_route_count",
+            &telemetry::Field::key);
+        ASSERT_NE(exact_rebase_count, call_output_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(exact_rebase_count->value));
+        EXPECT_EQ(std::get<std::int64_t>(exact_rebase_count->value), 1);
+
+        const auto resolved = resolve_load(output, caller_offset);
+        ASSERT_TRUE(resolved) << resolved.error().message;
+        std::string alternative_summary;
+        /// Formats an SSA value and its bounded definition chain to expose address-normalization inputs on failure.
+        /// @param root Stable value id in the caller graph whose exact dataflow chain is under investigation.
+        /// @return Compact value/operation descriptions; cyclic or missing records are rendered explicitly.
+        const auto describe_value_chain = [&](GlobalDfgId root) {
+            std::string description;
+            std::vector<GlobalDfgId> pending{root};
+            std::set<GlobalDfgId> visited;
+            while (!pending.empty() && visited.size() < 12U) {
+                const auto current = pending.back();
+                pending.pop_back();
+                if (!visited.insert(current).second)
+                    continue;
+                const auto value = std::ranges::find((*caller_graph)->values, current, &GlobalDfgValue::id);
+                if (value == (*caller_graph)->values.end()) {
+                    description += "missing-value=" + std::to_string(current) + ";";
+                    continue;
+                }
+                description += "value=" + std::to_string(current) + "/kind=" +
+                    std::to_string(static_cast<unsigned>(value->kind));
+                if (value->storage)
+                    description += "/storage=" + std::string{value->storage->space.name()} + ":" +
+                        std::to_string(value->storage->offset) + ":" + std::to_string(value->storage->size);
+                if (value->constant_value)
+                    description += "/constant=" + std::to_string(*value->constant_value);
+                if (value->defining_operation) {
+                    const auto definition = std::ranges::find((*caller_graph)->operations, *value->defining_operation,
+                                                              &GlobalDfgOperation::id);
+                    if (definition != (*caller_graph)->operations.end()) {
+                        description += "/opcode=" +
+                            std::to_string(static_cast<unsigned>(definition->low_pcode.opcode));
+                        pending.insert(pending.end(), definition->inputs.begin(), definition->inputs.end());
+                    }
+                }
+                description += ";";
+            }
+            return description;
+        };
+        for (const auto& candidate : resolved->alternatives) {
+            if (!alternative_summary.empty())
+                alternative_summary += "; ";
+            alternative_summary += "kind=" + std::to_string(static_cast<unsigned>(candidate.value.kind)) +
+                ", detail=" + candidate.value.detail + ", guard=" + candidate.guard;
+            for (const auto& route : candidate.call_context_guards) {
+                alternative_summary += ", call=" + route.call_site + ", caller-offset=" +
+                    (route.caller_memory_offset ? std::to_string(*route.caller_memory_offset) : "unknown") +
+                    ", callee-offset=" +
+                    (route.callee_memory_offset ? std::to_string(*route.callee_memory_offset) : "unknown");
+            }
+        }
+        const auto& input_value = passed_pointer->alternatives.front().value;
+        alternative_summary += "; passed-input-kind=" +
+            std::to_string(static_cast<unsigned>(input_value.kind)) + ", passed-input-id=" +
+            (input_value.value_id ? std::to_string(*input_value.value_id) : "none");
+        if (input_value.storage)
+            alternative_summary += ", passed-input-storage=" + std::string{input_value.storage->space.name()} +
+                ":" + std::to_string(input_value.storage->offset) + ":" +
+                std::to_string(input_value.storage->size);
+        alternative_summary += std::string{"; caller-sp="} + (caller_stack ? "ok" : "error");
+        if (caller_stack) {
+            alternative_summary += caller_stack->has_unresolved_remainder
+                ? std::string{", unresolved/"} + caller_stack->incomplete_reason : ", resolved";
+            for (const auto& stack_alternative : caller_stack->alternatives) {
+                alternative_summary += ", kind=" +
+                    std::to_string(static_cast<unsigned>(stack_alternative.value.kind));
+                if (stack_alternative.value.value_id)
+                    alternative_summary += ", id=" + std::to_string(*stack_alternative.value.value_id);
+            }
+        }
+        alternative_summary += std::string{"; direct-call="} + (direct_call_result ? "ok" : "error");
+        if (direct_call_result) {
+            alternative_summary += direct_call_result->has_unresolved_remainder
+                ? std::string{", direct-unresolved/"} + direct_call_result->incomplete_reason
+                : ", direct-resolved";
+            for (const auto& direct_alternative : direct_call_result->alternatives) {
+                alternative_summary += ", direct-kind=" +
+                    std::to_string(static_cast<unsigned>(direct_alternative.value.kind)) +
+                    ", direct-detail=" + direct_alternative.value.detail;
+                for (const auto& route : direct_alternative.call_context_guards)
+                    alternative_summary += std::string{", direct-route-offsets="} +
+                        (route.caller_memory_offset ? std::to_string(*route.caller_memory_offset) : "unknown") + "/" +
+                        (route.callee_memory_offset ? std::to_string(*route.callee_memory_offset) : "unknown");
+            }
+        }
+        if (input_value.value_id) {
+            alternative_summary += "; passed-input-chain=" + describe_value_chain(*input_value.value_id);
+            const auto input_node = std::ranges::find((*caller_graph)->values, *input_value.value_id,
+                                                       &GlobalDfgValue::id);
+            if (input_node != (*caller_graph)->values.end() && input_node->defining_operation) {
+                const auto definition = std::ranges::find((*caller_graph)->operations,
+                    *input_node->defining_operation, &GlobalDfgOperation::id);
+                if (definition != (*caller_graph)->operations.end()) {
+                    alternative_summary += ", passed-input-opcode=" +
+                        std::to_string(static_cast<unsigned>(definition->low_pcode.opcode)) + ", input-ids=";
+                    for (const auto input_id : definition->inputs)
+                        alternative_summary += std::to_string(input_id) + ",";
+                }
+            }
+        }
+        if (caller_stack && !caller_stack->alternatives.empty() && caller_stack->alternatives.front().value.value_id)
+            alternative_summary += "; caller-sp-chain=" +
+                describe_value_chain(*caller_stack->alternatives.front().value.value_id);
+        ASSERT_FALSE(resolved->has_unresolved_remainder)
+            << resolved->incomplete_reason << "; alternatives=" << alternative_summary;
+        ASSERT_EQ(resolved->alternatives.size(), 1U);
+        const auto& alternative = resolved->alternatives.front();
+        // A whole-width STORE deliberately keeps its ordinary scalar SSA source; only split writes use byte fragments.
+        EXPECT_EQ(alternative.value.function, std::optional<FunctionKey>{callee.function.key});
+        ASSERT_TRUE(alternative.value.storage);
+        EXPECT_EQ(*alternative.value.storage, storage("const", 0x42U, 4U));
+        ASSERT_EQ(alternative.call_context_guards.size(), 1U);
+        const auto& route = alternative.call_context_guards.front();
+        EXPECT_EQ(route.call_site, expected_boundary->id);
+        EXPECT_EQ(route.caller_memory_base, std::optional<StorageLocation>{rsp});
+        EXPECT_EQ(route.caller_memory_offset, caller_offset);
+        EXPECT_EQ(route.callee_memory_base, std::optional<StorageLocation>{rcx});
+        EXPECT_EQ(route.callee_memory_offset, 4);
+    }
+
 }
 
 /// Verifies a callee's partial STORE replaces only its bytes while untouched memory remains from the caller.
