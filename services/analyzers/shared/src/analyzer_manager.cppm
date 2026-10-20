@@ -32,6 +32,21 @@ export void register_builtin_analyzers_impl(AutoAnalysisManager& manager);
 /// Coalesces program events and executes eligible analyzers by priority.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AutoAnalysisManager final {
 private:
+    /// Reads and validates the deferred scheduler queue paired with a context checkpoint.
+    /// @param path Binary scheduler file written at the cache-phase boundary.
+    /// @param expected_key Cache identity already validated against the completion manifest.
+    /// @return Scheduler continuation after schema and cache-key validation.
+    /// @throws std::runtime_error When Glaze cannot read the file or its schema/key is incompatible.
+    [[nodiscard]] static AnalyzerPhaseCacheSchedulerState
+    read_phase_cache_scheduler(const std::filesystem::path& path, std::string_view expected_key);
+
+    /// Writes the portable deferred scheduler queue before publishing the completion manifest.
+    /// @param state Scheduler counters, completed phase counts, and deferred callback inputs.
+    /// @param path Temporary binary file that is renamed only after successful encoding.
+    /// @return No value; throws when Glaze cannot encode or open the file.
+    static void write_phase_cache_scheduler(const AnalyzerPhaseCacheSchedulerState& state,
+                                            const std::filesystem::path& path);
+
     /// Returns a bounded stable name for event telemetry without exposing address-bearing event payloads.
     /// @param kind Analysis event kind whose stable category is recorded on telemetry.
     /// @return Lowercase category name suitable for a span attribute key.
@@ -529,6 +544,168 @@ public:
                 analyzers_by_event_kind[static_cast<std::size_t>(kind)].push_back(analyzer_index);
             }
         }
+        const char* cache_enabled_value = std::getenv("RECODE_ANALYZER_PHASE_CACHE");
+        const bool phase_cache_enabled = cache_enabled_value != nullptr &&
+                                         (std::string_view{cache_enabled_value} == "1" ||
+                                          std::string_view{cache_enabled_value} == "true" ||
+                                          std::string_view{cache_enabled_value} == "on");
+        std::filesystem::path phase_cache_root;
+        std::filesystem::path phase_cache_directory;
+        std::string phase_cache_key;
+        std::vector<bool> analyzer_cache_preferred(descriptors.size(), false);
+        if (phase_cache_enabled) {
+            if (descriptors.empty()) {
+                throw std::runtime_error("Analyzer phase caching cannot run with an empty analyzer registry.");
+            }
+            const char* root_value = std::getenv("RECODE_ANALYZER_PHASE_CACHE_DIRECTORY");
+            const char* names_value = std::getenv("RECODE_ANALYZER_PHASE_CACHE_ANALYZERS");
+            if (root_value == nullptr || std::string_view{root_value}.empty()) {
+                throw std::runtime_error(
+                    "RECODE_ANALYZER_PHASE_CACHE_DIRECTORY is required when analyzer phase caching is enabled.");
+            }
+            if (names_value == nullptr || std::string_view{names_value}.empty()) {
+                throw std::runtime_error(
+                    "RECODE_ANALYZER_PHASE_CACHE_ANALYZERS must name callbacks or use '*' when caching is enabled.");
+            }
+            if (context_.analyzer_cache_configuration_identity_.empty()) {
+                throw std::runtime_error(
+                    "Analyzer phase caching requires a resolved profile identity from the analyzer CLI.");
+            }
+
+            std::unordered_set<std::string> included_names;
+            std::unordered_set<std::string> excluded_names;
+            bool include_every_analyzer{};
+            std::string_view remaining_names{names_value};
+            while (!remaining_names.empty()) {
+                const std::size_t separator = remaining_names.find(',');
+                std::string_view token = remaining_names.substr(0U, separator);
+                const auto first = token.find_first_not_of(" \t\r\n");
+                if (first != std::string_view::npos) {
+                    const auto last = token.find_last_not_of(" \t\r\n");
+                    token = token.substr(first, last - first + 1U);
+                    if (token == "*") {
+                        include_every_analyzer = true;
+                    } else if (token.front() == '-' || token.front() == '!') {
+                        token.remove_prefix(1U);
+                        if (token.empty()) {
+                            throw std::runtime_error(
+                                "Analyzer phase cache exclusions require a complete analyzer name after '-'.");
+                        }
+                        excluded_names.emplace(token);
+                    } else {
+                        included_names.emplace(token);
+                    }
+                }
+                if (separator == std::string_view::npos) {
+                    break;
+                }
+                remaining_names.remove_prefix(separator + 1U);
+            }
+            if (!include_every_analyzer && included_names.empty()) {
+                throw std::runtime_error(
+                    "Analyzer phase cache selection must include a name or '*' before any exclusions.");
+            }
+            for (const auto& name : included_names) {
+                if (std::ranges::find(descriptors, name, &AnalyzerDescriptor::name) == descriptors.end()) {
+                    throw std::runtime_error("Unknown analyzer in RECODE_ANALYZER_PHASE_CACHE_ANALYZERS: " + name);
+                }
+            }
+            for (const auto& name : excluded_names) {
+                if (std::ranges::find(descriptors, name, &AnalyzerDescriptor::name) == descriptors.end()) {
+                    throw std::runtime_error("Unknown analyzer exclusion in RECODE_ANALYZER_PHASE_CACHE_ANALYZERS: " +
+                                             name);
+                }
+            }
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                const bool selected = (include_every_analyzer || included_names.contains(descriptors[index].name)) &&
+                                      !excluded_names.contains(descriptors[index].name) &&
+                                      analyzer_enabled(context_.options(), descriptors[index].name).value_or(true);
+                analyzer_cache_preferred[index] = selected;
+            }
+
+            // Hash file contents rather than timestamps so a rebuilt analyzer or modified target cannot reuse stale
+            // state when copied files preserve their original metadata.
+            std::uint64_t digest = 14695981039346656037ULL;
+            const auto mix_text = [&](std::string_view value) {
+                for (const unsigned char byte : value) {
+                    digest ^= byte;
+                    digest *= 1099511628211ULL;
+                }
+            };
+            const auto mix_file = [&](const std::filesystem::path& path, bool required) {
+                std::ifstream input(path, std::ios::binary);
+                if (!input) {
+                    if (required) {
+                        throw std::runtime_error("Unable to fingerprint analyzer cache input: " + path.string());
+                    }
+                    return;
+                }
+                mix_text(path.filename().generic_string());
+                // A megabyte-sized stack array can exhaust the default Windows thread stack before hashing starts.
+                std::vector<char> buffer(1U << 20U);
+                while (input) {
+                    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                    const auto count = static_cast<std::size_t>(input.gcount());
+                    for (std::size_t index = 0; index < count; ++index) {
+                        digest ^= static_cast<unsigned char>(buffer[index]);
+                        digest *= 1099511628211ULL;
+                    }
+                }
+                if (!input.eof()) {
+                    throw std::runtime_error("Unable to finish fingerprinting analyzer cache input: " + path.string());
+                }
+            };
+            const auto image_path = context_.image().source_path();
+            if (image_path.empty()) {
+                throw std::runtime_error("Analyzer phase caching requires an executable file-backed PE image.");
+            }
+            mix_text("analysis-context-cache-schema-1");
+            mix_text(context_.analyzer_cache_configuration_identity_);
+            mix_file(image_path, true);
+            const std::filesystem::path shared_source_directory =
+                std::filesystem::path{descriptors.front().implementation_file}.parent_path().parent_path().parent_path() /
+                "shared" / "src";
+            mix_file(shared_source_directory / "analyzer_manager.cppm", true);
+            mix_file(shared_source_directory / "analyzer_context.cppm", true);
+            mix_file(shared_source_directory / "analyzer_manager_cache.cpp", true);
+            mix_file(shared_source_directory / "analyzer_context_cache.cpp", true);
+            mix_file(shared_source_directory / "analyzer_types.cppm", true);
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                if (!analyzer_cache_preferred[index]) {
+                    continue;
+                }
+                mix_text(descriptors[index].name);
+                mix_text(std::to_string(descriptors[index].priority));
+                if (!descriptors[index].implementation_file.empty()) {
+                    mix_file(descriptors[index].implementation_file, true);
+                } else {
+                    throw std::runtime_error("Analyzer descriptor has no implementation source: " +
+                                             descriptors[index].name);
+                }
+            }
+            std::ostringstream key_stream;
+            key_stream << std::hex << std::setfill('0') << std::setw(16) << digest;
+            phase_cache_key = key_stream.str();
+            phase_cache_root = std::filesystem::absolute(root_value).lexically_normal();
+            phase_cache_directory = phase_cache_root / phase_cache_key;
+            std::filesystem::create_directories(phase_cache_root);
+            result.cache_enabled = true;
+            result.cache_key = phase_cache_key;
+            result.cache_directory = phase_cache_directory.string();
+            analysis_span.attribute("recode.analysis.phase_cache.enabled", true);
+            analysis_span.attribute("recode.analysis.phase_cache.cacheable_analyzer_count",
+                                    static_cast<std::int64_t>(std::ranges::count(analyzer_cache_preferred, true)));
+            analysis_span.attribute("recode.analysis.phase_cache.key", phase_cache_key);
+        } else {
+            // Keep disabled-by-default behavior identical; malformed opt-in values fail clearly instead of silently
+            // giving a user a warm-looking but legacy execution.
+            if (cache_enabled_value != nullptr && !std::string_view{cache_enabled_value}.empty() &&
+                std::string_view{cache_enabled_value} != "0" && std::string_view{cache_enabled_value} != "false" &&
+                std::string_view{cache_enabled_value} != "off") {
+                throw std::runtime_error("RECODE_ANALYZER_PHASE_CACHE must be one of 1/true/on or 0/false/off.");
+            }
+            analysis_span.attribute("recode.analysis.phase_cache.enabled", false);
+        }
         std::vector<AnalyzerProgressEntry> analyzer_progress;
         analyzer_progress.reserve(registry_.analyzers().size());
         std::size_t enabled_analyzer_count{};
@@ -550,6 +727,15 @@ public:
                 std::optional<std::string> active_analyzer = std::nullopt) {
                 if (!progress_observer_available)
                     return;
+                std::size_t phase_cache_invocation_count = result.cacheable_invocations;
+                if (phase_cache_enabled && !result.cache_restored && !result.cache_stored) {
+                    phase_cache_invocation_count = 0U;
+                    for (std::size_t index = 0; index < analyzer_progress.size(); ++index) {
+                        if (analyzer_cache_preferred[index]) {
+                            phase_cache_invocation_count += analyzer_progress[index].invocation_count;
+                        }
+                    }
+                }
                 const AnalysisProgressSnapshot snapshot{
                     .phase = phase,
                     .stage = std::move(stage),
@@ -559,6 +745,13 @@ public:
                     .last_completed_analyzer_id = last_completed_analyzer,
                     .completed_analyzer_count = completed_analyzers.size(),
                     .total_analyzer_count = enabled_analyzer_count,
+                    .phase_cache_enabled = phase_cache_enabled,
+                    .phase_cache_restored = result.cache_restored,
+                    .phase_cache_stored = result.cache_stored,
+                    .phase_cache_key = phase_cache_key,
+                    .phase_cache_invocation_count = phase_cache_invocation_count,
+                    .phase_cache_restore_milliseconds = result.cache_restore_milliseconds,
+                    .phase_cache_write_milliseconds = result.cache_write_milliseconds,
                 };
                 try {
                     progress_handler_(snapshot);
@@ -582,10 +775,10 @@ public:
             };
         publish_progress(AnalysisProgressPhase::running, "analyzer_pipeline",
                          "The analyzer pipeline is ready to process the executable");
-        if (context_.options().seed_provider_functions) {
-            context_.seed_provider_functions();
-        }
         std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> queue;
+        std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> cache_queue;
+        bool cache_phase_open = phase_cache_enabled;
+        const auto cache_phase_started = std::chrono::steady_clock::now();
         std::map<std::size_t, std::vector<AnalysisEvent>> pending;
         /// Keeps address uniqueness checks near-linear while event batches accumulate for each analyzer.
         std::map<std::size_t, std::map<std::pair<EventKind, bool>, std::unordered_set<Address>>>
@@ -764,9 +957,14 @@ public:
                                                       : std::max(existing->last_sequence, accepted_event.last_sequence);
                     }
                     if (scheduled.insert(index).second) {
-                        queue.push(PendingTask{index, descriptor.priority, descriptor.name, schedule_sequence++});
+                        PendingTask scheduled_task{index, descriptor.priority, descriptor.name, schedule_sequence++};
+                        if (cache_phase_open && analyzer_cache_preferred[index]) {
+                            cache_queue.push(std::move(scheduled_task));
+                        } else {
+                            queue.push(std::move(scheduled_task));
+                        }
                         ++scheduled_analyzers;
-                        maximum_queue_depth = std::max(maximum_queue_depth, queue.size());
+                        maximum_queue_depth = std::max(maximum_queue_depth, queue.size() + cache_queue.size());
                     }
                 }
                 if (limit_exceeded_after_batch) {
@@ -776,14 +974,206 @@ public:
                 }
             }
         };
-        for (const Address seed : seeds) {
-            const auto memory_range = std::ranges::find(memory_ranges, seed, &AddressRange::start);
-            context_.emit(EventKind::memory_added, seed, false,
-                          memory_range == memory_ranges.end() ? std::nullopt
-                                                              : std::optional<AddressRange>{*memory_range});
+        const auto task_from_checkpoint = [&](const AnalyzerPhaseCacheTask& saved_task) {
+            const auto descriptor = std::ranges::find(descriptors, saved_task.name, &AnalyzerDescriptor::name);
+            if (descriptor == descriptors.end() || descriptor->priority != saved_task.priority) {
+                throw std::runtime_error("Analyzer phase cache task no longer matches the registered pipeline: " +
+                                         saved_task.name);
+            }
+            const std::size_t index = static_cast<std::size_t>(descriptor - descriptors.begin());
+            return PendingTask{index, saved_task.priority, saved_task.name, saved_task.sequence};
+        };
+        const auto restore_deferred_tasks = [&](const AnalyzerPhaseCacheSchedulerState& snapshot) {
+            for (const auto& saved_task : snapshot.deferred_tasks) {
+                const PendingTask task = task_from_checkpoint(saved_task);
+                if (!scheduled.insert(task.index).second) {
+                    throw std::runtime_error("Analyzer phase cache contains duplicate deferred tasks for " + task.name);
+                }
+                pending[task.index] = saved_task.events;
+                for (const auto& event : saved_task.events) {
+                    if (event.kind == EventKind::code_added) {
+                        continue;
+                    }
+                    auto& addresses = pending_address_index[task.index][{event.kind, event.removed}];
+                    addresses.insert(event.addresses.begin(), event.addresses.end());
+                }
+                queue.push(task);
+            }
+        };
+        const auto cache_manifest_matches = [&]() {
+            std::ifstream manifest(phase_cache_directory / "complete.manifest", std::ios::binary);
+            std::string saved_key;
+            std::getline(manifest, saved_key);
+            return manifest.good() || manifest.eof() ? saved_key == phase_cache_key : false;
+        };
+        bool cache_hit{};
+        if (phase_cache_enabled && std::filesystem::is_regular_file(phase_cache_directory / "complete.manifest") &&
+            std::filesystem::is_regular_file(phase_cache_directory / "analysis-context.beve") &&
+            std::filesystem::is_regular_file(phase_cache_directory / "scheduler-state.beve") &&
+            cache_manifest_matches()) {
+            telemetry::Span cache_restore_span{"analysis.analyzer_cache.restore", telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "analyzer"};
+            cache_restore_span.attribute("recode.analysis.phase_cache.key", phase_cache_key);
+            publish_progress(AnalysisProgressPhase::running, "restoring_analyzer_cache",
+                             "Restoring cached analyzer state and deferred callback queue");
+            const auto restore_started = std::chrono::steady_clock::now();
+            AnalyzerPhaseCacheSchedulerState snapshot =
+                read_phase_cache_scheduler(phase_cache_directory / "scheduler-state.beve", phase_cache_key);
+            context_.read_cache_checkpoint(phase_cache_directory / "analysis-context.beve");
+            restore_deferred_tasks(snapshot);
+            schedule_sequence = snapshot.schedule_sequence;
+            processed_events = snapshot.processed_events;
+            dispatched_events = snapshot.dispatched_events;
+            triggered_dispatches = snapshot.triggered_dispatches;
+            coalesced_events = snapshot.coalesced_events;
+            scheduled_analyzers = snapshot.scheduled_analyzers;
+            maximum_queue_depth = snapshot.maximum_queue_depth;
+            result.cache_phase_milliseconds = snapshot.cache_phase_milliseconds;
+            for (const auto& invocation : snapshot.invocations) {
+                result.cacheable_invocations += invocation.invocation_count;
+                const auto progress_entry = std::ranges::find(analyzer_progress, invocation.name,
+                                                              &AnalyzerProgressEntry::id);
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::completed;
+                    progress_entry->detail = "Restored from cache; " +
+                                             std::to_string(invocation.invocation_count) +
+                                             " prior callback(s) skipped.";
+                    completed_analyzers.insert(invocation.name);
+                    last_completed_analyzer = invocation.name;
+                }
+            }
+            result.cache_enabled = true;
+            result.cache_restored = true;
+            result.cache_key = phase_cache_key;
+            result.cache_directory = phase_cache_directory.string();
+            result.cache_restore_milliseconds = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                      restore_started)
+                    .count());
+            cache_restore_span.attribute("recode.analysis.phase_cache.restore_milliseconds",
+                                         static_cast<std::int64_t>(result.cache_restore_milliseconds));
+            cache_restore_span.attribute("recode.analysis.phase_cache.restored_task_count",
+                                         static_cast<std::int64_t>(snapshot.deferred_tasks.size()));
+            cache_restore_span.attribute("recode.analysis.phase_cache.skipped_invocation_count",
+                                         static_cast<std::int64_t>(result.cacheable_invocations));
+            cache_restore_span.result("cache_hit");
+            cache_hit = true;
+            cache_phase_open = false;
+            publish_progress(AnalysisProgressPhase::running, "analyzer_cache_restored",
+                             "Cached analyzer calls restored; deferred callbacks are continuing");
         }
-        dispatch(context_.take_pending_events());
-        while (!queue.empty()) {
+
+        const auto store_cache_phase = [&]() {
+            if (!phase_cache_enabled || !cache_phase_open || result.cancelled || event_limit_reached ||
+                !result.errors.empty()) {
+                return;
+            }
+            cache_phase_open = false;
+            AnalyzerPhaseCacheSchedulerState snapshot;
+            snapshot.cache_key = phase_cache_key;
+            snapshot.schedule_sequence = schedule_sequence;
+            snapshot.processed_events = processed_events;
+            snapshot.dispatched_events = dispatched_events;
+            snapshot.triggered_dispatches = triggered_dispatches;
+            snapshot.coalesced_events = coalesced_events;
+            snapshot.scheduled_analyzers = scheduled_analyzers;
+            snapshot.maximum_queue_depth = maximum_queue_depth;
+            snapshot.cache_phase_milliseconds = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                      cache_phase_started)
+                    .count());
+            result.cache_phase_milliseconds = snapshot.cache_phase_milliseconds;
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                if (!analyzer_cache_preferred[index]) {
+                    continue;
+                }
+                const auto progress_entry = std::ranges::find(analyzer_progress, descriptors[index].name,
+                                                              &AnalyzerProgressEntry::id);
+                snapshot.invocations.push_back(AnalyzerPhaseCacheInvocation{
+                    descriptors[index].name,
+                    progress_entry == analyzer_progress.end() ? 0U : progress_entry->invocation_count,
+                });
+                if (progress_entry != analyzer_progress.end()) {
+                    result.cacheable_invocations += progress_entry->invocation_count;
+                }
+            }
+            auto deferred_queue = queue;
+            while (!deferred_queue.empty()) {
+                const PendingTask task = deferred_queue.top();
+                deferred_queue.pop();
+                const auto events = pending.find(task.index);
+                if (events == pending.end()) {
+                    throw std::runtime_error("Analyzer phase cache cannot serialize a scheduled task without events: " +
+                                             task.name);
+                }
+                snapshot.deferred_tasks.push_back(
+                    AnalyzerPhaseCacheTask{task.name, task.priority, task.sequence, events->second});
+            }
+
+            telemetry::Span cache_write_span{"analysis.analyzer_cache.store", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "analyzer"};
+            cache_write_span.attribute("recode.analysis.phase_cache.key", phase_cache_key);
+            cache_write_span.attribute("recode.analysis.phase_cache.deferred_task_count",
+                                       static_cast<std::int64_t>(snapshot.deferred_tasks.size()));
+            publish_progress(AnalysisProgressPhase::running, "writing_analyzer_cache",
+                             "Serializing the drained preferred phase before deferred analyzers start");
+            const auto write_started = std::chrono::steady_clock::now();
+            std::filesystem::create_directories(phase_cache_directory);
+            const auto context_temporary_path = phase_cache_directory / "analysis-context.beve.tmp";
+            const auto scheduler_temporary_path = phase_cache_directory / "scheduler-state.beve.tmp";
+            const auto context_final_path = phase_cache_directory / "analysis-context.beve";
+            const auto scheduler_final_path = phase_cache_directory / "scheduler-state.beve";
+            const auto manifest_temporary_path = phase_cache_directory / "complete.manifest.tmp";
+            const auto manifest_final_path = phase_cache_directory / "complete.manifest";
+            std::error_code filesystem_error;
+            std::filesystem::remove(manifest_final_path, filesystem_error);
+            filesystem_error.clear();
+            context_.write_cache_checkpoint(context_temporary_path);
+            write_phase_cache_scheduler(snapshot, scheduler_temporary_path);
+            std::filesystem::remove(context_final_path, filesystem_error);
+            filesystem_error.clear();
+            std::filesystem::rename(context_temporary_path, context_final_path);
+            std::filesystem::remove(scheduler_final_path, filesystem_error);
+            filesystem_error.clear();
+            std::filesystem::rename(scheduler_temporary_path, scheduler_final_path);
+            {
+                std::ofstream manifest(manifest_temporary_path, std::ios::binary | std::ios::trunc);
+                manifest << phase_cache_key << "\n" << snapshot.schema_version << "\n";
+                if (!manifest) {
+                    throw std::runtime_error("Unable to write analyzer phase-cache completion manifest.");
+                }
+            }
+            std::filesystem::rename(manifest_temporary_path, manifest_final_path);
+            result.cache_stored = true;
+            result.cache_enabled = true;
+            result.cache_key = phase_cache_key;
+            result.cache_directory = phase_cache_directory.string();
+            result.cache_write_milliseconds = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - write_started)
+                    .count());
+            cache_write_span.attribute("recode.analysis.phase_cache.write_milliseconds",
+                                       static_cast<std::int64_t>(result.cache_write_milliseconds));
+            cache_write_span.attribute("recode.analysis.phase_cache.cached_invocation_count",
+                                       static_cast<std::int64_t>(result.cacheable_invocations));
+            cache_write_span.result("stored");
+            publish_progress(AnalysisProgressPhase::running, "analyzer_cache_stored",
+                             "Analyzer phase checkpoint stored; continuing with deferred callbacks");
+        };
+
+        if (!cache_hit) {
+            if (context_.options().seed_provider_functions) {
+                context_.seed_provider_functions();
+            }
+            for (const Address seed : seeds) {
+                const auto memory_range = std::ranges::find(memory_ranges, seed, &AddressRange::start);
+                context_.emit(EventKind::memory_added, seed, false,
+                              memory_range == memory_ranges.end() ? std::nullopt
+                                                                  : std::optional<AddressRange>{*memory_range});
+            }
+            dispatch(context_.take_pending_events());
+        }
+        while (!queue.empty() || !cache_queue.empty()) {
             if (++processed_events > context_.options().maximum_events) {
                 result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
                 event_limit_reached = true;
@@ -793,8 +1183,15 @@ public:
                 result.cancelled = true;
                 break;
             }
-            const PendingTask task = queue.top();
-            queue.pop();
+            const bool cache_preferred_task = cache_phase_open && !cache_queue.empty();
+            auto& active_queue = cache_preferred_task ? cache_queue : queue;
+            if (phase_cache_enabled && cache_phase_open && cache_queue.empty()) {
+                --processed_events;
+                store_cache_phase();
+                continue;
+            }
+            const PendingTask task = active_queue.top();
+            active_queue.pop();
             scheduled.erase(task.index);
             auto events = std::move(pending[task.index]);
             pending.erase(task.index);
@@ -1037,6 +1434,9 @@ public:
             }
             context_.active_analyzer_name_.clear();
             dispatch(context_.take_pending_events());
+        }
+        if (phase_cache_enabled && cache_phase_open && !result.cancelled && !event_limit_reached) {
+            store_cache_phase();
         }
         if (result.cancelled) {
             // Mutations performed before cancellation are retained by the context, but

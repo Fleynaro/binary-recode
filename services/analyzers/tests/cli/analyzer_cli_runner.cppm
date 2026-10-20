@@ -106,6 +106,8 @@ private:
             }
             context = std::make_unique<AnalysisContext>(std::move(*image), "x86-64.sla");
             context->options() = configuration_.analysis_options;
+            context->set_analyzer_cache_configuration_identity(
+                configuration_.analyzer_cache_configuration_identity);
             // Oracle validation uses exact normalized ranges and this CLI discards the context after summarizing, so
             // avoid expanding every function byte into a second address tree during a memory-heavy benchmark pass.
             context->set_materialize_function_body_bytes(false);
@@ -855,6 +857,17 @@ private:
             {"cancelled", result.cancelled},
             {"executed_analyzer_count", result.executed_analyzers.size()},
             {"executed_analyzers", result.executed_analyzers},
+            {"analyzer_phase_cache", {
+                {"enabled", result.cache_enabled},
+                {"restored", result.cache_restored},
+                {"stored", result.cache_stored},
+                {"key", result.cache_key},
+                {"directory", result.cache_directory},
+                {"cacheable_invocation_count", result.cacheable_invocations},
+                {"phase_milliseconds", result.cache_phase_milliseconds},
+                {"restore_milliseconds", result.cache_restore_milliseconds},
+                {"write_milliseconds", result.cache_write_milliseconds},
+            }},
             {"artifacts", context == nullptr ? nlohmann::json::object() : artifact_counts(*context)},
             {"oracle", std::move(oracle_summary)},
             {"strings_oracle", strings_oracle_summary},
@@ -953,6 +966,48 @@ private:
                                                   strings_oracle_measurements},
             {"per_run", std::move(strings_oracle_runs)},
         };
+        std::size_t cached_runs{};
+        std::size_t stored_runs{};
+        std::size_t cached_invocations{};
+        std::uint64_t cache_restore_milliseconds{};
+        std::uint64_t cache_write_milliseconds{};
+        nlohmann::json phase_cache_runs = nlohmann::json::array();
+        for (const auto& run : runs) {
+            if (!run.contains("analyzer_phase_cache") || !run["analyzer_phase_cache"].is_object()) {
+                continue;
+            }
+            const auto& cache = run["analyzer_phase_cache"];
+            const bool enabled = cache.value("enabled", false);
+            const bool restored = cache.value("restored", false);
+            const bool stored = cache.value("stored", false);
+            cached_runs += restored ? 1U : 0U;
+            stored_runs += stored ? 1U : 0U;
+            cached_invocations += cache.value("cacheable_invocation_count", 0U);
+            cache_restore_milliseconds += cache.value("restore_milliseconds", std::uint64_t{});
+            cache_write_milliseconds += cache.value("write_milliseconds", std::uint64_t{});
+            if (enabled) {
+                phase_cache_runs.push_back({
+                    {"run", run.value("run", 0U)},
+                    {"restored", restored},
+                    {"stored", stored},
+                    {"key", cache.value("key", std::string{})},
+                    {"directory", cache.value("directory", std::string{})},
+                    {"cacheable_invocation_count", cache.value("cacheable_invocation_count", 0U)},
+                    {"phase_milliseconds", cache.value("phase_milliseconds", std::uint64_t{})},
+                    {"restore_milliseconds", cache.value("restore_milliseconds", std::uint64_t{})},
+                    {"write_milliseconds", cache.value("write_milliseconds", std::uint64_t{})},
+                });
+            }
+        }
+        const nlohmann::json phase_cache_summary{
+            {"enabled", cached_runs != 0U || stored_runs != 0U || !phase_cache_runs.empty()},
+            {"stored_run_count", stored_runs},
+            {"restored_run_count", cached_runs},
+            {"cached_invocation_count", cached_invocations},
+            {"total_restore_milliseconds", cache_restore_milliseconds},
+            {"total_write_milliseconds", cache_write_milliseconds},
+            {"per_run", std::move(phase_cache_runs)},
+        };
         return {
             {"schema_version", 1},
             {"status", status},
@@ -970,6 +1025,7 @@ private:
                 {"require_all_functions", configuration_.require_all_functions},
             }},
             {"strings_oracle", strings_oracle_summary},
+            {"analyzer_phase_cache", phase_cache_summary},
             {"telemetry_enabled", !configuration_.telemetry_disabled},
             {"repeat_count_requested", configuration_.repeat_count},
             {"completed_run_count", runs.size()},
@@ -1019,6 +1075,15 @@ private:
                   << summary.value("completed_run_count", 0U) << '/'
                   << configuration_.repeat_count << "   elapsed "
                   << format_duration(summary.value("elapsed_milliseconds", std::int64_t{})) << '\n';
+        if (summary.contains("analyzer_phase_cache") && summary["analyzer_phase_cache"].is_object() &&
+            summary["analyzer_phase_cache"].value("enabled", false)) {
+            const auto& cache = summary["analyzer_phase_cache"];
+            std::cout << "  Analyzer phase cache: " << cache.value("stored_run_count", 0U) << " stored, "
+                      << cache.value("restored_run_count", 0U) << " restored, "
+                      << cache.value("cached_invocation_count", 0U) << " cached calls, "
+                      << cache.value("total_restore_milliseconds", std::uint64_t{}) << " ms restore, "
+                      << cache.value("total_write_milliseconds", std::uint64_t{}) << " ms write\n";
+        }
         if (!configuration_.strings_oracle_path.empty() && summary.contains("strings_oracle") &&
             summary["strings_oracle"].is_object()) {
             const auto& string_comparison = summary["strings_oracle"];

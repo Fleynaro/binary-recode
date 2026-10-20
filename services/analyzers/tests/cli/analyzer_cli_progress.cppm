@@ -135,6 +135,7 @@ public:
             oracle_error_count_ = 0U;
             oracle_reported_errors_ = 0U;
             strings_oracle_summary_ = nlohmann::json(nullptr);
+            analyzer_phase_cache_ = {{"enabled", false}, {"state", "disabled"}};
             append_progress_event_locked("preparing", message_, std::nullopt);
             write_progress_locked();
             render_locked();
@@ -157,6 +158,15 @@ public:
         stage_ = progress.stage;
         message_ = progress.message;
         analyzer_rows_ = progress.analyzers;
+        analyzer_phase_cache_ = {
+            {"enabled", progress.phase_cache_enabled},
+            {"state", progress.phase_cache_restored ? "restored"
+                                                     : progress.phase_cache_stored ? "stored" : "active"},
+            {"key", progress.phase_cache_key},
+            {"cacheable_invocation_count", progress.phase_cache_invocation_count},
+            {"restore_milliseconds", progress.phase_cache_restore_milliseconds},
+            {"write_milliseconds", progress.phase_cache_write_milliseconds},
+        };
         update_active_analyzer_elapsed_locked();
         artifact_counts_ = collect_artifact_counts(context);
         if (oracle != nullptr) {
@@ -999,6 +1009,7 @@ private:
                 {"result_finalization_grace_milliseconds", analysis_result_finalization_grace_duration.count()},
                 {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
                 {"active_work", std::move(active_work)},
+                {"analyzer_phase_cache", analyzer_phase_cache_},
                 {"artifacts", std::move(artifacts)},
                 {"analyzers", analyzer_rows_json()},
                 {"oracle", {
@@ -1081,7 +1092,12 @@ private:
         }
         if (!interactive_console_) {
             std::cout << "[run " << run_index_ << '/' << run_count_ << "] " << stage_ << " | " << message_
-                      << " | " << format_duration(elapsed_milliseconds_) << '\n';
+                      << " | " << format_duration(elapsed_milliseconds_);
+            if (analyzer_phase_cache_.value("enabled", false)) {
+                std::cout << " | cache " << analyzer_phase_cache_.value("state", std::string{"active"})
+                          << " / " << analyzer_phase_cache_.value("cacheable_invocation_count", 0U) << " calls";
+            }
+            std::cout << '\n';
             std::cout.flush();
             return;
         }
@@ -1321,6 +1337,8 @@ private:
     std::vector<std::pair<std::string, std::string>> errors_;
     /// Latest bounded per-address string comparison summary for live progress and timeout reporting.
     nlohmann::json strings_oracle_summary_{nullptr};
+    /// Current phase-cache status, key, skipped callback count, and serialization timings.
+    nlohmann::json analyzer_phase_cache_{{"enabled", false}, {"state", "disabled"}};
     /// Current user-facing stage message.
     std::string message_{"Preparing analysis"};
     /// Stable stage key from the most recent progress update.

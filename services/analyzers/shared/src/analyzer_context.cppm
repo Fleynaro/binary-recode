@@ -1,7 +1,6 @@
-// Module purpose: This module owns PE/Sleigh analysis state and legacy selected-map behavior, while retaining bounded
-// discovery evidence before duplicate rejection and overlap carving. It indexes PE import-address slots so local flow
-// traversal never mistakes external pointer data in executable sections for instruction streams. Production callers
-// keep replayable proposal bodies; transient benchmarks may retain compact entry provenance without instruction data.
+// Module purpose: This module owns PE/Sleigh analysis state, legacy selected-map behavior, and versioned analyzer-cache
+// checkpoints. It retains discovery evidence before duplicate rejection and overlap carving, then rebuilds pointer-
+// based indexes when a checkpoint is restored so deferred analyzers can safely resume.
 export module analyzer_context;
 
 import analyzer_types;
@@ -299,6 +298,100 @@ private:
         Address start{};
         /// Last byte of the instruction interval within this page.
         Address end{};
+    };
+
+    /// Owns the portable mutable analysis state persisted at a cache-phase boundary.
+    /// Pointer-bearing indexes and observers are excluded because restore rebuilds or preserves them from live context.
+    struct CacheSnapshot final {
+        /// Schema marker that rejects snapshots from incompatible state layouts.
+        std::uint32_t schema_version{1U};
+        /// Flow traversal generation used to keep visit stamps unique across resumed work.
+        std::uint64_t flow_visit_generation{};
+        /// Function-body traversal generation used to keep body-walk stamps unique across resumed work.
+        std::uint64_t function_body_visit_generation{};
+        /// Cumulative number of function owners edited during rebuilt-body overlap reconciliation.
+        std::uint64_t rebuilt_body_overlap_owner_edit_count{};
+        /// Canonical decoded instructions and their outgoing reference-index lists.
+        std::map<Address, InstructionRecord> instructions;
+        /// Whether ordered-neighbor checks remain exact for all code units.
+        bool instruction_code_units_non_overlapping{true};
+        /// Exact page-clipped instruction intervals used by the permissive overlap fallback.
+        std::unordered_map<Address, std::vector<InstructionPageRange>> instruction_ranges_by_page;
+        /// Whether the overlap index has already been constructed for this context.
+        bool instruction_overlap_index_built{};
+        /// Number of page-clipped intervals retained by the overlap index.
+        std::size_t instruction_overlap_indexed_interval_count{};
+        /// Number of data-overlap queries served by the page index.
+        std::size_t instruction_overlap_query_count{};
+        /// Time spent building the instruction-overlap index in microseconds.
+        std::uint64_t instruction_overlap_index_build_microseconds{};
+        /// Exact total byte length of all retained decoded instructions.
+        std::size_t instruction_byte_count{};
+        /// Ordered canonical references.
+        std::vector<Reference> references;
+        /// Destination to stable relation positions retained after an incoming query builds the index.
+        std::unordered_map<Address, std::vector<std::size_t>> reference_target_indices;
+        /// Whether the saved incoming-reference index reflects the complete reference vector.
+        bool reference_target_index_built{};
+        /// Relations awaiting their source instruction, preserving provider-created edge ordering.
+        std::map<Address, std::vector<std::size_t>> pending_reference_indices_by_source;
+        /// Canonical defined data units keyed by their starting address.
+        std::map<Address, DataObject> data;
+        /// Canonical function map keyed by stable entry address.
+        std::map<Address, Function> functions;
+        /// Reverse unresolved body-extension targets keyed by newly decoded boundary addresses.
+        std::unordered_map<Address, std::vector<Address>> function_body_extension_owners_by_target;
+        /// Unresolved extension targets retained per function entry for exact repair scheduling.
+        std::unordered_map<Address, std::vector<Address>> function_body_extension_targets_by_entry;
+        /// Newly decoded but not yet flow-expanded targets awaiting a body repair.
+        std::unordered_map<Address, std::vector<Address>> pending_function_body_repair_targets_by_entry;
+        /// User-visible bookmarks retained by analysis.
+        std::vector<Bookmark> bookmarks;
+        /// Ordered constant propagation facts.
+        std::vector<ConstantFact> constant_facts;
+        /// Imported and discovered external symbol records.
+        std::vector<ExternalSymbol> external_symbols;
+        /// Strings committed to the Listing model.
+        std::vector<StringRecord> strings;
+        /// Local and external symbols committed by analyzers.
+        std::vector<SymbolRecord> symbols;
+        /// Data archives processed by the analysis.
+        std::vector<DataArchiveRecord> data_archives;
+        /// Address tables discovered and retained by analyzers.
+        std::vector<AddressTableRecord> address_tables;
+        /// Embedded media objects discovered in mapped memory.
+        std::vector<EmbeddedMediaRecord> embedded_media;
+        /// Symbols imported from PDB metadata.
+        std::vector<PdbSymbolRecord> pdb_symbols;
+        /// Type graph imported from PDB metadata.
+        std::vector<PdbTypeRecord> pdb_types;
+        /// External procedure entries available to call-reference consumers.
+        std::set<Address> external_entries;
+        /// Function-start candidates awaiting one of the delayed search phases.
+        std::map<Address, std::size_t> potential_function_starts;
+        /// Per-candidate matching and validation properties used by later phases.
+        std::map<Address, FunctionStartProperties> potential_function_properties;
+        /// Complete candidate proposals retained before selected-map body normalization.
+        std::vector<FunctionCandidateProposal> function_candidate_proposals;
+        /// Proposal positions grouped by entry for duplicate-aware candidate comparison.
+        std::unordered_map<Address, std::vector<std::size_t>> function_candidate_proposal_indices_by_entry;
+        /// Whether complete proposal payloads remain retained in this benchmark context.
+        bool retain_function_candidate_proposals{true};
+        /// Number of distinct complete proposals, including compact benchmark-only records.
+        std::size_t function_candidate_proposal_count{};
+        /// Compact duplicate proposal identities retained when complete bodies are intentionally discarded.
+        std::unordered_set<CandidateProposalFingerprint, CandidateProposalFingerprintHash>
+            transient_candidate_proposal_fingerprints;
+        /// Unique transient proposal entries grouped by producer for bounded benchmark diagnosis.
+        std::map<std::string, std::unordered_set<Address>, std::less<>> transient_candidate_entries_by_producer;
+        /// Aggregate mutation outcomes used by progress attribution and analyzer benchmark reports.
+        std::map<std::string, MutationCounts, std::less<>> mutation_counts;
+        /// Exact artifact totals maintained by committed context mutations.
+        AnalysisContextArtifactStatistics artifact_statistics;
+        /// Next monotonic sequence assigned to a committed context event.
+        std::uint64_t next_event_sequence{1U};
+        /// Number of instructions decoded during the retained context lifetime.
+        std::size_t total_disassembled{};
     };
 
     /// Adds one instruction's exact interval to every page it intersects.
@@ -2169,6 +2262,8 @@ private:
     mutable sleigh_runtime::Decoder decoder_;
     /// Machine-independent SLA filename retained as a bounded decode-assumption identity for candidate recipes.
     std::string decoder_identity_;
+    /// Canonical CLI profile digest used to prevent a phase checkpoint from crossing different analyzer options.
+    std::string analyzer_cache_configuration_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
     /// Whether later function commits also allocate a tree node for every byte in their normalized body ranges.
@@ -2331,6 +2426,216 @@ private:
         }
     }
 
+    /// Moves every serialized fact into one ownership bundle without duplicating a multi-gigabyte GTA5 listing.
+    /// @return Snapshot owning the canonical mutable state and value-based lookup indexes.
+    /// @remarks The cache writer restores this bundle before control returns to ordinary analyzer work.
+    [[nodiscard]] CacheSnapshot take_cache_snapshot() {
+        CacheSnapshot snapshot;
+        snapshot.flow_visit_generation = std::exchange(flow_visit_generation_, 0U);
+        snapshot.function_body_visit_generation = std::exchange(function_body_visit_generation_, 0U);
+        snapshot.rebuilt_body_overlap_owner_edit_count =
+            std::exchange(rebuilt_body_overlap_owner_edit_count_, 0U);
+        snapshot.instructions = std::move(instructions_);
+        snapshot.instruction_code_units_non_overlapping =
+            std::exchange(instruction_code_units_non_overlapping_, true);
+        snapshot.instruction_ranges_by_page = std::move(instruction_ranges_by_page_);
+        snapshot.instruction_overlap_index_built = std::exchange(instruction_overlap_index_built_, false);
+        snapshot.instruction_overlap_indexed_interval_count =
+            std::exchange(instruction_overlap_indexed_interval_count_, 0U);
+        snapshot.instruction_overlap_query_count = std::exchange(instruction_overlap_query_count_, 0U);
+        snapshot.instruction_overlap_index_build_microseconds =
+            std::exchange(instruction_overlap_index_build_microseconds_, 0U);
+        snapshot.instruction_byte_count = std::exchange(instruction_byte_count_, 0U);
+        snapshot.references = std::move(references_);
+        snapshot.reference_target_indices = std::move(reference_target_indices_);
+        snapshot.reference_target_index_built = std::exchange(reference_target_index_built_, false);
+        snapshot.pending_reference_indices_by_source = std::move(pending_reference_indices_by_source_);
+        snapshot.data = std::move(data_);
+        snapshot.functions = std::move(functions_);
+        snapshot.function_body_extension_owners_by_target =
+            std::move(function_body_extension_owners_by_target_);
+        snapshot.function_body_extension_targets_by_entry =
+            std::move(function_body_extension_targets_by_entry_);
+        snapshot.pending_function_body_repair_targets_by_entry =
+            std::move(pending_function_body_repair_targets_by_entry_);
+        snapshot.bookmarks = std::move(bookmarks_);
+        snapshot.constant_facts = std::move(constant_facts_);
+        snapshot.external_symbols = std::move(external_symbols_);
+        snapshot.strings = std::move(strings_);
+        snapshot.symbols = std::move(symbols_);
+        snapshot.data_archives = std::move(data_archives_);
+        snapshot.address_tables = std::move(address_tables_);
+        snapshot.embedded_media = std::move(embedded_media_);
+        snapshot.pdb_symbols = std::move(pdb_symbols_);
+        snapshot.pdb_types = std::move(pdb_types_);
+        snapshot.external_entries = std::move(external_entries_);
+        snapshot.potential_function_starts = std::move(potential_function_starts_);
+        snapshot.potential_function_properties = std::move(potential_function_properties_);
+        snapshot.function_candidate_proposals = std::move(function_candidate_proposals_);
+        snapshot.function_candidate_proposal_indices_by_entry =
+            std::move(function_candidate_proposal_indices_by_entry_);
+        snapshot.retain_function_candidate_proposals =
+            std::exchange(retain_function_candidate_proposals_, true);
+        snapshot.function_candidate_proposal_count =
+            std::exchange(function_candidate_proposal_count_, 0U);
+        snapshot.transient_candidate_proposal_fingerprints =
+            std::move(transient_candidate_proposal_fingerprints_);
+        snapshot.transient_candidate_entries_by_producer =
+            std::move(transient_candidate_entries_by_producer_);
+        snapshot.mutation_counts = std::move(mutation_counts_);
+        snapshot.artifact_statistics = std::exchange(artifact_statistics_, AnalysisContextArtifactStatistics{});
+        snapshot.next_event_sequence = std::exchange(next_event_sequence_, 1U);
+        snapshot.total_disassembled = std::exchange(total_disassembled_, 0U);
+        return snapshot;
+    }
+
+    /// Restores canonical facts and reconstructs all pointer-bearing function indexes.
+    /// @param snapshot Complete decoded cache state validated by the BEVE reader.
+    /// @param rebuild_relation_indexes True for disk restore; false only when restoring the exact collection nodes
+    /// moved out of this same context immediately before a checkpoint write.
+    /// @return No value; observers remain installed and receive a final-state seed after index reconstruction.
+    /// @sideeffects Replaces mutable analysis records, clears process-local iterators, and rebuilds function-entry and
+    /// body-owner indexes while preserving the existing PE image, decoder, options, and observers.
+    void restore_cache_snapshot(CacheSnapshot snapshot, bool rebuild_relation_indexes = true) {
+        flow_visit_generation_ = snapshot.flow_visit_generation;
+        function_body_visit_generation_ = snapshot.function_body_visit_generation;
+        rebuilt_body_overlap_owner_edit_count_ = snapshot.rebuilt_body_overlap_owner_edit_count;
+        instructions_ = std::move(snapshot.instructions);
+        instruction_code_units_non_overlapping_ = snapshot.instruction_code_units_non_overlapping;
+        instruction_ranges_by_page_ = std::move(snapshot.instruction_ranges_by_page);
+        instruction_overlap_index_built_ = snapshot.instruction_overlap_index_built;
+        instruction_overlap_indexed_interval_count_ = snapshot.instruction_overlap_indexed_interval_count;
+        instruction_overlap_query_count_ = snapshot.instruction_overlap_query_count;
+        instruction_overlap_index_build_microseconds_ = snapshot.instruction_overlap_index_build_microseconds;
+        instruction_byte_count_ = snapshot.instruction_byte_count;
+        references_ = std::move(snapshot.references);
+        reference_target_indices_ = std::move(snapshot.reference_target_indices);
+        reference_target_index_built_ = snapshot.reference_target_index_built;
+        pending_reference_indices_by_source_ = std::move(snapshot.pending_reference_indices_by_source);
+        data_ = std::move(snapshot.data);
+        functions_ = std::move(snapshot.functions);
+        function_body_extension_owners_by_target_ =
+            std::move(snapshot.function_body_extension_owners_by_target);
+        function_body_extension_targets_by_entry_ =
+            std::move(snapshot.function_body_extension_targets_by_entry);
+        pending_function_body_repair_targets_by_entry_ =
+            std::move(snapshot.pending_function_body_repair_targets_by_entry);
+        bookmarks_ = std::move(snapshot.bookmarks);
+        constant_facts_ = std::move(snapshot.constant_facts);
+        external_symbols_ = std::move(snapshot.external_symbols);
+        strings_ = std::move(snapshot.strings);
+        symbols_ = std::move(snapshot.symbols);
+        data_archives_ = std::move(snapshot.data_archives);
+        address_tables_ = std::move(snapshot.address_tables);
+        embedded_media_ = std::move(snapshot.embedded_media);
+        pdb_symbols_ = std::move(snapshot.pdb_symbols);
+        pdb_types_ = std::move(snapshot.pdb_types);
+        external_entries_ = std::move(snapshot.external_entries);
+        potential_function_starts_ = std::move(snapshot.potential_function_starts);
+        potential_function_properties_ = std::move(snapshot.potential_function_properties);
+        function_candidate_proposals_ = std::move(snapshot.function_candidate_proposals);
+        function_candidate_proposal_indices_by_entry_ =
+            std::move(snapshot.function_candidate_proposal_indices_by_entry);
+        retain_function_candidate_proposals_ = snapshot.retain_function_candidate_proposals;
+        function_candidate_proposal_count_ = snapshot.function_candidate_proposal_count;
+        transient_candidate_proposal_fingerprints_ =
+            std::move(snapshot.transient_candidate_proposal_fingerprints);
+        transient_candidate_entries_by_producer_ =
+            std::move(snapshot.transient_candidate_entries_by_producer);
+        mutation_counts_ = std::move(snapshot.mutation_counts);
+        artifact_statistics_ = snapshot.artifact_statistics;
+        next_event_sequence_ = snapshot.next_event_sequence;
+        total_disassembled_ = snapshot.total_disassembled;
+
+        // Pointer-free records are serialized; their lookup structures are cheap to rebuild and contain private tuple
+        // keys that are intentionally kept out of the portable cache schema.
+        if (rebuild_relation_indexes) {
+            reference_identity_index_.clear();
+            reference_source_index_.clear();
+            pending_reference_indices_by_source_.clear();
+            reference_target_indices_.clear();
+            if (reference_target_index_built_) {
+                reference_target_indices_.reserve(references_.size());
+            }
+            for (auto& [address, instruction] : instructions_) {
+                static_cast<void>(address);
+                instruction.reference_indices.clear();
+            }
+            for (std::size_t reference_index = 0; reference_index < references_.size(); ++reference_index) {
+                const Reference& reference = references_[reference_index];
+                reference_identity_index_.try_emplace(
+                    ReferenceIdentity{reference.source, reference.target, reference.kind,
+                                      reference.operand_index, reference.stack_offset},
+                    reference_index);
+                if (!reference.analysis_source) {
+                    reference_source_index_.try_emplace(
+                        ReferenceSourceKey{reference.source, reference.target, reference.operand_index}, reference_index);
+                }
+                if (reference_target_index_built_) {
+                    reference_target_indices_[reference.target].push_back(reference_index);
+                }
+                if (auto instruction = instructions_.find(reference.source); instruction != instructions_.end()) {
+                    instruction->second.reference_indices.push_back(reference_index);
+                } else {
+                    pending_reference_indices_by_source_[reference.source].push_back(reference_index);
+                }
+            }
+            constant_fact_identity_index_.clear();
+            const auto combine_hash = [](std::size_t seed, std::size_t value) noexcept {
+                return seed ^ (value + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6U) + (seed >> 2U));
+            };
+            for (std::size_t fact_index = 0; fact_index < constant_facts_.size(); ++fact_index) {
+                const ConstantFact& fact = constant_facts_[fact_index];
+                std::size_t identity_hash = std::hash<Address>{}(fact.instruction);
+                identity_hash = combine_hash(identity_hash, std::hash<std::string_view>{}(fact.location.space.name()));
+                identity_hash = combine_hash(identity_hash, std::hash<std::uint64_t>{}(fact.location.offset));
+                identity_hash = combine_hash(identity_hash, std::hash<std::uint32_t>{}(fact.location.size));
+                identity_hash = combine_hash(identity_hash, std::hash<std::uint64_t>{}(fact.value));
+                identity_hash = combine_hash(identity_hash, std::hash<bool>{}(fact.path_stable));
+                identity_hash = combine_hash(identity_hash, std::hash<Address>{}(fact.function_entry));
+                constant_fact_identity_index_.emplace(identity_hash, fact_index);
+            }
+        }
+
+        // Function map nodes are stable, but their addresses change whenever a snapshot is decoded from disk.
+        function_entry_index_.clear();
+        function_body_page_owners_.clear();
+        function_body_page_overlap_cache_.clear();
+        shared_return_instruction_iterator_cache_.clear();
+        function_creation_stack_.clear();
+        for (auto& [entry, function] : functions_) {
+            function_entry_index_.emplace(entry, &function);
+            add_function_body_index(entry, function_body_index_pages(function));
+        }
+        for (auto& [address, record] : instructions_) {
+            static_cast<void>(address);
+            // Shared Return iterators point into the previous map allocation and must be reacquired lazily.
+            record.shared_return_instruction_iterator_cached = false;
+        }
+        pending_events_.clear();
+        pending_event_index_.clear();
+        last_pending_event_key_.reset();
+        active_analyzer_name_.clear();
+    }
+
+    /// Seeds synchronous diagnostics from a restored final-state checkpoint without rescheduling analyzer work.
+    /// @return No value; the existing observer checks each final function and each string-backed data unit.
+    /// @sideeffects Updates oracle and trace observers while leaving event sequence and manager queues unchanged.
+    void notify_cache_checkpoint_observers() const {
+        if (!event_observer_) {
+            return;
+        }
+        for (const auto& [entry, function] : functions_) {
+            static_cast<void>(function);
+            event_observer_(*this, AnalysisMutation{EventKind::function_added, entry, 0U, false});
+        }
+        for (const auto& [address, data] : data_) {
+            if (data.string_data) {
+                event_observer_(*this, AnalysisMutation{EventKind::data_added, address, 0U, false});
+            }
+        }
+    }
+
     friend class AutoAnalysisManager;
 
 public:
@@ -2413,6 +2718,13 @@ public:
         return options_;
     }
 
+    /// Installs the resolved profile identity that joins the executable and code fingerprints in a cache key.
+    /// @param identity Stable digest of the selected JSON profile and its effective analyzer settings.
+    /// @sideeffects Replaces only cache-key metadata; analysis state and the legacy scheduler remain untouched.
+    void set_analyzer_cache_configuration_identity(std::string identity) {
+        analyzer_cache_configuration_identity_ = std::move(identity);
+    }
+
     /// Installs a synchronous observer for committed analysis-context mutations.
     /// @param observer Callback receiving read-only context state and each committed mutation; an empty callback
     /// disables observation.
@@ -2421,6 +2733,22 @@ public:
     void set_event_observer(AnalysisMutationObserver observer) {
         event_observer_ = std::move(observer);
     }
+
+    /// Writes canonical analysis state as a compact BEVE checkpoint without copying the live artifact collections.
+    /// @param path Destination file selected by the opt-in analyzer cache.
+    /// @return No value; the file is complete when this call returns normally.
+    /// @throws std::runtime_error When pending context events exist or Glaze cannot encode or open the destination.
+    /// @sideeffects Temporarily transfers large collections into the snapshot, writes them, then restores the live
+    /// context before returning so ordinary phase callbacks continue against the same state.
+    void write_cache_checkpoint(const std::filesystem::path& path);
+
+    /// Loads a compatible BEVE state checkpoint and reseeds live verification observers from final entities.
+    /// @param path Existing cache checkpoint file whose key was validated by the manager.
+    /// @return No value; canonical facts, statistics, and derived indexes are ready before ordinary work resumes.
+    /// @throws std::runtime_error When context events are pending, the file is corrupt, or its schema is unsupported.
+    /// @sideeffects Replaces mutable analysis facts and calls the installed mutation observer once per final function
+    /// and string data row; no analyzer-manager event is queued by these diagnostic notifications.
+    void read_cache_checkpoint(const std::filesystem::path& path);
 
     /// Installs a best-effort observer for function candidate acceptance and rejection decisions.
     /// @param handler Callback receiving the entry, producer, outcome, reason, and conflicting owner when known.

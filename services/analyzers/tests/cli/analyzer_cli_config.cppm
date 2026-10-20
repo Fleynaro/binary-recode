@@ -33,6 +33,8 @@ struct CliConfiguration final {
     std::string configuration_identifier{"default"};
     /// Resolved JSON profile path used for the session.
     std::filesystem::path configuration_path;
+    /// Stable digest of the parsed profile document, including analyzer selections and detailed parameter values.
+    std::string analyzer_cache_configuration_identity;
     /// Name of the effective built-in profile after JSON parsing.
     std::string profile_name{"default"};
     /// Native analyzer toggles and analyzer-specific parameters for each pass.
@@ -98,6 +100,20 @@ struct CliConfiguration final {
 namespace detail {
 
 using Json = nlohmann::json;
+
+/// Converts profile contents into a stable digest that binds warm checkpoints to the exact JSON settings.
+/// @param value Canonical JSON text produced after parsing the selected profile.
+/// @return Lowercase hexadecimal FNV-1a digest suitable for cache-key material.
+[[nodiscard]] std::string stable_profile_digest(std::string_view value) {
+    std::uint64_t digest = 14695981039346656037ULL;
+    for (const unsigned char byte : value) {
+        digest ^= byte;
+        digest *= 1099511628211ULL;
+    }
+    std::ostringstream output;
+    output << std::hex << std::setfill('0') << std::setw(16) << digest;
+    return output.str();
+}
 
 /// Returns one required option value and advances the argument cursor.
 /// @param argc Number of command-line tokens supplied by the process.
@@ -999,6 +1015,7 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
         apply_analysis_options(*options, configuration.analysis_options);
     }
     validate_pcode_retention_options(configuration.analysis_options);
+    configuration.analyzer_cache_configuration_identity = stable_profile_digest(document.dump());
 
     if (configuration.oracle_override) {
         if (configuration.oracle_disabled_override) {

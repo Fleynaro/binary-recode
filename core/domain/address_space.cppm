@@ -40,6 +40,16 @@ public:
         return name_ == nullptr ? empty_name() : *name_;
     }
 
+    /// Rebinds the identifier after loading a portable serialized address-space name.
+    /// @param space_name Stable spelling to intern; an empty string restores the unnamed identifier.
+    /// @sideeffects Replaces this small handle with the process-lifetime canonical name pointer.
+    void set_name(std::string space_name) {
+        name_ = space_name.empty() ? nullptr : find_common(space_name);
+        if (name_ == nullptr && !space_name.empty()) {
+            name_ = intern_dynamic(std::move(space_name));
+        }
+    }
+
     /// Reports whether this identifier has no stable name.
     [[nodiscard]] bool empty() const noexcept {
         return name_ == nullptr;

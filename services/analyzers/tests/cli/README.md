@@ -77,6 +77,59 @@ summary contains the timeout diagnostic and marks live analyzer, entity, and ora
 than reading them unsafely.
 Long entry-point and no-return scans poll cancellation inside their work loops.
 
+## Optional analyzer phase cache
+
+The phase cache is opt-in. With `RECODE_ANALYZER_PHASE_CACHE` unset or set to `0`, the manager uses its legacy
+priority queue. Set it to `1` to prioritize the exact analyzer callback names in
+`RECODE_ANALYZER_PHASE_CACHE_ANALYZERS`; provide a persistent root directory in
+`RECODE_ANALYZER_PHASE_CACHE_DIRECTORY`. Analyzer names are case-sensitive runtime descriptor labels, separated by
+commas. `*` selects every enabled analyzer, while `-Name` or `!Name` excludes one from the preferred phase.
+
+The manager runs selected callbacks until their queue is empty, then writes a compact context checkpoint and the
+ordinary deferred callback queue before switching to normal priority scheduling. This is a one-way boundary. If an
+ordinary callback later emits an event for a cache-selected analyzer, that callback runs normally. A warm run restores
+the context and deferred queue, skips the cached callback prefix, and continues with ordinary callbacks. The cache key
+includes the executable bytes, resolved JSON profile, selected callback names/priorities and source files, and shared
+manager/context/codec sources. A code or profile change therefore selects a new cache directory automatically.
+Checkpoints use Glaze BEVE and are not SQLite or `events.log` output.
+
+[`gta5_phase_cache.json`](gta5_phase_cache.json) enables exactly the eight analyzers requested for the GTA5 benchmark:
+ASCII Strings, Call-Fixup Installer, Create Address Tables, Disassemble Entry Points, Function Start Search, Reference,
+Subroutine References, and Aggressive Instruction Finder. Decompiler Parameter ID and Decompiler Switch Analysis are
+disabled. Keep all eight enabled for every comparison run; only the preferred cache set changes between phases.
+
+~~~powershell
+$exe = 'C:\Users\Fleynaro\Downloads\GTA5.exe'
+$config = 'services\analyzers\tests\cli\gta5_phase_cache.json'
+$cache = 'build\analyzer_cache\phase_cache'
+$env:RECODE_ANALYZER_PHASE_CACHE = '0'
+Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
+& .\build\analyzer_cli.exe --exe $exe --config $config --no-oracle `
+  --progress-json build\analyzer_cache\gta5_uncached_progress.json `
+  --summary-json build\analyzer_cache\gta5_uncached_summary.json
+
+# Phase 1: cache the three foundational analyzers, then repeat the same command to restore the warm checkpoint.
+$env:RECODE_ANALYZER_PHASE_CACHE = '1'
+$env:RECODE_ANALYZER_PHASE_CACHE_DIRECTORY = $cache
+$env:RECODE_ANALYZER_PHASE_CACHE_ANALYZERS = 'Disassemble Entry Points,Subroutine References,Function Start Search'
+& .\build\analyzer_cli.exe --exe $exe --config $config --no-oracle `
+  --summary-json build\analyzer_cache\gta5_three_cached_cold.json
+& .\build\analyzer_cli.exe --exe $exe --config $config --no-oracle `
+  --summary-json build\analyzer_cache\gta5_three_cached_warm.json
+
+# Phase 2: cache every requested analyzer except AIF, then repeat to exercise the larger warm checkpoint.
+$env:RECODE_ANALYZER_PHASE_CACHE_ANALYZERS = 'ASCII Strings,Call-Fixup Installer,Create Address Tables,Disassemble Entry Points,Function Start Search,Reference,Subroutine References'
+& .\build\analyzer_cli.exe --exe $exe --config $config --no-oracle `
+  --summary-json build\analyzer_cache\gta5_seven_cached_cold.json
+& .\build\analyzer_cli.exe --exe $exe --config $config --no-oracle `
+  --summary-json build\analyzer_cache\gta5_seven_cached_warm.json
+~~~
+
+The final summary JSON records `functions`, `instructions`, `references`, `data_items`, strings, and other entity counts
+for each pass, plus the cache key, restored/stored state, invocation count, and serialization time. Compare those totals
+across the uncached, cold, and warm summaries. The phase cache accelerates repeated development runs; keep the selected
+analyzer list and profile identical when measuring one phase.
+
 During entry-point disassembly, the dashboard and progress JSON show completed and cached seeds, seeds that decoded new
 instructions, flow addresses examined, the current seed address, pending worklist addresses, and the number of decoded
 instructions and references already in the context. Long analyzer callbacks also publish their phase, item counts,

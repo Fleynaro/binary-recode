@@ -104,6 +104,54 @@ struct AnalysisEvent {
     std::vector<AnalysisEventAddressBatch> address_batches;
 };
 
+/// Stores one deferred analyzer callback and its fully coalesced input at a phase-cache boundary.
+struct AnalyzerPhaseCacheTask final {
+    /// Stable analyzer display name used to reconnect the task to the current registry.
+    std::string name;
+    /// Scheduler priority copied from the validated analyzer descriptor.
+    std::int32_t priority{};
+    /// Tie-breaking sequence that preserves insertion order among equal-priority callbacks.
+    std::uint64_t sequence{};
+    /// Coalesced events and address batches that the deferred callback observes after restore.
+    std::vector<AnalysisEvent> events;
+};
+
+/// Stores invocation evidence for callbacks completed before the cache boundary.
+struct AnalyzerPhaseCacheInvocation final {
+    /// Stable analyzer name whose callback count was captured.
+    std::string name;
+    /// Number of callbacks captured for this analyzer in the preferred phase.
+    std::size_t invocation_count{};
+};
+
+/// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
+struct AnalyzerPhaseCacheSchedulerState final {
+    /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
+    std::uint32_t schema_version{1U};
+    /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
+    std::string cache_key;
+    /// Next sequence number assigned to a newly scheduled callback after restore.
+    std::uint64_t schedule_sequence{1U};
+    /// Count of callback tasks processed before this checkpoint was written.
+    std::size_t processed_events{};
+    /// Number of source mutations accepted by manager dispatch before the boundary.
+    std::size_t dispatched_events{};
+    /// Number of analyzer/event subscriptions reached by accepted source mutations.
+    std::size_t triggered_dispatches{};
+    /// Number of duplicate source mutations coalesced into existing callback batches.
+    std::size_t coalesced_events{};
+    /// Number of analyzer entries first scheduled before the boundary.
+    std::size_t scheduled_analyzers{};
+    /// Largest combined cache-preferred and ordinary queue size seen before the boundary.
+    std::size_t maximum_queue_depth{};
+    /// Total wall time spent executing cache-preferred callbacks, in milliseconds.
+    std::uint64_t cache_phase_milliseconds{};
+    /// Analyzer callback invocation counts preserved for warm-run progress details.
+    std::vector<AnalyzerPhaseCacheInvocation> invocations;
+    /// Ordinary callbacks held until the cache-preferred queue drained.
+    std::vector<AnalyzerPhaseCacheTask> deferred_tasks;
+};
+
 /// Describes the observable kind of a reference in the native listing model.
 enum class ReferenceKind : std::uint8_t {
     fallthrough,
@@ -683,17 +731,62 @@ struct FunctionStartProperties {
 
 /// Describes the registration contract used by the priority scheduler.
 struct AnalyzerDescriptor {
+    /// Creates the empty descriptor used by storage containers before analyzer registration.
+    AnalyzerDescriptor() = default;
+
+    /// Captures the stable scheduling contract and the source file that defined its analyzer.
+    /// @param analyzer_name Stable display and cache identity used by manager scheduling.
+    /// @param analyzer_priority Queue priority; lower numeric values run first.
+    /// @param analyzer_triggers Event families that can schedule this implementation.
+    /// @param analyzer_prerequisites Analyzer names that must have a strictly higher priority.
+    /// @param source Location captured at the descriptor call site for implementation fingerprinting.
+    AnalyzerDescriptor(std::string analyzer_name, std::int32_t analyzer_priority,
+                       std::set<EventKind> analyzer_triggers, std::vector<std::string> analyzer_prerequisites,
+                       std::source_location source = std::source_location::current())
+        : name(std::move(analyzer_name)), priority(analyzer_priority), triggers(std::move(analyzer_triggers)),
+          prerequisites(std::move(analyzer_prerequisites)), implementation_file(source.file_name()) {}
+
+    /// Stable display and cache identity used by manager scheduling.
     std::string name;
+    /// Queue priority; lower numeric values run first.
     std::int32_t priority{};
+    /// Event families that can schedule this implementation.
     std::set<EventKind> triggers;
+    /// Analyzer names that must have a strictly higher priority.
     std::vector<std::string> prerequisites;
+    /// Source file captured at the descriptor call site for automatic cache invalidation.
+    std::string implementation_file;
 };
 
 /// Reports the result of a deterministic event-driven analysis run.
+/// @remarks Cache metadata describes scheduler-only warm starts and never represents persisted project events or a
+/// replacement for the canonical analysis result.
 struct AnalysisResult {
+    /// Whether the opt-in analyzer phase cache was enabled for this run.
+    bool cache_enabled{};
+    /// Whether a prior cache phase was restored and its callbacks were skipped.
+    bool cache_restored{};
+    /// Whether this run wrote a reusable cache phase before running deferred callbacks.
+    bool cache_stored{};
+    /// Number of selected analyzer invocations captured in or skipped by the phase cache.
+    std::size_t cacheable_invocations{};
+    /// Stable cache directory key used for this executable, profile, and analyzer implementation set.
+    std::string cache_key;
+    /// Path to the versioned phase cache files when caching was enabled.
+    std::string cache_directory;
+    /// Time spent reading and rebuilding state from the cache, in milliseconds.
+    std::uint64_t cache_restore_milliseconds{};
+    /// Time spent serializing the phase checkpoint, in milliseconds.
+    std::uint64_t cache_write_milliseconds{};
+    /// Aggregate wall-clock duration for every scheduled analyzer callback that ran before the cache boundary.
+    std::uint64_t cache_phase_milliseconds{};
+    /// True when all dispatched and finalization callbacks returned without a scheduler error or cancellation.
     bool completed{};
+    /// True when cooperative cancellation stopped the event loop before it drained.
     bool cancelled{};
+    /// Human-readable scheduler, analyzer, and lifecycle failures collected during this run.
     std::vector<std::string> errors;
+    /// Analyzer names in the order their callbacks were actually executed during this pass.
     std::vector<std::string> executed_analyzers;
 };
 
@@ -870,6 +963,20 @@ struct AnalysisProgressSnapshot {
     std::size_t completed_analyzer_count{};
     /// Number of distinct analyzers enabled by the effective profile.
     std::size_t total_analyzer_count{};
+    /// Whether the environment-gated preferred phase cache is active for this scheduler run.
+    bool phase_cache_enabled{};
+    /// Whether a previously serialized context and scheduler continuation were restored.
+    bool phase_cache_restored{};
+    /// Whether the completed preferred phase has been atomically committed to the cache directory.
+    bool phase_cache_stored{};
+    /// Stable directory digest for the current cache selection, empty when the feature is disabled.
+    std::string phase_cache_key;
+    /// Number of analyzer callback calls represented by the cache phase so far.
+    std::size_t phase_cache_invocation_count{};
+    /// Milliseconds spent restoring the serialized context and continuation.
+    std::uint64_t phase_cache_restore_milliseconds{};
+    /// Milliseconds spent writing the serialized context and continuation.
+    std::uint64_t phase_cache_write_milliseconds{};
 };
 
 /// Receives best-effort analysis snapshots; observers must not control native analysis correctness.

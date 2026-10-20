@@ -11,6 +11,144 @@ import analyzer_test_support;
 import std;
 
 namespace recode::analyzer::tests {
+
+/// Saves and restores one process environment value so cache tests do not leak scheduler settings into later tests.
+class ScopedEnvironmentValue final {
+public:
+    /// Captures the current value before applying the test-specific setting.
+    /// @param name Environment variable changed by the current test.
+    /// @param value Replacement text, or no value to clear the variable.
+    explicit ScopedEnvironmentValue(std::string name, std::optional<std::string> value)
+        : name_(std::move(name)) {
+        if (const char* previous = std::getenv(name_.c_str()); previous != nullptr) {
+            previous_value_ = previous;
+        }
+        set(std::move(value));
+    }
+
+    /// Restores the environment value observed by the constructor.
+    ~ScopedEnvironmentValue() {
+        static_cast<void>(_putenv_s(name_.c_str(), previous_value_ ? previous_value_->c_str() : ""));
+    }
+
+    /// Applies one environment value while retaining the constructor's original restoration state.
+    /// @param value Replacement text, or no value to clear the variable.
+    /// @throws std::runtime_error When the Windows process environment cannot be updated.
+    void set(std::optional<std::string> value) {
+        // AnalyzerManager reads through the MSVC CRT, so update its environment table instead of only Win32's block.
+        if (_putenv_s(name_.c_str(), value ? value->c_str() : "") != 0) {
+            throw std::runtime_error("Unable to configure analyzer-cache test environment variable " + name_);
+        }
+    }
+
+private:
+    /// Environment name owned by this scoped override.
+    std::string name_;
+    /// Original value restored when the override leaves scope.
+    std::optional<std::string> previous_value_;
+};
+
+/// Owns a unique temporary directory and removes its cache files when the fixture exits.
+class ScopedTemporaryDirectory final {
+public:
+    /// Creates a process-unique cache directory below the system temporary directory.
+    ScopedTemporaryDirectory() {
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+                ("recode-analyzer-phase-cache-" + std::to_string(nonce));
+        std::filesystem::create_directories(path_);
+    }
+
+    /// Removes only the unique directory created by this fixture instance.
+    ~ScopedTemporaryDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+    /// Returns the isolated cache root used by the fixture managers.
+    /// @return Directory created by this owner and removed by its destructor.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Unique test-owned cache root; it never points at a repository or user cache directory.
+    std::filesystem::path path_;
+};
+
+/// Emits one reference during the preferred phase and records callback order for one-way-boundary assertions.
+class CachePreferredFixtureAnalyzer final : public Analyzer {
+public:
+    /// Creates the preferred analyzer with an output order sink and deterministic fixture relation.
+    /// @param order Shared sequence populated by preferred and ordinary fixture callbacks.
+    /// @param source First endpoint of the synthetic reference emitted on initial memory discovery.
+    explicit CachePreferredFixtureAnalyzer(std::vector<std::string>& order, Address source)
+        : order_(order), source_(source) {}
+
+    /// Declares memory and reference events so the ordinary-phase relation can reschedule this analyzer after boundary.
+    /// @return Stable scheduler name selected by the phase-cache environment.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Cache Preferred Fixture", 200,
+                {EventKind::memory_added, EventKind::reference_added}, {}};
+    }
+
+    /// Emits exactly one relation and records every callback in the delivered event order.
+    /// @param context Mutable fixture context receiving the first relation.
+    /// @param events Coalesced memory or reference facts that caused this callback.
+    /// @param cancellation Cooperative token unused by this bounded fixture callback.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events, CancellationToken&) override {
+        order_.push_back("preferred");
+        const bool memory_event = std::ranges::any_of(events, [](const AnalysisEvent& event) {
+            return event.kind == EventKind::memory_added;
+        });
+        if (memory_event && !initial_relation_emitted_) {
+            initial_relation_emitted_ = context.add_reference(
+                Reference{source_, source_ + 1U, ReferenceKind::unconditional_jump, std::nullopt, std::nullopt,
+                          FlowOverride::none, false});
+        }
+    }
+
+private:
+    /// Shared callback sequence used to prove the selected queue drains before ordinary work begins.
+    std::vector<std::string>& order_;
+    /// Source endpoint used for the first unique synthetic reference.
+    Address source_{};
+    /// Prevents repeated memory batches from inventing duplicate relations in one callback family.
+    bool initial_relation_emitted_{};
+};
+
+/// Emits a second relation after the cache boundary to prove selected analyzers are no longer reprioritized.
+class CacheDeferredFixtureAnalyzer final : public Analyzer {
+public:
+    /// Creates the ordinary analyzer with an output sequence sink and a disjoint fixture relation.
+    /// @param order Shared sequence populated by preferred and ordinary fixture callbacks.
+    /// @param source First endpoint of the synthetic relation created after the selected queue drains.
+    explicit CacheDeferredFixtureAnalyzer(std::vector<std::string>& order, Address source)
+        : order_(order), source_(source) {}
+
+    /// Declares only initial memory discovery so this callback remains in the ordinary queue at the boundary.
+    /// @return Stable scheduler name not selected by the phase-cache environment.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Cache Deferred Fixture", 1, {EventKind::memory_added}, {}};
+    }
+
+    /// Adds one distinct reference whose event schedules a cache-selected analyzer after the one-way transition.
+    /// @param context Mutable fixture context receiving the second relation.
+    /// @param events Coalesced initial memory ranges that trigger this ordinary callback.
+    /// @param cancellation Cooperative token unused by this bounded fixture callback.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent>, CancellationToken&) override {
+        order_.push_back("deferred");
+        static_cast<void>(context.add_reference(
+            Reference{source_, source_ + 1U, ReferenceKind::unconditional_jump, std::nullopt, std::nullopt,
+                      FlowOverride::none, false}));
+    }
+
+private:
+    /// Shared callback sequence used to prove ordinary work follows all preferred calls.
+    std::vector<std::string>& order_;
+    /// Source endpoint kept disjoint from the preferred analyzer's reference.
+    Address source_{};
+};
 /// Captures coalesced event addresses so scheduler tests can verify their order and duplicate policy.
 class EventAddressCaptureAnalyzer final : public Analyzer {
 public:
@@ -3053,6 +3191,120 @@ TEST(AnalysisContextDataOverlapTest, IndexesDirectInstructionOverlapsForDataChec
     ASSERT_TRUE(context.define_instruction(std::move(inserted_after_index)));
     EXPECT_FALSE(context.add_data(DataObject{executable->start + 22U, 1U, "inside later code unit"}));
     EXPECT_EQ(context.instruction_overlap_query_count(), 3U);
+}
+
+/// Checks that a warm checkpoint skips the preferred prefix while preserving the ordinary callback's late event.
+TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsInOrdinaryPhase) {
+    /// Captures the entity totals and relation identities that must remain equivalent across scheduler modes.
+    struct RunSnapshot final {
+        /// Whether all scheduled callbacks completed without an analysis error.
+        bool completed{};
+        /// Whether the current run published a complete cache checkpoint.
+        bool cache_stored{};
+        /// Whether the current run restored a compatible cache checkpoint.
+        bool cache_restored{};
+        /// Number of preferred callbacks represented by the checkpoint or warm restore.
+        std::size_t cacheable_invocations{};
+        /// Final number of retained instructions in the fixture context.
+        std::size_t instructions{};
+        /// Final number of selected functions in the fixture context.
+        std::size_t functions{};
+        /// Final number of canonical references in the fixture context.
+        std::size_t references{};
+        /// Stable reference fields sorted to ignore legal insertion-order differences between scheduler modes.
+        std::vector<std::tuple<Address, Address, ReferenceKind, std::optional<std::size_t>, std::optional<std::int64_t>>>
+            reference_identities;
+        /// Callback order observed in this fresh manager instance.
+        std::vector<std::string> callback_order;
+        /// Joined diagnostic text, retained so failed setup or execution is visible in a normal assertion.
+        std::string errors;
+    };
+
+    ScopedTemporaryDirectory cache_root;
+    ScopedEnvironmentValue enabled{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    ScopedEnvironmentValue directory{"RECODE_ANALYZER_PHASE_CACHE_DIRECTORY", cache_root.path().string()};
+    ScopedEnvironmentValue analyzers{"RECODE_ANALYZER_PHASE_CACHE_ANALYZERS", std::string{"Cache Preferred Fixture"}};
+
+    const auto run_once = [&](bool enable_cache) {
+        enabled.set(enable_cache ? std::optional<std::string>{"1"} : std::optional<std::string>{"0"});
+        auto context = load_shared_fixture("function_body");
+        context.options().seed_provider_functions = false;
+        context.set_analyzer_cache_configuration_identity("analyzer-phase-cache-fixture-v1");
+
+        const auto executable = std::ranges::find_if(context.image().memory_regions(),
+                                                     [](const pe::MemoryRegion& region) {
+                                                         return region.executable && region.size > 0x121U;
+                                                     });
+        if (executable == context.image().memory_regions().end()) {
+            throw std::runtime_error("The cache fixture has no executable region covering both relation sources.");
+        }
+        const Address preferred_source = executable->start + 0x100U;
+        const Address deferred_source = executable->start + 0x120U;
+        std::vector<std::string> callback_order;
+        AutoAnalysisManager manager{context};
+        manager.register_analyzer(std::make_unique<CachePreferredFixtureAnalyzer>(callback_order, preferred_source));
+        manager.register_analyzer(std::make_unique<CacheDeferredFixtureAnalyzer>(callback_order, deferred_source));
+        const AnalysisResult result = manager.analyze();
+
+        RunSnapshot snapshot;
+        snapshot.completed = result.completed;
+        snapshot.cache_stored = result.cache_stored;
+        snapshot.cache_restored = result.cache_restored;
+        snapshot.cacheable_invocations = result.cacheable_invocations;
+        snapshot.instructions = context.instructions().size();
+        snapshot.functions = context.functions().size();
+        snapshot.references = context.references().size();
+        snapshot.callback_order = std::move(callback_order);
+        for (const auto& error : result.errors) {
+            if (!snapshot.errors.empty()) {
+                snapshot.errors += "; ";
+            }
+            snapshot.errors += error;
+        }
+        for (const auto& reference : context.references()) {
+            snapshot.reference_identities.emplace_back(reference.source, reference.target, reference.kind,
+                                                        reference.operand_index, reference.stack_offset);
+        }
+        std::ranges::sort(snapshot.reference_identities);
+        return snapshot;
+    };
+
+    const RunSnapshot uncached = run_once(false);
+    ASSERT_TRUE(uncached.completed) << uncached.errors;
+    ASSERT_FALSE(uncached.callback_order.empty());
+    EXPECT_EQ(uncached.callback_order.front(), "deferred")
+        << "With the cache gate disabled, legacy descriptor priorities must decide callback order.";
+
+    const RunSnapshot cold = run_once(true);
+    ASSERT_TRUE(cold.completed) << cold.errors;
+    EXPECT_TRUE(cold.cache_stored);
+    EXPECT_FALSE(cold.cache_restored);
+    EXPECT_GE(cold.cacheable_invocations, 2U)
+        << "The initial memory callback and its emitted reference callback must both run before the boundary.";
+    ASSERT_FALSE(cold.callback_order.empty());
+    EXPECT_EQ(cold.callback_order.front(), "preferred")
+        << "Cache-selected callbacks must drain before a lower-priority ordinary callback.";
+    const auto ordinary_position = std::ranges::find(cold.callback_order, "deferred");
+    ASSERT_NE(ordinary_position, cold.callback_order.end());
+    EXPECT_TRUE(std::ranges::all_of(cold.callback_order.begin(), ordinary_position,
+                                    [](const std::string& name) { return name == "preferred"; }));
+    EXPECT_EQ(cold.callback_order.back(), "preferred")
+        << "A reference emitted by the deferred analyzer must schedule the preferred analyzer in ordinary phase.";
+
+    const RunSnapshot warm = run_once(true);
+    ASSERT_TRUE(warm.completed) << warm.errors;
+    EXPECT_FALSE(warm.cache_stored);
+    EXPECT_TRUE(warm.cache_restored);
+    EXPECT_EQ(warm.cacheable_invocations, cold.cacheable_invocations);
+    EXPECT_EQ(warm.callback_order, (std::vector<std::string>{"deferred", "preferred"}));
+    EXPECT_EQ(cold.instructions, uncached.instructions);
+    EXPECT_EQ(cold.functions, uncached.functions);
+    EXPECT_EQ(cold.references, uncached.references);
+    EXPECT_EQ(cold.reference_identities, uncached.reference_identities);
+    EXPECT_EQ(warm.instructions, uncached.instructions);
+    EXPECT_EQ(warm.functions, uncached.functions);
+    EXPECT_EQ(warm.references, uncached.references);
+    EXPECT_EQ(warm.reference_identities, uncached.reference_identities);
 }
 
 } // namespace
