@@ -58,7 +58,9 @@ public:
             const auto read = program_->getMemory().getBytes(address_, bytes);
             std::string text;
             const bool wide = display.find("Unicode") != std::string::npos || display.find("unicode") != std::string::npos;
-            for (int index = 0; index < read;) {
+            // PE resource PascalUnicode stores a WORD character count before its UTF-16 contents.
+            const int contentOffset = display == "PascalUnicode" ? 2 : 0;
+            for (int index = contentOffset; index < read;) {
                 const auto low = std::uint8_t(bytes[std::size_t(index++)]);
                 if (low == 0 && !wide) break;
                 if (!wide) { text.push_back(static_cast<char>(low)); continue; }

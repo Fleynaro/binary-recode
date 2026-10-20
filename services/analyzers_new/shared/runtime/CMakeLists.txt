@@ -11,6 +11,7 @@ target_sources(analyzers_new_shared PUBLIC
         InMemoryInstruction.cppm
         InMemoryFunctions.cppm
         InMemoryListing.cppm
+        InMemoryPeStructureDataType.cppm
         InMemoryProgram.cppm
         runtime.cppm
 )

@@ -21,8 +21,8 @@ class InMemoryInstruction final : public Instruction {
     Program* program_;
     /// Stable instruction start address.
     address::AddressPtr address_;
-    /// Original decoder output, retained for exact operand/p-code queries.
-    recode::core::DecodedInstruction decoded_;
+    /// Decoded metadata and compact raw p-code retained until a caller requests source-model operations.
+    mutable recode::core::DecodedInstruction decoded_;
     /// Processor flow singleton selected when the decode is materialized.
     const symbol::FlowType* decodedFlow_;
     /// Serialized source flow override, initially NONE.
@@ -31,8 +31,10 @@ class InMemoryInstruction final : public Instruction {
     bool fallThroughOverrideSet_{};
     /// Explicit fallthrough override target; null intentionally removes fallthrough.
     address::AddressPtr fallThroughOverride_;
-    /// Converted p-code retained once so operation/varnode identity remains stable.
-    std::vector<pcode::PcodeOpPtr> pcode_;
+    /// Converted p-code cached after first use so operation/varnode identity remains stable.
+    mutable std::vector<pcode::PcodeOpPtr> pcode_;
+    /// Serializes first-use conversion across concurrent analysis callbacks.
+    mutable std::once_flag pcodeOnce_;
     /// Owning Program is notified only for an actual effective flow override change, avoiding whole-list scans.
     std::function<void(Instruction&, const FlowOverride&, const FlowOverride&)> flowOverrideChanged_;
 
@@ -133,16 +135,7 @@ public:
         if (!address_ || decoded_.length == 0 || decoded_.length > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             throw std::invalid_argument("Instruction requires an address and a positive representable length");
         if (!address_->isMemoryAddress()) throw std::invalid_argument("Sleigh instruction must reside in PE memory");
-        pcode_.reserve(decoded_.pcode.size());
-        for (std::size_t index = 0; index < decoded_.pcode.size(); ++index) {
-            const auto& operation = decoded_.pcode[index];
-            std::vector<pcode::VarnodePtr> inputs;
-            inputs.reserve(operation.inputs.size());
-            for (const auto& input : operation.inputs) inputs.push_back(varnode(input));
-            auto output = operation.output ? varnode(*operation.output) : nullptr;
-            pcode_.push_back(std::make_shared<pcode::PcodeOp>(address_, static_cast<std::int32_t>(index),
-                static_cast<std::int32_t>(operation.opcode), std::move(inputs), std::move(output)));
-        }
+        // Keep decoder p-code compact until an analyzer actually requests the richer source model objects.
     }
 
     /// Return the instruction's retained start address.
@@ -405,9 +398,31 @@ public:
         if (address) program_->getReferenceManager().addMemoryReference(address_, address,
             symbol::RefType::FALL_THROUGH, symbol::SourceType::USER_DEFINED, CodeUnit::MNEMONIC);
     }
-    /// Return immutable original p-code operation sequence.
-    /// @return Stable operation identities in Sleigh sequence order.
-    std::vector<pcode::PcodeOpPtr> getPcode() const override { return pcode_; }
+    /// Lazily materialize the original ordered p-code sequence and release its compact decoder form.
+    /// @return A vector copy whose shared operations keep stable identities and Sleigh sequence order.
+    /// @throws std::logic_error If Sleigh emitted a storage space absent from the owning Program.
+    /// @throws std::out_of_range If a Sleigh varnode width cannot be represented by the source model.
+    /// @throws std::bad_alloc If the operation graph cannot be allocated; a later call may retry conversion.
+    /// @post The first successful call caches source-facing operations and releases duplicate decoder p-code.
+    std::vector<pcode::PcodeOpPtr> getPcode() const override {
+        std::call_once(pcodeOnce_, [this] {
+            std::vector<pcode::PcodeOpPtr> converted;
+            converted.reserve(decoded_.pcode.size());
+            for (std::size_t index = 0; index < decoded_.pcode.size(); ++index) {
+                const auto& operation = decoded_.pcode[index];
+                std::vector<pcode::VarnodePtr> inputs;
+                inputs.reserve(operation.inputs.size());
+                for (const auto& input : operation.inputs) inputs.push_back(varnode(input));
+                auto output = operation.output ? varnode(*operation.output) : nullptr;
+                converted.push_back(std::make_shared<pcode::PcodeOp>(address_, static_cast<std::int32_t>(index),
+                    static_cast<std::int32_t>(operation.opcode), std::move(inputs), std::move(output)));
+            }
+            // Build off to the side so an allocation failure leaves the retryable cache and source payload intact.
+            pcode_.swap(converted);
+            std::vector<recode::core::PcodeOp>().swap(decoded_.pcode);
+        });
+        return pcode_;
+    }
     /// Query source effective fallthrough state.
     /// @return Explicit override presence or flow-type behavior.
     bool hasFallthrough() const override {

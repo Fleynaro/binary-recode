@@ -1,3 +1,5 @@
+// Module purpose: Verifies PE parsing, mapped-memory boundaries, and directory behavior against source-compatible
+// loader contracts using both real integration binaries and bounded synthetic edge-case images.
 #include <gtest/gtest.h>
 
 import std;
@@ -363,7 +365,7 @@ TEST(PeLoaderFixture, ResolvesEntryPointAndExecutableRanges) {
     }
 }
 
-/// Verifies the XOR-decoded Rich records and every non-empty directory RVA/raw-offset pair.
+/// Verifies Rich records, directory RVA/raw-offset pairs, and successful directory-parser status for markup.
 TEST(PeLoaderFixture, ParsesRichHeaderAndDirectories) {
     const auto image = load_fixture();
 
@@ -401,17 +403,20 @@ TEST(PeLoaderFixture, ParsesRichHeaderAndDirectories) {
         ASSERT_NE(it, image.data_directories().end());
         EXPECT_EQ(it->rva, rva);
         EXPECT_EQ(it->size, size);
+        EXPECT_TRUE(it->parsed_successfully);
         ASSERT_TRUE(it->file_offset.has_value());
         EXPECT_EQ(*it->file_offset, raw_offset);
     }
     EXPECT_EQ(image.data_directories()[4].rva, 0U);
     EXPECT_EQ(image.data_directories()[4].size, 0U);
     EXPECT_FALSE(image.data_directories()[4].file_offset.has_value());
+    EXPECT_FALSE(image.data_directories()[4].parsed_successfully);
     EXPECT_EQ(image.data_directories()[15].index, pe::DirectoryIndex::reserved);
+    EXPECT_FALSE(image.data_directories()[15].parsed_successfully);
     EXPECT_FALSE(image.data_directories()[12].address_is_file_offset);
 }
 
-/// Verifies concrete section layout, permissions, and raw-to-virtual extents from the reference report.
+/// Verifies section layout and the SectionAlignment-sized blocks exposed by the reference loader.
 TEST(PeLoaderFixture, MapsSectionsAndAddresses) {
     const auto image = load_fixture();
 
@@ -424,7 +429,7 @@ TEST(PeLoaderFixture, MapsSectionsAndAddresses) {
     EXPECT_EQ(image.sections()[0].loaded_size, 0x84000U);
     EXPECT_EQ(image.sections()[14].name, ".reloc");
     EXPECT_EQ(image.sections()[14].virtual_address, 0xb4000U);
-    EXPECT_EQ(image.sections()[14].loaded_size, 0x1200U);
+    EXPECT_EQ(image.sections()[14].loaded_size, 0x2000U);
 
     const auto file_offset = image.rva_to_file_offset(0x2eebU);
     ASSERT_TRUE(file_offset.has_value());
@@ -437,7 +442,7 @@ TEST(PeLoaderFixture, MapsSectionsAndAddresses) {
     EXPECT_EQ(*round_trip, image.optional_header().address_of_entry_point);
 }
 
-/// Verifies all fifteen fixture section names, raw ranges, virtual ranges, and permission bits.
+/// Verifies all fixture section names, raw ranges, virtual sizes, and Ghidra-aligned mapped extents.
 TEST(PeLoaderFixture, MatchesCompleteSectionTable) {
     const auto image = load_fixture();
     struct ExpectedSection {
@@ -475,7 +480,14 @@ TEST(PeLoaderFixture, MatchesCompleteSectionTable) {
         EXPECT_EQ(actual.virtual_address, expected[index].rva);
         EXPECT_EQ(actual.virtual_size, expected[index].virtual_size);
         EXPECT_EQ(actual.characteristics, expected[index].characteristics);
-        EXPECT_EQ(actual.loaded_size, std::max(actual.virtual_size, actual.raw_size));
+        // Match SectionHeader's FileAlignment fallback only for sections with no declared virtual size.
+        const auto expected_mapped_size =
+            actual.virtual_size != 0
+                ? ((static_cast<std::uint64_t>(actual.virtual_size) + image.optional_header().section_alignment - 1U) /
+                   image.optional_header().section_alignment) * image.optional_header().section_alignment
+                : ((static_cast<std::uint64_t>(actual.raw_size) + image.optional_header().file_alignment - 1U) /
+                   image.optional_header().file_alignment) * image.optional_header().file_alignment;
+        EXPECT_EQ(actual.loaded_size, expected_mapped_size);
     }
 }
 
@@ -749,20 +761,20 @@ TEST(PeLoaderFixture, MatchesLoadedMemoryRegions) {
     const std::array<std::tuple<std::string_view, pe::Va, std::uint64_t, bool, bool, bool>, 16> expected = {{
         {"Headers", 0x140000000ULL, 0x600, true, false, false},
         {".text", 0x140001000ULL, 0x84000, true, false, true},
-        {".rdata", 0x140085000ULL, 0x17c00, true, false, false},
-        {".data", 0x14009d000ULL, 0x45d9, true, true, false},
-        {".pdata", 0x1400a2000ULL, 0x5400, true, false, false},
-        {".idata", 0x1400a8000ULL, 0x1600, true, false, false},
-        {".neon", 0x1400aa000ULL, 0x400, true, true, false},
-        {".bss", 0x1400ab000ULL, 0x1400, true, true, false},
-        {".tls", 0x1400ad000ULL, 0x400, true, true, false},
-        {".00cfg", 0x1400ae000ULL, 0x200, true, false, false},
-        {"_RDATA", 0x1400af000ULL, 0x400, true, false, false},
-        {".fptable", 0x1400b0000ULL, 0x400, true, true, false},
-        {"_guard_c", 0x1400b1000ULL, 0x400, true, true, false},
-        {"_guard_d", 0x1400b2000ULL, 0x400, true, true, false},
-        {".rsrc", 0x1400b3000ULL, 0x600, true, false, false},
-        {".reloc", 0x1400b4000ULL, 0x1200, true, false, false},
+        {".rdata", 0x140085000ULL, 0x18000, true, false, false},
+        {".data", 0x14009d000ULL, 0x5000, true, true, false},
+        {".pdata", 0x1400a2000ULL, 0x6000, true, false, false},
+        {".idata", 0x1400a8000ULL, 0x2000, true, false, false},
+        {".neon", 0x1400aa000ULL, 0x1000, true, true, false},
+        {".bss", 0x1400ab000ULL, 0x2000, true, true, false},
+        {".tls", 0x1400ad000ULL, 0x1000, true, true, false},
+        {".00cfg", 0x1400ae000ULL, 0x1000, true, false, false},
+        {"_RDATA", 0x1400af000ULL, 0x1000, true, false, false},
+        {".fptable", 0x1400b0000ULL, 0x1000, true, true, false},
+        {"_guard_c", 0x1400b1000ULL, 0x1000, true, true, false},
+        {"_guard_d", 0x1400b2000ULL, 0x1000, true, true, false},
+        {".rsrc", 0x1400b3000ULL, 0x1000, true, false, false},
+        {".reloc", 0x1400b4000ULL, 0x2000, true, false, false},
     }};
     ASSERT_EQ(image.memory_regions().size(), expected.size());
     for (std::size_t index = 0; index < expected.size(); ++index) {
@@ -785,6 +797,11 @@ TEST(PeLoaderFixture, ReadsResourceLeaves) {
     ASSERT_TRUE(image.resources().has_value());
     ASSERT_EQ(image.resources()->leaves.size(), 2U);
     const auto& rc_data = image.resources()->leaves[0];
+    ASSERT_EQ(rc_data.path.size(), 3U);
+    EXPECT_FALSE(rc_data.path[0].named);
+    EXPECT_EQ(rc_data.path[0].id, 10U);
+    EXPECT_EQ(rc_data.path[1].id, 101U);
+    EXPECT_EQ(rc_data.path[2].id, 1033U);
     EXPECT_EQ(rc_data.type.id, 10U);
     EXPECT_EQ(rc_data.name.id, 101U);
     EXPECT_EQ(rc_data.language.id, 1033U);
@@ -900,8 +917,8 @@ TEST(PeLoaderSynthetic, ParsesOrdinalImport) {
     EXPECT_EQ(symbol.iat_slot_rva, 0x11a0U);
 }
 
-/// Verifies that the mapped virtual section extent follows SectionHeader.alignUp semantics rather than raw sizes.
-TEST(PeLoaderSynthetic, AlignsVirtualSectionExtentToSectionAlignment) {
+/// Verifies SectionAlignment block size, FileAlignment raw padding, and zero-fill against Ghidra's PE loader.
+TEST(PeLoaderSynthetic, AlignsMappedSectionAndFileBackedExtents) {
     auto bytes = make_minimal_pe(true);
     constexpr std::size_t section_offset = 0x188;
     put_u32(bytes, section_offset + 8, 0x210);
@@ -913,12 +930,49 @@ TEST(PeLoaderSynthetic, AlignsVirtualSectionExtentToSectionAlignment) {
     ASSERT_EQ(image->sections().size(), 1U);
     EXPECT_EQ(image->sections()[0].virtual_size, 0x210U);
     EXPECT_EQ(image->sections()[0].aligned_virtual_address, 0x2000U);
-    EXPECT_EQ(image->sections()[0].loaded_size, 0x210U);
-    EXPECT_EQ(image->sections()[0].virtual_extent, 0x1000U);
-    EXPECT_EQ(image->sections()[0].file_backed_size, 0x100U);
+    EXPECT_EQ(image->sections()[0].loaded_size, 0x1000U);
+    EXPECT_EQ(image->sections()[0].file_backed_size, 0x200U);
     const auto mapped_byte = image->read_byte(0x140002000ULL);
     ASSERT_TRUE(mapped_byte.has_value());
     EXPECT_EQ(*mapped_byte, 0xa5U);
+    const auto file_alignment_tail = image->read_memory(0x140002100ULL, 0x100U);
+    ASSERT_TRUE(file_alignment_tail.has_value());
+    EXPECT_TRUE(std::ranges::equal(*file_alignment_tail, image->file_bytes().subspan(0x300U, 0x100U)));
+    ASSERT_EQ(image->memory_regions().size(), 2U);
+    EXPECT_EQ(image->memory_regions()[1].size, 0x1000U);
+    EXPECT_TRUE(image->memory_regions()[1].initialized);
+}
+
+/// Verifies a zero VirtualSize falls back to FileAlignment-rounded raw extent, as in SectionHeader.
+TEST(PeLoaderSynthetic, MapsZeroVirtualSizeFromAlignedRawSize) {
+    auto bytes = make_minimal_pe(true);
+    constexpr std::size_t section_offset = 0x188;
+    put_u32(bytes, section_offset + 8, 0);
+
+    const auto image = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    ASSERT_EQ(image->sections().size(), 1U);
+    EXPECT_EQ(image->sections()[0].loaded_size, 0x200U);
+    EXPECT_EQ(image->sections()[0].file_backed_size, 0x200U);
+    ASSERT_EQ(image->memory_regions().size(), 2U);
+    EXPECT_EQ(image->memory_regions()[1].size, 0x200U);
+}
+
+/// Verifies a section without file bytes is represented as readable virtual memory but remains uninitialized.
+TEST(PeLoaderSynthetic, KeepsVirtualOnlySectionUninitialized) {
+    auto bytes = make_minimal_pe(true);
+    constexpr std::size_t section_offset = 0x188;
+    put_u32(bytes, section_offset + 16, 0);
+    put_u32(bytes, section_offset + 20, 0);
+
+    const auto image = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    ASSERT_EQ(image->memory_regions().size(), 2U);
+    EXPECT_EQ(image->memory_regions()[1].size, 0x1000U);
+    EXPECT_FALSE(image->memory_regions()[1].initialized);
+    const auto zero_fill = image->read_byte(0x140001000ULL);
+    ASSERT_TRUE(zero_fill.has_value());
+    EXPECT_EQ(*zero_fill, 0U);
 }
 
 /// Verifies that a PE32+ non-ordinal thunk with high bits cannot be truncated into a valid 32-bit RVA.
@@ -988,8 +1042,8 @@ TEST(PeLoaderSynthetic, RejectsSectionExtentAtRvaLimit) {
     EXPECT_EQ(result.error().code, pe::ParseErrorCode::invalid_section_range);
 }
 
-/// Verifies that only mapped bytes, not unused final alignment padding, must fit inside SizeOfImage.
-TEST(PeLoaderSynthetic, AcceptsFinalSectionEndingAtUnalignedSizeOfImage) {
+/// Verifies Ghidra-visible section padding remains mapped past SizeOfImage within the configured allocation cap.
+TEST(PeLoaderSynthetic, MapsFinalSectionAlignmentPaddingBeyondSizeOfImage) {
     auto bytes = make_minimal_pe(true);
     constexpr std::size_t optional_header_offset = 0x98;
     constexpr std::size_t section_header_offset = 0x188;
@@ -1002,8 +1056,16 @@ TEST(PeLoaderSynthetic, AcceptsFinalSectionEndingAtUnalignedSizeOfImage) {
     ASSERT_TRUE(result.has_value()) << (result ? "" : result.error().message);
     EXPECT_EQ(result->optional_header().size_of_image, image_end);
     ASSERT_EQ(result->sections().size(), 1U);
-    EXPECT_EQ(result->sections().front().loaded_size, image_end - section_start);
-    EXPECT_EQ(result->sections().front().virtual_extent, 0x2000U);
+    EXPECT_EQ(result->sections().front().loaded_size, 0x2000U);
+    ASSERT_EQ(result->memory_regions().size(), 2U);
+    EXPECT_EQ(result->memory_regions().back().size, 0x2000U);
+    const auto aligned_tail = result->read_byte(0x140002fffULL);
+    ASSERT_TRUE(aligned_tail.has_value());
+    EXPECT_EQ(*aligned_tail, 0U);
+    const auto aligned_tail_window = result->read_memory_window(0x140002fffULL, 1U);
+    ASSERT_TRUE(aligned_tail_window.has_value());
+    ASSERT_EQ(aligned_tail_window->size(), 1U);
+    EXPECT_EQ(aligned_tail_window->front(), 0U);
 }
 
 /// Verifies forwarded exports and ensures their strings are bounded by the export directory.
@@ -1266,7 +1328,7 @@ TEST(PeLoaderSynthetic, KeepsMovedFromImageSafe) {
     EXPECT_TRUE(result->file_bytes().empty());
 }
 
-/// Verifies invalid signatures, truncated headers, out-of-file sections, and image-size limits.
+/// Verifies invalid signatures, truncated headers, mapped-section allocation limits, and image-size limits.
 TEST(PeLoaderSynthetic, RejectsMalformedRanges) {
     auto bad_signature = make_minimal_pe(true);
     bad_signature[0x80] = 'X';
@@ -1281,15 +1343,17 @@ TEST(PeLoaderSynthetic, RejectsMalformedRanges) {
     EXPECT_TRUE(truncated_result.error().code == pe::ParseErrorCode::truncated ||
                 truncated_result.error().code == pe::ParseErrorCode::invalid_pe_signature);
 
-    auto invalid_section = make_minimal_pe(true);
-    constexpr std::size_t section_offset = 0x188;
-    put_u32(invalid_section, section_offset + 12, 0x4000);
-    auto section_result = pe::PeLoader::load(invalid_section);
+    auto over_budget_section = make_minimal_pe(true);
+    constexpr std::size_t optional_offset = 0x98;
+    put_u32(over_budget_section, optional_offset + 56, 0x1000);
+    pe::LoadOptions section_limit;
+    section_limit.maximum_image_size = 0x1800;
+    auto section_result = pe::PeLoader::load(over_budget_section, section_limit);
     ASSERT_FALSE(section_result.has_value());
     EXPECT_EQ(section_result.error().code, pe::ParseErrorCode::invalid_section_range);
 
     auto oversized_image = make_minimal_pe(true);
-    put_u32(oversized_image, 0x98 + 56, 0x100000);
+    put_u32(oversized_image, optional_offset + 56, 0x100000);
     pe::LoadOptions options;
     options.maximum_image_size = 0x10000;
     auto size_result = pe::PeLoader::load(oversized_image, options);

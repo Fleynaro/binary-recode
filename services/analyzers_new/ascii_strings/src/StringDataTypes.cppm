@@ -105,6 +105,10 @@ public:
     /// @return Exact built-in display identity.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/AbstractStringDataType.java
     std::string getDisplayName() const override { return name_; }
+    /// Return the common Ghidra string-label prefix before a value-specific label is composed.
+    /// @return Source abbreviation used for data references to string values.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/AbstractStringDataType.java
+    std::optional<std::string> getDefaultLabelPrefix() const override { return "s"; }
 
     /// Compare source built-in types by concrete class, not merely equal widths.
     /// @param dataType Candidate type, possibly null.

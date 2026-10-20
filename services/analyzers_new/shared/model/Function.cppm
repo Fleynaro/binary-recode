@@ -61,6 +61,18 @@ public:
     /// Change source no-return property with function events. @param hasNoReturn Effective attribute.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java
     virtual void setNoReturn(bool hasNoReturn) = 0;
+    /// Read the source inline flag; unannotated functions default to false.
+    /// @return True only when a function has been explicitly marked inline.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java
+    virtual bool isInline() const { return false; }
+    /// Read the function's compiler-convention identity when available.
+    /// @return The selected convention name; the in-memory PE placeholder defaults to `unknown`.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java
+    virtual std::string getCallingConventionName() const { return "unknown"; }
+    /// Render the current prototype with source default types when no signature is retained.
+    /// @return A complete source-style signature string; concrete prototype storage may override this default.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java
+    virtual std::string getSignatureText() const { return "undefined " + getName() + "(void)"; }
     /// Read optional injection name. @return Source call-fixup text or null.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java
     virtual std::optional<std::string> getCallFixup() const = 0;
@@ -75,4 +87,3 @@ public:
     virtual Program& getProgram() const = 0;
 };
 }
-

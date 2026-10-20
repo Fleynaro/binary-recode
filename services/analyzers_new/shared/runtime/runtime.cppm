@@ -10,4 +10,5 @@ export import :InMemoryServices;
 export import :InMemoryInstruction;
 export import :InMemoryFunctions;
 export import :InMemoryListing;
+export import :InMemoryPeStructureDataType;
 export import :InMemoryProgram;

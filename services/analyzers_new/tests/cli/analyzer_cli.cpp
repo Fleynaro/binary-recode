@@ -270,7 +270,9 @@ Json exportEntities(Program& program, const std::filesystem::path& destination) 
             emit(Json{{"entry", addressJson(function->getEntryPoint())}, {"body", rangesJson(function->getBody())},
                 {"name", function->getName()}, {"path", symbol ? symbolPath(*symbol) : Json(nullptr)},
                 {"source", symbol ? Json(sourceName(symbol->getSource())) : Json(nullptr)},
-                {"external", function->isExternal()}, {"no_return", function->hasNoReturn()},
+                {"external", function->isExternal()}, {"inline", function->isInline()},
+                {"calling_convention", function->getCallingConventionName()},
+                {"signature", function->getSignatureText()}, {"no_return", function->hasNoReturn()},
                 {"call_fixup", function->getCallFixup() ? Json(*function->getCallFixup()) : Json(nullptr)},
                 {"thunk_target", thunk ? addressJson(thunk->getEntryPoint()) : Json(nullptr)}});
         }
@@ -311,13 +313,20 @@ Json exportEntities(Program& program, const std::filesystem::path& destination) 
         auto iterator = program.getListing().getDefinedData(allAddresses, true);
         while (iterator.hasNext()) {
             const auto data = iterator.next();
-            const auto value = data->getValue();
-            const auto* stringValue = std::get_if<std::string>(&value);
             const auto datatype = data->getDataType();
+            const auto displayName = datatype ? datatype->getDisplayName() : std::string{};
+            const bool canContainString = displayName.find("string") != std::string::npos ||
+                displayName.find("String") != std::string::npos || displayName.find("Unicode") != std::string::npos ||
+                displayName.find("unicode") != std::string::npos;
+            Json stringValue = nullptr;
+            // Aggregate and pointer value decoders are not string queries and may intentionally reject unsupported layouts.
+            if (canContainString) {
+                const auto value = data->getValue();
+                if (const auto* text = std::get_if<std::string>(&value)) stringValue = *text;
+            }
             emit(Json{{"address", addressJson(data->getMinAddress())}, {"end", addressJson(data->getMaxAddress())},
-                {"length", data->getLength()}, {"datatype", datatype ? datatype->getDisplayName() : ""},
-                {"string", stringValue != nullptr},
-                {"string_value", stringValue ? Json(*stringValue) : Json(nullptr)}});
+                {"length", data->getLength()}, {"datatype", datatype ? datatype->getPathName() : ""},
+                {"string", !stringValue.is_null()}, {"string_value", std::move(stringValue)}});
         }
     });
     write("symbols", [&](const auto& emit) {
@@ -646,13 +655,11 @@ int runAnalyzerCli(int argc, char* argv[]) {
         {"pending_work_disposed", false},
         {"errors", Json::array()}, {"omitted_entity_categories", Json::array()},
         {"omitted_entity_reasons", Json{
-            {"functions.external_functions", "FunctionManager::getFunctions(bool) explicitly iterates nonexternal functions; no external-function iterator is exposed."},
-            {"references.offset_shift_payload", "Offset base/shifted value payload is not completely retained in the current reference model."},
-            {"data.datatype_path", "DataType exposes display name but no full datatype path accessor."}}},
+            {"functions.external_functions", "FunctionManager exposes the loaded-function iterator; external Function objects remain pending."},
+            {"references.offset_shift_payload", "Offset base/shifted value payload is not completely retained in the current reference model."}}},
         {"omitted_entity_fields", Json{
-            {"functions", Json::array({"external_functions", "inline", "calling_convention", "signature"})},
-            {"references", Json::array({"offset_fields", "shift_fields"})},
-            {"data", Json::array({"datatype_path"})}}}};
+            {"functions", Json::array({"external_functions"})},
+            {"references", Json::array({"offset_fields", "shift_fields"})}}}};
     const auto started = std::chrono::steady_clock::now();
     const auto progressPath = output / "progress.json";
     const auto updateProgress = [&](std::string phase) {

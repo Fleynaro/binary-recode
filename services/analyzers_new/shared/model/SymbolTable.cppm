@@ -24,9 +24,11 @@ public:
     /// Destroy a concrete SymbolTable through its original polymorphic boundary.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/SymbolTable.java
     virtual ~SymbolTable() = default;
-    /// Iterate source symbols by address/type. @param set Address restriction. @param type Exact source type identity. @param forward Direction. @return Source symbol cursor.
+    /// Iterate source symbols by address/type. @param set Address restriction. @param type Exact source type identity.
+    /// @param includeDynamicSymbols Include computed default labels when true. @return Address-ordered source cursor.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/SymbolTable.java
-    virtual SymbolIterator getSymbols(const address::AddressSetView& set, const SymbolType& type, bool forward) const = 0;
+    virtual SymbolIterator getSymbols(const address::AddressSetView& set, const SymbolType& type,
+                                      bool includeDynamicSymbols) const = 0;
     /// Read all address symbols in source order. @param address Exact address value. @return Source symbol array.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/SymbolTable.java
     virtual std::vector<SymbolPtr> getSymbols(const address::AddressPtr& address) const = 0;

@@ -2,9 +2,11 @@
 
 The PE service adapts its checked value parser in [`src/pe_loader.cppm`](src/pe_loader.cppm) to core contracts.
 
-SectionAlignment-rounded extents are used to detect section overlap, while the mapped section extent remains bounded
-by the declared `SizeOfImage`. This accepts binaries whose final section content ends exactly at `SizeOfImage` even
-when unused alignment padding would extend beyond it; no bytes outside the declared image become readable.
+Section memory blocks follow Ghidra's PE loader: a nonzero `VirtualSize` is rounded to `SectionAlignment`, while a zero
+`VirtualSize` uses the `FileAlignment`-rounded raw size. File-backed bytes are rounded to `FileAlignment`, capped by
+the section block, and truncated at the input boundary; the remaining bytes are zero-filled. A section block may extend
+beyond the declared `SizeOfImage`, as it does in Ghidra, while `maximum_image_size` still bounds the total allocation.
+`LoadedPeImage::image_size()` continues to report the declared PE value, not the larger backing-vector capacity.
 
 `LoadedPeImage::read_memory_window` provides a checked, zero-copy `std::span` over up to the requested number of bytes
 in one mapped region. It can return a shorter span at a region boundary and optionally enforces execute permission,

@@ -102,12 +102,13 @@ public:
     /// @param program Owning Program. @param address Symbol location. @param name Local label.
     /// @param parent Scope. @param type Exact symbol-kind singleton. @param source Exact source.
     /// @param id Unique identifier. @param primary Address-primary state. @param remove Table removal callback.
+    /// @param dynamic True for a computed source default symbol not persisted as an explicit label.
     InMemorySymbol(listing::Program& program, address::AddressPtr address, std::string name, NamespacePtr parent,
                    const SymbolType& type, const SourceType& source, std::int64_t id, bool primary,
                    std::function<bool(std::int64_t)> remove,
-                   std::function<void(std::int64_t, bool)> setPrimary)
+                   std::function<void(std::int64_t, bool)> setPrimary, bool dynamic = false)
         : program_(&program), address_(std::move(address)), name_(std::move(name)), parent_(std::move(parent)),
-          type_(&type), source_(source), id_(id), primary_(primary), delete_(std::move(remove)),
+          type_(&type), source_(source), id_(id), primary_(primary), dynamic_(dynamic), delete_(std::move(remove)),
           setPrimary_(std::move(setPrimary)) {}
     /// Retain associated function after manager creation.
     /// @param function Function identity; null when a symbol is not a function.
@@ -134,7 +135,7 @@ public:
     /// @return Retained parent namespace.
     NamespacePtr getParentNamespace() const override { return parent_; }
     /// Return dynamic/default state.
-    /// @return False for explicit records created by this table.
+    /// @return True for a computed default symbol that is generated from an address/code unit.
     bool isDynamic() const override { return dynamic_; }
     /// Return primary state.
     /// @return Stored address-primary flag.
@@ -156,6 +157,7 @@ public:
         if (name.empty()) throw std::invalid_argument("Symbol name must not be empty");
         name_ = std::move(name);
         source_ = source;
+        dynamic_ = false;
     }
     /// Delete the record through its owning index callback.
     /// @return True when still present and removed.
@@ -184,13 +186,17 @@ class InMemorySymbolTable final : public SymbolTable {
     /// Stable global scope shared by functions and top-level labels.
     std::shared_ptr<InMemoryNamespace> global_;
     /// Symbols in stable insertion order.
-    std::vector<SymbolPtr> symbols_;
+    mutable std::vector<SymbolPtr> symbols_;
+    /// Per-address symbol buckets in insertion order; the stable global list still owns range-query ordering.
+    std::map<address::AddressPtr, std::vector<SymbolPtr>, address::AddressLess> symbolsByAddress_;
     /// Named child scopes retained independently from their namespace symbols.
     std::vector<NamespacePtr> namespaces_;
     /// Exported entry-point values in address order.
     std::set<address::AddressPtr, address::AddressLess> externalEntries_;
     /// Monotonic process-local symbol/scope identity.
     std::int64_t nextID_{1};
+    /// Descending IDs distinguish cached dynamic names from explicit manager records.
+    mutable std::int64_t nextDynamicID_{-2};
 
     /// Remove one identity from the owning table and update its external entry marker.
     /// @param id Unique symbol ID.
@@ -201,11 +207,19 @@ class InMemorySymbolTable final : public SymbolTable {
         const auto address = (*found)->getAddress();
         const bool removedPrimary = (*found)->isPrimary();
         symbols_.erase(found);
-        if (removedPrimary) {
-            for (const auto& peer : getSymbols(address)) {
-                if (auto concrete = std::dynamic_pointer_cast<InMemorySymbol>(peer)) {
-                    concrete->setPrimaryState(true);
-                    break;
+        const auto bucket = symbolsByAddress_.find(address);
+        if (bucket != symbolsByAddress_.end()) {
+            std::erase_if(bucket->second, [id](const SymbolPtr& value) { return value->getID() == id; });
+            if (bucket->second.empty()) {
+                symbolsByAddress_.erase(bucket);
+                return true;
+            }
+            if (removedPrimary) {
+                for (const auto& peer : bucket->second) {
+                    if (auto concrete = std::dynamic_pointer_cast<InMemorySymbol>(peer)) {
+                        concrete->setPrimaryState(true);
+                        break;
+                    }
                 }
             }
         }
@@ -224,17 +238,93 @@ class InMemorySymbolTable final : public SymbolTable {
         }
     }
 
+    /// Discard a computed default before an explicit label/function takes ownership of the same address.
+    /// @param address Location whose dynamic symbol is being replaced.
+    void removeDynamicAt(const address::AddressPtr& address) {
+        const auto bucket = symbolsByAddress_.find(address);
+        // Loader-created function entries usually have no prior symbol; skip the global scan for that common case.
+        if (bucket == symbolsByAddress_.end() ||
+            std::ranges::none_of(bucket->second, [](const SymbolPtr& candidate) { return candidate->isDynamic(); })) return;
+        std::erase_if(symbols_, [&](const SymbolPtr& candidate) {
+            return candidate->isDynamic() && candidate->getAddress()->equals(address);
+        });
+        std::erase_if(bucket->second, [](const SymbolPtr& candidate) { return candidate->isDynamic(); });
+        if (bucket->second.empty()) {
+            symbolsByAddress_.erase(bucket);
+        } else if (std::ranges::none_of(bucket->second, [](const SymbolPtr& peer) { return peer->isPrimary(); })) {
+            if (auto concrete = std::dynamic_pointer_cast<InMemorySymbol>(bucket->second.front()))
+                concrete->setPrimaryState(true);
+        }
+    }
+
     /// Allocate a source symbol and retain it in the address symbol list.
     /// @param address Definition address. @param name Symbol text. @param parent Scope.
-    /// @param type Exact symbol kind. @param source Provenance. @return Retained symbol.
+    /// @param type Exact symbol kind. @param source Provenance. @param dynamic True for a computed default.
+    /// @return Retained symbol.
     SymbolPtr insert(const address::AddressPtr& address, std::string name, const NamespacePtr& parent,
-                     const SymbolType& type, const SourceType& source) {
-        const bool primary = getSymbols(address).empty();
+                     const SymbolType& type, const SourceType& source, bool dynamic = false) {
+        if (!dynamic) removeDynamicAt(address);
+        const auto peers = getSymbols(address);
+        const bool primary = std::ranges::none_of(peers, [](const SymbolPtr& peer) { return peer->isPrimary(); });
+        const auto id = dynamic ? nextDynamicID_-- : nextID_++;
         auto symbol = std::make_shared<InMemorySymbol>(*program_, address, std::move(name), parent, type, source,
-            nextID_++, primary, [this](std::int64_t id) { return remove(id); },
-            [this](std::int64_t id, bool value) { setPrimary(id, value); });
+            id, primary, [this](std::int64_t symbolID) { return remove(symbolID); },
+            [this](std::int64_t symbolID, bool value) { setPrimary(symbolID, value); }, dynamic);
         symbols_.push_back(symbol);
+        // Keep this address-local view in the same insertion order used by the source SymbolTable API.
+        symbolsByAddress_[address].push_back(symbol);
         return symbol;
+    }
+
+    /// Build a source dynamic data label only when a referenced defined code unit has a default prefix.
+    /// @param address Referenced memory address; offcuts use the containing data unit's source start.
+    /// @return Cached dynamic label or null for non-data/unlabelable addresses.
+    SymbolPtr createDynamicDataSymbol(const address::AddressPtr& address) const {
+        if (!address || !address->isMemoryAddress()) return nullptr;
+        const auto data = program_->getListing().getDefinedDataContaining(address);
+        if (!data || !data->getDataType()) return nullptr;
+        const auto dataType = data->getDataType();
+        const auto prefix = dataType->getDefaultLabelPrefix();
+        if (!prefix || prefix->empty()) return nullptr;
+
+        std::string label = *prefix;
+        if (*prefix == "s") {
+            try {
+                const auto value = data->getValue();
+                if (const auto* text = std::get_if<std::string>(&value)) {
+                    std::string display;
+                    display.reserve(std::min<std::size_t>(text->size(), 32U));
+                    bool replaceNext = false;
+                    for (const unsigned char character : *text) {
+                        if (display.size() >= 32U) break;
+                        if (character == ' ' || character < 0x20U || character > 0x7eU) {
+                            replaceNext = !display.empty();
+                            continue;
+                        }
+                        if (replaceNext) display.push_back('_');
+                        display.push_back(static_cast<char>(character));
+                        replaceNext = false;
+                    }
+                    if (!display.empty()) label += "_" + display;
+                }
+            } catch (const std::exception&) {
+                // A malformed/unsupported string value falls back to its stable type prefix, as source symbols do.
+            }
+        } else if (*prefix == "PTR") {
+            try {
+                const auto value = data->getValue();
+                if (const auto* target = std::get_if<address::AddressPtr>(&value); target && *target) {
+                    if (const auto targetSymbol = program_->getSymbolTable().getPrimarySymbol(*target))
+                        label += "_" + targetSymbol->getName(false);
+                }
+            } catch (const std::exception&) {
+                // Unresolved pointer values retain only the generic PTR prefix.
+            }
+        }
+        label += "_" + std::format("{:x}", std::bit_cast<std::uint64_t>(data->getMinAddress()->getOffset()));
+        auto* mutableTable = const_cast<InMemorySymbolTable*>(this);
+        return mutableTable->insert(data->getMinAddress(), std::move(label), mutableTable->global_,
+                                    SymbolType::LABEL, SourceType::DEFAULT, true);
     }
 
 public:
@@ -243,32 +333,33 @@ public:
     explicit InMemorySymbolTable(listing::Program& program)
         : program_(&program), global_(std::make_shared<InMemoryNamespace>(program, "", 0, nullptr)) {}
     /// Return symbols selected by address set and exact type identity.
-    /// @param set Address restriction. @param type Exact source type. @param forward Address direction.
+    /// @param set Address restriction. @param type Exact source type. @param includeDynamicSymbols Include computed labels.
     /// @return Stable snapshot cursor.
-    SymbolIterator getSymbols(const address::AddressSetView& set, const SymbolType& type, bool forward) const override {
+    SymbolIterator getSymbols(const address::AddressSetView& set, const SymbolType& type,
+                              bool includeDynamicSymbols) const override {
         std::vector<SymbolPtr> result;
         for (const auto& value : symbols_)
-            if (set.contains(value->getAddress()) && &value->getSymbolType() == &type) result.push_back(value);
+            if (set.contains(value->getAddress()) && &value->getSymbolType() == &type &&
+                (includeDynamicSymbols || !value->isDynamic())) result.push_back(value);
         std::ranges::stable_sort(result, [](const auto& left, const auto& right) {
             const auto order = left->getAddress()->compareTo(right->getAddress());
             return order != 0 ? order < 0 : left->getID() < right->getID();
         });
-        if (!forward) std::ranges::reverse(result);
         auto cursor = std::make_shared<std::size_t>(); auto retained = std::make_shared<std::vector<SymbolPtr>>(std::move(result));
         return SymbolIterator([cursor, retained] { return *cursor < retained->size(); }, [cursor, retained] { return (*retained)[(*cursor)++]; });
     }
-    /// Return all explicit symbols at one address in insertion order.
+    /// Return explicit or already materialized dynamic symbols at one address in insertion order.
     /// @param address Candidate address. @return Stable value snapshot.
     std::vector<SymbolPtr> getSymbols(const address::AddressPtr& address) const override {
-        std::vector<SymbolPtr> result;
-        for (const auto& symbol : symbols_) if (symbol->getAddress()->equals(address)) result.push_back(symbol);
-        return result;
+        if (!address) return {};
+        const auto bucket = symbolsByAddress_.find(address);
+        return bucket == symbolsByAddress_.end() ? std::vector<SymbolPtr>{} : bucket->second;
     }
-    /// Return explicit primary symbol, falling back to the original dynamic-code name only when present.
+    /// Return an explicit primary symbol or lazily materialize a source default label for referenced data.
     /// @param address Candidate location. @return Primary identity or null.
     SymbolPtr getPrimarySymbol(const address::AddressPtr& address) const override {
         for (const auto& symbol : getSymbols(address)) if (symbol->isPrimary()) return symbol;
-        return nullptr;
+        return createDynamicDataSymbol(address);
     }
     /// Resolve a retained reference association before falling back to a destination's primary symbol.
     /// @param reference Source reference; null returns null.
@@ -430,6 +521,8 @@ class InMemoryFunction final : public Function {
     symbol::NamespacePtr parent_;
     /// Function-local flags.
     bool noReturn_{};
+    /// ExternalLocation-backed functions live outside mapped memory and retain an empty body.
+    bool external_{};
     /// Optional target whose cycle must be rejected.
     FunctionPtr thunk_;
     /// Registered Sleigh/compiler callfixup text.
@@ -437,14 +530,16 @@ class InMemoryFunction final : public Function {
 public:
     /// Construct a function after entry/body checks have been performed by its manager.
     /// @param program Program owner. @param entry Entry identity. @param body Complete body.
-    /// @param symbol Paired FUNCTION symbol. @param parent Global scope.
+    /// @param symbol Paired FUNCTION symbol. @param parent Owning global/function/external namespace.
     /// @param updateBodyIndex Manager validation and interval-index callback.
+    /// @param external True for an ExternalLocation function with no mapped body.
     InMemoryFunction(Program& program, address::AddressPtr entry, const address::AddressSetView& body,
                       symbol::SymbolPtr symbol, symbol::NamespacePtr parent,
                       std::function<void(const Function*, const address::AddressSetView&)> updateBodyIndex,
-                      std::function<std::vector<address::AddressPtr>(const Function&, bool)> thunkAddresses)
+                      std::function<std::vector<address::AddressPtr>(const Function&, bool)> thunkAddresses,
+                      bool external = false)
         : program_(&program), updateBodyIndex_(std::move(updateBodyIndex)), thunkAddresses_(std::move(thunkAddresses)), entry_(std::move(entry)), body_(body),
-          symbol_(std::move(symbol)), parent_(std::move(parent)) {}
+          symbol_(std::move(symbol)), parent_(std::move(parent)), external_(external) {}
     /// Return entry.
     /// @return Stable entry address.
     address::AddressPtr getEntryPoint() const override { return entry_; }
@@ -458,6 +553,7 @@ public:
     /// @param body New complete address inventory.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java (setBody)
     void setBody(const address::AddressSetView& body) override {
+        if (external_) throw std::logic_error("External functions do not own mapped memory bodies");
         if (body.isEmpty() || !body.contains(entry_)) throw std::invalid_argument("Function body must contain its entry");
         address::AddressSet replacement(body);
         if (updateBodyIndex_) updateBodyIndex_(this, replacement);
@@ -520,9 +616,9 @@ public:
         if (std::ranges::find(names, name) == names.end()) throw std::invalid_argument("Unregistered call-fixup: " + name);
         callFixup_ = std::move(name);
     }
-    /// PE functions are internal mapped symbols.
-    /// @return False.
-    bool isExternal() const override { return false; }
+    /// Return whether this function is backed by an ExternalLocation rather than mapped bytes.
+    /// @return Stored external-function state.
+    bool isExternal() const override { return external_; }
     /// Return owning Program.
     /// @return Program retaining this function.
     Program& getProgram() const override { return *program_; }
@@ -558,6 +654,8 @@ class InMemoryFunctionManager final : public FunctionManager {
     symbol::InMemorySymbolTable* symbols_;
     /// Stable function identities keyed by entry address.
     std::map<address::AddressPtr, FunctionPtr, address::AddressLess> functions_;
+    /// ExternalLocation-backed functions kept separate from mapped function iteration.
+    std::map<address::AddressPtr, FunctionPtr, address::AddressLess> externalFunctions_;
     /// Disjoint inclusive body intervals keyed by their start; each value retains its end and owner.
     /// This ordered index makes containing lookup and candidate-range queries independent of total function count.
     std::map<address::AddressPtr, std::pair<address::AddressPtr, FunctionPtr>, address::AddressLess> bodyRanges_;
@@ -630,13 +728,16 @@ public:
     /// @param entryPoint Candidate. @return Existing function or null.
     FunctionPtr getFunctionAt(const address::AddressPtr& entryPoint) const override {
         const auto found = functions_.find(entryPoint);
-        return found == functions_.end() ? nullptr : found->second;
+        if (found != functions_.end()) return found->second;
+        const auto external = externalFunctions_.find(entryPoint);
+        return external == externalFunctions_.end() ? nullptr : external->second;
     }
     /// Find function body owner.
     /// @param addr Candidate address. @return Containing function or null.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/FunctionManager.java (getFunctionContaining)
     FunctionPtr getFunctionContaining(const address::AddressPtr& addr) const override {
         if (!addr) return nullptr;
+        if (addr->isExternalAddress()) return getFunctionAt(addr);
         auto indexed = bodyRanges_.upper_bound(addr);
         if (indexed == bodyRanges_.begin()) return nullptr;
         --indexed;
@@ -662,7 +763,7 @@ public:
     }
     /// Snapshot all mapped functions.
     /// @param forward Direction.
-    /// @return Entry-ordered cursor; PE runtime has no external functions.
+    /// @return Entry-ordered cursor over mapped functions; external entities use getExternalFunctions().
     FunctionIterator getFunctions(bool forward) const override {
         // The ordered registry already provides exact entry order; constructing an AddressSet of
         // every entry adds quadratic range insertion without changing this all-functions query.
@@ -670,6 +771,19 @@ public:
         retained->reserve(functions_.size());
         for (const auto& [entry, function] : functions_) { static_cast<void>(entry); retained->push_back(function); }
         if (!forward) std::ranges::reverse(*retained);
+        auto cursor = std::make_shared<std::size_t>();
+        return FunctionIterator([cursor, retained] { return *cursor < retained->size(); },
+            [cursor, retained] { return (*retained)[(*cursor)++]; });
+    }
+    /// Snapshot ExternalLocation-backed functions in the source external iterator's address order.
+    /// @return Cursor over external functions; the addresses remain in their owning EXTERNAL namespaces.
+    FunctionIterator getExternalFunctions() const override {
+        auto retained = std::make_shared<std::vector<FunctionPtr>>();
+        retained->reserve(externalFunctions_.size());
+        for (const auto& [entry, function] : externalFunctions_) {
+            static_cast<void>(entry);
+            retained->push_back(function);
+        }
         auto cursor = std::make_shared<std::size_t>();
         return FunctionIterator([cursor, retained] { return *cursor < retained->size(); },
             [cursor, retained] { return (*retained)[(*cursor)++]; });
@@ -711,6 +825,8 @@ public:
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/function/FunctionManagerDB.java (createFunction)
     FunctionPtr createFunction(std::optional<std::string> name, const address::AddressPtr& entryPoint,
                                const address::AddressSetView& body, const symbol::SourceType& source) override {
+        if (entryPoint && entryPoint->isExternalAddress())
+            return createExternalFunction(entryPoint, symbols_->getPrimarySymbol(entryPoint));
         if (!entryPoint || body.isEmpty() || !body.contains(entryPoint)) throw std::invalid_argument("Function body must contain its entry point");
         if (getFunctionAt(entryPoint)) throw std::invalid_argument("A function already exists at this entry point");
         validate(nullptr, body);
@@ -750,6 +866,50 @@ public:
         ++mutationVersion_;
         return function;
     }
+    /// Materialize ExternalLocation.createFunction for a call target retained in an EXTERNAL namespace.
+    /// @param entryPoint External address paired with the import symbol.
+    /// @param externalSymbol Existing imported label whose name/source/parent define the function.
+    /// @return Existing or newly created external function identity.
+    FunctionPtr createExternalFunction(const address::AddressPtr& entryPoint,
+                                       const symbol::SymbolPtr& externalSymbol) override {
+        if (!entryPoint || !entryPoint->isExternalAddress() || !externalSymbol || !externalSymbol->isExternal() ||
+            !externalSymbol->getAddress()->equals(entryPoint)) {
+            throw std::invalid_argument("External function requires a matching external import symbol");
+        }
+        if (const auto existing = externalFunctions_.find(entryPoint); existing != externalFunctions_.end())
+            return existing->second;
+
+        const auto parent = externalSymbol->getParentNamespace();
+        auto bodyIndex = [](const Function*, const address::AddressSetView&) {};
+        auto thunkAddresses = [this](const Function& target, bool recursive) {
+            std::vector<address::AddressPtr> result;
+            std::unordered_set<const Function*> visited{&target};
+            std::vector<const Function*> frontier{&target};
+            while (!frontier.empty()) {
+                const auto* current = frontier.back();
+                frontier.pop_back();
+                const auto collect = [&](const auto& candidates) {
+                    for (const auto& [candidateEntry, candidate] : candidates) {
+                        if (candidate->getThunkedFunction(false).get() != current) continue;
+                        result.push_back(candidateEntry);
+                        if (recursive && visited.insert(candidate.get()).second) frontier.push_back(candidate.get());
+                    }
+                };
+                collect(functions_);
+                collect(externalFunctions_);
+            }
+            return result;
+        };
+        const address::AddressSet emptyBody;
+        auto function = std::make_shared<InMemoryFunction>(*program_, entryPoint, emptyBody, externalSymbol, parent,
+                                                           std::move(bodyIndex), std::move(thunkAddresses), true);
+        const auto concreteSymbol = std::dynamic_pointer_cast<symbol::InMemorySymbol>(externalSymbol);
+        if (!concreteSymbol) throw std::logic_error("External manager returned a foreign symbol");
+        concreteSymbol->bindFunction(function);
+        externalFunctions_.emplace(entryPoint, function);
+        ++mutationVersion_;
+        return function;
+    }
     /// Remove a function entry and its paired symbol.
     /// @param entryPoint Existing function entry.
     /// @return True when removed.
@@ -765,7 +925,9 @@ public:
     }
     /// Return current function record count.
     /// @return Number of functions.
-    int getFunctionCount() const override { return static_cast<int>(functions_.size()); }
+    int getFunctionCount() const override {
+        return static_cast<int>(functions_.size() + externalFunctions_.size());
+    }
     /// Read successful create/body-change/removal revision for source event collection.
     /// @return Monotonic revision; unchanged/idempotent updates do not advance it.
     std::uint64_t getMutationVersion() const { return mutationVersion_; }

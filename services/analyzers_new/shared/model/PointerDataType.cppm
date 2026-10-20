@@ -81,6 +81,10 @@ public:
     /// Cache source display form, which includes width only for untyped pointers. @return Original pointer display name.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/PointerDataType.java
     std::string getDisplayName() const override { if (!displayName_) { if (!referencedDataType_) { displayName_ = std::string(POINTER_NAME); if (length_ > 0) *displayName_ += std::to_string(std::bit_cast<std::int32_t>(8U * std::uint32_t(length_))); } else displayName_ = referencedDataType_->getDisplayName() + " *"; } return *displayName_; }
+    /// Return the source default label prefix for a pointer-valued datum.
+    /// @return `PTR`, before the string value and address are incorporated.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/PointerDataType.java
+    std::optional<std::string> getDefaultLabelPrefix() const override { return "PTR"; }
     /// Compare source pointer width and target identities. @param dt Candidate. @return Source result for fully supported target cases; unresolved conflict/path recursion fails explicitly.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/PointerDataType.java
     bool isEquivalent(const DataTypePtr& dt) const override {

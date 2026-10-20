@@ -9,10 +9,11 @@ This directory contains concrete in-memory model adapters for executing the NEW 
 - [`InMemoryOptions.cppm`](InMemoryOptions.cppm) provides shared hierarchical storage for typed analyzer options and nested source groups.
 - [`InMemoryAddressFactory.cppm`](InMemoryAddressFactory.cppm) constructs PE RAM plus standard Sleigh register/const/unique/stack/external spaces.
 - [`InMemoryServices.cppm`](InMemoryServices.cppm) supplies PE-width compiler/data organization, lazy SLA registers, explicit context ranges, bookmarks and complete parsed PE relocation records.
-- [`InMemoryInstruction.cppm`](InMemoryInstruction.cppm) converts the existing Sleigh `DecodedInstruction` and core p-code sequence into mutable analyzer-facing instruction/reference values.
+- [`InMemoryInstruction.cppm`](InMemoryInstruction.cppm) converts the existing Sleigh `DecodedInstruction` and core p-code sequence into mutable analyzer-facing instruction/reference values. It keeps p-code in the compact decoder form until `getPcode()` is called, then caches ordered source-facing operations and releases the duplicate decoder buffer.
 - [`InMemoryFunctions.cppm`](InMemoryFunctions.cppm) owns namespace/symbol identity, function bodies, overlap checks and function-manager iterators.
 - [`InMemoryListing.cppm`](InMemoryListing.cppm) stores instructions and data, creates source undefined-byte units, and provides address-ordered listing queries and mutation.
-- [`InMemoryProgram.cppm`](InMemoryProgram.cppm) is the concrete Program constructor and the PE memory/Sleigh decode/event/transaction composition boundary.
+- [`InMemoryPeStructureDataType.cppm`](InMemoryPeStructureDataType.cppm) preserves fixed PE aggregate widths and canonical category-qualified datatype paths; field/component decoding remains partial.
+- [`InMemoryProgram.cppm`](InMemoryProgram.cppm) is the concrete Program constructor and PE memory/Sleigh decode/event/transaction boundary; it seeds DOS/Rich/NT/section-header data, export/import tables, resource trees/payloads, AMD64 exception/unwind and base-relocation data, import names/thunks, export-table references, and source-style INFO bookmarks.
 - The context-aware decode overload consumes the source adapter in [`../disassembly/PseudoDisassemblerContext.cppm`](../disassembly/PseudoDisassemblerContext.cppm), which stores temporary values without mutating ProgramContext.
 - [`runtime.cppm`](runtime.cppm) is the public named-module facade that re-exports runtime adapters.
 

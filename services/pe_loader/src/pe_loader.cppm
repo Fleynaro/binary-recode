@@ -340,6 +340,8 @@ struct DataDirectory {
     bool address_is_file_offset{};
     /// Resolved file location when the directory begins in file-backed bytes; absent means unresolved or virtual-only.
     std::optional<FileOffset> file_offset;
+    /// Mirrors DataDirectory.hasParsedCorrectly; markup consumers must not materialize rejected directory entries.
+    bool parsed_successfully{};
 };
 
 /// Represents the ASCII payload of IMAGE_DIRECTORY_ENTRY_ARCHITECTURE.
@@ -464,7 +466,7 @@ inline constexpr std::uint32_t memory_read = 0x40000000;
 inline constexpr std::uint32_t memory_write = 0x80000000;
 } // namespace section_characteristics
 
-/// Represents one IMAGE_SECTION_HEADER and both its memory-block and aligned virtual extents.
+/// Represents one IMAGE_SECTION_HEADER and the exact source-loader memory-block extent derived from it.
 struct Section {
     /// Decoded display name, including long names resolved through the COFF string table when available.
     std::string name;
@@ -476,7 +478,7 @@ struct Section {
     Rva aligned_virtual_address{};
     /// Declared raw-data byte count; raw padding can make it larger than the meaningful virtual content.
     std::uint32_t raw_size{};
-    /// Portion of raw data that is both present in the file and admitted into the mapped virtual extent.
+    /// FileAlignment-rounded bytes copied from the file, capped by the source block and available file length.
     std::uint32_t file_backed_size{};
     /// File-relative beginning of section raw data, retained even when the range is empty.
     FileOffset raw_offset{};
@@ -492,8 +494,6 @@ struct Section {
     std::uint32_t characteristics{};
     /// Mapped section length, matching the loader's exposed memory-block extent and controlling readable bytes.
     std::uint32_t loaded_size{};
-    /// SectionAlignment-rounded extent used for overlap checks; its final padding may extend past SizeOfImage.
-    std::uint32_t virtual_extent{};
     /// Zero-based section-table position, retained so region metadata can point back to its source record.
     std::size_t index{};
 };
@@ -512,8 +512,8 @@ struct MemoryRegion {
     bool writable{};
     /// Effective execute permission derived from section characteristics.
     bool executable{};
-    /// True for every region emitted by the current mapper; it does not promise that every byte came from disk, so
-    /// inspect the associated Section.file_backed_size when physical backing matters.
+    /// True when the source loader creates an initialized block backed by file bytes; virtual zero-fill can remain
+    /// readable even when this flag is false.
     bool initialized{};
     /// Distinguishes the header mapping from sections, which can affect inspection and address attribution.
     bool headers{};
@@ -856,6 +856,8 @@ struct ResourceLeaf {
     ResourceIdentifier name;
     /// Language component identifying the localized variant selected by this leaf.
     ResourceIdentifier language;
+    /// Complete ordered directory path; unlike the convenience fields above, it retains nonstandard extra levels.
+    std::vector<ResourceIdentifier> path;
     /// RVA of the resource payload bytes; interpreted through the mapped image, not as a file offset.
     Rva data_rva{};
     /// Declared payload length; checked reads return exactly this many mapped bytes or an error.
@@ -1011,7 +1013,7 @@ struct LoadOptions {
     bool parse_directories{true};
     /// Treat recoverable symbol/directory errors as fatal when true; false preserves the image and records diagnostics.
     bool strict{true};
-    /// Maximum admitted SizeOfImage to prevent attacker-controlled sparse/huge allocations; default is 1 GiB.
+    /// Maximum declared image and mapped allocation, including source-loader alignment padding; default is 1 GiB.
     std::uint64_t maximum_image_size{1ULL << 30};
     /// Maximum number of table entries accepted by bounded directory/symbol decoders.
     std::uint32_t maximum_directory_entries{1U << 20};
@@ -1053,7 +1055,7 @@ public:
         std::vector<MemoryRegion> memory_regions;
         /// Indices into `memory_regions`, sorted by preferred virtual address for bounded hot-path lookups.
         std::vector<std::size_t> memory_region_indices_by_start;
-        /// Zero-initialized image-sized buffer with headers and file-backed section bytes copied into their RVAs.
+        /// Zero-filled RVA buffer sized to the larger of SizeOfImage and every source-loader-mapped section end.
         std::vector<Byte> mapped_image;
         /// Parsed ordinary imports with source lookup slots and destination IAT slots.
         std::vector<ImportDescriptor> imports;
@@ -1439,10 +1441,11 @@ public:
     /// @param address First preferred VA to read; it must begin inside one mapped region.
     /// @param maximum_size Upper bound for the returned window; the region tail may make the result shorter.
     /// @param require_executable True when the owning region must carry execute permission.
-    /// @return A read-only span of at most `maximum_size` bytes, including zero-filled tails, or a checked failure.
+    /// @return A read-only span of at most `maximum_size` bytes, including zero-filled tails and mapped bytes beyond
+    /// SizeOfImage, or a checked failure.
     /// @remarks The span borrows this image's storage and is invalidated when the image is moved or destroyed. Short
     /// windows allow instruction decoders to read up to a region boundary without a second region lookup or a copy.
-    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, gap, or denied
+    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-mapping, gap, or denied
     /// ranges.
     [[nodiscard]] std::expected<std::span<const Byte>, MemoryError>
     read_memory_window(Va address, std::uint64_t maximum_size, bool require_executable = false) const {
@@ -1455,9 +1458,9 @@ public:
         if (maximum_size > std::numeric_limits<std::size_t>::max()) {
             return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
         }
-        const auto rva = va_to_rva(address);
+        const auto rva = mapped_rva_for_va(address);
         if (!rva) {
-            return reject(MemoryErrorCode::outside_image, "Requested address is outside SizeOfImage");
+            return reject(MemoryErrorCode::outside_image, "Requested address is outside mapped PE storage");
         }
         const auto region_index = memory_region_index_at(address);
         if (region_index) {
@@ -1467,10 +1470,10 @@ public:
                 if (require_executable && !region.executable) {
                     return reject(MemoryErrorCode::unmapped, "Requested memory region is not executable");
                 }
-                const auto available_in_image = storage_->optional.size_of_image - *rva;
+                const auto available_in_mapping = storage_->mapped_image.size() - *rva;
                 const auto available_in_region = region.size - offset;
                 const auto window_size = static_cast<std::size_t>(std::min<std::uint64_t>(
-                    {maximum_size, available_in_image, available_in_region}));
+                    {maximum_size, available_in_mapping, available_in_region}));
                 if (window_size == 0U) {
                     return reject(MemoryErrorCode::unmapped, "Requested memory region has no readable bytes");
                 }
@@ -1481,10 +1484,11 @@ public:
     }
 
     /// Reads bytes from a mapped region and returns zero-filled virtual tails.
-    /// @param address First preferred VA to read; it must begin in the loaded image.
+    /// @param address First preferred VA to read; it must begin in a mapped region.
     /// @param size Requested byte count; the entire range must fit one mapped region and one host allocation.
-    /// @return A complete copy of the mapped bytes, including zero-fill, or a checked failure with no partial result.
-    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, or gap ranges.
+    /// @return A complete copy of the mapped bytes, including zero-fill and aligned bytes beyond SizeOfImage, or a
+    /// checked failure with no partial result.
+    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-mapping, or gap ranges.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_memory(Va address, std::uint64_t size) const {
         const auto reject = [&](MemoryErrorCode code, std::string message)
             -> std::expected<std::vector<Byte>, MemoryError> {
@@ -1497,9 +1501,9 @@ public:
         if (size > std::numeric_limits<std::size_t>::max()) {
             return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
         }
-        auto rva = va_to_rva(address);
-        if (!rva || size > storage_->optional.size_of_image - *rva) {
-            return reject(MemoryErrorCode::outside_image, "Requested memory range is outside SizeOfImage");
+        const auto rva = mapped_rva_for_va(address);
+        if (!rva || size > storage_->mapped_image.size() - *rva) {
+            return reject(MemoryErrorCode::outside_image, "Requested memory range is outside mapped PE storage");
         }
         const auto region_index = memory_region_index_at(address);
         if (region_index) {
@@ -1580,6 +1584,20 @@ public:
     }
 
 private:
+    /// Translates any RVA-backed memory block address, including aligned section tails beyond SizeOfImage.
+    /// @param address Preferred VA whose relative offset must fit the bounded mapped backing vector and PE RVA width.
+    /// @return The mapped 32-bit RVA, or empty for an address below ImageBase or outside mapped storage.
+    [[nodiscard]] std::optional<Rva> mapped_rva_for_va(Va address) const noexcept {
+        if (address < storage_->optional.image_base) {
+            return std::nullopt;
+        }
+        const auto offset = address - storage_->optional.image_base;
+        if (offset > std::numeric_limits<Rva>::max() || offset >= storage_->mapped_image.size()) {
+            return std::nullopt;
+        }
+        return static_cast<Rva>(offset);
+    }
+
     /// Finds the sorted-index candidate that begins before an address without copying the region's name or flags.
     /// @param address Preferred VA used for the point lookup.
     /// @return The unique containing-or-end-boundary region index, or empty when the address is in a gap.
@@ -2206,11 +2224,12 @@ private:
         return result;
     }
 
-    /// Parses DOS, NT, COFF, optional-header, directory, and section metadata.
-    /// @return Success after required headers and section table have been decoded and validated.
-    /// Failure: Returns a categorized error for missing signatures, truncated records, invalid alignment, or bad
-    /// ranges.
-    /// @post Populates header, directory, and section state but does not allocate the mapped image.
+    /// Parses DOS, NT, COFF, optional-header, directory, and Ghidra-aligned section block metadata.
+    /// @return Success after required headers and source-equivalent section extents have been decoded and validated.
+    /// Failure: Returns a categorized error for missing signatures, truncated records, invalid alignment, or bounds
+    /// beyond the configured image-allocation limit.
+    /// @post Populates header, directory, and section state but does not allocate the mapped image; declared
+    /// SizeOfImage remains distinct from any final aligned block tail.
     [[nodiscard]] std::expected<void, ParseError> parse_headers() {
         // These spans stop at format-stage boundaries so malformed input can be located without tracing individual
         // field reads or adding per-section telemetry.
@@ -2682,9 +2701,12 @@ private:
             section.number_of_relocations = *relocation_count;
             section.number_of_line_numbers = *line_count;
             section.characteristics = *characteristics;
-            const auto virtual_extent_source = section.virtual_size != 0 ? section.virtual_size : section.raw_size;
             const auto aligned_virtual_address = align_up_checked(section.virtual_address, section_alignment_value);
-            const auto aligned_virtual_size = align_up_checked(virtual_extent_source, section_alignment_value);
+            // Ghidra rounds nonzero VirtualSize by SectionAlignment, but a zero VirtualSize falls back to the
+            // FileAlignment-rounded raw size. Keeping these cases distinct preserves the actual MemoryBlock extent.
+            const auto aligned_virtual_size = section.virtual_size != 0
+                                                  ? align_up_checked(section.virtual_size, section_alignment_value)
+                                                  : align_up_checked(section.raw_size, file_alignment_value);
             if (!aligned_virtual_address || !aligned_virtual_size ||
                 *aligned_virtual_address > std::numeric_limits<std::uint32_t>::max() ||
                 *aligned_virtual_size > std::numeric_limits<std::uint32_t>::max()) {
@@ -2692,46 +2714,49 @@ private:
                                            "Section virtual extent cannot be represented safely");
             }
             section.aligned_virtual_address = static_cast<Rva>(*aligned_virtual_address);
-            section.virtual_extent = static_cast<std::uint32_t>(*aligned_virtual_size);
-            // Analyzer integration uses each section's unrounded mapped extent. Keep SectionAlignment padding
-            // separately for overlap detection so it does not become addressable image data by accident.
-            section.loaded_size = std::max(section.virtual_size, section.raw_size);
+            section.loaded_size = static_cast<std::uint32_t>(*aligned_virtual_size);
+            const auto aligned_raw_size = align_up_checked(section.raw_size, file_alignment_value);
+            if (!aligned_raw_size) {
+                return parse_failure<void>(ParseErrorCode::invalid_section_range, section_offset + 16,
+                                           "Section raw size cannot be rounded safely to FileAlignment");
+            }
             if (section.raw_size != 0 && section.raw_offset < storage_.optional.size_of_headers) {
                 return parse_failure<void>(ParseErrorCode::invalid_section_range, section_offset + 20,
                                            "Section raw bytes overlap the PE header area");
             }
-            if (section.raw_size != 0 && section.raw_offset < reader_.bytes().size()) {
-                // A short final raw range is retained only to the bytes physically available; range checks above
-                // still reject a section that claims data overlapping headers or outside its virtual image extent.
+            if (section.raw_offset != 0 && section.raw_offset < reader_.bytes().size()) {
+                // Ghidra rounds raw size to FileAlignment, caps it to the mapped block, then truncates at EOF.
+                const auto block_file_size =
+                    std::min<std::uint64_t>(*aligned_raw_size, section.loaded_size);
                 section.file_backed_size = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(section.raw_size, reader_.bytes().size() - section.raw_offset));
+                    std::min<std::uint64_t>(block_file_size, reader_.bytes().size() - section.raw_offset));
             }
-            // Some analyzed binaries end SizeOfImage at the final section's unrounded end and omit only its
-            // SectionAlignment padding. Bound every byte this loader actually maps, while retaining virtual_extent
-            // below for overlap checks; rejecting unused final padding would prevent analysis of those images.
+            // Ghidra maps aligned section padding even beyond SizeOfImage. The configured cap still bounds both the
+            // resulting address extent and the backing vector, preventing a small header from requesting huge memory.
+            const auto section_end = static_cast<std::uint64_t>(section.aligned_virtual_address) + section.loaded_size;
             if (section.loaded_size != 0 &&
-                (section.aligned_virtual_address > storage_.optional.size_of_image ||
-                 section.loaded_size > storage_.optional.size_of_image - section.aligned_virtual_address)) {
+                (section_end > static_cast<std::uint64_t>(std::numeric_limits<Rva>::max()) + 1U ||
+                 section_end > options_.maximum_image_size)) {
                 return parse_failure<void>(ParseErrorCode::invalid_section_range, section_offset + 16,
-                                           "Section memory block is outside SizeOfImage");
+                                           "Aligned section memory block exceeds the configured image bounds");
             }
             storage_.sections.push_back(std::move(section));
         }
         for (std::size_t left = 0; left < storage_.sections.size(); ++left) {
             const auto& first = storage_.sections[left];
-            if (first.virtual_extent != 0 && first.aligned_virtual_address < storage_.optional.size_of_headers &&
-                first.virtual_extent > storage_.optional.size_of_headers - first.aligned_virtual_address) {
+            if (first.loaded_size != 0 && first.aligned_virtual_address < storage_.optional.size_of_headers &&
+                first.loaded_size > storage_.optional.size_of_headers - first.aligned_virtual_address) {
                 return parse_failure<void>(ParseErrorCode::invalid_section_range, first.virtual_address,
                                            "Section virtual range overlaps PE headers");
             }
             for (std::size_t right = left + 1; right < storage_.sections.size(); ++right) {
                 const auto& second = storage_.sections[right];
                 const auto first_virtual_end =
-                    static_cast<std::uint64_t>(first.aligned_virtual_address) + first.virtual_extent;
+                    static_cast<std::uint64_t>(first.aligned_virtual_address) + first.loaded_size;
                 const auto second_virtual_end =
-                    static_cast<std::uint64_t>(second.aligned_virtual_address) + second.virtual_extent;
+                    static_cast<std::uint64_t>(second.aligned_virtual_address) + second.loaded_size;
                 const bool virtual_overlap =
-                    first.virtual_extent != 0 && second.virtual_extent != 0 &&
+                    first.loaded_size != 0 && second.loaded_size != 0 &&
                     static_cast<std::uint64_t>(first.aligned_virtual_address) < second_virtual_end &&
                     static_cast<std::uint64_t>(second.aligned_virtual_address) < first_virtual_end;
                 const auto first_raw_end = first.raw_offset + first.raw_size;
@@ -2835,16 +2860,30 @@ private:
         return {};
     }
 
-    /// Builds the zero-filled image and section/header memory regions.
-    /// @return Success after the validated headers and file-backed section bytes fit in the allocated image.
+    /// Builds the zero-filled image and source-equivalent header/section memory blocks.
+    /// @return Success after declared image bytes and every aligned section block fit within configured allocation bounds.
     /// Failure: Returns an image-size/section error if allocation bounds, overlapping placement, or source ranges fail.
-    /// @post Creates `mapped_image` and effective region permissions without applying relocations or imports.
+    /// @post Creates `mapped_image` and effective block initialization/permissions without applying relocations/imports.
     [[nodiscard]] std::expected<void, ParseError> map_image() {
+        std::uint64_t mapped_image_size = storage_.optional.size_of_image;
+        // Ghidra exposes final aligned blocks even when their address extent is larger than SizeOfImage.
+        for (const auto& section : storage_.sections) {
+            if (section.loaded_size == 0) {
+                continue;
+            }
+            mapped_image_size = std::max(mapped_image_size,
+                                         static_cast<std::uint64_t>(section.aligned_virtual_address) + section.loaded_size);
+        }
+        if (mapped_image_size > options_.maximum_image_size ||
+            mapped_image_size > std::numeric_limits<std::size_t>::max()) {
+            return parse_failure<void>(ParseErrorCode::invalid_image_size, storage_.optional.size_of_image,
+                                       "Aligned section blocks exceed the configured mapped-image allocation limit");
+        }
         try {
-            storage_.mapped_image.assign(storage_.optional.size_of_image, Byte{0});
+            storage_.mapped_image.assign(static_cast<std::size_t>(mapped_image_size), Byte{0});
         } catch (const std::bad_alloc&) {
-            return parse_failure<void>(ParseErrorCode::limit_exceeded, storage_.optional.size_of_image,
-                                       "Unable to allocate the declared PE image size");
+            return parse_failure<void>(ParseErrorCode::limit_exceeded, mapped_image_size,
+                                       "Unable to allocate the bounded mapped PE image");
         }
         const auto header_size = static_cast<std::size_t>(storage_.optional.size_of_headers);
         const auto copied_header_size = std::min<std::size_t>(header_size, reader_.bytes().size());
@@ -2864,11 +2903,13 @@ private:
                 const auto source = reader_.bytes().begin() + static_cast<std::ptrdiff_t>(section.raw_offset);
                 std::copy_n(source, section.file_backed_size, destination);
             }
+            // A zero raw pointer or no admitted raw bytes makes Ghidra create an uninitialized virtual block.
             storage_.memory_regions.push_back(MemoryRegion{
                 section.name, storage_.optional.image_base + section.aligned_virtual_address, section.loaded_size,
                 (section.characteristics & section_characteristics::memory_read) != 0,
                 (section.characteristics & section_characteristics::memory_write) != 0,
-                (section.characteristics & section_characteristics::memory_execute) != 0, true, false, section.index});
+                (section.characteristics & section_characteristics::memory_execute) != 0,
+                section.raw_offset != 0 && section.file_backed_size != 0, false, section.index});
         }
         try {
             auto& region_order = storage_.memory_region_indices_by_start;
@@ -2891,7 +2932,8 @@ private:
     /// Parses every supported PE directory present in the optional header.
     /// @return Success after all populated supported directories are either decoded or accepted in relaxed mode.
     /// Failure: In strict mode, returns the first directory failure; relaxed mode stores it and continues.
-    /// @post Updates directory-derived storage and marks tolerated failures as a partial parse.
+    /// @post Updates directory-derived storage, records each successful slot for loader markup, and marks tolerated
+    /// failures as a partial parse.
     [[nodiscard]] std::expected<void, ParseError> parse_directories() {
         telemetry::Span dispatch_span{"pe_loader.parse.directory_dispatch", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "pe_loader"};
@@ -3012,6 +3054,12 @@ private:
                 ++partial_count;
                 directory_span.result("partial");
             } else {
+                // The Program loader marks bookmarks only for directories whose source parser accepted the record.
+                const auto record_index = static_cast<std::size_t>(data_directory - storage_.directories.data());
+                storage_.directories[record_index].parsed_successfully = true;
+                if (record_index < storage_.optional.data_directories.size()) {
+                    storage_.optional.data_directories[record_index].parsed_successfully = true;
+                }
                 directory_span.result("ok");
             }
             directory_span.attribute("recode.pe.directory.record_count",
@@ -4435,6 +4483,8 @@ private:
                 leaf.type = next_path.size() > 0 ? next_path[0] : ResourceIdentifier{};
                 leaf.name = next_path.size() > 1 ? next_path[1] : ResourceIdentifier{};
                 leaf.language = next_path.size() > 2 ? next_path[2] : ResourceIdentifier{};
+                leaf.path = next_path;
+                leaf.path = next_path;
                 leaf.data_rva = *data_rva;
                 leaf.size = *data_size;
                 leaf.code_page = *code_page;

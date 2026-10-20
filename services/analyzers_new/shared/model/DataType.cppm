@@ -34,6 +34,14 @@ public:
     /// Read immutable source type name. @return Original base name.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java
     virtual std::string getName() const = 0;
+    /// Read the canonical source category-qualified type path used for Program data serialization.
+    /// @return Full path beginning at the datatype root; built-in root types use `/` plus their source name.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java
+    virtual std::string getPathName() const { return "/" + getName(); }
+    /// Return the type's root default-label prefix, or empty when labels must use the generic dynamic-name fallback.
+    /// @return Source default label prefix when defined for this datatype.
+    /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java
+    virtual std::optional<std::string> getDefaultLabelPrefix() const { return std::nullopt; }
     /// Read source display type text. @return Original display name, including pointer/array syntax.
     /// Original: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java
     virtual std::string getDisplayName() const = 0;
@@ -48,4 +56,3 @@ public:
     virtual std::vector<ghidra::docking::settings::SettingsDefinitionPtr> getSettingsDefinitions() const { throw std::logic_error("This data type's source settings definitions have not been ported"); }
 };
 }
-
