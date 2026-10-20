@@ -87,6 +87,37 @@ TEST(SleighRuntime, DecodesRegisterMove) {
     expect_varnode(result->pcode[0].inputs[0], "register", 0x8U, 8U);
 }
 
+/// Verifies the shape-only path preserves full decode lengths, bytes, and Ghidra-compatible hash masks.
+TEST(SleighRuntime, ShapeDecodeMatchesFullInstructionSignature) {
+    auto decoder = make_decoder();
+    /// Describes one short byte vector selected to compare shape decoding with full decoding.
+    struct InstructionBytes {
+        /// Bytes covering one representative x86-64 constructor and its operands.
+        std::vector<std::uint8_t> bytes;
+    };
+    const std::vector<InstructionBytes> vectors{
+        {{0x48, 0x8b, 0xd9}},                         // MOV RBX,RCX
+        {{0x48, 0x83, 0xec, 0x40}},                   // SUB RSP,0x40
+        {{0xb8, 0x78, 0x56, 0x34, 0x12}},             // MOV EAX,0x12345678
+        {{0xe8, 0x56, 0x00, 0x00, 0x00}},             // CALL rel32
+        {{0x48, 0x8b, 0x05, 0x2a, 0x1c, 0x00, 0x00}} // MOV RAX,[RIP+disp32]
+    };
+
+    std::uint64_t address = 0x140000800ULL;
+    for (const auto& vector : vectors) {
+        const auto full = decoder.decode(address, vector.bytes, x86_64_context());
+        const auto shape = decoder.decode_shape(address, vector.bytes, x86_64_context());
+
+        ASSERT_TRUE(full.has_value()) << full.error().message;
+        ASSERT_TRUE(shape.has_value()) << shape.error().message;
+        EXPECT_EQ(shape->address, full->address);
+        EXPECT_EQ(shape->length, full->length);
+        EXPECT_EQ(shape->bytes, full->bytes);
+        EXPECT_EQ(shape->instruction_mask, full->instruction_mask);
+        address += 0x10U;
+    }
+}
+
 /// Verifies convention setup resolves named aliases through the loaded SLA and reports unsupported names cleanly.
 TEST(SleighRuntime, ResolvesNamedRegisterStorage) {
     auto decoder = make_decoder();

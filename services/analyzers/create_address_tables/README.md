@@ -49,7 +49,13 @@ read-only reference and listing snapshots can be built concurrently with
 `address_table_index_workers: 2`; table validation and all context mutations remain
 on the analyzer thread in address order. The option defaults to `1` for a serial
 baseline and is capped at two workers because the analyzer has two independent
-snapshot builders.
+snapshot builders. After the first eligible callback, the sorted reference index
+and initial instruction-range snapshot are retained for the rest of that manager
+run. Appended reference destinations are indexed once, and newly added instruction
+ranges are added from their code events; mutable data and address-table ranges are
+refreshed per callback so later Listing replacements remain visible. Direct full
+scans and code/memory removal events rebuild the cache, and `analysis_ended` releases
+it so analyzer reuse cannot leak one program's indexes into another.
 With `address_table_auto_label` enabled, only the table start and a retained
 secondary index are named; pointed-to element labels remain disabled as in
 Ghidra's `AddressTable.setLabels()` implementation. Imported/user table names

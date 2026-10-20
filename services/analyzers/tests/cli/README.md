@@ -418,6 +418,33 @@ The same command shape applies to GTA5 after the fixture passes. Use the exact s
 overrides in Ghidra, generate a new functions inventory, and point the native CLI at it. The report compares function
 inventory and call-fixup metadata; it does not claim decompiler injection p-code parity.
 
+### Stage 6: Aggressive Instruction Finder
+
+[`differential_aggressive_instruction_finder.json`](differential_aggressive_instruction_finder.json) adds only
+**Aggressive Instruction Finder** to the exact Stage 5 set. The analyzer's visible result is decoded Listing
+instructions and, when enabled, a `Found code` bookmark; it does not need to create a function. The focused fixture
+therefore records the candidate's exact Ghidra instruction addresses, mnemonics, lengths, and bytes, and the native
+test asserts those same eight rows as well as the bookmark. The general Ghidra `SUMMARY.md` now includes Listing
+instruction and defined-data counts plus bookmark totals. Compare instruction and bookmark totals with native
+`average_artifact_counts`; the Listing defined-data count is contextual because Ghidra and native `data_items` use
+different abstractions.
+
+Run the isolated fixture and the AIF-focused suite before GTA5:
+
+~~~powershell
+$stage = 'build\analyzer_cli_results\aif_stage6_fixture'
+New-Item -ItemType Directory -Force $stage | Out-Null
+scripts\run_ghidra_python.bat services\analyzers\aggressive_instruction_finder\tests\data\run_ghidra.py `
+  services\analyzers\aggressive_instruction_finder\tests\data\test_aggressive_instruction_finder.exe `
+  "$stage\ghidra_fixture.md"
+services\analyzers\aggressive_instruction_finder\build.bat --test
+~~~
+
+For GTA5, use the exact eight-analyzer set in both tools, generate fresh function and string oracles, and compare all
+function and string differences, the global Listing instruction count, and the native bookmark total. The Ghidra
+defined-data count remains contextual because its unit does not match native `data_items`. The
+fixture's isolated report additionally verifies the AIF-specific bookmark and instruction bytes.
+
 ## Shipped profiles
 
 The profile files and [JSON Schema](analyzer_config.schema.json) live beside this README and are copied beside the built
@@ -434,6 +461,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | differential_reference | Incremental baseline that adds only Reference to the exact four-analyzer stage-2 set; records its Java nested option defaults in the profile description. |
 | differential_ascii_strings | Incremental baseline that adds only ASCII Strings to the exact five-analyzer Reference stage; all Java string options are explicit in the profile. |
 | differential_call_fixup_installer | Incremental baseline adding Call-Fixup Installer; explicit x86-64 Windows compiler-spec mappings are included because generic compiler-spec loading is pending. |
+| differential_aggressive_instruction_finder | Incremental baseline adding Aggressive Instruction Finder; the profile preserves the exact Stage 5 set and records its twenty-function minimum. |
 
 ### Bounded GTA5 smoke pass
 

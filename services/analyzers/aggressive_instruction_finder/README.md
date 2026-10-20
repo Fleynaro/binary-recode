@@ -6,14 +6,47 @@ and [`ArmAggressiveInstructionFinderAnalyzer.java`](../../../../Ghidra/Features/
 
 The implementation hashes masked bytes from the first two instructions of
 known functions, scanning only the residual undefined executable address set.
-After it disassembles a candidate, one follow-up is authorized by that
-disassembly's code event; unrelated analyzer events do not restart the scan.
+After it disassembles a bounded candidate batch, one follow-up is authorized by
+that batch's code events; unrelated analyzer events do not restart the scan.
+The native implementation materializes up to 128 candidates per callback so the
+manager can coalesce code changes before rerunning dependent analyzers. The
+bound yields regularly so function-start frequencies can refresh between waves.
 Known-start frequencies refresh when the function count grows by more than ten
 percent, matching Ghidra's cache rule. Candidate pseudo-flow is bounded to
-4000 instructions, data overlap and short non-informative routines are
-rejected, and accepted candidates are disassembled and bookmarked. ARM filler
-and duplicate-instruction guards are retained for non-x86 provider
-instructions.
+4000 instructions; unreadable or all-zero 8-byte entry prefixes, data overlap,
+and short non-informative routines are rejected. Calls add mapped-flow evidence
+and continue through the caller's fallthrough without including the callee in
+the candidate body, matching Ghidra's pseudo-flow walker. Accepted candidates
+are disassembled and bookmarked. ARM filler and duplicate-instruction guards
+are retained for non-x86 provider instructions.
+
+The residual byte scan uses monotonic cursors over the ordered instruction and
+data ranges. When an address is already defined, the cursor jumps to the end of
+the covering interval instead of iterating its bytes one by one; logical scan
+counters still include those addresses. For an undefined byte, AIF passes the
+cursor's membership result into signature lookup, avoiding a second ordered-map
+search for the same instruction address. Look-ahead addresses still check the
+Listing because their definition state has not been proven. The instruction
+cursor is repositioned when candidate disassembly inserts new code during the
+same scan; region starts and later callbacks also reseek so mutations from
+other analyzers remain visible.
+
+Progress reports cumulative executable-address coverage separately from the
+current callback's scan bytes and successful instruction-shape starts. It also
+records fresh shape decodes, look-ahead cache hits, and pseudo-flow proofs so a
+large run can distinguish byte scanning from actual candidate validation.
+
+Undefined-byte signature checks use Sleigh's shape-only decode API. It resolves
+the same constructor and instruction mask as a full decode without formatting
+assembly text, emitting p-code, or building operand objects; full flow proof
+still uses ordinary decode where control-flow facts are required. Sleigh tests
+compare shape fields against full decoding for representative immediate,
+memory, register, and call instructions.
+
+The 128-candidate continuation bound reduces callback fan-out for analyzers
+listening to AIF code changes. The matched GTA5 benchmark verifies the final
+functions and string results against the same Ghidra oracle; local tests verify
+the bounded continuation and exact fixture bookmarks.
 
 Implementation: [`src/aggressive_instruction_finder.cppm`](src/aggressive_instruction_finder.cppm)
 Build/tests: [`CMakeLists.txt`](CMakeLists.txt)

@@ -21,6 +21,7 @@ aggressive_terminal_jump_candidate ENDP
 ALIGN 16
 
 ; Provides a candidate whose repeated prefix is followed by a mapped nonterminal call.
+; Five identical load semantics are separated by distinct immediate moves to distinguish global from consecutive guards.
 ; The stack reservation follows the hashed prefix so the C compiler cannot insert bytes before it.
 ; The function takes no arguments, restores its reserved shadow space, and returns normally.
 aggressive_candidate PROC
@@ -28,10 +29,93 @@ aggressive_candidate PROC
     mov DWORD PTR [aggressive_sink], eax
     mov eax, DWORD PTR [aggressive_sink]
     mov DWORD PTR [aggressive_sink], eax
+    mov ecx, 1
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 2
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 3
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 4
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 5
+    mov eax, DWORD PTR [aggressive_sink]
     sub rsp, 28h
-    call seed_00
+    call seed_bad_callee
     add rsp, 28h
     ret
 aggressive_candidate ENDP
+
+; These exported seeds create a repeated two-instruction signature whose first eight bytes are all zero.
+; Ghidra's PseudoDisassembler rejects that start before following its otherwise valid mapped call.
+seed_zero_00 PROC
+    db 8 dup (0)
+    call seed_00
+    ret
+seed_zero_00 ENDP
+
+seed_zero_01 PROC
+    db 8 dup (0)
+    call seed_00
+    ret
+seed_zero_01 ENDP
+
+seed_zero_02 PROC
+    db 8 dup (0)
+    call seed_00
+    ret
+seed_zero_02 ENDP
+
+seed_zero_03 PROC
+    db 8 dup (0)
+    call seed_00
+    ret
+seed_zero_03 ENDP
+
+ALIGN 16
+
+; Matches the zero-start seed signature but must be rejected by Ghidra's initial all-zero subroutine check.
+aggressive_zero_candidate PROC
+    db 8 dup (0)
+    call seed_00
+    ret
+aggressive_zero_candidate ENDP
+
+; Provides a valid mapped call target whose body must not be mistaken for candidate-owned pseudo-flow.
+; Eight NOPs ensure Native's worklist encounters a repeated run even after it interleaves the caller's fallthrough.
+seed_bad_callee PROC
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    ret
+seed_bad_callee ENDP
+
+ALIGN 16
+
+; Provides a second independent candidate so one AIF invocation can prove bounded continuation batching preserves order.
+aggressive_second_candidate PROC
+    mov eax, DWORD PTR [aggressive_sink]
+    mov DWORD PTR [aggressive_sink], eax
+    mov eax, DWORD PTR [aggressive_sink]
+    mov DWORD PTR [aggressive_sink], eax
+    mov ecx, 1
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 2
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 3
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 4
+    mov eax, DWORD PTR [aggressive_sink]
+    mov ecx, 5
+    mov eax, DWORD PTR [aggressive_sink]
+    sub rsp, 28h
+    call seed_bad_callee
+    add rsp, 28h
+    ret
+aggressive_second_candidate ENDP
 
 END

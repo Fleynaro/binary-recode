@@ -48,6 +48,10 @@ link /nologo test_aggressive_instruction_finder.obj aggressive_instruction_finde
     /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /BREPRO ^
     /EXPORT:aggressive_instruction_finder_entry /EXPORT:aggressive_no_information_candidate ^
     /EXPORT:aggressive_terminal_jump_candidate /EXPORT:aggressive_candidate ^
+    /EXPORT:aggressive_second_candidate ^
+    /EXPORT:aggressive_zero_candidate /EXPORT:seed_bad_callee ^
+    /EXPORT:seed_zero_00 /EXPORT:seed_zero_01 ^
+    /EXPORT:seed_zero_02 /EXPORT:seed_zero_03 ^
     /EXPORT:seed_00 /EXPORT:seed_01 /EXPORT:seed_02 /EXPORT:seed_03 /EXPORT:seed_04 ^
     /EXPORT:seed_05 /EXPORT:seed_06 /EXPORT:seed_07 /EXPORT:seed_08 /EXPORT:seed_09 ^
     /EXPORT:seed_10 /EXPORT:seed_11 /EXPORT:seed_12 /EXPORT:seed_13 /EXPORT:seed_14 ^

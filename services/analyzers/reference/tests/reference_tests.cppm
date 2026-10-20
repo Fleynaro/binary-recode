@@ -70,6 +70,54 @@ namespace {
     return AnalysisContext(std::move(*image), "x86-64.sla");
 }
 
+/// Loads the shared integration PE whose `system_calls` export references real Kernel32 imports.
+/// @return PE-backed analysis context with imported IAT addresses pre-indexed by the loader.
+/// @throws std::runtime_error when the integration fixture is missing or rejected by the production PE loader.
+[[nodiscard]] AnalysisContext load_reference_import_fixture() {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    if (!image) {
+        throw std::runtime_error(image.error().message);
+    }
+    return AnalysisContext(std::move(*image), "x86-64.sla");
+}
+
+/// Verifies imported calls still become external references when Reference uses the loader's IAT hash index.
+/// The small integration PE provides real import metadata and a named call-site function, keeping this regression
+/// tied to PE loading rather than a hand-authored external-symbol lookup test double.
+TEST(ReferenceAnalyzerTest, ResolvesImportedCallsThroughThePreindexedIatAddressSet) {
+    auto context = load_reference_import_fixture();
+    const auto import = std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
+                                     [](const ExternalSymbol& symbol) { return symbol.name == "GetTickCount"; });
+    ASSERT_NE(import, context.external_symbols().end()) << "The fixture must retain GetTickCount's IAT address";
+    const auto caller = std::find_if(context.image().exported_symbols().begin(),
+                                     context.image().exported_symbols().end(), [](const auto& symbol) {
+                                         return symbol.name && *symbol.name == "system_calls";
+                                     });
+    ASSERT_NE(caller, context.image().exported_symbols().end())
+        << "The fixture must retain an exported function that calls GetTickCount";
+
+    context.options() = {};
+    context.options().disassemble_entry_points = true;
+    context.options().reference = true;
+    context.options().constant_propagation = false;
+    context.options().seed_provider_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        const auto* owner = context.function_containing(reference.source);
+        return reference.target == import->iat_address && reference.kind == ReferenceKind::external && owner != nullptr &&
+               owner->entry == caller->address_va;
+    })) << "A real imported call in the selected function must retain its EXTERNAL reference relation";
+}
+
 /// Verifies Ghidra Reference defines a relocation-backed pointer CodeUnit and automatic DATA edge at the cell.
 /// One prelisted source instruction lets Reference inspect the pointer; its unexported target may gain Listing code
 /// but must not become a function from pointer evidence alone.
@@ -148,6 +196,23 @@ TEST(ReferenceAnalyzerTest, CreatesRelocationGuidedPointerFromAnInstructionRefer
     EXPECT_EQ(preserved_suffix->second.type, "undefined");
     EXPECT_EQ(preserved_suffix->second.size, 16U - sizeof(Address))
         << "Replacing pointer bytes must preserve unaffected undefined Listing bytes after the cell";
+
+    // A later code callback revisits the same cell after its automatic DEFAULT edge already exists.
+    const auto pointer_relation_count = std::ranges::count_if(context.references(), [cell, target](const Reference& ref) {
+        return ref.source == cell && ref.target == target && ref.kind == ReferenceKind::data && !ref.analysis_source;
+    });
+    ASSERT_EQ(pointer_relation_count, 1U);
+    ReferenceAnalyzer repeated_callback_analyzer;
+    CancellationToken repeated_callback_cancellation;
+    const AnalysisEvent repeated_code_callback{EventKind::code_added, {entry_symbol->address_va},
+                                               context.latest_mutation_sequence() + 1U, false};
+    repeated_callback_analyzer.analyze(
+        context, std::span<const AnalysisEvent>{&repeated_code_callback, 1U}, repeated_callback_cancellation);
+    EXPECT_EQ(std::ranges::count_if(context.references(), [cell, target](const Reference& ref) {
+                  return ref.source == cell && ref.target == target && ref.kind == ReferenceKind::data &&
+                         !ref.analysis_source;
+              }),
+              1U) << "Rechecking the pointer must find the existing relation through its incoming-reference bucket";
 }
 
 /// Verifies the nested References to Pointers option prevents pointer CodeUnit creation while keeping Reference active.
@@ -1053,8 +1118,9 @@ TEST(AnalyzerPipelineTest, MaterializesMemoryReferences) {
     // a reference count.
     std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> actual;
     for (const auto& reference : context.references()) {
-        if (reference.kind == ReferenceKind::data) {
-            actual.emplace(reference.source, reference.target, reference.operand_index.value_or(99U), reference.access);
+        // Ghidra's expected rows here are instruction operands; loader-seeded data relations have no operand identity.
+        if (reference.kind == ReferenceKind::data && reference.operand_index.has_value()) {
+            actual.emplace(reference.source, reference.target, *reference.operand_index, reference.access);
         }
     }
     const std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> expected{
@@ -1098,8 +1164,9 @@ TEST(AnalyzerPipelineTest, CompactPcodeModePreservesMemoryReferences) {
     }));
     std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> actual;
     for (const auto& reference : context.references()) {
-        if (reference.kind == ReferenceKind::data) {
-            actual.emplace(reference.source, reference.target, reference.operand_index.value_or(99U), reference.access);
+        // Compact p-code is checked against decoded operand references, independently from loader-origin relations.
+        if (reference.kind == ReferenceKind::data && reference.operand_index.has_value()) {
+            actual.emplace(reference.source, reference.target, *reference.operand_index, reference.access);
         }
     }
     const std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> expected{

@@ -47,8 +47,15 @@ Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
   available if the analyzer span cannot be flushed before a watchdog termination.
 - Repeated instruction and data listing checks use sorted address ranges with
   prefix maximum ends, preserving overlap detection while avoiding a full listing
-  scan for each candidate cell. The snapshot is rebuilt after table materialization
-  and reachable-code disassembly so later candidates see the updated listing.
+  scan for each candidate cell. The initial instruction and reference snapshots are
+  retained across event-scoped callbacks within one manager run. New instruction
+  ranges are appended from code events and CTA's own flow-disassembly observer;
+  newly emitted references are indexed once as the context grows. Mutable data and
+  address-table ranges are refreshed for each callback so table/string replacements
+  remain visible. Direct full-image scans and code/memory removal notifications
+  discard the cache, and `analysis_ended()` releases it at the manager lifecycle
+  boundary. This changes index lifetime only; table acceptance and commit order
+  remain unchanged.
 - Nonempty scheduler events constrain candidate checks to their affected addresses;
   a `memory_added` event at a mapped block start scans that block. Direct calls with
   no events retain a whole-image scan for focused tests and explicit callers.
@@ -97,9 +104,13 @@ Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
 - The scheduler event ranges and relocation index are checked before native
   whole-program reference/listing snapshots are built. When no candidate start
   can exist inside a changed range, the analyzer returns the same no-match result
-  without those indexes. For nonempty scans, reference and listing snapshots may
-  be built concurrently from const context views; their results are sorted or
-  address-indexed before the existing ordered validation and serial mutations.
+  without those indexes. For the first nonempty scan, reference and listing
+  snapshots may be built concurrently from const context views; their results are
+  sorted or address-indexed before the existing ordered validation and serial
+  mutations. Later callbacks reuse immutable instruction/reference indexes and
+  refresh only mutable data/table ranges. Cache invalidation is tied to
+  context/image identity, removal notifications, direct full-scan calls, and the
+  analyzer end-of-run callback.
   `address_table_index_workers` defaults to one, and two is the only concurrent
   setting because there are two independent snapshot builders. This is a native
   scheduling optimization, not a change to the Java acceptance rules.
@@ -142,6 +153,9 @@ UTF-16 boundary test asserts trimming at the first cell whose fourth byte overla
 five-code-unit string; a four-code-unit run does not trigger trimming. Scheduler-scope
 coverage verifies an unrelated code event cannot discover the fixture table and a
 data event at the table address can. A separate test verifies an existing Address Table bookmark suppresses duplicate materialization.
+Event-scoped repeated callbacks also verify that a source table's newly created
+reference is visible when a later callback splits a downstream candidate into the
+same two-entry head and tail that Ghidra reports.
 The listing-range index is covered by regressions for a candidate inside overlapping
 instruction units and a candidate inside defined non-pointer data.
 Tests never read Markdown at runtime.

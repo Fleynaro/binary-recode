@@ -590,12 +590,18 @@ bool is_x86_translator(const sleigh_runtime::ghidra::Sleigh& translator) {
 }
 
 /// Builds the exact FunctionID instruction and operand masks from the matched Sleigh constructor tree.
+/// @param translator Loaded Sleigh language used to resolve constructor and register facts.
+/// @param parser Resolved instruction constructor tree obtained from Sleigh, or null when unavailable.
+/// @param operands Classified assembly operands to enrich with masks and resolved hash objects.
+/// @param instruction_mask Receives the instruction's Ghidra-compatible fixed-bit mask.
+/// @param materialize_operand_details False skips operand-object work while retaining the exact same instruction mask.
 // Ghidra references:
 // Ghidra/Features/FunctionID/src/main/java/ghidra/feature/fid/hash/MessageDigestFidHasher.java and
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
 void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
                                sleigh_runtime::ghidra::ParserContext* parser, std::vector<Operand>& operands,
-                               std::vector<std::uint8_t>& instruction_mask) {
+                               std::vector<std::uint8_t>& instruction_mask,
+                               bool materialize_operand_details = true) {
     if (parser == nullptr)
         return;
     auto* root = parser->getBaseState();
@@ -670,6 +676,10 @@ void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
         }
         for (std::size_t index = 0; index < length; ++index) {
             instruction_mask[index] &= static_cast<std::uint8_t>(~operand.value_mask[index]);
+        }
+        // Shape-only clients need exactly the same hash mask, but not the register/scalar objects used by FunctionID.
+        if (!materialize_operand_details) {
+            continue;
         }
         const auto* parent_state = mnemonic_state->resolve[symbol->getIndex()];
         if (parent_state == nullptr)
@@ -953,6 +963,63 @@ public:
         }
     }
 
+    /// Parses one instruction's fixed-bit signature while skipping full p-code and operand construction.
+    /// @param address Preferred address of the instruction.
+    /// @param bytes Bounded byte window supplied by the caller; empty or overlong windows are rejected.
+    /// @param processor_context Context variables used to select the same constructor as full decode.
+    /// @return Instruction bytes, length, and exact full-decoder mask, or a checked decode error.
+    std::expected<sleigh_runtime::InstructionShape, DecodeError>
+    decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,
+                 const ProcessorContext& processor_context) {
+        if (bytes.empty()) {
+            return std::unexpected(DecodeError{"Cannot decode an empty byte sequence"});
+        }
+        if (bytes.size() > 16) {
+            return std::unexpected(DecodeError{"Sleigh instruction input cannot exceed 16 bytes"});
+        }
+
+        try {
+            std::scoped_lock runtime_lock(runtime_->mutex);
+            sleigh_runtime::ghidra::Sleigh& translator = *runtime_->translator_;
+            image_.set_bytes(address, bytes);
+            context_->reset();
+            translator.reset(&image_, context_.get());
+            for (const auto& [name, value] : processor_context.values) {
+                context_->setVariableDefault(name, value);
+            }
+
+            const sleigh_runtime::ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
+            // AIF needs only the matched constructor and its byte mask. Resolving Sleigh's parser directly avoids
+            // building mnemonic/body strings and formatting operands for every byte in a large residual scan.
+            auto* parser = translator.getParserContextForInstruction(instruction_address);
+            if (parser == nullptr) {
+                return std::unexpected(DecodeError{"Sleigh did not produce an instruction parser context"});
+            }
+            const int length = parser->getLength();
+            if (length <= 0 || static_cast<std::size_t>(length) > bytes.size()) {
+                return std::unexpected(DecodeError{"Instruction bytes end before the decoded instruction"});
+            }
+
+            // The resolved parser exposes the same constructor state used by full decode without emitting p-code.
+            std::vector<Operand> unused_operands;
+            std::vector<std::uint8_t> instruction_mask;
+            materialize_hash_metadata(translator, parser, unused_operands, instruction_mask, false);
+
+            sleigh_runtime::InstructionShape result;
+            result.address = address;
+            result.length = static_cast<std::size_t>(length);
+            result.bytes.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length));
+            result.instruction_mask = std::move(instruction_mask);
+            return result;
+        } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
+            return std::unexpected(make_decode_error(error));
+        } catch (const sleigh_runtime::ghidra::DecoderError& error) {
+            return std::unexpected(DecodeError{error.explain});
+        } catch (const std::exception& error) {
+            return std::unexpected(DecodeError{error.what()});
+        }
+    }
+
     /// Resolves a register storage range through the shared compiled Sleigh translator.
     std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size) {
         if (size == 0 || size > static_cast<std::uint32_t>(std::numeric_limits<sleigh_runtime::ghidra::int4>::max()))
@@ -1032,6 +1099,19 @@ std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, s
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
     }
     return implementation_->decode(address, bytes, context);
+}
+
+/// Decodes the byte signature fields required by hash-based scans without constructing p-code.
+/// @param address Preferred address of the instruction.
+/// @param bytes Bounded instruction window; at most 16 bytes are accepted.
+/// @param context Processor context values used by the compiled SLA parser.
+/// @return Exact instruction shape, or an error when the decoder is moved from or cannot decode the input.
+std::expected<InstructionShape, DecodeError>
+Decoder::decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context) {
+    if (!implementation_) {
+        return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
+    }
+    return implementation_->decode_shape(address, bytes, context);
 }
 
 /// Returns names for the user-defined p-code operations declared by the loaded SLA.

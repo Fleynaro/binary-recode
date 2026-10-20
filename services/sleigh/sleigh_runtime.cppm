@@ -23,6 +23,20 @@ using ContextValue = std::pair<std::string, std::uint64_t>;
 using Instruction = recode::core::DecodedInstruction;
 using DecodeError = recode::core::DecodeError;
 
+/// Carries only the byte-level instruction identity needed by hash-based scans.
+/// This avoids constructing operands, flow, and p-code when a caller only needs
+/// the exact instruction length and Ghidra-compatible fixed-bit mask.
+struct InstructionShape {
+    /// Address at which the shaped instruction begins.
+    std::uint64_t address{};
+    /// Number of bytes occupied by the instruction.
+    std::size_t length{};
+    /// Exact instruction bytes copied from the caller's bounded input window.
+    std::vector<std::uint8_t> bytes;
+    /// Bit mask selecting constructor-fixed bytes, matching full decode metadata.
+    std::vector<std::uint8_t> instruction_mask;
+};
+
 /// Owns a compiled SLA runtime and decodes bounded instruction windows.
 class Decoder final {
 public:
@@ -53,6 +67,15 @@ public:
     /// accepted. Extra bytes are rejected instead of being silently truncated.
     [[nodiscard]] std::expected<Instruction, DecodeError>
     decode(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context = {});
+
+    /// Decodes only the byte shape and fixed-bit mask without emitting p-code or materializing operand objects.
+    /// @param address Preferred address of the instruction.
+    /// @param bytes Bounded instruction window; at most 16 bytes are accepted.
+    /// @param context Processor context values used by the compiled SLA parser.
+    /// @return Exact instruction identity fields, or a checked decode error.
+    [[nodiscard]] std::expected<InstructionShape, DecodeError>
+    decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,
+                 const ProcessorContext& context = {});
 
     /// Returns the loaded language's user-defined p-code operation names in their stable SLA index order.
     /// @return Names indexed by the numeric CALLOTHER selector, with empty entries preserved when present.

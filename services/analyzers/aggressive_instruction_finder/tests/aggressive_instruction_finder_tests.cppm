@@ -20,14 +20,52 @@ void seed_repeated_functions(AnalysisContext& context) {
     }
 }
 
+/// Resolves one fixture export by its exact name so tests do not depend on linker-selected code addresses.
+/// @param context PE-backed fixture state that owns the parsed export directory.
+/// @param name Exact export spelling declared by the MASM fixture.
+/// @return The preferred virtual address of the named export, or no value when the fixture omitted it.
+[[nodiscard]] std::optional<Address> exported_address(const AnalysisContext& context, std::string_view name) {
+    const auto& exports = context.image().exported_symbols();
+    const auto found = std::ranges::find_if(exports, [&](const auto& symbol) {
+        return symbol.name && *symbol.name == name && !symbol.forwarded;
+    });
+    return found == exports.end() ? std::nullopt : std::optional<Address>{found->address_va};
+}
+
 /// Verifies the repeated-start hash rediscovers the undefined candidate and emits only its bookmark.
+/// The candidate repeats one decoded load identity non-consecutively, and its mapped CALL target contains a NOP run.
+/// Ghidra follows the candidate's fallthrough after CALL rather than including the callee body in the candidate proof.
 TEST(AggressiveInstructionFinderIntegrationTest, FindsUndefinedRepeatedStartCandidate) {
     auto context = load_fixture("aggressive_instruction_finder");
     context.options().seed_provider_functions = false;
     context.options().aggressive_instruction_finder = true;
     context.options().create_analysis_bookmarks = true;
     seed_repeated_functions(context);
+    const auto second_candidate = exported_address(context, "aggressive_second_candidate");
+    ASSERT_TRUE(second_candidate);
+    // This baseline case isolates the first candidate; the dedicated batch case leaves both entries undefined.
+    ASSERT_GT(context.disassemble_flow(*second_candidate), 0U);
     const auto function_count_before = context.functions().size();
+
+    // The five separated loads share a native decoded identity but do not form consecutive repeated-byte instructions.
+    const std::array<Address, 5> repeated_load_addresses{
+        0x1400013EDULL, 0x1400013F8ULL, 0x140001403ULL, 0x14000140EULL, 0x140001419ULL};
+    std::optional<std::string> repeated_load_identity;
+    std::array<std::vector<std::uint8_t>, repeated_load_addresses.size()> repeated_load_encodings;
+    for (std::size_t index = 0; index < repeated_load_addresses.size(); ++index) {
+        const auto decoded = context.decode(repeated_load_addresses[index]);
+        ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+        const auto identity = std::format("{}:{}:{}", decoded->mnemonic, decoded->assembly, decoded->length);
+        if (repeated_load_identity) {
+            EXPECT_EQ(identity, *repeated_load_identity);
+        } else {
+            repeated_load_identity = identity;
+        }
+        repeated_load_encodings[index] = decoded->bytes;
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            EXPECT_NE(repeated_load_encodings[index], repeated_load_encodings[prior]);
+        }
+    }
 
     CancellationToken cancellation;
     AggressiveInstructionFinderAnalyzer analyzer;
@@ -35,12 +73,109 @@ TEST(AggressiveInstructionFinderIntegrationTest, FindsUndefinedRepeatedStartCand
 
     EXPECT_EQ(context.functions().size(), function_count_before);
     EXPECT_TRUE(context.instructions().contains(0x1400013D0ULL));
+    // Match Ghidra's observed Listing rows so a passing bookmark check cannot hide a disassembly difference.
+    const std::array<std::tuple<Address, std::string_view, std::vector<std::uint8_t>>, 18> expected_instructions{{
+        {0x1400013D0ULL, "MOV", {0x8B, 0x05, 0x2A, 0x1C, 0x00, 0x00}},
+        {0x1400013D6ULL, "MOV", {0x89, 0x05, 0x24, 0x1C, 0x00, 0x00}},
+        {0x1400013DCULL, "MOV", {0x8B, 0x05, 0x1E, 0x1C, 0x00, 0x00}},
+        {0x1400013E2ULL, "MOV", {0x89, 0x05, 0x18, 0x1C, 0x00, 0x00}},
+        {0x1400013E8ULL, "MOV", {0xB9, 0x01, 0x00, 0x00, 0x00}},
+        {0x1400013EDULL, "MOV", {0x8B, 0x05, 0x0D, 0x1C, 0x00, 0x00}},
+        {0x1400013F3ULL, "MOV", {0xB9, 0x02, 0x00, 0x00, 0x00}},
+        {0x1400013F8ULL, "MOV", {0x8B, 0x05, 0x02, 0x1C, 0x00, 0x00}},
+        {0x1400013FEULL, "MOV", {0xB9, 0x03, 0x00, 0x00, 0x00}},
+        {0x140001403ULL, "MOV", {0x8B, 0x05, 0xF7, 0x1B, 0x00, 0x00}},
+        {0x140001409ULL, "MOV", {0xB9, 0x04, 0x00, 0x00, 0x00}},
+        {0x14000140EULL, "MOV", {0x8B, 0x05, 0xEC, 0x1B, 0x00, 0x00}},
+        {0x140001414ULL, "MOV", {0xB9, 0x05, 0x00, 0x00, 0x00}},
+        {0x140001419ULL, "MOV", {0x8B, 0x05, 0xE1, 0x1B, 0x00, 0x00}},
+        {0x14000141FULL, "SUB", {0x48, 0x83, 0xEC, 0x28}},
+        {0x140001423ULL, "CALL", {0xE8, 0x56, 0x00, 0x00, 0x00}},
+        {0x140001428ULL, "ADD", {0x48, 0x83, 0xC4, 0x28}},
+        {0x14000142CULL, "RET", {0xC3}},
+    }};
+    for (const auto& [address, mnemonic, bytes] : expected_instructions) {
+        const auto instruction = context.instructions().find(address);
+        ASSERT_NE(instruction, context.instructions().end()) << std::format("missing instruction at 0x{:X}", address);
+        EXPECT_EQ(instruction->second.instruction.mnemonic, mnemonic) << std::format("address 0x{:X}", address);
+        EXPECT_EQ(instruction->second.instruction.bytes, bytes) << std::format("address 0x{:X}", address);
+    }
+    const auto call = context.decode(0x140001423ULL);
+    ASSERT_TRUE(call);
+    ASSERT_EQ(call->flow.kind, sleigh_runtime::FlowKind::call);
+    ASSERT_TRUE(call->flow.target);
+    EXPECT_EQ(call->flow.target->offset, 0x14000147EULL);
+    for (std::uint64_t nop_index = 0; nop_index < 8U; ++nop_index) {
+        const auto nop = context.decode(0x14000147EULL + nop_index);
+        ASSERT_TRUE(nop);
+        EXPECT_EQ(nop->bytes, (std::vector<std::uint8_t>{0x90U}));
+    }
+    EXPECT_FALSE(context.instructions().contains(0x14000142DULL));
     ASSERT_EQ(
         std::count_if(context.bookmarks().begin(), context.bookmarks().end(),
                       [](const Bookmark& bookmark) { return bookmark.category == "Aggressive Instruction Finder"; }),
         1U);
     EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
         return bookmark.address == 0x1400013D0ULL && bookmark.comment == "Found code";
+    }));
+}
+
+/// Verifies one AIF callback can materialize multiple ordered candidates before yielding to downstream analyzers.
+/// The independent fixture entries share only the repeated signature; Ghidra must bookmark both when both are undefined.
+/// The exact bookmark set also ensures newly decoded bytes inside the first candidate are skipped as the scan advances.
+TEST(AggressiveInstructionFinderIntegrationTest, BatchesMultipleCandidatesBeforeYielding) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    context.options().create_analysis_bookmarks = true;
+    seed_repeated_functions(context);
+    const auto first_candidate = exported_address(context, "aggressive_candidate");
+    const auto second_candidate = exported_address(context, "aggressive_second_candidate");
+    ASSERT_TRUE(first_candidate);
+    ASSERT_TRUE(second_candidate);
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(context.instructions().contains(*first_candidate));
+    EXPECT_TRUE(context.instructions().contains(*second_candidate));
+    std::vector<Address> discovered_bookmarks;
+    for (const auto& bookmark : context.bookmarks()) {
+        if (bookmark.category == "Aggressive Instruction Finder") {
+            discovered_bookmarks.push_back(bookmark.address);
+        }
+    }
+    std::vector<Address> expected{*first_candidate, *second_candidate};
+    EXPECT_EQ(discovered_bookmarks, expected);
+}
+
+/// Verifies that jumping across an existing data interval preserves the first undefined AIF candidate after it.
+/// The data span occupies a long executable gap so a range-skip optimization cannot silently hop over the candidate.
+TEST(AggressiveInstructionFinderIntegrationTest, SkipsDefinedDataRangeAndFindsFollowingCandidate) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    context.options().create_analysis_bookmarks = true;
+    seed_repeated_functions(context);
+    const auto candidate = exported_address(context, "aggressive_candidate");
+    ASSERT_TRUE(candidate);
+
+    // The final seed is below 0x140001300, leaving this range free for a realistic data-owned scan gap.
+    constexpr Address defined_gap_start = 0x140001300ULL;
+    ASSERT_GT(*candidate, defined_gap_start);
+    ASSERT_TRUE(context.add_data(DataObject{defined_gap_start,
+                                            static_cast<std::uint32_t>(*candidate - defined_gap_start),
+                                            "aif_defined_scan_gap"}));
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(defined_gap_start));
+    EXPECT_TRUE(context.instructions().contains(*candidate));
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.category == "Aggressive Instruction Finder" && bookmark.address == *candidate;
     }));
 }
 
@@ -79,6 +214,48 @@ TEST(AggressiveInstructionFinderIntegrationTest, UsesMaskedInstructionBytesForSt
     }
 }
 
+/// Verifies Ghidra rejects an otherwise repeated zero-filled start before pseudo-flow can approve its mapped call.
+/// The four seed exports reproduce the candidate's zero-byte signature, making the source-level early guard observable.
+TEST(AggressiveInstructionFinderIntegrationTest, RejectsAllZeroCandidateStart) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    context.options().create_analysis_bookmarks = true;
+    seed_repeated_functions(context);
+
+    std::size_t zero_seed_count = 0U;
+    for (const auto& symbol : context.image().exported_symbols()) {
+        if (!symbol.name || !symbol.name->starts_with("seed_zero_") || symbol.forwarded) {
+            continue;
+        }
+        ASSERT_GT(context.disassemble_flow(symbol.address_va), 0U) << *symbol.name;
+        ASSERT_TRUE(context.create_function(symbol.address_va)) << *symbol.name;
+        ++zero_seed_count;
+    }
+    ASSERT_EQ(zero_seed_count, 4U);
+
+    const auto candidate = exported_address(context, "aggressive_zero_candidate");
+    ASSERT_TRUE(candidate);
+    const auto positive_candidate = exported_address(context, "aggressive_candidate");
+    ASSERT_TRUE(positive_candidate);
+    // Keep the existing positive candidate defined so the zero-filled candidate is the only valid repeated-start gap.
+    EXPECT_GT(context.disassemble_flow(*positive_candidate), 0U);
+    const auto candidate_bytes = context.image().read_memory_window(*candidate, 8U);
+    ASSERT_TRUE(candidate_bytes);
+    ASSERT_EQ(candidate_bytes->size(), 8U);
+    EXPECT_TRUE(std::ranges::all_of(*candidate_bytes, [](std::uint8_t byte) { return byte == 0U; }));
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    // Ghidra's PseudoDisassembler checks its first eight bytes before following otherwise valid flow.
+    EXPECT_FALSE(context.instructions().contains(*candidate));
+    EXPECT_FALSE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.category == "Aggressive Instruction Finder" && bookmark.address == *candidate;
+    }));
+}
+
 /// Verifies a residual scan resumes only when its own disassembly emits the one-time follow-up event.
 TEST(AggressiveInstructionFinderIntegrationTest, ResumesOnlyForItsScheduledCodeAddition) {
     auto context = load_fixture("aggressive_instruction_finder");
@@ -102,7 +279,7 @@ TEST(AggressiveInstructionFinderIntegrationTest, ResumesOnlyForItsScheduledCodeA
         }
     });
     CancellationToken cancellation;
-    AggressiveInstructionFinderAnalyzer analyzer;
+    AggressiveInstructionFinderAnalyzer analyzer{1U};
     analyzer.analyze(context, {}, cancellation);
     ASSERT_EQ(progress.size(), 1U);
     ASSERT_TRUE(context.instructions().contains(0x1400013D0ULL));

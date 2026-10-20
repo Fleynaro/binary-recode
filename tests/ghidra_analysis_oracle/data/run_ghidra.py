@@ -73,6 +73,7 @@ DECOMPILER_TIMEOUT_SECONDS = 120
 GENERATED_NAME = re.compile(r"^FUN_[0-9A-F]+\.md$")
 FUNCTIONS_JSON_NAME = "functions.json"
 STRING_INVENTORY_SCHEMA_VERSION = 1
+BOOKMARK_INVENTORY_SCHEMA_VERSION = 1
 
 
 def address_value(address: object) -> int:
@@ -299,6 +300,44 @@ def render_string_inventory_json(
             "added": added,
             "removed": removed,
             "changed": changed,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+
+def render_bookmark_inventory_json(input_path: Path, enabled_analyzers: list[str], program: object) -> str:
+    """Serialize every post-analysis bookmark with its exact address and category.
+
+    @param input_path Executable analyzed by the current Ghidra project.
+    @param enabled_analyzers Exact analyzer names enabled in that project.
+    @param program Analyzed Ghidra program whose bookmark manager owns the result set.
+    @return Stable JSON rows sorted by address and category for analyzer-output comparisons.
+    """
+    bookmarks = []
+    iterator = program.getBookmarkManager().getBookmarksIterator()
+    while iterator.hasNext():
+        bookmark = iterator.next()
+        bookmarks.append(
+            {
+                "address": address_text(bookmark.getAddress()),
+                "category": str(bookmark.getCategory()),
+            }
+        )
+    bookmarks.sort(key=lambda row: (int(str(row["address"]), 16), str(row["category"])))
+    counts_by_category = {}
+    for bookmark in bookmarks:
+        category = str(bookmark["category"])
+        counts_by_category[category] = counts_by_category.get(category, 0) + 1
+    return json.dumps(
+        {
+            "schema_version": BOOKMARK_INVENTORY_SCHEMA_VERSION,
+            "input_executable": input_path.name,
+            "enabled_analyzers": enabled_analyzers,
+            "definition": "All bookmarks returned by BookmarkManager after analysis",
+            "count": len(bookmarks),
+            "counts_by_category": counts_by_category,
+            "bookmarks": bookmarks,
         },
         indent=2,
         sort_keys=True,
@@ -1011,6 +1050,16 @@ def render_summary(
     except ValueError:
         relative_input = binary_path.name
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # These Listing aggregates expose disassembly-only analyzer output that a function inventory cannot represent.
+    listing = program.getListing()
+    bookmark_count = 0
+    aggressive_bookmark_count = 0
+    bookmark_iterator = program.getBookmarkManager().getBookmarksIterator()
+    while bookmark_iterator.hasNext():
+        bookmark = bookmark_iterator.next()
+        bookmark_count += 1
+        if str(bookmark.getCategory()) == "Aggressive Instruction Finder":
+            aggressive_bookmark_count += 1
     lines = [
         "# Ghidra Analyzer Integration Snapshot",
         "",
@@ -1063,6 +1112,17 @@ def render_summary(
         f"- **Complete function JSON:** `{'functions.json' if functions_json else 'disabled'}`",
         "",
     ]
+    lines.extend(
+        [
+            "## Listing artifacts",
+            "",
+            f"- **Listing instruction count:** `{listing.getNumInstructions()}`",
+            f"- **Listing defined-data count:** `{listing.getNumDefinedData()}`",
+            f"- **Total bookmark count:** `{bookmark_count}`",
+            f"- **Aggressive Instruction Finder bookmark count:** `{aggressive_bookmark_count}`",
+            "",
+        ]
+    )
     if function_reports_enabled:
         lines.extend(["## Exported functions", "", "| Entry address | Name | Report |", "| --- | --- | --- |"])
         for function in selected:
@@ -1168,6 +1228,11 @@ def parse_arguments() -> argparse.Namespace:
         "--strings-json",
         type=Path,
         help="Export Ghidra's before/after defined-string counts and address ranges to this JSON file.",
+    )
+    parser.add_argument(
+        "--bookmarks-json",
+        type=Path,
+        help="Export all post-analysis bookmark categories and addresses to this JSON file.",
     )
     parser.add_argument(
         "--analysis-only",
@@ -1346,6 +1411,17 @@ def main() -> int:
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        if arguments.bookmarks_json is not None:
+            # Bookmark addresses expose analyzer products that the function inventory cannot account for.
+            bookmarks_path = arguments.bookmarks_json.resolve()
+            bookmarks_path.parent.mkdir(parents=True, exist_ok=True)
+            bookmarks_path.write_text(
+                render_bookmark_inventory_json(input_path, enabled, program),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote {bookmarks_path}")
 
         if arguments.strings_json is not None:
             # This optional entity inventory complements functions.json because

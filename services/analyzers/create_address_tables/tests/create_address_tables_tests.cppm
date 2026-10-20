@@ -561,6 +561,53 @@ TEST(CreateAddressTablesIntegrationTest, RefreshesIncomingReferencesAfterTableMa
     }));
 }
 
+/// Verifies cached reference indexes observe table-created edges across separate event-scoped callbacks.
+TEST(CreateAddressTablesIntegrationTest, ReusesRunIndexesAcrossEventScopedCallbacks) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_reference_boundary.exe");
+    // The exported symbols give stable addresses for the source table and the later candidate run.
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto source_symbol = find_export("fixture_source_table");
+    const auto candidate_symbol = find_export("fixture_candidate_table");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+
+    // Restrict each direct call to known candidate addresses so the second invocation must use incremental indexes.
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const Address source_address = source_symbol->address_va;
+    const AnalysisEvent source_event{EventKind::code_added, {source_address}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&source_event, 1U}, cancellation);
+
+    // Creating the source table adds a data reference to the later run's third cell before this callback begins.
+    const Address candidate_address = candidate_symbol->address_va;
+    const Address candidate_tail = candidate_address + 2U * sizeof(std::uint64_t);
+    const std::array candidate_events{
+        AnalysisEvent{EventKind::code_added, {candidate_address}, 2U, false},
+        AnalysisEvent{EventKind::code_added, {candidate_tail}, 3U, false},
+    };
+    analyzer.analyze(context, candidate_events, cancellation);
+
+    // Matching the full-pass Ghidra fixture requires both two-entry pieces around the referenced interior cell.
+    const auto find_table = [&](Address address) {
+        return std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) { return table.address == address; });
+    };
+    const auto candidate_head = find_table(candidate_address);
+    const auto candidate_suffix = find_table(candidate_tail);
+    ASSERT_NE(candidate_head, context.address_tables().end());
+    ASSERT_NE(candidate_suffix, context.address_tables().end());
+    EXPECT_EQ(candidate_head->targets.size(), 2U);
+    EXPECT_EQ(candidate_suffix->targets.size(), 2U);
+}
+
 /// Verifies CTA indexes direct READ operands from code it decodes through an earlier all-code pointer table.
 TEST(CreateAddressTablesIntegrationTest, SplitsLaterTableAtReachedInstructionRead) {
     auto context = load_fixture("create_address_tables", "test_create_address_tables_reference_boundary.exe");

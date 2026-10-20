@@ -2583,6 +2583,19 @@ public:
         return decoder_.decode(address, *bytes, processor_context_);
     }
 
+    /// Decodes only the byte signature needed by hash scans through the same image and processor context.
+    /// @param address Preferred VA that must belong to a mapped region permitted by the Program Disassembler policy.
+    /// @return Instruction shape and fixed-bit mask, or a checked memory/decode error.
+    /// @remarks The borrowed input window is capped at the current region boundary and cannot outlive this call.
+    [[nodiscard]] std::expected<sleigh_runtime::InstructionShape, sleigh_runtime::DecodeError>
+    decode_shape(Address address) const {
+        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        if (!bytes) {
+            return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
+        }
+        return decoder_.decode_shape(address, *bytes, processor_context_);
+    }
+
     /// Reports whether the program-level Disassembler permits decoding an address using the PE loader's region index.
     /// @param address Preferred VA to test without copying memory-region metadata.
     /// @return True when the address is mapped and either execution restriction is disabled or the region is executable.

@@ -920,6 +920,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t reference_pointer_data_added{};
     std::size_t reference_pointer_references_added{};
     std::size_t reference_pointer_code_candidates{};
+    std::size_t reference_pointer_incoming_relation_lookups{};
+    std::size_t reference_pointer_incoming_relations_examined{};
     std::size_t pointer_relocation_entries_indexed{};
     std::uint64_t pointer_relocation_index_build_microseconds{};
     std::size_t subroutine_candidates{};
@@ -1061,6 +1063,28 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t ascii_string_candidates{};
     std::size_t unicode_string_candidates{};
     std::size_t reference_strings_added{};
+    /// Checks one pointer cell's DATA edge by inspecting only the destination's incoming-reference bucket.
+    /// @param source Pointer cell that should own the edge.
+    /// @param destination Resolved pointer target whose incoming relations are indexed by AnalysisContext.
+    /// @return True when the indexed bucket contains the requested source-to-destination DATA relation.
+    /// @sideeffects Counts bucket lookups and relations inspected for the aggregate analyzer telemetry.
+    const auto has_pointer_data_reference = [&](Address source, Address destination) {
+        ++reference_pointer_incoming_relation_lookups;
+        const auto* incoming_indices = context.reference_indices_to(destination);
+        if (incoming_indices == nullptr) {
+            return false;
+        }
+        const auto& references = context.references();
+        for (const std::size_t reference_index : *incoming_indices) {
+            ++reference_pointer_incoming_relations_examined;
+            const auto& reference = references[reference_index];
+            if (reference.source == source && reference.target == destination &&
+                reference.kind == ReferenceKind::data) {
+                return true;
+            }
+        }
+        return false;
+    };
     const auto probe_string_target = [&](Address target) -> ReferencedStringResult {
         // Ghidra's checkedTargets set ensures all references to one location share a single probe in one callback.
         if (!checked_string_targets.insert(target).second) {
@@ -1082,11 +1106,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 const bool had_pointer_data = existing_data != context.data().end() &&
                                               existing_data->second.type == "pointer" &&
                                               existing_data->second.size == pointer_size;
-                const bool had_pointer_reference = std::ranges::any_of(
-                    context.references(), [&](const Reference& reference) {
-                        return reference.source == target && reference.target == *pointer_target &&
-                               reference.kind == ReferenceKind::data;
-                    });
+                const bool had_pointer_reference = has_pointer_data_reference(target, *pointer_target);
                 static_cast<void>(context.add_pointer_data(target, static_cast<std::uint32_t>(pointer_size),
                                                            *pointer_target));
                 const auto retained_data = context.data().find(target);
@@ -1095,19 +1115,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                             retained_data->second.type == "pointer" && retained_data->second.size == pointer_size
                         ? 1U
                         : 0U;
-                reference_pointer_references_added +=
-                    !had_pointer_reference &&
-                            std::ranges::any_of(context.references(), [&](const Reference& reference) {
-                                return reference.source == target && reference.target == *pointer_target &&
-                                       reference.kind == ReferenceKind::data;
-                            })
-                        ? 1U
-                        : 0U;
-                const bool pointer_reference_present = std::ranges::any_of(
-                    context.references(), [&](const Reference& reference) {
-                        return reference.source == target && reference.target == *pointer_target &&
-                               reference.kind == ReferenceKind::data;
-                    });
+                const bool pointer_reference_present = has_pointer_data_reference(target, *pointer_target);
+                reference_pointer_references_added += !had_pointer_reference && pointer_reference_present ? 1U : 0U;
                 // Pointer CodeUnits expose an ordinary DATA relation in Ghidra's ReferenceManager. Evaluate that
                 // second-hop destination like the data-source reference that the original analyzer sees later in
                 // its address-set callback, while preserving the no-function-from-pointer invariant.
@@ -1194,9 +1203,9 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                   : printed_operand_address(context, operand.text);
                 if (target) {
                     const auto flow_kind = record.instruction.flow.kind;
-                    const bool external =
-                        std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
-                                    [&](const ExternalSymbol& symbol) { return symbol.iat_address == *target; });
+                    // PE loading already maintains an address hash set, so operand classification stays constant-time
+                    // instead of scanning every imported symbol for each memory operand.
+                    const bool external = context.is_external_iat_address(*target);
                     const bool call_flow = flow_kind == sleigh_runtime::FlowKind::conditional_call ||
                                            flow_kind == sleigh_runtime::FlowKind::call ||
                                            flow_kind == sleigh_runtime::FlowKind::indirect_call;
@@ -1253,9 +1262,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             }
             const auto operand_index =
                 operation.source_operand.value_or(operation.opcode == sleigh_runtime::PcodeOpcode::load ? 1U : 0U);
-            const bool external =
-                std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
-                            [&](const ExternalSymbol& symbol) { return symbol.iat_address == *target; });
+            // The same loader-owned address set covers p-code-derived targets without a linear import-list walk.
+            const bool external = context.is_external_iat_address(*target);
             const bool call_flow = record.instruction.flow.kind == sleigh_runtime::FlowKind::conditional_call ||
                                    record.instruction.flow.kind == sleigh_runtime::FlowKind::call ||
                                    record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_call;
@@ -1619,6 +1627,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                    static_cast<std::int64_t>(reference_pointer_data_added));
     span.attribute("recode.analyzer.reference_pointer_references_added",
                    static_cast<std::int64_t>(reference_pointer_references_added));
+    span.attribute("recode.analyzer.reference_pointer_incoming_relation_lookups",
+                   static_cast<std::int64_t>(reference_pointer_incoming_relation_lookups));
+    span.attribute("recode.analyzer.reference_pointer_incoming_relations_examined",
+                   static_cast<std::int64_t>(reference_pointer_incoming_relations_examined));
     span.attribute("recode.analyzer.reference_pointer_code_candidates",
                    static_cast<std::int64_t>(reference_pointer_code_candidates));
     span.attribute("recode.analyzer.pointer_relocation_targets_indexed",
@@ -1676,6 +1688,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(reference_pointer_data_added)},
                               telemetry::Field{"recode.analyzer.reference_pointer_references_added",
                                                static_cast<std::int64_t>(reference_pointer_references_added)},
+                              telemetry::Field{"recode.analyzer.reference_pointer_incoming_relation_lookups",
+                                               static_cast<std::int64_t>(reference_pointer_incoming_relation_lookups)},
+                              telemetry::Field{"recode.analyzer.reference_pointer_incoming_relations_examined",
+                                               static_cast<std::int64_t>(reference_pointer_incoming_relations_examined)},
                               telemetry::Field{"recode.analyzer.reference_pointer_code_candidates",
                                                static_cast<std::int64_t>(reference_pointer_code_candidates)},
                                telemetry::Field{"recode.analyzer.string_reference_targets_checked",

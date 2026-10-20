@@ -13,6 +13,11 @@ Ports selected instruction- and data-source behavior of `OperandReferenceAnalyze
 - Priority: `600`.
 - Consumers: data references and downstream state observers.
 
+External-call classification queries `AnalysisContext`'s loader-built IAT address set. This keeps the hot per-operand
+check constant-time even when a PE has hundreds of imports; the full symbol records remain available for names and
+other metadata. Relocation-guided pointer creation checks for an existing source-to-target relation through the
+context's incoming-reference index, so a pointer callback does not rescan the full reference vector per cell.
+
 LOAD/STORE memory operations and RAM COPY input/output varnodes are resolved only when their p-code values are
 concrete and mapped. Address-valued operands also retain a data reference when they are not control-flow operands,
 except for LEA effective-address operands that Ghidra does not represent as Listing references. References retain

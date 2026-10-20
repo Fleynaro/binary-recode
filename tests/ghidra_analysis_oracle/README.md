@@ -280,6 +280,11 @@ results.
   records how many instructions could not be counted. If a call-graph query
   fails, its count is `null` and `call_relationship_errors` explains which
   direction could not be read; this is distinct from a confirmed zero.
+- `--bookmarks-json <path>` optionally exports every post-analysis bookmark
+  address and category, along with category counts. This exposes analyzer
+  products such as Aggressive Instruction Finder discoveries that do not
+  necessarily create functions, so native and Ghidra runs can compare those
+  outputs directly.
 
 The JSON object also records `schema_version`, generation time, input path,
 SHA-256, executable format, language ID, and total function count. Function
