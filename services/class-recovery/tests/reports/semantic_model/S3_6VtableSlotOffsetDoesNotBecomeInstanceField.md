@@ -7,8 +7,8 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v20-de44a311d02032ca98e3d29b901fa38cafa812e32bb85caab3556b0eded3988f` |
-| Rule set | `program-semantic-model.rules.v24` |
+| Model identity | `psm-model-sha256-v20-e80e10c0e959af5185a3bb37973fdc61497c6093c0bc2596e22f5254aac5d718` |
+| Rule set | `program-semantic-model.rules.v25` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

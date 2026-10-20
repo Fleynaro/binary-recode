@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v20-5b4fbb6b755e754dbeda2331a302c21afb8bdf30457c02518382f83006cb7bf7` |
-| Rule set | `program-semantic-model.rules.v24` |
+| Model identity | `psm-model-sha256-v20-8f55c3d713101666fc92a45a0e06fa4c6aba5520ef66a815ca2a4a1301ac8c5f` |
+| Rule set | `program-semantic-model.rules.v25` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

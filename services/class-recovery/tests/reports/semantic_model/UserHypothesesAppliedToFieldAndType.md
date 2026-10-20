@@ -7,8 +7,8 @@ A client supplies one tentative SameType relation and one alternate offset for a
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v20-cbba347979960bf03aa64da0707b10ef7810455c2a72671839697ddc7838490f` |
-| Rule set | `program-semantic-model.rules.v24` |
+| Model identity | `psm-model-sha256-v20-dc6018877f71075126765a77aff72c63fa6e0fc1be5d090c6fd1e360a376c645` |
+| Rule set | `program-semantic-model.rules.v25` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

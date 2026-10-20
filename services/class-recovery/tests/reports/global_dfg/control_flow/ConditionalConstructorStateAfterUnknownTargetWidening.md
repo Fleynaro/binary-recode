@@ -29,7 +29,7 @@ class CALL_UNKNOWN_F2_C1 unresolvedTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-d523792953428391788e35dfb32db1b6407e1af77d639906fbe4fc073db161dc` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-acaf665a73af36ff7fe76a9c68d87f8cf22559a2564a0ade100935c71fef9edd` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 

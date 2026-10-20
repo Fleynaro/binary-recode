@@ -14,15 +14,19 @@ Current-memory facts cover packed lanes and ordinary whole-byte field reads. A b
 installed call-target edges backward from functions with memory writes; residual, unavailable, and out-of-inventory
 targets stay open. For candidate LOADs, the analyzer asks Global DFG for state immediately before the access and
 retains exact local or callee STORE/value alternatives with their guards, context, certainty, invocation hops, and
-source-to-memory bit mapping. Different branch and callsite alternatives remain separate, and a computed STORE
-operand remains the actual stored SSA value rather than an invented copy. Callee nodes are accepted only when their
+source-to-memory bit mapping. A query-sized fragment may map a subrange of a wider STORE operand while preserving the
+original source-bit coordinates; selected packed bits can then be intersected with that byte fragment. Different
+branch and callsite alternatives remain separate, and a computed STORE operand remains the actual stored SSA value
+rather than an invented copy. Callee nodes are accepted only when their
 function identity and body revision match this build's staged inventory, and memory-bit mappings require compatible
 known byte order at the writer and reader. A complete byte fact means its fact-level must result accounts for every
 modeled path through exact mapped alternatives or a proved common constant; an unresolved call route weakens the fact
 even when a listed callee has one exact STORE. The shared `maximum_value_flow_queries` limit bounds memory-state
-resolution, while call-target summary work is bounded by `maximum_work_items`. Unmapped addresses, unresolved aliases,
-volatile/atomic effects, open calls, or partial source coverage remain explicit frontiers. This adds exact full-width
-callee STORE routes; general alias-driven strong/weak updates, activation-qualified stack memory, and complete byte/bit
+resolution, while call-target summary work is bounded by `maximum_work_items`. One exact memory component must cover
+the complete queried LOAD; that component may be a byte slice of a wider source STORE, and established endianness maps
+its bytes into logical source bits. Multi-component composition within one LOAD remains an explicit frontier. Rule set
+v25 adds this fragment mapping and can reconstruct a LOAD constant only from a constant source value that completely
+covers the query. General alias-driven strong/weak updates, activation-qualified stack memory, and complete byte/bit
 epoch modeling remain open.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
@@ -207,7 +211,8 @@ persists exact packed value-to-memory bit mappings, v33 typed STORE guard contex
 routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller
 guard-context handles for each memory route hop. Rule set v23 admits complete ordinary byte facts backed by an
 exhaustive set of exact source-to-memory routes, including disjunctive branch values; v24 extends those exact routes to
-installed callee STOREs while keeping unresolved target alternatives open. Older rule-set snapshots retain their
+installed callee STOREs while keeping unresolved target alternatives open; v25 maps a complete LOAD from a byte slice
+of a wider callee STORE and preserves the slice's source bits and byte order. Older rule-set snapshots retain their
 recorded semantics. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].

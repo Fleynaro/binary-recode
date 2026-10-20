@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v20-ee1e15826ffe8a5927ccf558f73e51aacb3eec0fda93fad0b66329e6a54e618a` |
-| Rule set | `program-semantic-model.rules.v24` |
+| Model identity | `psm-model-sha256-v20-d8ada7b1f53834c9ae9403041f68d433f50b63118c98c15293e8d5dc7b7b6a62` |
+| Rule set | `program-semantic-model.rules.v25` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

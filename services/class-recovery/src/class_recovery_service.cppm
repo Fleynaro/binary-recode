@@ -30,6 +30,8 @@ using recode::core::PcodeOpcode;
 using recode::core::Result;
 using recode::core::StorageLocation;
 using recode::services::class_recovery::project_memory_bit_mappings;
+using recode::services::class_recovery::project_memory_component_bit_mappings;
+using recode::services::class_recovery::project_memory_component_constant_value;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 
@@ -1951,7 +1953,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v24" ||
+    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v25" ||
+                                                    model.rule_set_version == "program-semantic-model.rules.v24" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v23" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v22";
     const bool has_pointer_capability_contract = has_scattered_bit_mapping_contract ||
@@ -11674,21 +11677,27 @@ public:
             bool every_route_is_exact = !resolved->has_unresolved_remainder && !resolved->alternatives.empty();
             std::string unresolved_reason = resolved->incomplete_reason;
             for (const auto& memory_alternative : resolved->alternatives) {
-                const bool one_full_component = memory_alternative.value.memory_components.size() == 1U;
-                const GlobalDfgMemoryComponent* component = one_full_component
+                const bool one_component = memory_alternative.value.memory_components.size() == 1U;
+                const GlobalDfgMemoryComponent* component = one_component
                     ? &memory_alternative.value.memory_components.front() : nullptr;
                 std::optional<GlobalDfgNodeRef> source_store_ref;
                 std::optional<GlobalDfgNodeRef> source_value_ref;
-                bool full_identity_byte_route{};
+                std::uint32_t source_byte_offset{};
+                std::uint32_t destination_byte_offset{};
+                std::uint32_t fragment_size_bytes{access->size_bytes};
+                bool exact_source_memory_route{};
                 if (component && component->source_store &&
                     component->source_store->is_operation && !component->source_value.is_operation &&
                     component->source_store->function == component->source_value.function &&
                     component->source_store->graph_version == component->source_value.graph_version &&
-                    component->destination_byte_offset == 0U && component->source_byte_offset == 0U &&
+                    component->destination_byte_offset == 0U &&
                     component->size_bytes == access->size_bytes) {
                     source_store_ref = *component->source_store;
                     source_value_ref = component->source_value;
-                    full_identity_byte_route = true;
+                    source_byte_offset = component->source_byte_offset;
+                    destination_byte_offset = component->destination_byte_offset;
+                    fragment_size_bytes = component->size_bytes;
+                    exact_source_memory_route = true;
                 } else if (memory_alternative.value.memory_components.empty() &&
                            memory_alternative.value.kind != GlobalDfgValueKind::unknown &&
                            memory_alternative.value.function && memory_alternative.value.graph_version &&
@@ -11722,7 +11731,7 @@ public:
                     if (matching_stores.size() == 1U) {
                         source_store_ref = matching_stores.front();
                         source_value_ref = resolved_source_value;
-                        full_identity_byte_route = true;
+                        exact_source_memory_route = true;
                     }
                 }
                 const auto* source_store_work = source_store_ref
@@ -11732,7 +11741,7 @@ public:
                 const bool source_and_access_endianness_agree = source_store_work && source_value_work &&
                     source_store_work->graph->memory_big_endian && access_work.graph->memory_big_endian &&
                     source_store_work->graph->memory_big_endian == access_work.graph->memory_big_endian;
-                if (!full_identity_byte_route || !source_store_ref || !source_value_ref ||
+                if (!exact_source_memory_route || !source_store_ref || !source_value_ref ||
                     source_store_ref->function != source_value_ref->function ||
                     source_store_ref->graph_version != source_value_ref->graph_version ||
                     !source_store_work || !source_value_work ||
@@ -11757,13 +11766,25 @@ public:
                 const auto source_value = std::ranges::find(source_value_work->graph->values,
                                                             source_value_ref->id,
                                                             &GlobalDfgValue::id);
+                const auto source_store_access = std::ranges::find_if(
+                    source_store_work->graph->memory_accesses, [&](const GlobalDfgMemoryAccess& candidate) {
+                        return candidate.operation == source_store_ref->id && candidate.is_write;
+                    });
                 const auto store_occurrence = source_store_work->operation_occurrences.find(source_store_ref->id);
                 const auto value_occurrence = source_value_work->value_occurrences.find(source_value_ref->id);
+                const bool source_fragment_is_valid = source_value != source_value_work->graph->values.end() &&
+                    source_value->storage && source_value->storage->size <=
+                        std::numeric_limits<std::uint32_t>::max() / 8U &&
+                    source_store_access != source_store_work->graph->memory_accesses.end() &&
+                    source_store_access->size_bytes == source_value->storage->size &&
+                    source_byte_offset <= source_value->storage->size &&
+                    fragment_size_bytes <= source_value->storage->size - source_byte_offset &&
+                    destination_byte_offset == 0U && fragment_size_bytes == access->size_bytes &&
+                    (component || source_value->storage->size == access->size_bytes);
                 if (store_operation == source_store_work->graph->operations.end() ||
                     store_operation->low_pcode.opcode != PcodeOpcode::store ||
-                    store_operation->inputs.size() < 3U || source_value == source_value_work->graph->values.end() ||
-                    source_value->id != store_operation->inputs[2] || !source_value->storage ||
-                    source_value->storage->size != access->size_bytes ||
+                    store_operation->inputs.size() < 3U || !source_fragment_is_valid ||
+                    source_value->id != store_operation->inputs[2] ||
                     store_occurrence == access_work.operation_occurrences.end() ||
                     value_occurrence == access_work.value_occurrences.end()) {
                     every_route_is_exact = false;
@@ -11772,12 +11793,12 @@ public:
                     continue;
                 }
 
-                // Endianness changes which source-value byte supplies each address-ordered memory byte. Project the
-                // whole selected store operand; a following client may intersect it with any packed field segment.
-                const auto container_bits = static_cast<std::uint32_t>(access->size_bytes * 8U);
-                const auto source_to_memory = project_memory_bit_mappings(
-                    GlobalDfgBitRange{0U, container_bits}, GlobalDfgBitRange{0U, container_bits},
-                    container_bits, source_store_work->graph->memory_big_endian);
+                // A single component can select only part of a wider STORE value. Keep its original value-bit
+                // coordinates while mapping the complete queried memory container; do not relabel the slice as COPY.
+                const auto source_to_memory = project_memory_component_bit_mappings(
+                    source_byte_offset, destination_byte_offset, fragment_size_bytes,
+                    static_cast<std::uint32_t>(source_value->storage->size), access->size_bytes,
+                    source_store_work->graph->memory_big_endian);
                 if (!source_to_memory || source_to_memory->empty()) {
                     every_route_is_exact = false;
                     if (unresolved_reason.empty())
@@ -11785,10 +11806,17 @@ public:
                     continue;
                 }
                 std::vector<SemanticMemoryValueBitMapping> source_bit_mappings;
-                source_bit_mappings.reserve(source_to_memory->size());
-                for (const auto& mapping : *source_to_memory)
-                    source_bit_mappings.push_back(
-                        SemanticMemoryValueBitMapping{mapping.value_bits, mapping.memory_bits});
+                source_bit_mappings = *source_to_memory;
+                auto projected_constant_value = memory_alternative.value.constant_value;
+                if (!projected_constant_value && source_value->constant_value) {
+                    // The resolver may retain exact byte provenance without rebuilding a constant for a big-endian
+                    // fragment. Reconstruct only when the source operand itself is constant and this component
+                    // covers every byte of the requested LOAD; partial bytes are never zero-filled into a claim.
+                    projected_constant_value = project_memory_component_constant_value(
+                        *source_value->constant_value, source_byte_offset, destination_byte_offset,
+                        fragment_size_bytes, static_cast<std::uint32_t>(source_value->storage->size),
+                        access->size_bytes, source_store_work->graph->memory_big_endian);
+                }
                 std::vector<std::uint32_t> source_contexts{
                     std::numeric_limits<std::uint32_t>::max()};
                 if (const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
@@ -11815,7 +11843,7 @@ public:
                     SemanticMemoryStateAlternative state_alternative;
                     state_alternative.source_operation_occurrence = store_occurrence->second;
                     state_alternative.value_occurrence = value_occurrence->second;
-                    state_alternative.constant_value = memory_alternative.value.constant_value;
+                    state_alternative.constant_value = projected_constant_value;
                     state_alternative.guard = memory_alternative.guard.empty() ? "unknown"
                                                                                 : memory_alternative.guard;
                     state_alternative.context_id = source_context;

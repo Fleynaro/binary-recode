@@ -2204,3 +2204,15 @@ and destination bits, and durable snapshot reload. Paired semantic and raw Globa
 graphs, call graph, exact source value, and both route hops. The focused test and Mermaid validation pass. This verifies
 the transitive route shape for a single exact dword source; fragmented byte/bit composition across calls, path-varying
 transitive writes, and the broader P4/G07 memory and lifetime gates remain open.
+
+2026-10-20 continuation: Rule set v25 extends exact current-memory routes when one Global DFG memory component covers
+the complete queried LOAD but represents only a byte fragment of a wider STORE operand. Class Recovery maps the
+component's address-order byte interval back to the original STORE value-bit interval, preserves byte order, and can
+reconstruct a LOAD constant only when the original source value is constant and the component covers the whole query.
+It keeps the existing memory and packed-field ranges separate so transparent value-flow traversal can intersect the
+selected packed bits with the source fragment without calling the computed extraction a copy. The little-endian fixture
+maps qword bits [32,64) to dword container bits [0,32), while the big-endian fixture retains four individual reverse-
+significance byte mappings and selects physical bits [27,32). Both fixtures retain the exact direct call route and
+generate paired semantic and raw DFG reports; the little-endian fact also round-trips through the snapshot codec.
+Single-component fragment projection is covered; multiple STORE components composing one query, alias-driven updates,
+call clobbers, and full memory epoch/lifetime solving remain open.

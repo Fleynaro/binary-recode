@@ -7,16 +7,16 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Item | Value |
 |---|---|
 | Program identity | `wide-word-copy-subpiece-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-bf3ee8944494b0d1a1f478dedb12f3537e6a6e004dd586869016fae8dfe4e2a0` |
-| Rule set | `program-semantic-model.rules.v24` |
+| Model identity | `psm-model-sha256-v20-b4c73e0b0796421a1f45b1d3892f64c491234bb4c26c8f7713ea287c19a10058` |
+| Rule set | `program-semantic-model.rules.v25` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | partial |
+| Completeness | complete |
 | Functions / operations / values | 1 / 12 / 21 |
 | Memory accesses / transparent queries | 3 / 3 |
-| Current memory-state facts | 0 |
+| Current memory-state facts | 1 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 5 / 24 / 1 |
+| Relations / fields / type uses / frontiers | 42 / 5 / 24 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -147,7 +147,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| - | No exact current-state fact was established | - | - | - | - | - |
+| G0 | +0x1c / 4 bytes | `O10 (wide_word_copy_and_subpiece / op11)` | complete alternatives | `O7 (wide_word_copy_and_subpiece / op8)` = `O13 (wide_word_copy_and_subpiece / V2)` / source bits [32,64) &rarr; memory bits [0,32) / must / guard `true` | C0 / `true` | yes |
 
 ## Type-use evidence
 
@@ -324,4 +324,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **memory_source_owner_unresolved** at `wide_word_copy_and_subpiece/O11` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+No unresolved frontiers were returned.

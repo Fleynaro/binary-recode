@@ -1278,9 +1278,9 @@ struct SemanticMemoryStateAlternative final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Certainty of this alternative after alias and path effects were considered.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
-    /// Exact mapping from STORE-value bits to the byte-addressed memory container, when all queried bytes share
-    /// one same-width value source. Clients can intersect this with the fact's selected bit mappings to traverse
-    /// packed field contents without treating the STORE's computed producer as an exact copy.
+    /// Exact mapping from STORE-value bit ranges to the byte-addressed memory container, including fragments selected
+    /// from a wider STORE operand. Clients can intersect this with the fact's selected bit mappings to traverse packed
+    /// field contents without treating the STORE's computed producer as an exact copy.
     std::vector<SemanticMemoryValueBitMapping> source_bit_mappings;
     /// Caller-to-callee route from the queried access toward this STORE, outermost call first.
     std::vector<SemanticMemoryInvocationRoute> invocation_routes;
@@ -1852,7 +1852,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v24"};
+    std::string rule_set_version{"program-semantic-model.rules.v25"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.

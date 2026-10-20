@@ -12,6 +12,7 @@ namespace recode::services::class_recovery {
 using recode::core::contracts::GlobalDfgBitRange;
 using recode::core::contracts::SemanticBitRange;
 using recode::core::contracts::SemanticBitRangeMapping;
+using recode::core::contracts::SemanticMemoryValueBitMapping;
 
 /// Projects one exact value range into physical memory-bit coordinates under established target byte order.
 /// @param value_bits Half-open selected interval in the logical value occurrence.
@@ -58,6 +59,97 @@ export [[nodiscard]] std::optional<std::vector<SemanticBitRangeMapping>> project
         source_cursor = segment_end;
     }
     return mappings;
+}
+
+/// Maps one address-ordered fragment from a STORE value into a later LOAD's address-ordered memory container.
+/// @param source_byte_offset Address-order byte offset of the fragment within the STORE operand.
+/// @param destination_byte_offset Address-order byte offset within the later LOAD container.
+/// @param fragment_size_bytes Number of consecutive bytes supplied by this one source component.
+/// @param source_container_bytes Width in bytes of the complete STORE operand.
+/// @param destination_container_bytes Width in bytes requested by the later LOAD.
+/// @param memory_big_endian Established byte order shared by the source STORE and destination LOAD.
+/// @return Exact logical-source-bit to memory-bit segments, or no value for an unknown order or invalid range.
+/// @pre Offsets and sizes are the exact byte intervals reported by the memory resolver for one component.
+/// @post Segments are ordered by increasing source-value bits, matching canonical value-flow ordering; big-endian
+///       destination intervals may therefore descend and must not be merged across reversed byte lanes.
+export [[nodiscard]] std::optional<std::vector<SemanticMemoryValueBitMapping>>
+project_memory_component_bit_mappings(
+    std::uint32_t source_byte_offset, std::uint32_t destination_byte_offset,
+    std::uint32_t fragment_size_bytes, std::uint32_t source_container_bytes,
+    std::uint32_t destination_container_bytes, std::optional<bool> memory_big_endian) {
+    constexpr auto maximum_bits = std::numeric_limits<std::uint32_t>::max();
+    if (!memory_big_endian || fragment_size_bytes == 0U || source_container_bytes == 0U ||
+        destination_container_bytes == 0U || source_container_bytes > maximum_bits / 8U ||
+        destination_container_bytes > maximum_bits / 8U || source_byte_offset > source_container_bytes ||
+        fragment_size_bytes > source_container_bytes - source_byte_offset ||
+        destination_byte_offset > destination_container_bytes ||
+        fragment_size_bytes > destination_container_bytes - destination_byte_offset)
+        return std::nullopt;
+
+    std::vector<SemanticMemoryValueBitMapping> mappings;
+    mappings.reserve(*memory_big_endian ? fragment_size_bytes : 1U);
+    for (std::uint32_t fragment_byte = 0U; fragment_byte < fragment_size_bytes; ++fragment_byte) {
+        const auto source_value_byte = *memory_big_endian
+                                          ? source_container_bytes - source_byte_offset - fragment_size_bytes +
+                                                fragment_byte
+                                          : source_byte_offset + fragment_byte;
+        const auto source_address_byte = *memory_big_endian
+                                             ? source_container_bytes - 1U - source_value_byte
+                                             : source_value_byte;
+        const auto destination_memory_byte = destination_byte_offset +
+                                             (source_address_byte - source_byte_offset);
+        const SemanticMemoryValueBitMapping mapping{
+            SemanticBitRange{source_value_byte * 8U, (source_value_byte + 1U) * 8U},
+            SemanticBitRange{destination_memory_byte * 8U, (destination_memory_byte + 1U) * 8U}};
+        if (!*memory_big_endian && !mappings.empty() &&
+            mappings.back().source_value_bits.end_bit == mapping.source_value_bits.begin_bit &&
+            mappings.back().memory_bits.end_bit == mapping.memory_bits.begin_bit) {
+            mappings.back().source_value_bits.end_bit = mapping.source_value_bits.end_bit;
+            mappings.back().memory_bits.end_bit = mapping.memory_bits.end_bit;
+        } else {
+            mappings.push_back(mapping);
+        }
+    }
+    return mappings;
+}
+
+/// Extracts a fully covered LOAD constant from one wider constant STORE value under shared byte order.
+/// @param source_constant Complete constant bits carried by the STORE operand.
+/// @param source_byte_offset Address-order offset of the LOAD fragment inside the STORE value.
+/// @param destination_byte_offset Address-order offset covered inside the LOAD container.
+/// @param fragment_size_bytes Number of bytes supplied by this memory component.
+/// @param source_container_bytes Complete STORE operand width in bytes.
+/// @param destination_container_bytes Complete LOAD width in bytes.
+/// @param memory_big_endian Established byte order shared by the source STORE and destination LOAD.
+/// @return Zero-extended LOAD value when one component covers its entire container and both widths fit in 64 bits.
+/// @pre Component offsets and widths are validated against their storage containers by the caller.
+/// @post The returned bits are in the LOAD's numeric value order, independent of address-order byte placement.
+export [[nodiscard]] std::optional<std::uint64_t> project_memory_component_constant_value(
+    std::uint64_t source_constant, std::uint32_t source_byte_offset,
+    std::uint32_t destination_byte_offset, std::uint32_t fragment_size_bytes,
+    std::uint32_t source_container_bytes, std::uint32_t destination_container_bytes,
+    std::optional<bool> memory_big_endian) {
+    if (!memory_big_endian || source_container_bytes == 0U || destination_container_bytes == 0U ||
+        source_container_bytes > sizeof(source_constant) ||
+        destination_container_bytes > sizeof(source_constant) || fragment_size_bytes != destination_container_bytes ||
+        destination_byte_offset != 0U || source_byte_offset > source_container_bytes ||
+        fragment_size_bytes > source_container_bytes - source_byte_offset)
+        return std::nullopt;
+
+    std::uint64_t destination_constant{};
+    for (std::uint32_t fragment_byte = 0U; fragment_byte < fragment_size_bytes; ++fragment_byte) {
+        const auto source_address_byte = source_byte_offset + fragment_byte;
+        const auto source_value_byte = *memory_big_endian
+                                          ? source_container_bytes - 1U - source_address_byte
+                                          : source_address_byte;
+        const auto destination_address_byte = destination_byte_offset + fragment_byte;
+        const auto destination_value_byte = *memory_big_endian
+                                                ? destination_container_bytes - 1U - destination_address_byte
+                                                : destination_address_byte;
+        const auto source_byte = (source_constant >> (source_value_byte * 8U)) & 0xffU;
+        destination_constant |= source_byte << (destination_value_byte * 8U);
+    }
+    return destination_constant;
 }
 
 } // namespace recode::services::class_recovery

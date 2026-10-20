@@ -336,6 +336,85 @@ ordinary_field_store_across_transitive_calls_fixture(
     return {std::move(reader), std::move(relay), std::move(writer)};
 }
 
+/// Builds a packed reader that observes a dword fragment from a qword stored by its direct callee.
+/// @param reader_entry Stable code address for the LOAD and bit-extraction operations.
+/// @param writer_entry Stable code address for the wider source STORE.
+/// @param profile Established ABI profile used to bind the object receiver through the direct call.
+/// @return Reader and writer bodies with an exact upper-dword memory fragment and selected five-bit consumer.
+/// @param memory_big_endian Provider byte order shared by the writer STORE and reader LOAD.
+/// @pre Both bodies use the same known memory byte order and the installed direct target is complete.
+/// @post The reader accesses object+0x14 while the writer stores one qword starting at object+0x10.
+[[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
+packed_field_store_across_direct_call_fixture(
+    std::uint64_t reader_entry, std::uint64_t writer_entry,
+    const recode::core::AbiCallingConventionProfile& profile, bool memory_big_endian) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string reader_name{"packed_interprocedural_memory_reader"};
+    const std::string writer_name{"packed_interprocedural_memory_writer"};
+    const auto object = storage("register", 0x38U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto address = storage("unique", reader_entry + 0x100U, 8U);
+    const auto loaded_dword = storage("unique", reader_entry + 0x108U, 4U);
+    const auto shifted = storage("unique", reader_entry + 0x110U, 4U);
+    const auto selected = storage("unique", reader_entry + 0x118U, 4U);
+    const auto consumed = storage("unique", reader_entry + 0x120U, 4U);
+    auto reader = function_input(reader_name, "ram", reader_entry, {
+        instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry}, {
+            operation(PcodeOpcode::copy, rcx, {object}),
+        }),
+        one_operation_instruction(reader_name, "ram", reader_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
+                                   std::nullopt, true, false}),
+        instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry + 2U}, {
+            operation(PcodeOpcode::int_add, address, {object, storage("const", 0x14U, 8U)}),
+            operation(PcodeOpcode::load, loaded_dword,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::int_right, shifted,
+                      {loaded_dword, storage("const", 3U, 4U)}),
+            operation(PcodeOpcode::int_and, selected,
+                      {shifted, storage("const", 0x1fU, 4U)}),
+            operation(PcodeOpcode::int_add, consumed, {selected, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {consumed}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address,
+                       storage("const", 0x1122334455667788ULL, 8U)}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    reader.calling_convention_profile = profile;
+    writer.calling_convention_profile = profile;
+    reader.memory_big_endian = memory_big_endian;
+    writer.memory_big_endian = memory_big_endian;
+    recode::core::contracts::GlobalDfgMachineEffectProfile reader_effect_profile;
+    reader_effect_profile.id = "test.msvc_x64.rdi_preserved.v1";
+    reader_effect_profile.return_address_size = 8U;
+    reader_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
+    reader_effect_profile.preserved_storage = {object};
+    reader_effect_profile.volatile_storage = {
+        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+        storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
+        storage("register", 0x48U, 8U)};
+    reader_effect_profile.convention_is_established = true;
+    reader.effect_profile = std::move(reader_effect_profile);
+    return {std::move(reader), std::move(writer)};
+}
+
 
 /// Verifies a shared writer's one STORE remains associated with both guarded callsites that reach a joined read.
 /// The two branches use the same callee, store the same value, and meet at one payload LOAD, so only the invocation
@@ -840,6 +919,224 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
                        std::get<std::int64_t>(attribute.value) >= 2;
             });
     })) << "Aggregate telemetry counts both hops in the interprocedural memory route.";
+}
+
+/// Verifies an upper-dword fragment from a callee's qword STORE reaches a selected packed bitfield in the caller.
+/// This protects the distinction between a partial memory projection and an exact same-width COPY relation.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedFieldFromWiderCalleeStore) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t reader_entry = 0x826000U;
+    constexpr std::uint64_t writer_entry = 0x826800U;
+    auto [reader, writer] = packed_field_store_across_direct_call_fixture(
+        reader_entry, writer_entry, **profile_result, false);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto reader_graph_result = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph_result) << reader_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& reader_graph = *reader_graph_result;
+    ASSERT_EQ(reader_graph->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        reader_graph->call_boundaries.front().id, {writer.function.key}, false));
+    const auto reader_load = std::ranges::find_if(reader_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x14 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(reader_load, reader_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+
+    GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, reader_load->size_bytes},
+                                   true, reader_load->memory_space};
+    memory_query.memory_base = reader_load->normalized_base;
+    memory_query.memory_offset = reader_load->normalized_offset;
+    const auto raw_memory = global_dfg->resolve_value_at(
+        reader.function.key,
+        GlobalDfgProgramPoint{reader_load->operation, GlobalDfgPointPosition::before,
+                              reader_graph->graph_version},
+        memory_query);
+    ASSERT_TRUE(raw_memory) << raw_memory.error().message;
+    ASSERT_FALSE(raw_memory->alternatives.empty());
+    const auto& raw_components = raw_memory->alternatives.front().value.memory_components;
+    ASSERT_EQ(raw_components.size(), 1U)
+        << "The dword LOAD must be represented by its single exact component of the callee's qword STORE.";
+    EXPECT_EQ(raw_components.front().source_store,
+              (std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
+                  writer.function.key, writer_graph->graph_version, writer_store->id, true}}));
+    EXPECT_EQ(raw_components.front().source_byte_offset, 4U);
+    EXPECT_EQ(raw_components.front().destination_byte_offset, 0U);
+    EXPECT_EQ(raw_components.front().size_bytes, 4U);
+
+    const auto model_result = service->build(*global_dfg, "packed-interprocedural-fragment-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    const auto packed_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence &&
+                   fact.logical_bits == SemanticBitRange{3U, 8U};
+        });
+    ASSERT_NE(packed_fact, model.memory_state_facts.end())
+        << "fields=" << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", frontiers=" << model.frontiers.size();
+    EXPECT_TRUE(packed_fact->complete);
+    EXPECT_EQ(packed_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(packed_fact->bit_mappings.size(), 1U);
+    EXPECT_EQ(packed_fact->bit_mappings.front().memory_bits, (SemanticBitRange{3U, 8U}));
+    const auto source = std::ranges::find_if(packed_fact->alternatives,
+        [&](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.source_operation_occurrence == *store_occurrence;
+        });
+    ASSERT_NE(source, packed_fact->alternatives.end())
+        << "The selected five-bit observation must retain the wider source STORE.";
+    EXPECT_EQ(source->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(source->source_bit_mappings.size(), 1U);
+    EXPECT_EQ(source->source_bit_mappings.front().source_value_bits, (SemanticBitRange{32U, 64U}));
+    EXPECT_EQ(source->source_bit_mappings.front().memory_bits, (SemanticBitRange{0U, 32U}));
+    ASSERT_EQ(source->invocation_routes.size(), 1U);
+    EXPECT_TRUE(source->invocation_routes.front().binding_complete);
+    EXPECT_EQ(source->invocation_routes.front().caller_memory_offset, 0x14);
+    EXPECT_EQ(source->invocation_routes.front().callee_memory_offset, 0x14);
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence &&
+                   fact.logical_bits == SemanticBitRange{3U, 8U};
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_TRUE(std::ranges::any_of(decoded_fact->alternatives, [&](const auto& alternative) {
+        return alternative.source_operation_occurrence == *store_occurrence &&
+               alternative.source_bit_mappings == source->source_bit_mappings &&
+               alternative.invocation_routes.size() == 1U &&
+               alternative.invocation_routes.front().binding_complete;
+    })) << "The sliced qword source coordinates and exact call route must survive snapshot reload.";
+
+    verify_semantic_reports(
+        *global_dfg, "PackedFieldSourceFragmentAcrossDirectCall",
+        "The callee writes a qword at object+0x10. The caller reads the upper dword at object+0x14, then extracts "
+        "bits [3,8). The memory fact must map source bits [32,64) to the dword container [0,32), while the selected "
+        "field remains only [3,8) of that container.",
+        {{reader, reader_graph,
+          "unsigned int read_flag(Record *p) {\n"
+          "    write_wide_word(p);\n"
+          "    unsigned int upper = *(unsigned int *)((unsigned char *)p + 0x14);\n"
+          "    return (upper >> 3) & 0x1f;\n"
+          "}"},
+         {writer, writer_graph,
+          "void write_wide_word(Record *p) {\n"
+          "    *(unsigned long long *)((unsigned char *)p + 0x10) = 0x1122334455667788;\n"
+          "}"}},
+        model,
+        {"The dword LOAD resolves to the upper four bytes of the callee's exact qword STORE.",
+         "The source-value bits [32,64) map to memory-container bits [0,32), while the packed field selects only [3,8).",
+         "The direct invocation route and its exact +0x14 address binding remain complete."},
+        {},
+        {"A partial fragment is mislabeled as a full-width COPY or same-offset source mapping.",
+         "The reader loses the exact callee STORE or the selected packed bit interval."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Verifies partial source-byte projection keeps correct logical bits when a wide STORE and dword LOAD are big-endian.
+/// The expected descending destination segments prevent the wider source value from being treated as a COPY.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsPackedBigEndianFieldFromWiderCalleeStore) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t reader_entry = 0x827000U;
+    constexpr std::uint64_t writer_entry = 0x827800U;
+    auto [reader, writer] = packed_field_store_across_direct_call_fixture(
+        reader_entry, writer_entry, **profile_result, true);
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto reader_graph_result = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph_result) << reader_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& reader_graph = *reader_graph_result;
+    ASSERT_EQ(reader_graph->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        reader_graph->call_boundaries.front().id, {writer.function.key}, false));
+    const auto reader_load = std::ranges::find_if(reader_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x14 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(reader_load, reader_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+    const auto model_result = service->build(*global_dfg, "packed-big-endian-interprocedural-fragment-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    const auto packed_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence &&
+                   fact.logical_bits == SemanticBitRange{27U, 32U};
+        });
+    ASSERT_NE(packed_fact, model.memory_state_facts.end())
+        << "fields=" << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", frontiers=" << model.frontiers.size();
+    EXPECT_TRUE(packed_fact->complete);
+    EXPECT_EQ(packed_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(packed_fact->bit_mappings.size(), 1U);
+    EXPECT_EQ(packed_fact->bit_mappings.front().value_bits, (SemanticBitRange{0U, 5U}));
+    EXPECT_EQ(packed_fact->bit_mappings.front().memory_bits, (SemanticBitRange{27U, 32U}));
+    const auto source = std::ranges::find_if(packed_fact->alternatives,
+        [&](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.source_operation_occurrence == *store_occurrence;
+        });
+    ASSERT_NE(source, packed_fact->alternatives.end());
+    EXPECT_EQ(source->constant_value, 0x55667788U);
+    const std::vector<SemanticMemoryValueBitMapping> expected_source_mapping{
+        {{0U, 8U}, {24U, 32U}}, {{8U, 16U}, {16U, 24U}},
+        {{16U, 24U}, {8U, 16U}}, {{24U, 32U}, {0U, 8U}}};
+    EXPECT_EQ(source->source_bit_mappings, expected_source_mapping);
+    ASSERT_EQ(source->invocation_routes.size(), 1U);
+    EXPECT_TRUE(source->invocation_routes.front().binding_complete);
+    EXPECT_EQ(source->invocation_routes.front().caller_memory_offset, 0x14);
+    EXPECT_EQ(source->invocation_routes.front().callee_memory_offset, 0x14);
+
+    verify_semantic_reports(
+        *global_dfg, "PackedFieldSourceFragmentAcrossBigEndianDirectCall",
+        "A big-endian callee writes a qword at object+0x10. The caller reads the upper dword at object+0x14 and "
+        "extracts value bits [3,8), which occupy address-ordered container bits [27,32). The report must preserve "
+        "all four reversed byte mappings from the wide source STORE.",
+        {{reader, reader_graph,
+          "unsigned int read_flag(Record *p) {\n"
+          "    write_wide_word(p);\n"
+          "    unsigned int upper = *(unsigned int *)((unsigned char *)p + 0x14);\n"
+          "    return (upper >> 3) & 0x1f;\n"
+          "}"},
+         {writer, writer_graph,
+          "void write_wide_word(Record *p) {\n"
+          "    *(unsigned long long *)((unsigned char *)p + 0x10) = 0x1122334455667788;\n"
+          "}"}},
+        model,
+        {"The dword LOAD resolves to the correct upper-address fragment of the qword STORE.",
+         "Big-endian source bytes map in reverse significance order while preserving the selected physical [27,32) bit lane.",
+         "The exact direct-call route remains complete alongside the four byte-level source mappings."},
+        {},
+        {"Logical source bit order is flattened into a false identity range.",
+         "The selected five-bit field is assigned to the wrong address-ordered byte lane."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies a known exact callee STORE stays useful when the same CALL retains an unresolved target alternative.

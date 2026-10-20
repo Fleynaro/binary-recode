@@ -40,6 +40,12 @@ documentation-only oracles and are never passed to the analyzer.
   semantic and raw call-graph reports are
   [OrdinaryFieldStoreAcrossTransitiveCalls](reports/semantic_model/OrdinaryFieldStoreAcrossTransitiveCalls.md) and
   [the interprocedural Global DFG report](reports/global_dfg/interprocedural/OrdinaryFieldStoreAcrossTransitiveCalls.md).
+  Packed interprocedural cases store one qword in a callee, read only its upper dword in the caller, and then extract
+  bits [3,8). They check little-endian source bits [32,64) → dword bits [0,32), plus four separate big-endian byte
+  mappings and the corresponding [27,32) physical lane. The little-endian case also round-trips the sliced mapping
+  through the snapshot codec. See [the little-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossDirectCall.md),
+  [the big-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossBigEndianDirectCall.md),
+  and both raw graphs under [reports/global_dfg/bitfields/](reports/global_dfg/bitfields/).
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
