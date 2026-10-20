@@ -10,6 +10,7 @@ import recode.runtime.rpc.tests;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.listing_row;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -20,6 +21,7 @@ namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
+namespace telemetry = recode::observability::telemetry;
 
 namespace {
 
@@ -102,6 +104,84 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
     EXPECT_TRUE(entry.at("function").at("xrefs").array().empty());
     EXPECT_EQ(entry.at("function").find("xrefCount"), nullptr)
         << "an unavailable reference count must not masquerade as a legitimate zero";
+}
+
+/// Verifies an unavailable SQLite reference batch omits optional edge overlays instead of failing the listing request.
+TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
+    const core::Address address{core::AddressSpaceId{"ram"}, 0x1000U};
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"instruction.fixture"}, address};
+    instruction.length = 1U;
+    std::vector<core::FunctionSnapshot> functions;
+    std::vector<core::Instruction> instructions{instruction};
+    std::vector<core::Symbol> symbols;
+    std::vector<rpc_service::ListingRow> rows{{.instruction_index = 0U}};
+    std::vector<std::size_t> instruction_positions{0U};
+    const std::map<core::Address, std::size_t> instruction_index_by_address{{address, 0U}};
+    const std::string image_id{"image.fixture"};
+    std::uint64_t listing_version{1U};
+    JsonValue::Array bookmarks;
+    JsonValue::Array breakpoints;
+    JsonValue settings{rpc_service::ListingRpcService::default_settings()};
+    std::uint64_t marker_sequence{};
+    std::uint64_t service_timestamp{};
+
+    /// Returns the projection failure used to exercise the degraded optional-edge path.
+    const auto failed_reference_batch = [](std::span<const core::Address>, std::size_t,
+                                           std::size_t) -> core::Result<std::vector<core::ReferencePage>> {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "fixture reference snapshot is temporarily unavailable"));
+    };
+    /// Provides the minimal function DTO formatter required by the production listing service context.
+    const auto format_function = [](const core::FunctionSnapshot& value) {
+        return object({{"id", value.key.entity.value()}, {"name", value.name}});
+    };
+    rpc_service::ListingRpcService endpoint{rpc_service::ListingRpcContext{
+        functions,
+        instructions,
+        symbols,
+        rows,
+        instruction_positions,
+        instruction_index_by_address,
+        image_id,
+        listing_version,
+        bookmarks,
+        breakpoints,
+        settings,
+        marker_sequence,
+        service_timestamp,
+        [](const JsonValue&) {},
+        [address](std::string_view) { return address; },
+        [](const core::Address&) { return std::string{"ram:0x1000"}; },
+        format_function,
+        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        failed_reference_batch,
+        {},
+    }};
+    telemetry::SpanCaptureScope captured_spans;
+
+    const auto response = endpoint.listing_edges(
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"endPosition", std::int64_t{1}}}));
+
+    EXPECT_TRUE(response.at("edges").array().empty());
+    EXPECT_EQ(response.at("version").integer(), 1);
+    const auto edge_span = std::ranges::find_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "rpc.listing.edges";
+    });
+    ASSERT_NE(edge_span, captured_spans.spans().end());
+    // Span outcome buckets are normalized; assert the exact low-cardinality result attribute instead.
+    const auto result_attribute = std::ranges::find_if(edge_span->attributes, [](const auto& field) {
+        return field.key == "recode.result";
+    });
+    ASSERT_NE(result_attribute, edge_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(result_attribute->value));
+    EXPECT_EQ(std::get<std::string>(result_attribute->value), "references_unavailable");
 }
 
 /// Verifies native High CFG slots and phi input ordinals survive the RPC graph projection and simplification.

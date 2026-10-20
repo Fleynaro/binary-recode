@@ -735,8 +735,13 @@ public:
                            {"language", "c"},
                            {"source", artifact},
                            {"version", static_cast<std::int64_t>(context_.source_version())}});
+        } catch (const std::exception& error) {
+            // Keep the failed source stage useful in Tempo while the span helper bounds and sanitizes the exception.
+            span.exception("std.exception", error.what());
+            throw;
         } catch (...) {
-            span.fail("Function source artifact retrieval failed");
+            // Preserve a bounded diagnostic for non-standard exceptions without exposing request or source payloads.
+            span.exception("unknown", "Function source artifact retrieval failed with a non-standard exception");
             throw;
         }
     }

@@ -828,9 +828,17 @@ public:
         constexpr std::size_t reference_scan_budget{8192U};
         constexpr std::size_t candidate_limit{513U};
         std::size_t scanned_reference_count{};
+        std::optional<core::Error> reference_error;
+        std::string_view failed_direction;
         // Page every visible address bucket together so moving reference reads to SQLite does not recreate the old
         // per-row query pattern for flow edges.
-        const auto collect_indexed = [&](const auto& addresses, const auto& query_batch) {
+        /// Batches one direction of the visible edge window and captures the first optional-projection failure.
+        /// @param addresses Unique source or target addresses selected from the visible listing rows.
+        /// @param query_batch Indexed SQLite batch reader for the supplied address direction.
+        /// @param direction Stable bounded label retained for degraded-result telemetry.
+        /// @return Nothing; appends edges until its scan bounds are reached or records a reference error.
+        const auto collect_indexed = [&](const auto& addresses, const auto& query_batch,
+                                         std::string_view direction) {
             std::vector<core::Address> active_addresses(addresses.begin(), addresses.end());
             std::size_t offset{};
             while (!active_addresses.empty() && scanned_reference_count < reference_scan_budget &&
@@ -838,15 +846,28 @@ public:
                 const auto page_limit =
                     std::min(page_size, reference_scan_budget - scanned_reference_count);
                 auto result = query_batch(active_addresses, offset, page_limit);
-                if (!result)
-                    throw RpcError{-32001, "Unable to batch-read Listing flow references: " + result.error().message};
-                if (result->size() != active_addresses.size())
-                    throw RpcError{-32001, "SQLite flow-reference batch returned an inconsistent address count"};
+                if (!result) {
+                    reference_error = result.error();
+                    failed_direction = direction;
+                    return;
+                }
+                if (result->size() != active_addresses.size()) {
+                    reference_error = core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "SQLite flow-reference batch returned an inconsistent address count");
+                    failed_direction = direction;
+                    return;
+                }
                 std::vector<core::Address> next_addresses;
                 for (std::size_t index = 0U; index < active_addresses.size(); ++index) {
                     const auto& page = (*result)[index];
-                    if (page.offset != offset || (page.total_count > offset && page.references.empty()))
-                        throw RpcError{-32001, "SQLite flow-reference batch returned an incomplete page"};
+                    if (page.offset != offset || (page.total_count > offset && page.references.empty())) {
+                        reference_error = core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "SQLite flow-reference batch returned an incomplete page");
+                        failed_direction = direction;
+                        return;
+                    }
                     for (const auto& reference : page.references) {
                         if (scanned_reference_count >= reference_scan_budget || edges.size() >= candidate_limit)
                             return;
@@ -862,9 +883,31 @@ public:
                 active_addresses = std::move(next_addresses);
             }
         };
-        collect_indexed(source_addresses, context_.reference_pages_from);
-        if (scanned_reference_count < reference_scan_budget && edges.size() < candidate_limit)
-            collect_indexed(target_addresses, context_.reference_pages_to);
+        collect_indexed(source_addresses, context_.reference_pages_from, "source");
+        if (!reference_error && scanned_reference_count < reference_scan_budget && edges.size() < candidate_limit)
+            collect_indexed(target_addresses, context_.reference_pages_to, "target");
+        if (reference_error) {
+            // Flow lines are an optional overlay; discard partial results so an unavailable reference snapshot is
+            // never presented as a complete edge window or surfaced as a failed listing operation.
+            span.attribute("recode.listing.edge.reference_batch_status", "unavailable");
+            span.attribute("recode.listing.edge.failed_direction", failed_direction);
+            span.attribute("recode.error.code", std::string{core::diagnostic_code_name(reference_error->code)});
+            telemetry::log(telemetry::Severity::warning, "listing",
+                           "Listing flow edges omitted because a reference batch was unavailable",
+                           std::array{telemetry::Field{"recode.listing.edge.reference_batch_status",
+                                                       std::string{"unavailable"}},
+                                      telemetry::Field{"recode.listing.edge.failed_direction",
+                                                       std::string{failed_direction}},
+                                      telemetry::Field{"recode.listing.edge.reference_scan_count",
+                                                       static_cast<std::int64_t>(scanned_reference_count)},
+                                      telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(reference_error->code)}}});
+            span.result("references_unavailable");
+            return object({{"imageId", context_.image_id},
+                           {"edges", JsonValue::Array{}},
+                           {"version", static_cast<std::int64_t>(context_.listing_version)}});
+        }
+        span.attribute("recode.listing.edge.reference_batch_status", "available");
         span.attribute("recode.listing.edge.reference_scan_count", static_cast<std::int64_t>(scanned_reference_count));
         const auto candidate_edge_count = edges.size();
         if (edges.size() > 512U)
