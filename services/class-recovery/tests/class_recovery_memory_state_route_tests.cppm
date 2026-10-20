@@ -1398,6 +1398,107 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     })) << "The callee condition must remain traversable to the CBRANCH that selects the memory alternatives.";
     traversal_origins.push_back(branch_condition_origin);
 
+    // Resolved byte fragments remain authoritative when the ordinary slice exposes only the caller seed.
+    // The query must cross the call boundary without turning a computed dependency into an exact copy.
+    const GlobalDfgValueFlowOrigin memory_flow_origin{
+        caller.function.key, *load_operation->output, caller_graph->graph_version, {{0U, 32U}}};
+    const auto backward_memory_flow = global_dfg->backward_value_flow(memory_flow_origin);
+    std::map<GlobalDfgId, std::vector<GlobalDfgBitRange>> traversed_callee_store_ranges;
+    std::set<std::string> traversed_callee_store_guards;
+    for (const auto& transition : backward_memory_flow.transitions) {
+        if (transition.operation != PcodeOpcode::load || !transition.source ||
+            transition.source->function != callee.function.key ||
+            transition.destination != GlobalDfgNodeRef{caller.function.key, caller_graph->graph_version,
+                                                       *load_operation->output, false} ||
+            transition.call_chain != std::vector<GlobalDfgCallSiteId>{call.id} ||
+            transition.semantics != GlobalDfgValueFlowSemantics::extraction_or_composition ||
+            transition.precision != GlobalDfgValueFlowPrecision::exact_mapping)
+            continue;
+        for (const auto& [offset, store_id] : callee_store_by_offset) {
+            static_cast<void>(offset);
+            if (std::ranges::find(transition.witnesses,
+                                  GlobalDfgNodeRef{callee.function.key, callee_graph->graph_version,
+                                                   store_id, true}) == transition.witnesses.end())
+                continue;
+            const auto store_location = std::ranges::find_if(callee_store_by_offset, [&](const auto& entry) {
+                return entry.second == store_id;
+            });
+            ASSERT_NE(store_location, callee_store_by_offset.end());
+            const auto byte_offset = store_location->first - 4;
+            EXPECT_EQ(transition.source_ranges, (std::vector<GlobalDfgBitRange>{{0U, 8U}}));
+            EXPECT_EQ(transition.destination_ranges,
+                      (std::vector<GlobalDfgBitRange>{{static_cast<std::uint32_t>(byte_offset * 8U),
+                                                       static_cast<std::uint32_t>((byte_offset + 1U) * 8U)}}));
+            EXPECT_FALSE(transition.guard.empty());
+            EXPECT_FALSE(transition.guard.starts_with("unknown"));
+            traversed_callee_store_ranges.insert_or_assign(store_id, transition.destination_ranges);
+            traversed_callee_store_guards.insert(transition.guard);
+        }
+    }
+    EXPECT_FALSE(backward_memory_flow.incomplete) << backward_memory_flow.incomplete_reason;
+    EXPECT_EQ(traversed_callee_store_ranges.size(), 2U)
+        << "Transparent backward value flow must expose both guarded callee byte sources through the call. ";
+    EXPECT_EQ(traversed_callee_store_guards.size(), 2U)
+        << "The two byte sources must remain separate under their exact CFG guards.";
+
+    std::vector<GlobalDfgValueFlowOrigin> memory_flow_origins{memory_flow_origin};
+    // Forward flow from the caller seed must preserve only the byte ranges left untouched by each callee branch.
+    const auto caller_seed_operation = find_graph_operation(*caller_graph, PcodeOpcode::store);
+    ASSERT_NE(caller_seed_operation, nullptr);
+    ASSERT_GE(caller_seed_operation->inputs.size(), 3U);
+    const GlobalDfgValueFlowOrigin caller_seed_flow_origin{
+        caller.function.key, caller_seed_operation->inputs[2], caller_graph->graph_version, {{0U, 32U}}};
+    memory_flow_origins.push_back(caller_seed_flow_origin);
+    const auto forward_seed_flow = global_dfg->forward_value_flow(caller_seed_flow_origin);
+    EXPECT_FALSE(forward_seed_flow.incomplete) << forward_seed_flow.incomplete_reason;
+    std::map<std::string, std::set<std::pair<std::uint32_t, std::uint32_t>>> forwarded_seed_ranges;
+    for (const auto& transition : forward_seed_flow.transitions) {
+        if (transition.source != GlobalDfgNodeRef{caller.function.key, caller_graph->graph_version,
+                                                  caller_seed_operation->inputs[2], false} ||
+            transition.destination != GlobalDfgNodeRef{caller.function.key, caller_graph->graph_version,
+                                                       *load_operation->output, false} ||
+            transition.operation != PcodeOpcode::load ||
+            transition.semantics != GlobalDfgValueFlowSemantics::extraction_or_composition ||
+            transition.precision != GlobalDfgValueFlowPrecision::exact_mapping ||
+            transition.source_ranges.size() != 1U || transition.destination_ranges.size() != 1U ||
+            transition.call_chain != std::vector<GlobalDfgCallSiteId>{call.id} ||
+            std::ranges::find(transition.witnesses,
+                              GlobalDfgNodeRef{caller.function.key, caller_graph->graph_version, call.operation, true}) ==
+                transition.witnesses.end())
+            continue;
+        EXPECT_FALSE(transition.guard.starts_with("unknown"));
+        forwarded_seed_ranges[transition.guard].emplace(
+            transition.destination_ranges.front().begin_bit, transition.destination_ranges.front().end_bit);
+    }
+    ASSERT_EQ(forwarded_seed_ranges.size(), 2U)
+        << "The caller's seed contribution must stay separate under both callee branch guards.";
+    const std::set<std::pair<std::uint32_t, std::uint32_t>> true_branch_seed_ranges{{0U, 16U}, {24U, 32U}};
+    const std::set<std::pair<std::uint32_t, std::uint32_t>> false_branch_seed_ranges{{8U, 32U}};
+    EXPECT_TRUE(std::ranges::any_of(forwarded_seed_ranges, [&](const auto& alternative) {
+        return alternative.second == true_branch_seed_ranges;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(forwarded_seed_ranges, [&](const auto& alternative) {
+        return alternative.second == false_branch_seed_ranges;
+    }));
+    // Both public traversal directions must report successful aggregate span counts for the routes asserted above.
+    const auto has_complete_value_flow_span = [&](std::string_view span_name) {
+        return std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != span_name)
+                return false;
+            const bool has_transitions = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.value_flow.transition_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+            const bool reports_complete = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.incomplete" &&
+                       std::holds_alternative<bool>(field.value) && !std::get<bool>(field.value);
+            });
+            return has_transitions && reports_complete;
+        });
+    };
+    EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.backward_value_flow"));
+    EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.forward_value_flow"));
     const auto model_result = service->build(*global_dfg, "interprocedural-branch-memory-epochs-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
@@ -1486,7 +1587,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
         {"Each alternative preserves one callee STORE plus exactly the caller bytes not overwritten on that path."},
         {"The mutually exclusive byte writes are combined into one value or reported as two unrelated call routes.",
          "The branch-local guard is erased or cross-combined with the other STORE."},
-        {}, traversal_origins, {}, std::numeric_limits<std::size_t>::max(), {}, true,
+        memory_flow_origins, traversal_origins, {}, std::numeric_limits<std::size_t>::max(), {}, true,
         "\n## Branch-specific memory composition\n\n"
         "The graph below shows the exact byte sources for each complete post-call value. Caller bytes outside the "
         "callee's one-byte STORE remain from the original dword.\n\n"

@@ -16043,7 +16043,15 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
     // Slice completeness is coarser than the selected bit ranges. Defer a callerless-entry warning until the
     // range-aware worklist actually reaches that input; masked-out parameters must not make an unrelated route partial.
     if (!resuming) {
-        result.incomplete = raw_slice.incomplete && raw_slice.incomplete_reason != "no_caller_for_implicit_entry";
+        const bool only_coarse_memory_frontiers = raw_slice.incomplete_reason == "unknown_memory_effect" &&
+            std::ranges::none_of(raw_slice.frontiers, [](const GlobalDfgTraversalFrontier& frontier) {
+                return frontier.reason != "unknown_memory_effect";
+            });
+        // The range resolver rechecks each reached LOAD against current memory. Defer a coarse unknown-memory flag
+        // so an exact fragment map can prove this selected range complete; unresolved effects are reintroduced below.
+        result.incomplete = raw_slice.incomplete &&
+                            raw_slice.incomplete_reason != "no_caller_for_implicit_entry" &&
+                            !only_coarse_memory_frontiers;
         if (result.incomplete) {
             result.incomplete_reason = raw_slice.incomplete_reason;
             for (const auto& frontier : raw_slice.frontiers)
@@ -17533,6 +17541,62 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     std::optional<GlobalDfgSliceEdge> selected_route;
                     if (component.source_store)
                         store_witnesses.push_back(*component.source_store);
+                    /// Reconstructs the resolver-proven call prefix that carries one memory fragment to this LOAD.
+                    /// @param alternative Resolved memory path owning the fragment and typed invocation guards.
+                    /// @param source Function-qualified STORE value that contributes the fragment.
+                    /// @param destination Function-qualified LOAD value receiving the fragment.
+                    /// @return Exact outer-to-inner call sites up to the source function, or no value if route evidence
+                    ///         does not validate against the pinned target snapshot.
+                    const auto resolver_call_prefix = [&](const GlobalDfgResolutionAlternative& alternative,
+                                                          const GlobalDfgNodeRef& source,
+                                                          const GlobalDfgNodeRef& destination)
+                        -> std::optional<std::vector<GlobalDfgCallSiteId>> {
+                        if (function_key(source.function) == function_key(destination.function)) {
+                            auto call_chain = current.call_chain;
+                            // A caller-owned fragment still crosses the callee's execution context even though its
+                            // source and destination SSA values share one local graph.
+                            for (auto context = alternative.call_context_guards.rbegin();
+                                 context != alternative.call_context_guards.rend(); ++context)
+                                call_chain.push_back(context->call_site);
+                            return call_chain;
+                        }
+                        std::vector<GlobalDfgCallSiteId> local_call_sites;
+                        // Resolver frames are accumulated as nested calls unwind toward the root; reverse them to
+                        // recover the source-to-destination route order used by traversal clients.
+                        for (auto context = alternative.call_context_guards.rbegin();
+                             context != alternative.call_context_guards.rend(); ++context)
+                            local_call_sites.push_back(context->call_site);
+                        if (local_call_sites.empty())
+                            return std::nullopt;
+                        auto expected_caller = function_key(destination.function);
+                        auto call_chain = current.call_chain;
+                        for (std::size_t index = 0U; index < local_call_sites.size(); ++index) {
+                            const auto call = locate_call_locked(local_call_sites[index]);
+                            if (!call.graph || !call.boundary ||
+                                function_key(call.graph->function) != expected_caller)
+                                return std::nullopt;
+                            std::string selected_callee;
+                            if (index + 1U < local_call_sites.size()) {
+                                const auto next_call = locate_call_locked(local_call_sites[index + 1U]);
+                                if (!next_call.graph)
+                                    return std::nullopt;
+                                selected_callee = function_key(next_call.graph->function);
+                            } else {
+                                selected_callee = function_key(source.function);
+                            }
+                            const auto [targets, residual, target_revision] =
+                                target_keys_locked(call.boundary->id, *call.boundary, &policy.query);
+                            static_cast<void>(residual);
+                            static_cast<void>(target_revision);
+                            if (std::ranges::find(targets, selected_callee) == targets.end())
+                                return std::nullopt;
+                            call_chain.push_back(local_call_sites[index]);
+                            if (selected_callee == function_key(source.function))
+                                return call_chain;
+                            expected_caller = selected_callee;
+                        }
+                        return std::nullopt;
+                    };
                     for (const auto& route : load_flow.routes) {
                         if (!route.dependency.is_operation)
                             continue;
@@ -17558,7 +17622,16 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                             break;
                         }
                     }
-                    if (!selected_route && !load_flow.routes.empty())
+                    const bool exact_store_in_resolver_provenance = component.source_store &&
+                        std::ranges::find(alternative.provenance, *component.source_store) !=
+                            alternative.provenance.end();
+                    std::optional<std::vector<GlobalDfgCallSiteId>> resolver_route;
+                    if (exact_store_in_resolver_provenance)
+                        resolver_route = resolver_call_prefix(alternative, component.source_value, load_flow.output);
+                    const bool has_cross_function_route =
+                        component.source_value.function == load_flow.output.function || resolver_route.has_value();
+                    if ((!selected_route && !load_flow.routes.empty() && !resolver_route) ||
+                        (!selected_route && !has_cross_function_route))
                         continue;
                     if (forward && component.source_value != current.value)
                         continue;
@@ -17623,20 +17696,27 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     if (mappings.empty())
                         continue;
                     auto witnesses = store_witnesses;
-                    if (alternative.value.memory_components.size() > 1U && !selected_route)
+                    if (alternative.value.memory_components.size() > 1U && !selected_route && !resolver_route)
                         witnesses.clear();
                     auto guard = join_guard(current.guard, alternative.guard);
                     if (selected_route)
                         guard = join_guard(guard, selected_route->guard);
-                    // Memory resolution has exact reaching-store provenance; the coarser dependency slice may mark
-                    // that same known-address edge as May, so retain the resolver's Must fact only when it names it.
-                    const bool exact_store_is_in_resolver_provenance =
-                        component.source_store && alternative.certainty == GlobalDfgProofState::must &&
-                        std::ranges::find(alternative.provenance, *component.source_store) !=
-                            alternative.provenance.end();
-                    const bool route_is_proven = !selected_route ||
-                                                 selected_route->certainty == GlobalDfgProofState::must ||
-                                                 exact_store_is_in_resolver_provenance;
+                    if (resolver_route) {
+                        for (const auto& site : *resolver_route) {
+                            const auto call = locate_call_locked(site);
+                            if (!call.graph || !call.boundary)
+                                continue;
+                            const GlobalDfgNodeRef call_witness{call.graph->function, call.graph->graph_version,
+                                                               call.boundary->operation, true};
+                            if (std::ranges::find(witnesses, call_witness) == witnesses.end())
+                                witnesses.push_back(call_witness);
+                        }
+                    }
+                    // Exact source-store provenance plus a target-validated invocation prefix can replace a missing
+                    // coarse slice edge without weakening the memory resolver's proof state.
+                    const bool route_is_proven = selected_route
+                        ? selected_route->certainty == GlobalDfgProofState::must || exact_store_in_resolver_provenance
+                        : resolver_route.has_value() || exact_store_in_resolver_provenance || load_flow.routes.empty();
                     const auto certainty = alternative.certainty == GlobalDfgProofState::must && route_is_proven
                                                ? current.certainty
                                                : GlobalDfgProofState::may;
@@ -17646,10 +17726,11 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                             if (result.incomplete_reason.empty())
                                 result.incomplete_reason = "memory_byte_order_unavailable";
                         }
+                        const auto& call_chain = resolver_route ? *resolver_route
+                            : selected_route ? selected_route->call_chain : current.call_chain;
                         add_transition(component.source_value, load_flow.output, std::move(mapping),
                                       load_flow.operation, {}, GlobalDfgValueFlowRole::payload, guard, certainty,
-                                      selected_route ? selected_route->call_chain : current.call_chain, pending,
-                                      witnesses);
+                                      call_chain, pending, witnesses);
                     }
                 }
                 if (is_selected_load_output && alternative.value.memory_reaches_entry) {

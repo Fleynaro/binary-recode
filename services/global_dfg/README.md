@@ -142,7 +142,11 @@ stays in the graph and each compact route retains operation and memory witnesses
 guards, call-site paths, and precision. Exact identity and extraction/composition relations mean bit equality;
 `computed_dependency` means influence only and is never rendered as a copy. Equal-width resolver-proven call effects
 preserve selected bits; unsupported opcode behavior, missing byte order, unequal-width call effects, or an unresolved
-memory boundary is returned as explicit unresolved flow and marks the result incomplete. Function inputs may carry
+memory boundary is returned as explicit unresolved flow and marks the result incomplete. Range-aware memory queries
+can reconstruct a reached LOAD's exact branch-local STORE fragments through validated call-site target paths even when
+the coarser ordinary slice reports only an unknown-memory frontier; each reconstructed transition retains its STORE
+and CALL witnesses, branch guard, and exact source/destination bit intervals. This does not add a general reverse
+memory-use index for starting a forward query at an arbitrary callee STORE. Function inputs may carry
 `memory_big_endian` so an address-ordered fragment can be projected onto scalar bit coordinates; absence stays
 conservative. Query spans record range counts, transitions by precision, and frontier reasons.
 
