@@ -7,8 +7,8 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v20-ccdb4e4db64ba23ca6a06145e7e274f9350403a765b005392e6766e41f4d8f44` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-750ff932067e8a0124845e71dd9cd24bd72c30ec1757fd92ddcae3ca1860074a` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -772,11 +772,11 @@ flowchart LR
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O22`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O24` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O26` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O4` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O6` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O10` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O12` / G2 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O14` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O16` / G3 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O4` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O6` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O10` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O12` / G2 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O14` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O16` / G3 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `diamond_dispatch_from_left_right_and_vbase/O18` / G4 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O20` / G5 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O20` / G5 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

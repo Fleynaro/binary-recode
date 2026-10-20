@@ -7,8 +7,8 @@ S3.1 stage T1_ActionA: T1 adds action_A; only its +0x10 field is projected throu
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-3cdc1c73173abb04122a45ca20253ea6bbebc0e110e8d0ef1f553e3e5a5454bc` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-fd0228b4d3129b72ee956572731b0241e28e39314c815097678fb1aa6f4027e9` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -308,7 +308,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G3 | +0x8 / 4 bytes | `O32 (fx_dynamic_action_dispatch / op10)` | partial alternatives | `O25 (fx_dynamic_action_dispatch / op3)` = `O44 (fx_dynamic_action_dispatch / V11)` (`0x3`) / may / guard `((true && value:v4[unique:slot1:4] == const:3:4) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | C15 / `(true && value:v4[unique:slot1:4] == const:3:4)` | no |
+| G3 | +0x8 / 4 bytes | `O32 (fx_dynamic_action_dispatch / op10)` | partial alternatives | `O25 (fx_dynamic_action_dispatch / op3)` = `O44 (fx_dynamic_action_dispatch / V11)` / contexts C2 (`0x3`) / may / guard `((true && value:v4[unique:slot1:4] == const:3:4) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | C15 / `(true && value:v4[unique:slot1:4] == const:3:4)` | no |
 
 ## Interprocedural current-memory routes
 
@@ -606,6 +606,6 @@ flowchart LR
 - **call_target_residual_unknown** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
-- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/O10` / G3 / context C15: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/O10` / G3 / context C15: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **memory_state_invocation_binding_incomplete** at `fx_dynamic_action_dispatch/O8` / G3: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

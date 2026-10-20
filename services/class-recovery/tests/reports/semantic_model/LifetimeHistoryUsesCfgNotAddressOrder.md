@@ -7,8 +7,8 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v20-b295f939cc4599c8c1f310e2465918302602ff91464395def7cc5cc6e60d4e74` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-19ca4e7e7719d15e1b73cb01b0a663f5357fded3078d4b53820513354aec6004` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -273,5 +273,5 @@ flowchart LR
 - **lifetime_history_join_is_ambiguous** at `cfg_lifetime_history_join/O7` / G1 / context C1: The CFG merge combines paths with different possible lifetime-boundary histories. This field view keeps their observations queryable, but object-instance continuity is unknown.
 - **call_target_unresolved** at `cfg_lifetime_history_join/O9`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `cfg_lifetime_history_join/V1` / context C3: Callee return binding includes an unresolved target, clobber, or execution path.
-- **local_store_not_proven_reaching** at `cfg_lifetime_history_join/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `cfg_lifetime_history_join/O7` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `cfg_lifetime_history_join/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `cfg_lifetime_history_join/O7` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

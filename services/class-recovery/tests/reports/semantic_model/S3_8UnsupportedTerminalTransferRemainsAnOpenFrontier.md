@@ -7,8 +7,8 @@ A precise +0x08 field read executes before an opaque terminal transfer. The prov
 | Item | Value |
 |---|---|
 | Program identity | `s3-8-unsupported-terminal-transfer-frontier` |
-| Model identity | `psm-model-sha256-v20-1536a911ce798794a7a43d2d997fe0acb54e715c6ca5a1e92871c0664f5134b9` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-abbe8868928996e7d8ad2414c525f43333b83b5619c6234dda958b608eb045f2` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

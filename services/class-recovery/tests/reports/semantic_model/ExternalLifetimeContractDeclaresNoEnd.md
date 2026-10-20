@@ -7,8 +7,8 @@ An exact-address external effect contract states that the call cannot end an exi
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-no-end-v1` |
-| Model identity | `psm-model-sha256-v20-ca4491acb3dc20d267dddb82d9add3b54f115728c82fe3813522a10596788442` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-600dd8c053ae34b2b277b0ce671c75fcdeb6e51cf23703726b886468280d99db` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -250,5 +250,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_unresolved** at `external_lifetime_contract_reader/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

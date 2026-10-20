@@ -7,8 +7,8 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v20-bab3a6dbae1acbd886e594e7dba212eaef575081dd6080615f27a2452a9b83c4` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-3cf51887677fc273d03a802d433621311dfc3fef4d499eb2fcf3052d2c1ace68` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -441,5 +441,5 @@ flowchart LR
 - **call_target_residual_unknown** at `feedback_dispatch_driver/O3` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `feedback_dispatch_driver/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **call_target_residual_unknown** at `feedback_dispatch_driver/O6` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `feedback_dispatch_driver/O2` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `feedback_dispatch_driver/O5` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `feedback_dispatch_driver/O2` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `feedback_dispatch_driver/O5` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

@@ -7,8 +7,8 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-aa260bc6ec58b01d30ced36fd2d40dd719fb7a48c589bf6a51d6efc95bf4c2e6` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-783e3796cde9d5c85ee0a010766e6290e0cdfc3223dc0e7ac618f8ec46ede6f7` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -405,5 +405,5 @@ flowchart LR
 - **residual_call_target** at `fx_known_or_external_vptr_dispatch/O5` / context C2: Shared absolute-memory routes were retained, but their execution order or alias set is open.
 - **static_dispatch_image_gap** at `fx_known_or_external_vptr_dispatch/O10`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `fx_known_or_external_vptr_dispatch/O10`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_memory_endianness** at `fx_known_or_external_vptr_dispatch/O7` / G1 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `fx_known_or_external_vptr_dispatch/O9` / G2 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `fx_known_or_external_vptr_dispatch/O7` / G1 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `fx_known_or_external_vptr_dispatch/O9` / G2 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

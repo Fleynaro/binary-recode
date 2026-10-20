@@ -7,8 +7,8 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v20-fe38520dbf92da8a561f4f00b0c8a6cfaf1cf72da57af457377481eee5e3022f` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-3526bb505f7547f4b07a9fbb41da2ca67ab82981b9eaf354b539877be142035a` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -1357,15 +1357,15 @@ flowchart LR
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O19` / context C10: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O25` / context C11: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O37` / context C13: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_memory_endianness** at `construct_destroy_reuse_image/O2` / G5 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `construct_destroy_reuse_image/O4` / G6 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `construct_destroy_reuse_image/O9` / G7 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O11` / G8 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `construct_destroy_reuse_image/O15` / G9 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O17` / G10 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `construct_destroy_reuse_image/O21` / G11 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O23` / G12 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O27` / G13 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O32` / G14 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `construct_destroy_reuse_image/O33` / G14 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O35` / G15 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O2` / G5 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `construct_destroy_reuse_image/O4` / G6 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O9` / G7 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O11` / G8 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O15` / G9 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O17` / G10 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O21` / G11 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O23` / G12 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O27` / G13 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O32` / G14 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O33` / G14 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O35` / G15 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

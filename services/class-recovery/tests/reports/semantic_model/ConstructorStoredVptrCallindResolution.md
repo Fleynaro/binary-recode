@@ -7,8 +7,8 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-7f7d69704a56f2d85d80175c56e55481dd588866f28fb3af39d6408f70dca6fb` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-0f852d36d206c71202648ba6b9add84a1c23118738b3a4589de1c46521341d4a` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -482,5 +482,5 @@ flowchart LR
 
 - **static_dispatch_symbolic_input** at `constructor_dispatch_caller/O6` / context C3: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `constructor_dispatch_caller/O6` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_memory_endianness** at `constructor_dispatch_caller/O3` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `constructor_dispatch_caller/O5` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `constructor_dispatch_caller/O3` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `constructor_dispatch_caller/O5` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

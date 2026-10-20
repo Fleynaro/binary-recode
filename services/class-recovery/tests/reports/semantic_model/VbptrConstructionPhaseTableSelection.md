@@ -7,8 +7,8 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v20-d99fe0410ac3a2f3832815e0fca465f678955ca097db0816711b350df321fc0a` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-5d732d305354870a0280b04ef35dd437ab79a6cc4952d2781b61cf1aacd3c24c` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -795,11 +795,11 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `vbptr_construction_phase_dispatch/O27` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `vbptr_construction_phase_dispatch/O15` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `vbptr_construction_phase_dispatch/O27` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O5` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O7` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O5` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O7` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbptr_construction_phase_dispatch/O11` / G4 / context C1: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O13` / G5 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O17` / G6 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O19` / G7 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O13` / G5 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O17` / G6 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O19` / G7 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbptr_construction_phase_dispatch/O23` / G9 / context C1: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O25` / G10 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O25` / G10 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

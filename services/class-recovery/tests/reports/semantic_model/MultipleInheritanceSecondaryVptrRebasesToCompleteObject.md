@@ -7,8 +7,8 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-df52b33b5de6c6ca400333fabd2987da4068b742581610bea11af3342d8fc301` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-7f4373441fd3a74369adaeb218081d413ac8fb694050422c98e5b0e83dec0d90` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -715,7 +715,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `mi_primary_virtual_call/O5` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `mi_secondary_virtual_call/O5` / context C6: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O2` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O4` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O2` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O4` / G4 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O2` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O4` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O2` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O4` / G4 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

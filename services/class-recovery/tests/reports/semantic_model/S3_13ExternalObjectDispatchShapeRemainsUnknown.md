@@ -7,8 +7,8 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Item | Value |
 |---|---|
 | Program identity | `s3-13-external-object-unknown-table-v1` |
-| Model identity | `psm-model-sha256-v20-9ee4543a80f8f52352cfbfe6f39202853b4467949f712b85410ec1a37f2ed2ca` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-f6cc0c0c3505f09d551c2bc35372285b08fadf22d0085bc5104a899e491346ed` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -235,5 +235,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_unresolved** at `fx_external_virtual_call/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `fx_external_virtual_call/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `fx_external_virtual_call/O4` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `fx_external_virtual_call/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `fx_external_virtual_call/O4` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

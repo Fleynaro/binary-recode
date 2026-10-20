@@ -7,8 +7,8 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v20-3479109236e89c42ef023986647de61c27e24b0087e5d245d8bb844b3b83e696` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-0a3fc56f063f403124fd90099f0194afb9a1c9f283bfb826f394d8574a8bf190` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -741,12 +741,12 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `vbtable_diamond_shared_virtual_base/O26` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O4` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O6` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O4` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O6` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O10` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O12` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O14` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O16` / G3 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O12` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O14` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O16` / G3 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O22` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O24` / G4 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O24` / G4 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

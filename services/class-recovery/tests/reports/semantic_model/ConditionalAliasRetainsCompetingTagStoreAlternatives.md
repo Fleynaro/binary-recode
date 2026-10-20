@@ -7,8 +7,8 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v20-c361032f1c5a6bf7d5b025a04c158b2dce0edd53298988d70f329781eb4fe3a4` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-b14fdcd7daea396d3af9fa35c029020a522407a36354eae85e6c72ba55efc144` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -162,7 +162,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G2 | +0x0 / 4 bytes | `O13 (conditional_alias_tag / op14)` | partial alternatives | `O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` (`0x1`) / may / guard `(register:72:1 != 0 && value:v2[unique:slot1:4] == const:1:4)`<br>`O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` (`0x1`) / may / guard `(register:72:1 == 0 && value:v2[unique:slot1:4] == const:1:4)` | C11 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | no |
+| G2 | +0x0 / 4 bytes | `O13 (conditional_alias_tag / op14)` | partial alternatives | `O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` / contexts C0 (`0x1`) / may / guard `(register:72:1 != 0 && value:v2[unique:slot1:4] == const:1:4)`<br>`O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` / contexts C0 (`0x1`) / may / guard `(register:72:1 == 0 && value:v2[unique:slot1:4] == const:1:4)` | C11 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | no |
 
 ## Type-use evidence
 
@@ -348,5 +348,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **may_alias_write** at `conditional_alias_tag/V19` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **unknown_memory_endianness** at `conditional_alias_tag/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `conditional_alias_tag/O14` / G2 / context C11: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `conditional_alias_tag/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `conditional_alias_tag/O14` / G2 / context C11: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

@@ -7,8 +7,8 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v20-4dffbd9cf14c6131392f989e5e908a95b304f0abef54cdf68beb3598a7549ec4` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-55da6418dc9b762d378587446170594e4d783664a2b9a460af42655a36ba252b` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -175,12 +175,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
-| G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
+| G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / contexts C1 / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / contexts C0 / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
+| G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / contexts C1 / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / contexts C0 / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
 
 ## Packed current-memory bit routes
 
-Each row intersects the selected field bits with exact STORE-value-to-memory-container bit maps. The STORE operand may itself be a computed read-modify-write result; this table identifies only which bits that operand supplies to memory and does not relabel its producer as a copy. A complete packed row has an exact source map for every retained route and no unresolved memory remainder.
+Each source row intersects selected field bits with that STORE's exact value-to-memory bit maps. The STORE operand may itself be a computed read-modify-write result; this table identifies only which bits that operand supplies to memory and does not relabel its producer as a copy. A complete alternative can contain several source rows that jointly cover one memory container.
 
 | Object byte offset | Selected field mapping | Access | Reaching STORE | Stored value | STORE value bits to container bits | Guard | Complete |
 |---:|---|---|---|---|---|---|---|
@@ -391,7 +391,7 @@ flowchart LR
 ### MUST
 
 - The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.
-- The packed state fact selects container bits [3,6) and survives schema-v39 round-trip.
+- The packed state fact selects container bits [3,6) and survives schema-v40 round-trip.
 - Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits.
 
 ### MAY
@@ -407,9 +407,9 @@ flowchart LR
 
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V6` / context C1: Transparent value flow stopped before every packed-field route was resolved.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [6,8): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [0,3): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [6,8): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [0,3): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [6,8): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [0,3): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [6,8): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [0,3): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.

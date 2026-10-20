@@ -7,8 +7,8 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v20-7f8d3f49b2f0e97eaf71a4708b6a8e6bab6d7ca8d77435617ae33c09e17bde82` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-073a8b0a756e3d34394074440e9c5cdf15b89f30d4ff1c1d6aa7794d310141f3` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -813,7 +813,7 @@ flowchart LR
 - **call_target_residual_unknown** at `dispatch_returned_receivers/O12`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `dispatch_returned_receivers/V4` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **call_target_residual_unknown** at `dispatch_returned_receivers/O18` / context C10: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O9` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O11` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O15` / G4 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O17` / G5 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O9` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O11` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O15` / G4 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `dispatch_returned_receivers/O17` / G5 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

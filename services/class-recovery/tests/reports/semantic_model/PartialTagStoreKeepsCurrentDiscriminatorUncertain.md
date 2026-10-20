@@ -7,8 +7,8 @@ An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a 
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-store-v1` |
-| Model identity | `psm-model-sha256-v20-aca2ffe6a41084d4b50c4e1acaf337a0a9ad0be79000f94590b6ce6e24c07441` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-69babf0b9d4b7d4518cd22317ffb273414dd752d5254f598c6d1a8cbb20dafec` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -409,5 +409,5 @@ flowchart LR
 
 - **no_caller_for_implicit_entry** at `memory_epoch_guard/O7`: Backward transparent value flow could not reach a complete source for the stored value.
 - **partial_memory_byte_coverage** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **partial_memory_byte_coverage** at `memory_epoch_guard/O10` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `memory_epoch_guard/O10` / G0 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

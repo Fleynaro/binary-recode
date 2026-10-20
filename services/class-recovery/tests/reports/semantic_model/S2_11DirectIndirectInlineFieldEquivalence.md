@@ -7,8 +7,8 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v20-da3a912b2c087640b933dce1cf9643a3b8e492be469106e2a8565e94426e2baf` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-7e0bdb6450df6705ed87f115b98fc77321a642aa4eb62773920ed304b456aff2` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -556,6 +556,6 @@ flowchart LR
 
 - **static_dispatch_runtime_memory_incomplete** at `lowering_sequence/O8` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `lowering_sequence/O8` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_call_or_memory_history** at `lowering_sequence/O4` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `lowering_sequence/O6` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `lowering_sequence/O10` / G3 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `lowering_sequence/O4` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `lowering_sequence/O6` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `lowering_sequence/O10` / G3 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

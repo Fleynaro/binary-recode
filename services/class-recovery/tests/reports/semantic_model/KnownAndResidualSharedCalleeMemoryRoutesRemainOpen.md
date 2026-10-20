@@ -7,8 +7,8 @@ Two guarded caller branches reach a known writer through one relay, but the rela
 | Item | Value |
 |---|---|
 | Program identity | `guarded-residual-shared-writer-routes-v1` |
-| Model identity | `psm-model-sha256-v20-697aa3812660148b1598f997828a10bc51694b15190bfe444d795d69248894aa` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-91f3d559111ba734525e2780865f3e6763b482e6f90ade187fec54a5daef8545` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -247,7 +247,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G2 | +0x4 / 4 bytes | `O28 (guarded_shared_writer_caller / op11)` | partial alternatives | `O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` (`0x2`) / may / guard `((true && value:v5[unique:slot1:4] == const:1:4) && (target(guarded_shared_writer_relay@ram:8521728) && target(guarded_shared_writer_leaf@ram:8523776) && value:v5[unique:slot1:4] == const:1:4))`<br>`O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` (`0x2`) / may / guard `((true && value:v5[unique:slot1:4] != const:1:4) && (target(guarded_shared_writer_relay@ram:8521728) && target(guarded_shared_writer_leaf@ram:8523776) && value:v5[unique:slot1:4] != const:1:4))` | C10 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | no |
+| G2 | +0x4 / 4 bytes | `O28 (guarded_shared_writer_caller / op11)` | partial alternatives | `O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / may / guard `((true && value:v5[unique:slot1:4] == const:1:4) && (target(guarded_shared_writer_relay@ram:8521728) && target(guarded_shared_writer_leaf@ram:8523776) && value:v5[unique:slot1:4] == const:1:4))`<br>`O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / may / guard `((true && value:v5[unique:slot1:4] != const:1:4) && (target(guarded_shared_writer_relay@ram:8521728) && target(guarded_shared_writer_leaf@ram:8523776) && value:v5[unique:slot1:4] != const:1:4))` | C10 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | no |
 
 ## Interprocedural current-memory routes
 
@@ -443,5 +443,5 @@ flowchart LR
 - **call_boundary_value_unmaterialized** at `guarded_shared_writer_leaf/O4` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
 - **call_target_residual_unknown** at `guarded_shared_writer_relay/O1`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **unknown_call_or_memory_history** at `guarded_shared_writer_caller/V17` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `guarded_shared_writer_caller/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C10: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `guarded_shared_writer_caller/O3` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C10: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

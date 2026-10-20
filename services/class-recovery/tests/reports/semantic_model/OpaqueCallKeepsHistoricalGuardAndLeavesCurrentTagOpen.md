@@ -7,8 +7,8 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v20-9f692e550349ae9951d78d80ad67c16326dbc251118a5f472a97c621dae508db` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-931212365e5e123d49a736695dee6b7e343a4626db1f7ae2c13f6a51be5574c6` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -362,7 +362,7 @@ flowchart LR
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V1` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `memory_epoch_guard/O9` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `memory_epoch_guard/O10` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `memory_epoch_guard/O15` / G1 / context C11: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O9` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O10` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O15` / G1 / context C11: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

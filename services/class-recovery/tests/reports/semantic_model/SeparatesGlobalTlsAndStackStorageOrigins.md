@@ -7,8 +7,8 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v20-71b58f0e34b413c0c64f5945b5c4d0b9fca7df7503b4387e444b2bcfa069963b` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-bac9b3c56e2172c5a445823300bcebb780e297e409871bf8a62121c12c3ef28c` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -660,4 +660,4 @@ flowchart LR
 - **opaque_address_root** at `dynamically_realigned_stack_reader/O5` / G4 / context C6: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **global_memory_order_unknown** at `absolute_global_slot_writer/O1` / context C0: Shared absolute-memory routes were retained, but their execution order or alias set is open.
 - **global_memory_order_unknown** at `tls_slot_writer/O1` / context C7: Shared absolute-memory routes were retained, but their execution order or alias set is open.
-- **unknown_call_or_memory_history** at `tls_template_call_reader/O2` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `tls_template_call_reader/O2` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

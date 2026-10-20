@@ -365,13 +365,13 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
 
     std::set<std::uint32_t> reaching_store_occurrences;
     for (const auto& alternative : state_fact->alternatives) {
-        reaching_store_occurrences.insert(alternative.source_operation_occurrence);
+        reaching_store_occurrences.insert(alternative.sources.front().source_operation_occurrence);
         ASSERT_FALSE(alternative.guard.empty());
         ASSERT_NE(alternative.guard, "unknown");
-        ASSERT_EQ(alternative.source_bit_mappings,
+        ASSERT_EQ(alternative.sources.front().source_bit_mappings,
                   (std::vector<SemanticMemoryValueBitMapping>{{{0U, 8U}, {0U, 8U}}}));
-        ASSERT_LT(alternative.value_occurrence, model.occurrences.size());
-        const auto& stored_value_occurrence = model.occurrences[alternative.value_occurrence];
+        ASSERT_LT(alternative.sources.front().value_occurrence, model.occurrences.size());
+        const auto& stored_value_occurrence = model.occurrences[alternative.sources.front().value_occurrence];
         ASSERT_EQ(stored_value_occurrence.function_index, function_index);
         const auto stored_value = std::ranges::find(graph->values, stored_value_occurrence.local_id,
                                                     &GlobalDfgValue::id);
@@ -412,7 +412,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
 
     const auto encoded = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if(
@@ -431,7 +431,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         });
     ASSERT_NE(split_fact, split_source_mapping.memory_state_facts.end());
     for (auto& alternative : split_fact->alternatives)
-        alternative.source_bit_mappings = {{{0U, 4U}, {0U, 4U}}, {{4U, 8U}, {4U, 8U}}};
+        alternative.sources.front().source_bit_mappings = {{{0U, 4U}, {0U, 4U}}, {{4U, 8U}, {4U, 8U}}};
     const auto split_snapshot = semantic_service->encode_snapshot(split_source_mapping);
     ASSERT_TRUE(split_snapshot) << split_snapshot.error().message;
     EXPECT_TRUE(semantic_service->decode_snapshot(*split_snapshot))
@@ -453,7 +453,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
                    fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
         });
     ASSERT_NE(unmapped_fact, missing_source_mapping.memory_state_facts.end());
-    unmapped_fact->alternatives.front().source_bit_mappings.clear();
+    unmapped_fact->alternatives.front().sources.front().source_bit_mappings.clear();
     EXPECT_FALSE(semantic_service->encode_snapshot(missing_source_mapping))
         << "A complete packed memory-state route must cover every selected destination bit.";
 
@@ -491,7 +491,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         "STORE-value-to-container mapping from the computed producer, and the raw report shows both guarded paths.",
         report_functions, model,
         {"The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.",
-         "The packed state fact selects container bits [3,6) and survives schema-v39 round-trip.",
+         "The packed state fact selects container bits [3,6) and survives schema-v40 round-trip.",
          "Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits."},
         {"Each branch's STORE operand is the computed INT_OR output, not a copy of the prior LOAD."},
         {"The selected three-bit range is widened into an unsupported whole-byte semantic field.",
@@ -596,21 +596,21 @@ TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
     std::set<std::uint32_t> reaching_store_occurrences;
     std::set<std::uint32_t> reaching_value_occurrences;
     for (const auto& alternative : state_fact->alternatives) {
-        reaching_store_occurrences.insert(alternative.source_operation_occurrence);
-        reaching_value_occurrences.insert(alternative.value_occurrence);
+        reaching_store_occurrences.insert(alternative.sources.front().source_operation_occurrence);
+        reaching_value_occurrences.insert(alternative.sources.front().value_occurrence);
         EXPECT_FALSE(alternative.constant_value);
         EXPECT_NE(alternative.guard, "unknown");
-        EXPECT_EQ(alternative.source_bit_mappings,
+        EXPECT_EQ(alternative.sources.front().source_bit_mappings,
                   (std::vector<SemanticMemoryValueBitMapping>{{{0U, 32U}, {0U, 32U}}}));
-        ASSERT_LT(alternative.source_operation_occurrence, model.occurrences.size());
-        const auto& source_operation_occurrence = model.occurrences[alternative.source_operation_occurrence];
+        ASSERT_LT(alternative.sources.front().source_operation_occurrence, model.occurrences.size());
+        const auto& source_operation_occurrence = model.occurrences[alternative.sources.front().source_operation_occurrence];
         EXPECT_EQ(source_operation_occurrence.function_index, function_index);
         const auto store_operation = std::ranges::find(graph->operations, source_operation_occurrence.local_id,
                                                        &GlobalDfgOperation::id);
         ASSERT_NE(store_operation, graph->operations.end());
         EXPECT_EQ(store_operation->low_pcode.opcode, PcodeOpcode::store);
-        ASSERT_LT(alternative.value_occurrence, model.occurrences.size());
-        const auto& source_value_occurrence = model.occurrences[alternative.value_occurrence];
+        ASSERT_LT(alternative.sources.front().value_occurrence, model.occurrences.size());
+        const auto& source_value_occurrence = model.occurrences[alternative.sources.front().value_occurrence];
         const auto source_value = std::ranges::find(graph->values, source_value_occurrence.local_id,
                                                     &GlobalDfgValue::id);
         ASSERT_NE(source_value, graph->values.end());
@@ -642,7 +642,7 @@ TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
             return fact.access_operation_occurrence == load_occurrence_index && !fact.logical_bits;
         });
     ASSERT_NE(invalid_fact, missing_exact_source_mapping.memory_state_facts.end());
-    invalid_fact->alternatives.front().source_bit_mappings.clear();
+    invalid_fact->alternatives.front().sources.front().source_bit_mappings.clear();
     EXPECT_FALSE(semantic_service->encode_snapshot(missing_exact_source_mapping))
         << "A complete ordinary-byte fact without exact source-bit coverage must fail durable validation.";
 

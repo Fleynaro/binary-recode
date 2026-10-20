@@ -7,8 +7,8 @@ S3.1 stage T0_Unknown: T0 begins with no known candidate and an open remainder. 
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-a8ddaba07d4f4a0ca0e8ec46b0480e9df64d3604c3582b9cb6fa4b965fa3986d` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-9f27ed9b55aee25fb6aac9161a4cbe42d4fb94ea58c8c0b57afef42f020a2b08` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -539,5 +539,5 @@ flowchart LR
 - **call_target_unresolved** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
-- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/O10` / G3 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/O10` / G3 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

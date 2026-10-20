@@ -1288,30 +1288,41 @@ struct SemanticMemoryInvocationRoute final {
     friend bool operator==(const SemanticMemoryInvocationRoute&, const SemanticMemoryInvocationRoute&) = default;
 };
 
-/// Retains one concrete reaching STORE alternative for a value known at a later access point.
-struct SemanticMemoryStateAlternative final {
-    /// STORE operation that introduced this memory version on the represented path.
+/// Retains one STORE source fragment that contributes bytes to a resolved memory alternative.
+/// A memory result assembled from several STOREs contains one source row per STORE mapping; these rows collectively
+/// describe the same path alternative and must never be interpreted as mutually exclusive values.
+struct SemanticMemoryStateSourceFragment final {
+    /// STORE operation that introduced this fragment in the represented memory version.
     std::uint32_t source_operation_occurrence{};
-    /// SSA value written by the source STORE, retained even when constant propagation supplies its bits.
+    /// SSA value consumed by the source STORE, preserved even when constant propagation supplies its bits.
     std::uint32_t value_occurrence{};
-    /// Known zero-extended value bits when every selected byte is constant; absent for nonconstant data.
-    std::optional<std::uint64_t> constant_value;
-    /// Guard returned by the bounded memory resolver for this particular reaching STORE route.
-    std::string guard{"unknown"};
-    /// Typed context of the STORE path, or UINT32_MAX when source-side CFG context is unavailable.
-    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
-    /// Certainty of this alternative after alias and path effects were considered.
-    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
-    /// Exact mapping from STORE-value bit ranges to the byte-addressed memory container, including fragments selected
-    /// from a wider STORE operand. Clients can intersect this with the fact's selected bit mappings to traverse packed
-    /// field contents without treating the STORE's computed producer as an exact copy.
+    /// Typed source-side CFG contexts compatible with this fragment; an empty list means they were unavailable.
+    std::vector<std::uint32_t> context_ids;
+    /// Exact source-value bit intervals mapped to portions of the later access's byte-addressed memory container.
+    /// The union across every source fragment must cover the complete container for a complete fact.
     std::vector<SemanticMemoryValueBitMapping> source_bit_mappings;
-    /// Caller-to-callee route from the queried access toward this STORE, outermost call first.
+
+    /// Compares source identity, compatible contexts, and every mapped source/destination bit interval.
+    friend bool operator==(const SemanticMemoryStateSourceFragment&,
+                           const SemanticMemoryStateSourceFragment&) = default;
+};
+
+/// Retains one concrete reaching memory-path alternative for a later access point.
+struct SemanticMemoryStateAlternative final {
+    /// Known zero-extended bits for the complete queried memory container; absent for nonconstant data.
+    std::optional<std::uint64_t> constant_value;
+    /// Guard returned by the bounded memory resolver for this complete memory path.
+    std::string guard{"unknown"};
+    /// Certainty of this path after alias, call, and control-flow effects were considered.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// STORE origins that collectively supply this path's memory bytes; each row keeps its own source and bit ranges.
+    std::vector<SemanticMemoryStateSourceFragment> sources;
+    /// Caller-to-callee rebase path for this memory result, outermost call first.
     std::vector<SemanticMemoryInvocationRoute> invocation_routes;
     /// False when a guard, base substitution, or no-write callee proof could not be durably rebound.
     bool invocation_routes_complete{};
 
-    /// Compares the stored-value route, invocation substitutions, and their certainty.
+    /// Compares the complete memory-path alternative, its source fragments, route, and certainty.
     friend bool operator==(const SemanticMemoryStateAlternative&, const SemanticMemoryStateAlternative&) = default;
 };
 
@@ -1876,7 +1887,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v27"};
+    std::string rule_set_version{"program-semantic-model.rules.v28"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
@@ -1954,8 +1965,10 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         const auto& fact = model.memory_state_facts[state_index];
         std::set<std::uint32_t> occurrences{fact.access_operation_occurrence};
         for (const auto& alternative : fact.alternatives) {
-            occurrences.insert(alternative.source_operation_occurrence);
-            occurrences.insert(alternative.value_occurrence);
+            for (const auto& source : alternative.sources) {
+                occurrences.insert(source.source_operation_occurrence);
+                occurrences.insert(source.value_occurrence);
+            }
         }
         for (const auto occurrence : occurrences)
             index.memory_state_facts_by_occurrence.push_back(

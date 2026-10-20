@@ -7,8 +7,8 @@ A direct callee stores a 32-bit field at object offset +0x10. After return, the 
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-source-v1` |
-| Model identity | `psm-model-sha256-v20-0fa2a8fa71750d94952468dac4ae1f3ac4c90b92cb8ad9f538009da1753ef218` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-c6c6bd0520d984844cf1b83bc8c25e1e2cda263b8cd9c544095ce3eac223b8a1` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -179,7 +179,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G1 | +0x10 / 4 bytes | `O12 (ordinary_memory_route_caller / op4)` | must value `0x5a6b7c8d` | `O1 (ordinary_memory_route_writer / op2)` = `O7 (ordinary_memory_route_writer / V5)` (`0x5a6b7c8d`) / source bits [0,32) &rarr; memory bits [0,32) / must / guard `target(ordinary_memory_route_writer@ram:8529920) && true` | C1 / `true` | yes |
+| G1 | +0x10 / 4 bytes | `O12 (ordinary_memory_route_caller / op4)` | must value `0x5a6b7c8d` | `O1 (ordinary_memory_route_writer / op2)` = `O7 (ordinary_memory_route_writer / V5)` / contexts C0 / source bits [0,32) &rarr; memory bits [0,32) (`0x5a6b7c8d`) / must / guard `target(ordinary_memory_route_writer@ram:8529920) && true` | C1 / `true` | yes |
 
 ## Interprocedural current-memory routes
 

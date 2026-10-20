@@ -7,8 +7,8 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-3708563afc5a036a56946055575d67edca9ae49d575ffb47c1d8326875e386f6` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-9583ec8aed344d54befcd7ac5ee3fb5bfdcf42ae92a66da6cebe9057e50f6142` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -574,7 +574,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `relocation_virtual_dispatch_caller/O4`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `relative_relocation_virtual_dispatch_caller/O6`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O1` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O3` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O1` / G4 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O3` / G5 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O1` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O3` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O1` / G4 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O3` / G5 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

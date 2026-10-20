@@ -7,8 +7,8 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Item | Value |
 |---|---|
 | Program identity | `packed-endian-projection-v1` |
-| Model identity | `psm-model-sha256-v20-630252935c681c5beeefdf2b3f0ca375a855128819fce855864a348a6b2eb635` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-87406ce2715e7c956e0d7c7bd4af94b309cea7a96cf1e1305a4f72720b188cf5` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

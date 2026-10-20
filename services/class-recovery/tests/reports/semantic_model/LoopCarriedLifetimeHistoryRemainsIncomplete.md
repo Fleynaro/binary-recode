@@ -7,8 +7,8 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v20-86ab4ab922ac61bc735cd980ecad58daee6440e3bf670b769e4850689b8e5b46` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-3fa320c6934f1e09741de72d8b2a0d496ed87ae4b152f4cd33cbc8f8a7f93c01` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -284,5 +284,5 @@ flowchart LR
 - **lifetime_history_join_is_ambiguous** at `loop_carried_lifetime_history/O3` / G0 / context C0: The CFG merge combines paths with different possible lifetime-boundary histories. This field view keeps their observations queryable, but object-instance continuity is unknown.
 - **call_target_unresolved** at `loop_carried_lifetime_history/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `loop_carried_lifetime_history/V1` / context C2: Callee return binding includes an unresolved target, clobber, or execution path.
-- **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O7` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O7` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

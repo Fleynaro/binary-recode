@@ -107,10 +107,13 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v38 value-only model
-  generations and reads schemas v2-v38 independently of source graph residency. Schema v38 persists recursive
-  stack-frame activation ambiguity so alias queries cannot mistake one static function frame for one runtime frame.
-  Schema v37 persists typed caller guard-context handles on interprocedural current-memory route hops; schema v36
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v40 value-only model
+  generations and reads schemas v2-v40 independently of source graph residency. Schema v40 persists multiple
+  STORE source fragments on one current-memory alternative, including each source's value, context, bit mapping, and
+  invocation-route provenance. Schema v39 persists caller guard-field proof links scoped to exact memory-base roots.
+  Schema v38 persists recursive stack-frame activation ambiguity so alias queries cannot mistake one static function
+  frame for one runtime frame. Schema v37 persists typed caller guard-context handles on interprocedural
+  current-memory route hops; schema v36
   persists exact caller and callee byte
   displacements on those routes; schema v35 persists selected packed
   bit ranges on current-memory facts and exact STORE-value-to-byte-container bit mappings for each reaching route.

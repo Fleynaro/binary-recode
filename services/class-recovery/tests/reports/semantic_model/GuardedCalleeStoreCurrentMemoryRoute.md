@@ -7,8 +7,8 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-2f5f579f5123c5329fe36ba92709824603ae13774ca5001d314f7491d0a4ce84` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-b4b52f9a3c300324d4fde16082489f00b0a7c021aa0fd64bde52931e46d472f9` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -233,7 +233,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G1 | +0x4 / 4 bytes | `O8 (guarded_memory_state_caller / op9)` | must value `0x2` | `O28 (guarded_memory_state_writer / op2)` = `O34 (guarded_memory_state_writer / V5)` (`0x2`) / must / guard `((true && value:v4[unique:slot1:4] == const:1:4) && (target(guarded_memory_state_relay@ram:8507392) && target(guarded_memory_state_writer@ram:8509440) && value:v4[unique:slot1:4] == const:1:4))` | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | yes |
+| G1 | +0x4 / 4 bytes | `O8 (guarded_memory_state_caller / op9)` | must value `0x2` | `O28 (guarded_memory_state_writer / op2)` = `O34 (guarded_memory_state_writer / V5)` / contexts C2 (`0x2`) / must / guard `((true && value:v4[unique:slot1:4] == const:1:4) && (target(guarded_memory_state_relay@ram:8507392) && target(guarded_memory_state_writer@ram:8509440) && value:v4[unique:slot1:4] == const:1:4))` | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | yes |
 
 ## Interprocedural current-memory routes
 
@@ -391,5 +391,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `guarded_memory_state_caller/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `guarded_memory_state_caller/O9` / G1 / context C7: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `guarded_memory_state_caller/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_memory_state_caller/O9` / G1 / context C7: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

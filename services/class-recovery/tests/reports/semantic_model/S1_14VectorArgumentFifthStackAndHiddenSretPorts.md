@@ -7,8 +7,8 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v20-7542b8322f8c8dcd0bfa5cee10a63ff440e827434ad147dc88018ea7b558a775` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-238fcc448b644b538ab7bae4fc0cffd8953030a1e3e2f57453f7a24ff4fb29a5` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -855,4 +855,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `s1_14_hidden_sret_callee/O4` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `s1_14_hidden_sret_callee/O4` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

@@ -7,8 +7,8 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-4c9fc77e196965900adb1d742e04da8ba8477e7ae2bffec9102735afa21745ee` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-03679284e1c2b52d203b32f5786ce15eb5a2b72c4d6d7218f9778c76002c056c` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -152,9 +152,9 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x0 / 4 bytes | `O7 (memory_epoch_guard / op8)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
-| G0 | +0x0 / 4 bytes | `O8 (memory_epoch_guard / op9)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
-| G0 | +0x0 / 4 bytes | `O13 (memory_epoch_guard / op14)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` (`0x2`) / must / guard `(value:v6[unique:slot5:4] == const:2:4 && (true && value:v2[unique:slot1:4] == const:1:4))` | C13 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O7 (memory_epoch_guard / op8)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` / contexts C1 (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O8 (memory_epoch_guard / op9)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` / contexts C1 (`0x2`) / must / guard `(true && value:v2[unique:slot1:4] == const:1:4)` | C12 / `(true && value:v2[unique:slot1:4] == const:1:4)` | yes |
+| G0 | +0x0 / 4 bytes | `O13 (memory_epoch_guard / op14)` | must value `0x2` | `O5 (memory_epoch_guard / op6)` = `O29 (memory_epoch_guard / V15)` / contexts C1 (`0x2`) / must / guard `(value:v6[unique:slot5:4] == const:2:4 && (true && value:v2[unique:slot1:4] == const:1:4))` | C13 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | yes |
 
 ## Type-use evidence
 
@@ -371,8 +371,8 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `memory_epoch_guard/O9` / G0 / context C12: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `memory_epoch_guard/O9` / G0 / context C12: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 
 
 ## Reaching STORE source contexts

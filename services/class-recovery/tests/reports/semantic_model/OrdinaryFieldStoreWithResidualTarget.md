@@ -7,8 +7,8 @@ A caller reads a field after a call with one known writer and one unresolved tar
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-residual-v1` |
-| Model identity | `psm-model-sha256-v20-3a27655ffc87862c38952b01a6696ebbea1d9d28c2a6d8a531482ee679514a62` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-f676c0cf2ac8e1dd7ae292643e893f327da394a4d9500e13a74a0e3b1c8f7897` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -179,7 +179,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x10 / 4 bytes | `O3 (ordinary_memory_route_caller / op4)` | partial alternatives | `O17 (ordinary_memory_route_writer / op2)` = `O23 (ordinary_memory_route_writer / V5)` (`0x5a6b7c8d`) / source bits [0,32) &rarr; memory bits [0,32) / may / guard `target(ordinary_memory_route_writer@ram:8534016) && true` | C0 / `true` | no |
+| G0 | +0x10 / 4 bytes | `O3 (ordinary_memory_route_caller / op4)` | partial alternatives | `O17 (ordinary_memory_route_writer / op2)` = `O23 (ordinary_memory_route_writer / V5)` / contexts C1 / source bits [0,32) &rarr; memory bits [0,32) (`0x5a6b7c8d`) / may / guard `target(ordinary_memory_route_writer@ram:8534016) && true` | C0 / `true` | no |
 
 ## Interprocedural current-memory routes
 

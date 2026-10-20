@@ -7,8 +7,8 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-5e1aa32e78b36be34388aeffc4dba72d01713f0b01a4b35bb1f85ac9c217859a` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-b582a7f9acba92e685a9aadb671f69e4839d1cfe665d2609b566dff8e7008ee1` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -745,9 +745,9 @@ flowchart LR
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O7` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_unresolved** at `pool_slot_lifetime_dispatcher/O10`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O16` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `pool_slot_lifetime_dispatcher/O5` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O9` / G3 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O12` / G4 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O14` / G5 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O18` / G6 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O3` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `pool_slot_lifetime_dispatcher/O5` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O9` / G3 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O12` / G4 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O14` / G5 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O18` / G6 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

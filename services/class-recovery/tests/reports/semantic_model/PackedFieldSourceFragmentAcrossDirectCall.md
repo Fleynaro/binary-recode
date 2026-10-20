@@ -7,8 +7,8 @@ The callee writes a qword at object+0x10. The caller reads the upper dword at ob
 | Item | Value |
 |---|---|
 | Program identity | `packed-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v20-d53139d5bbdcdefa6fb23dfa467ac9c8813640761191c87e3501e641dc7cc900` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-ee025441ff5f96713bcb0320ab5731b9068ac5577d2eff8f8833eb08fc3b7b2b` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -184,12 +184,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x14 / 4 bytes | `O3 (packed_interprocedural_memory_reader / op4)` | must value `0x11223344` | `O26 (packed_interprocedural_memory_writer / op2)` = `O32 (packed_interprocedural_memory_writer / V5)` (`0x11223344`) / source bits [32,64) &rarr; memory bits [0,32) / must / guard `target(packed_interprocedural_memory_writer@ram:8546304) && true` | C0 / `true` | yes |
-| G0 | +0x14 / 4 bytes | `O3 (packed_interprocedural_memory_reader / op4)` | must value `0x11223344` | `O26 (packed_interprocedural_memory_writer / op2)` = `O32 (packed_interprocedural_memory_writer / V5)` (`0x11223344`) / must / guard `target(packed_interprocedural_memory_writer@ram:8546304) && true` | C0 / `true` | yes |
+| G0 | +0x14 / 4 bytes | `O3 (packed_interprocedural_memory_reader / op4)` | must value `0x11223344` | `O26 (packed_interprocedural_memory_writer / op2)` = `O32 (packed_interprocedural_memory_writer / V5)` / contexts C1 / source bits [32,64) &rarr; memory bits [0,32) (`0x11223344`) / must / guard `target(packed_interprocedural_memory_writer@ram:8546304) && true` | C0 / `true` | yes |
+| G0 | +0x14 / 4 bytes | `O3 (packed_interprocedural_memory_reader / op4)` | must value `0x11223344` | `O26 (packed_interprocedural_memory_writer / op2)` = `O32 (packed_interprocedural_memory_writer / V5)` / contexts C1 (`0x11223344`) / must / guard `target(packed_interprocedural_memory_writer@ram:8546304) && true` | C0 / `true` | yes |
 
 ## Packed current-memory bit routes
 
-Each row intersects the selected field bits with exact STORE-value-to-memory-container bit maps. The STORE operand may itself be a computed read-modify-write result; this table identifies only which bits that operand supplies to memory and does not relabel its producer as a copy. A complete packed row has an exact source map for every retained route and no unresolved memory remainder.
+Each source row intersects selected field bits with that STORE's exact value-to-memory bit maps. The STORE operand may itself be a computed read-modify-write result; this table identifies only which bits that operand supplies to memory and does not relabel its producer as a copy. A complete alternative can contain several source rows that jointly cover one memory container.
 
 | Object byte offset | Selected field mapping | Access | Reaching STORE | Stored value | STORE value bits to container bits | Guard | Complete |
 |---:|---|---|---|---|---|---|---|

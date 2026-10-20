@@ -7,8 +7,8 @@ Two mutually exclusive branches store different computed dwords to the same ordi
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-current-memory-source-v1` |
-| Model identity | `psm-model-sha256-v20-13992d1e7fe6e9a8cbad799ba1b6b757d6ce3819d31ba785835d1b4837dd495b` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-3babf577e674e6bb76ba8ea06d22ec8c6b32abbcccbbfb4f54f5dcff694d661a` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -148,7 +148,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x18 / 4 bytes | `O9 (ordinary_memory_state_source / op10)` | complete alternatives | `O7 (ordinary_memory_state_source / op8)` = `O14 (ordinary_memory_state_source / V4)` / source bits [0,32) &rarr; memory bits [0,32) / may / guard `(true && register:0:4 != const:0:4)`<br>`O4 (ordinary_memory_state_source / op5)` = `O13 (ordinary_memory_state_source / V3)` / source bits [0,32) &rarr; memory bits [0,32) / may / guard `(true && register:0:4 == const:0:4)` | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | yes |
+| G0 | +0x18 / 4 bytes | `O9 (ordinary_memory_state_source / op10)` | complete alternatives | `O7 (ordinary_memory_state_source / op8)` = `O14 (ordinary_memory_state_source / V4)` / contexts C1 / source bits [0,32) &rarr; memory bits [0,32) / may / guard `(true && register:0:4 != const:0:4)`<br>`O4 (ordinary_memory_state_source / op5)` = `O13 (ordinary_memory_state_source / V3)` / contexts C0 / source bits [0,32) &rarr; memory bits [0,32) / may / guard `(true && register:0:4 == const:0:4)` | C2 / `((true && register:0:4 != const:0:4) &#124;&#124; (true && register:0:4 == const:0:4))` | yes |
 
 ## Type-use evidence
 

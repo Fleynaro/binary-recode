@@ -7,8 +7,8 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v20-85a6a4d972dcb28c1f1461e4fb148c7681a6f29250f104e560cb4a7fef97ae73` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-f8059b100d9d03016075a7aa1dfd4df7a54fbad9caa3a81e64c3680d5f4c1580` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -447,4 +447,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **unknown_call_or_memory_history** at `fx_relay_user/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `fx_relay_user/O3` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

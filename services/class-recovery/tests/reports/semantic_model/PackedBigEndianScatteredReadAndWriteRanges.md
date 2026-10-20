@@ -7,8 +7,8 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-scatter-v1` |
-| Model identity | `psm-model-sha256-v20-cd6c7cb589e2d185a895ae4e7ac18c130c40e6e63b8cec0686b793bceb1eb7c4` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-83bbba83cdb03933f0691dd30cdf8c22fb4487fdea8bf2da51c05fafdf539a66` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -289,6 +289,6 @@ flowchart LR
 ## Unresolved frontiers
 
 - **unmodeled_dependency_relation** at `big_endian_scattered_field_update/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
-- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [4,8): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [8,12): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [4,8): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [8,12): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.

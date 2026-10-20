@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v20-c5dfc85e595f99181ed852a02192d98e1916a038735bf61a6f2c392380787fbc` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-d6c80196ae45f34b37f7e1b043a112a1b9a2f59213de4c7cf489b46e3e79daae` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -545,7 +545,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `dispatch_view_b/O5` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `dispatch_view_a/O5` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `dispatch_view_b/O1` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `dispatch_view_b/O3` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `dispatch_view_a/O1` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `dispatch_view_a/O3` / G4 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_b/O1` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_b/O3` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_a/O1` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_a/O3` / G4 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

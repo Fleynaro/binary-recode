@@ -7,8 +7,8 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v20-856536639a7ecd9ab92952876753e1f1d59e1e4c8d6325a878e2971e58e8d48d` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-09d926425ff8d8597c1f55999331bc8f54d4602ead1952b019c6131bcdd05a47` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -527,6 +527,6 @@ flowchart LR
 
 - **call_target_residual_unknown** at `virtual_slot_dispatch_machine/O6` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `ordinary_callback_dispatch_machine/O4` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O5` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `ordinary_callback_dispatch_machine/O3` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O3` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O5` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `ordinary_callback_dispatch_machine/O3` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

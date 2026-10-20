@@ -7,8 +7,8 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v20-722590a96338ce39b3a39a50cd57dedebe9a02b387d128706aa0b50bb57966b7` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-ef9f94e54f8792f0b33ca86cf61a51b60e334ae8bff729c327bc6e51bda400c7` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -529,5 +529,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `hidden_sret_receiver_callee/O4` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `hidden_sret_receiver_caller/O7` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `hidden_sret_receiver_callee/O4` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `hidden_sret_receiver_caller/O7` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

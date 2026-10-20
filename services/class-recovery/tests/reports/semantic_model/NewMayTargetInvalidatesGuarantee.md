@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v20-24c8af3d1cdde046d95aad6973a5f5aab78cebaf6c0a22714be9883f3c0709f5` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-bb5a73805688e81d276b6b2cd18021bb1fb2dd8e1ba3ba494d88d09005bb8acd` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -576,7 +576,7 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `late_may_target_driver/O13`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `late_may_target_driver/O13`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `late_may_target_driver/V1` / context C11 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
-- **unknown_memory_endianness** at `late_may_target_driver/O3` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `late_may_target_driver/O7` / G3 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `late_may_target_driver/O20` / G4 / context C4: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `late_may_target_driver/O22` / G5 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `late_may_target_driver/O3` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `late_may_target_driver/O7` / G3 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `late_may_target_driver/O20` / G4 / context C4: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `late_may_target_driver/O22` / G5 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

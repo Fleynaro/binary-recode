@@ -7,8 +7,8 @@ A reader calls a forwarding helper, which calls a leaf writer. The reader then l
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-transitive-call-field-v1` |
-| Model identity | `psm-model-sha256-v20-81f4746c1384c193c65f6aa90188dd5c0e96fb197d175ff63e9fa350cc73c697` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-d66f17a80c0806f931aa37f207ae522d1349d2ab2c8c5612a47cef0edd457abf` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -218,7 +218,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x10 / 4 bytes | `O7 (ordinary_transitive_memory_reader / op4)` | must value `0x4c3b2a19` | `O21 (ordinary_transitive_memory_writer / op2)` = `O27 (ordinary_transitive_memory_writer / V5)` (`0x4c3b2a19`) / source bits [0,32) &rarr; memory bits [0,32) / must / guard `target(ordinary_transitive_memory_relay@ram:8538112) && target(ordinary_transitive_memory_writer@ram:8540160) && true` | C0 / `true` | yes |
+| G0 | +0x10 / 4 bytes | `O7 (ordinary_transitive_memory_reader / op4)` | must value `0x4c3b2a19` | `O21 (ordinary_transitive_memory_writer / op2)` = `O27 (ordinary_transitive_memory_writer / V5)` / contexts C1 / source bits [0,32) &rarr; memory bits [0,32) (`0x4c3b2a19`) / must / guard `target(ordinary_transitive_memory_relay@ram:8538112) && target(ordinary_transitive_memory_writer@ram:8540160) && true` | C0 / `true` | yes |
 
 ## Interprocedural current-memory routes
 

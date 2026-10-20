@@ -7,8 +7,8 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Item | Value |
 |---|---|
 | Program identity | `wide-word-copy-subpiece-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-d35a77b4e10d70eed34ca31859636a41d1e1e33d677659e0db1b63ab9f876a86` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-7d9e9ff56555a50fec00a6ae2191c39e214d7d9eef7573489a8e8d75f3fae37b` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -147,7 +147,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G0 | +0x1c / 4 bytes | `O10 (wide_word_copy_and_subpiece / op11)` | complete alternatives | `O7 (wide_word_copy_and_subpiece / op8)` = `O13 (wide_word_copy_and_subpiece / V2)` / source bits [32,64) &rarr; memory bits [0,32) / must / guard `true` | C0 / `true` | yes |
+| G0 | +0x1c / 4 bytes | `O10 (wide_word_copy_and_subpiece / op11)` | complete alternatives | `O7 (wide_word_copy_and_subpiece / op8)` = `O13 (wide_word_copy_and_subpiece / V2)` / contexts C0 / source bits [32,64) &rarr; memory bits [0,32) / must / guard `true` | C0 / `true` | yes |
 
 ## Type-use evidence
 

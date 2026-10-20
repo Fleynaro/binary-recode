@@ -1644,25 +1644,37 @@ export [[nodiscard]] std::string render_semantic_model_report(
             if (alternative_index != 0U)
                 output << "<br>";
             const auto& alternative = fact.alternatives[alternative_index];
-            output << "`" << escape_markdown_table_cell(semantic_occurrence_label(
-                               model, functions, alternative.source_operation_occurrence))
-                   << "` = `" << escape_markdown_table_cell(semantic_occurrence_label(
-                                   model, functions, alternative.value_occurrence)) << "`";
-            if (alternative.constant_value)
-                output << " (`0x" << std::format("{:x}", *alternative.constant_value) << "`)";
-            // Keep whole-byte provenance visible inline; packed facts have a dedicated per-bit route table below.
-            if (!fact.logical_bits && fact.bit_mappings.empty() && !alternative.source_bit_mappings.empty()) {
-                output << " / ";
-                for (std::size_t mapping_index = 0U;
-                     mapping_index < alternative.source_bit_mappings.size(); ++mapping_index) {
-                    if (mapping_index != 0U)
-                        output << ", ";
-                    const auto& mapping = alternative.source_bit_mappings[mapping_index];
-                    output << "source bits [" << mapping.source_value_bits.begin_bit << ","
-                           << mapping.source_value_bits.end_bit << ") &rarr; memory bits ["
-                           << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit << ")";
+            for (std::size_t source_index = 0U; source_index < alternative.sources.size(); ++source_index) {
+                if (source_index != 0U)
+                    output << "<br>";
+                const auto& source = alternative.sources[source_index];
+                output << "`" << escape_markdown_table_cell(semantic_occurrence_label(
+                                   model, functions, source.source_operation_occurrence))
+                       << "` = `" << escape_markdown_table_cell(semantic_occurrence_label(
+                                       model, functions, source.value_occurrence)) << "`";
+                if (!source.context_ids.empty()) {
+                    output << " / contexts ";
+                    for (std::size_t context_index = 0U; context_index < source.context_ids.size(); ++context_index) {
+                        if (context_index != 0U)
+                            output << ", ";
+                        output << "C" << source.context_ids[context_index];
+                    }
+                }
+                if (!fact.logical_bits && fact.bit_mappings.empty() && !source.source_bit_mappings.empty()) {
+                    output << " / ";
+                    for (std::size_t mapping_index = 0U;
+                         mapping_index < source.source_bit_mappings.size(); ++mapping_index) {
+                        if (mapping_index != 0U)
+                            output << ", ";
+                        const auto& mapping = source.source_bit_mappings[mapping_index];
+                        output << "source bits [" << mapping.source_value_bits.begin_bit << ","
+                               << mapping.source_value_bits.end_bit << ") &rarr; memory bits ["
+                               << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit << ")";
+                    }
                 }
             }
+            if (alternative.constant_value)
+                output << " (`0x" << std::format("{:x}", *alternative.constant_value) << "`)";
             output << " / " << strength_name(alternative.strength) << " / guard `"
                    << escape_markdown_table_cell(alternative.guard) << "`";
         }
@@ -1683,10 +1695,10 @@ export [[nodiscard]] std::string render_semantic_model_report(
         });
     if (has_packed_memory_state) {
         output << "\n## Packed current-memory bit routes\n\n"
-                  "Each row intersects the selected field bits with exact STORE-value-to-memory-container bit maps. "
+                  "Each source row intersects selected field bits with that STORE's exact value-to-memory bit maps. "
                   "The STORE operand may itself be a computed read-modify-write result; this table identifies only "
                   "which bits that operand supplies to memory and does not relabel its producer as a copy. A complete "
-                  "packed row has an exact source map for every retained route and no unresolved memory remainder.\n\n"
+                  "alternative can contain several source rows that jointly cover one memory container.\n\n"
                   "| Object byte offset | Selected field mapping | Access | Reaching STORE | Stored value | "
                   "STORE value bits to container bits | Guard | Complete |\n"
                   "|---:|---|---|---|---|---|---|---|\n";
@@ -1706,31 +1718,34 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                     std::to_string(mapping.memory_bits.end_bit) + ")";
             }
             for (const auto& alternative : fact.alternatives) {
-                output << "| +0x" << std::format("{:x}", fact.byte_offset) << " / "
-                       << fact.access_width_bytes << " bytes | " << selected_mapping << " | `"
-                       << escape_markdown_table_cell(semantic_occurrence_label(
-                              model, functions, fact.access_operation_occurrence))
-                       << "` | `"
-                       << escape_markdown_table_cell(semantic_occurrence_label(
-                              model, functions, alternative.source_operation_occurrence))
-                       << "` | `"
-                       << escape_markdown_table_cell(semantic_occurrence_label(
-                              model, functions, alternative.value_occurrence))
-                       << "` | ";
-                if (alternative.source_bit_mappings.empty()) {
-                    output << "unresolved";
-                } else {
-                    for (std::size_t map_index = 0U; map_index < alternative.source_bit_mappings.size(); ++map_index) {
-                        if (map_index != 0U)
-                            output << "<br>";
-                        const auto& mapping = alternative.source_bit_mappings[map_index];
-                        output << "value [" << mapping.source_value_bits.begin_bit << ","
-                               << mapping.source_value_bits.end_bit << ") &rarr; container ["
-                               << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit << ")";
+                for (const auto& source : alternative.sources) {
+                    output << "| +0x" << std::format("{:x}", fact.byte_offset) << " / "
+                           << fact.access_width_bytes << " bytes | " << selected_mapping << " | `"
+                           << escape_markdown_table_cell(semantic_occurrence_label(
+                                  model, functions, fact.access_operation_occurrence))
+                           << "` | `"
+                           << escape_markdown_table_cell(semantic_occurrence_label(
+                                  model, functions, source.source_operation_occurrence))
+                           << "` | `"
+                           << escape_markdown_table_cell(semantic_occurrence_label(
+                                  model, functions, source.value_occurrence))
+                           << "` | ";
+                    if (source.source_bit_mappings.empty()) {
+                        output << "unresolved";
+                    } else {
+                        for (std::size_t map_index = 0U;
+                             map_index < source.source_bit_mappings.size(); ++map_index) {
+                            if (map_index != 0U)
+                                output << "<br>";
+                            const auto& mapping = source.source_bit_mappings[map_index];
+                            output << "value [" << mapping.source_value_bits.begin_bit << ","
+                                   << mapping.source_value_bits.end_bit << ") &rarr; container ["
+                                   << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit << ")";
+                        }
                     }
+                    output << " | `" << escape_markdown_table_cell(alternative.guard) << "` | "
+                           << (fact.complete ? "yes" : "no") << " |\n";
                 }
-                output << " | `" << escape_markdown_table_cell(alternative.guard) << "` | "
-                       << (fact.complete ? "yes" : "no") << " |\n";
             }
         }
     }
@@ -1761,6 +1776,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
             return storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
                    std::to_string(storage.size);
         };
+        const auto memory_source_labels = [&](const SemanticMemoryStateAlternative& alternative) {
+            std::string labels;
+            for (std::size_t source_index = 0U; source_index < alternative.sources.size(); ++source_index) {
+                if (source_index != 0U)
+                    labels += "<br>";
+                labels += semantic_occurrence_label(
+                    model, functions, alternative.sources[source_index].source_operation_occurrence);
+            }
+            return labels.empty() ? std::string{"unresolved source"} : labels;
+        };
         for (const auto& fact : model.memory_state_facts) {
             for (const auto& alternative : fact.alternatives) {
                 for (const auto& route : alternative.invocation_routes) {
@@ -1768,8 +1793,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                            << escape_markdown_table_cell(semantic_occurrence_label(
                                   model, functions, fact.access_operation_occurrence))
                            << "` | `"
-                           << escape_markdown_table_cell(semantic_occurrence_label(
-                                  model, functions, alternative.source_operation_occurrence))
+                           << escape_markdown_table_cell(memory_source_labels(alternative))
                            << "` | `";
                     if (route.call_occurrence)
                         output << escape_markdown_table_cell(semantic_occurrence_label(
@@ -3401,10 +3425,18 @@ guarded_callee_memory_state_fixture(
 }
 
 /// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
-/// @param snapshot Deterministic schema-v39 JSON emitted by the current encoder, or an older snapshot passed through
+/// @param snapshot Deterministic schema-v40 JSON emitted by the current encoder, or an older snapshot passed through
 ///        by a chained migration helper. This fixture only downgrades models with no memory-state facts.
 /// @return Schema-v31 bytes without fabricated bit-coordinate mappings or address offsets, or no value for malformed metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
+    constexpr std::string_view schema_v40_marker{"\"schema\":40"};
+    if (const auto current_schema = snapshot.find(schema_v40_marker); current_schema != std::string::npos) {
+        // The legacy migration fixture has no memory-state facts, so the new source-fragment array needs no lossy
+        // conversion before the older schema and rule-set downgrade chain begins.
+        if (snapshot.find("\"memory_state_facts\":[]") == std::string::npos)
+            return std::nullopt;
+        snapshot.replace(current_schema, schema_v40_marker.size(), "\"schema\":39");
+    }
     constexpr std::string_view schema_v39_marker{"\"schema\":39"};
     if (const auto current_schema = snapshot.find(schema_v39_marker); current_schema != std::string::npos) {
         // Schema v39 adds caller guard-field bindings; the empty-state migration fixture has no route rows to strip.
@@ -3478,8 +3510,15 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         "\"rule_set_version\":\"program-semantic-model.rules.v26\""};
     constexpr std::string_view latest_rules_marker_v27{
         "\"rule_set_version\":\"program-semantic-model.rules.v27\""};
-    // Rule v27 changes caller-guard projection semantics while keeping the persisted schema at v39. Downgrade the
-    // vocabulary separately from the schema so this compatibility fixture still reaches its schema-v31 boundary.
+    constexpr std::string_view latest_rules_marker_v28{
+        "\"rule_set_version\":\"program-semantic-model.rules.v28\""};
+    // Rule v28 changes one memory alternative from a singular STORE source to a fragment set. This fixture has no
+    // memory-state rows, so it can safely exercise the historical chain after restoring its v27 identity vocabulary.
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v28); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v28.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v27\"");
+    // Rule v27 changes caller-guard projection semantics, while v28 changes memory-state source shape. Downgrade each
+    // vocabulary independently from the schema so this fixture reaches its historical schema-v31 boundary.
     if (const auto rules_marker = snapshot.find(latest_rules_marker_v27); rules_marker != std::string::npos)
         snapshot.replace(rules_marker, latest_rules_marker_v27.size(),
                          "\"rule_set_version\":\"program-semantic-model.rules.v26\"");
@@ -4535,10 +4574,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v27\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v28\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v27\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v28\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -4668,7 +4707,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4958,7 +4997,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -5107,7 +5146,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -5296,7 +5335,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -5576,7 +5615,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -6142,7 +6181,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -6238,7 +6277,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -6886,7 +6925,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -7057,7 +7096,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
     ASSERT_TRUE(callee_store_occurrence);
     const auto routed_alternative = std::ranges::find_if(state_fact->alternatives,
         [&](const SemanticMemoryStateAlternative& alternative) {
-            return alternative.source_operation_occurrence == *callee_store_occurrence;
+            return alternative.sources.front().source_operation_occurrence == *callee_store_occurrence;
         });
     ASSERT_NE(routed_alternative, state_fact->alternatives.end());
     ASSERT_TRUE(routed_alternative->invocation_routes_complete);
@@ -7114,7 +7153,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
@@ -7124,7 +7163,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
     ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
     const auto decoded_alternative = std::ranges::find_if(decoded_fact->alternatives,
         [&](const SemanticMemoryStateAlternative& alternative) {
-            return alternative.source_operation_occurrence == *callee_store_occurrence;
+            return alternative.sources.front().source_operation_occurrence == *callee_store_occurrence;
         });
     ASSERT_NE(decoded_alternative, decoded_fact->alternatives.end());
     EXPECT_EQ(*decoded_alternative, *routed_alternative)
@@ -7347,7 +7386,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -7482,7 +7521,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":40"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -7788,7 +7827,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":40"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -10716,7 +10755,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":39"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":40"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

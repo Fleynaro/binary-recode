@@ -7,8 +7,8 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v20-59ab382611ee4a6045597f8566dbf8109103b597a966c2c8054b8957fc72b461` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-3d840bd2038e910c97b94b6b7e382445db4da35f7a40d39dd1f36864ce2eb0db` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -473,5 +473,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `callback_registry_consumer/O5` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `callback_registry_consumer/O1` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `callback_registry_consumer/O3` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `callback_registry_consumer/O1` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `callback_registry_consumer/O3` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

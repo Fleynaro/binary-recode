@@ -7,8 +7,8 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v20-cb18ff70cc2d2d93db7cfa485a0db72dc257a66e260b0801aba3f2d27c77d260` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-dc9f8a54d7746763d9ee5972af365d950e4228c596c058cc7ae04fa73d06ea52` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -624,7 +624,7 @@ flowchart LR
 
 - **atomic_memory_access** at `atomic_tag_store/V10` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **volatile_memory_access** at `volatile_tag_store/V10` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `atomic_tag_store/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **atomic_memory_access** at `atomic_tag_store/O9` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `volatile_tag_store/O2` / G1 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **volatile_memory_access** at `volatile_tag_store/O9` / G1 / context C4: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `atomic_tag_store/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **atomic_memory_access** at `atomic_tag_store/O9` / G0 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `volatile_tag_store/O2` / G1 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **volatile_memory_access** at `volatile_tag_store/O9` / G1 / context C4: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

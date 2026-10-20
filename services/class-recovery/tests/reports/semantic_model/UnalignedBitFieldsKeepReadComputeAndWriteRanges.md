@@ -7,8 +7,8 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v20-cb57cc89ea6d0789d3564aa390e7960cc1b62374459b2c14f1547da065682366` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-dc4cc49581edaefb88be7955a4273de7ea0d7f51f31112be5fa92423a9ad47c4` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -369,7 +369,7 @@ flowchart LR
 ## Unresolved frontiers
 
 - **unmodeled_dependency_relation** at `unaligned_bit_fields/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
-- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [10,16): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [3,10): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [0,3): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [10,16): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [3,10): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [0,3): No proven set of local or interprocedural STORE fragments could be mapped exactly to the packed LOAD container.

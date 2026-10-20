@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 39U},
+    Json root{{"schema", 40U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -805,6 +805,17 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     for (const auto& fact : model.memory_state_facts) {
         Json alternatives = Json::array();
         for (const auto& alternative : fact.alternatives) {
+            Json sources = Json::array();
+            for (const auto& source : alternative.sources) {
+                Json contexts = Json::array();
+                for (const auto context_id : source.context_ids)
+                    contexts.push_back(context_id);
+                sources.push_back(Json{{"operation", source.source_operation_occurrence},
+                                       {"value", source.value_occurrence},
+                                       {"contexts", std::move(contexts)},
+                                       {"source_bit_mappings",
+                                        encode_memory_bit_mappings(source.source_bit_mappings)}});
+            }
             Json invocation_routes = Json::array();
             for (const auto& route : alternative.invocation_routes)
                 invocation_routes.push_back(Json{{"call", route.call_occurrence
@@ -836,15 +847,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                       return bindings;
                                                   }()},
                                                   {"complete", route.binding_complete}});
-            alternatives.push_back(Json{{"source_operation", alternative.source_operation_occurrence},
-                                        {"value", alternative.value_occurrence},
+            alternatives.push_back(Json{{"sources", std::move(sources)},
                                         {"constant", alternative.constant_value
                                              ? Json(*alternative.constant_value) : Json(nullptr)},
                                         {"guard", alternative.guard},
-                                        {"context", alternative.context_id},
                                         {"strength", std::to_underlying(alternative.strength)},
-                                        {"source_bit_mappings",
-                                         encode_memory_bit_mappings(alternative.source_bit_mappings)},
                                         {"invocation_routes", std::move(invocation_routes)},
                                         {"invocation_routes_complete", alternative.invocation_routes_complete}});
         }
@@ -1785,14 +1792,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             const auto access_function = fact.access_operation_occurrence < model.occurrences.size()
                                              ? model.occurrences[fact.access_operation_occurrence].function_index
                                              : std::numeric_limits<std::uint32_t>::max();
-            const auto source_function = alternative.source_operation_occurrence < model.occurrences.size()
-                                             ? model.occurrences[alternative.source_operation_occurrence].function_index
-                                             : std::numeric_limits<std::uint32_t>::max();
-            const auto value_function = alternative.value_occurrence < model.occurrences.size()
-                                            ? model.occurrences[alternative.value_occurrence].function_index
-                                            : std::numeric_limits<std::uint32_t>::max();
-            const bool same_function_route = source_function == access_function &&
-                                              value_function == access_function;
+            std::set<std::uint32_t> remote_source_functions;
+            bool every_source_has_valid_route = !alternative.sources.empty();
             const bool invocation_route_reaches_source = alternative.invocation_routes_complete &&
                 !alternative.invocation_routes.empty() &&
                 std::ranges::all_of(alternative.invocation_routes,
@@ -1810,12 +1811,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         route.caller_memory_base->size == route.callee_memory_base->size;
                     return exact_base_binding;
                 });
-            // A memory-state alternative may be introduced by a callee STORE, but its source operation and written
-            // SSA value must still belong to that same callee. A canonical call-argument relation or a complete
-            // exact memory-base route is the durable bridge back to the object view that owns the later access.
-            const bool cross_function_route = source_function != access_function &&
-                source_function == value_function &&
-                (invocation_route_reaches_source || std::ranges::any_of(model.relations,
+            // A memory alternative can combine caller and callee STOREs. Each source stays in its own function and
+            // must independently connect to the access through a durable call relation or the shared exact route.
+            for (const auto& source : alternative.sources) {
+                const auto source_function = source.source_operation_occurrence < model.occurrences.size()
+                    ? model.occurrences[source.source_operation_occurrence].function_index
+                    : std::numeric_limits<std::uint32_t>::max();
+                const auto value_function = source.value_occurrence < model.occurrences.size()
+                    ? model.occurrences[source.value_occurrence].function_index
+                    : std::numeric_limits<std::uint32_t>::max();
+                const bool source_handles_valid =
+                    source.source_operation_occurrence < model.occurrences.size() &&
+                    source.value_occurrence < model.occurrences.size() &&
+                    model.occurrences[source.source_operation_occurrence].kind == SemanticNodeKind::operation &&
+                    model.occurrences[source.value_occurrence].kind == SemanticNodeKind::value;
+                const bool source_contexts_valid = std::ranges::all_of(source.context_ids, [&](std::uint32_t context) {
+                    return context < model.contexts.size() && model.contexts[context].function_index == source_function;
+                });
+                const bool same_function_source = source_function == access_function &&
+                                                  value_function == access_function;
+                const bool cross_function_source = source_function != access_function &&
+                    source_function == value_function &&
+                    (invocation_route_reaches_source || std::ranges::any_of(model.relations,
                     [&](const SemanticRelationFact& relation) {
                     if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
                         relation.source_occurrence >= model.occurrences.size() ||
@@ -1837,21 +1854,43 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                            std::ranges::find(selected_targets->candidate_function_indexes, source_function) !=
                                selected_targets->candidate_function_indexes.end();
                 }));
-            // Pre-context snapshots carry only text, so the sentinel remains valid without fabricating a route.
-            const bool has_store_context = alternative.context_id != std::numeric_limits<std::uint32_t>::max();
-            const bool valid_store_context = !has_store_context || alternative.context_id < model.contexts.size();
-            const bool store_context_matches_source = !has_store_context ||
-                (valid_store_context && model.contexts[alternative.context_id].function_index == source_function);
-            if (alternative.source_operation_occurrence >= model.occurrences.size() ||
-                alternative.value_occurrence >= model.occurrences.size() || alternative.guard.empty() ||
-                !valid_store_context || !store_context_matches_source ||
+                every_source_has_valid_route = every_source_has_valid_route && source_handles_valid &&
+                    source_contexts_valid && (same_function_source || cross_function_source);
+                if (source_function != access_function && source_function < model.functions.size())
+                    remote_source_functions.insert(source_function);
+                if (!valid_memory_bit_mappings(source.source_bit_mappings, fact.access_width_bytes))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic memory-state source-bit route is invalid"));
+            }
+            // A linear invocation route may contain STORE origins in intermediate functions and one terminal writer.
+            // Reconstruct that endpoint from route-call owners so valid multi-function compositions survive reload.
+            std::set<std::uint32_t> route_caller_functions;
+            for (const auto& route : alternative.invocation_routes)
+                if (route.call_occurrence && *route.call_occurrence < model.occurrences.size())
+                    route_caller_functions.insert(
+                        model.occurrences[*route.call_occurrence].function_index);
+            std::set<std::uint32_t> terminal_source_candidates;
+            for (const auto source_function : remote_source_functions)
+                if (!route_caller_functions.contains(source_function))
+                    terminal_source_candidates.insert(source_function);
+            const auto terminal_source_function = terminal_source_candidates.size() == 1U
+                ? *terminal_source_candidates.begin()
+                : remote_source_functions.size() == 1U ? *remote_source_functions.begin()
+                                                       : std::numeric_limits<std::uint32_t>::max();
+            const bool remote_sources_follow_route = std::ranges::all_of(
+                remote_source_functions, [&](std::uint32_t source_function) {
+                    return route_caller_functions.contains(source_function) ||
+                           source_function == terminal_source_function;
+                });
+            if (alternative.guard.empty() || alternative.sources.empty() ||
                 std::to_underlying(alternative.strength) >
-                    std::to_underlying(SemanticEvidenceStrength::unknown) ||
-                model.occurrences[alternative.source_operation_occurrence].kind != SemanticNodeKind::operation ||
-                model.occurrences[alternative.value_occurrence].kind != SemanticNodeKind::value ||
-                (!same_function_route && !cross_function_route))
+                    std::to_underlying(SemanticEvidenceStrength::unknown) || !every_source_has_valid_route)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state alternative has invalid provenance"));
+            const bool same_function_route = remote_source_functions.empty();
+            const auto source_function = remote_source_functions.size() == 1U
+                ? *remote_source_functions.begin()
+                : remote_source_functions.empty() ? access_function : terminal_source_function;
             bool invocation_bindings_valid = true;
             for (std::size_t route_index = 0U;
                  route_index < alternative.invocation_routes.size(); ++route_index) {
@@ -1910,7 +1949,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v27" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v28" ||
+                        model.rule_set_version == "program-semantic-model.rules.v27" ||
                         model.rule_set_version == "program-semantic-model.rules.v26") {
                         const auto full_width = route.caller_memory_base &&
                             route.caller_memory_base->size <= std::numeric_limits<std::uint64_t>::max() / 8U
@@ -2006,6 +2046,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 }
             }
             if (!invocation_bindings_valid ||
+                (alternative.invocation_routes_complete && !remote_sources_follow_route) ||
                 (alternative.invocation_routes_complete &&
                  ((alternative.invocation_routes.empty() && source_function != access_function) ||
                   std::ranges::any_of(alternative.invocation_routes,
@@ -2014,32 +2055,33 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                       }))))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state invocation route is invalid"));
-            if (!valid_memory_bit_mappings(alternative.source_bit_mappings, fact.access_width_bytes))
+            std::vector<SemanticBitRange> supplied_memory_ranges;
+            for (const auto& source : alternative.sources)
+                for (const auto& mapping : source.source_bit_mappings)
+                    supplied_memory_ranges.push_back(mapping.memory_bits);
+            std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
+                                                         const SemanticBitRange& right) {
+                return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
+            });
+            auto covered_through = 0U;
+            bool non_overlapping_ranges = true;
+            for (const auto& supplied : supplied_memory_ranges) {
+                if (supplied.begin_bit < covered_through) {
+                    non_overlapping_ranges = false;
+                    break;
+                }
+                if (supplied.begin_bit > covered_through)
+                    break;
+                covered_through = supplied.end_bit;
+            }
+            if (!non_overlapping_ranges)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic memory-state source-bit route is invalid"));
+                                                   "Composed memory-state source fragments overlap"));
             if (!packed_field_state) {
                 // Whole-byte facts may describe different exact values on separate CFG routes. Require each route to
                 // cover the complete memory container instead of requiring all alternatives to collapse to one
                 // constant; computed STORE operands stay represented by their actual SSA source occurrence.
-                std::vector<SemanticBitRange> supplied_memory_ranges;
-                supplied_memory_ranges.reserve(alternative.source_bit_mappings.size());
-                for (const auto& mapping : alternative.source_bit_mappings)
-                    supplied_memory_ranges.push_back(mapping.memory_bits);
-                std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
-                                                             const SemanticBitRange& right) {
-                    return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
-                });
                 const auto container_bits = static_cast<std::uint32_t>(fact.access_width_bytes * 8U);
-                auto covered_through = 0U;
-                for (const auto& supplied : supplied_memory_ranges) {
-                    if (supplied.end_bit <= covered_through)
-                        continue;
-                    if (supplied.begin_bit > covered_through)
-                        break;
-                    covered_through = std::max(covered_through, supplied.end_bit);
-                    if (covered_through >= container_bits)
-                        break;
-                }
                 // The fact-level must strength proves that these alternatives exhaust the modeled state; an
                 // individual branch/source route may still be MAY when the resolver retains alias uncertainty.
                 all_byte_source_routes_mapped = all_byte_source_routes_mapped && covered_through >= container_bits;
@@ -2048,14 +2090,6 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 // A selected field interval can cross several STORE fragments (for example, a big-endian word
                 // assembled from byte stores). Prove coverage over their union so schema validation accepts complete
                 // fragmented routes without requiring one mapping to span the entire field.
-                std::vector<SemanticBitRange> supplied_memory_ranges;
-                supplied_memory_ranges.reserve(alternative.source_bit_mappings.size());
-                for (const auto& mapping : alternative.source_bit_mappings)
-                    supplied_memory_ranges.push_back(mapping.memory_bits);
-                std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
-                                                             const SemanticBitRange& right) {
-                    return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
-                });
                 for (const auto& selected : selected_memory_ranges) {
                     auto covered_through = selected.begin_bit;
                     for (const auto& supplied : supplied_memory_ranges) {
@@ -2440,7 +2474,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
                                   root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
                                   root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
-                                  root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U))
+                                  root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
+                                  root.value("schema", 0U) != 40U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2953,22 +2988,43 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     std::optional<std::uint64_t> constant;
                     if (!alternative_row.at("constant").is_null())
                         constant = alternative_row.at("constant").get<std::uint64_t>();
-                    // Older schemas cannot recover typed STORE-path provenance from their presentation-only guard.
-                    const auto context_id = schema >= 33U
-                        ? alternative_row.at("context").get<std::uint32_t>()
-                        : std::numeric_limits<std::uint32_t>::max();
-                    SemanticMemoryStateAlternative alternative{
-                        alternative_row.at("source_operation").get<std::uint32_t>(),
-                        alternative_row.at("value").get<std::uint32_t>(), constant,
-                        alternative_row.at("guard").get<std::string>(),
-                        context_id,
-                        static_cast<SemanticEvidenceStrength>(alternative_strength)};
-                    if (schema >= 35U) {
-                        auto source_bit_mappings = decode_memory_bit_mappings(
-                            alternative_row.at("source_bit_mappings"));
-                        if (!source_bit_mappings)
-                            return std::unexpected(source_bit_mappings.error());
-                        alternative.source_bit_mappings = std::move(*source_bit_mappings);
+                    SemanticMemoryStateAlternative alternative;
+                    alternative.constant_value = constant;
+                    alternative.guard = alternative_row.at("guard").get<std::string>();
+                    alternative.strength = static_cast<SemanticEvidenceStrength>(alternative_strength);
+                    if (schema >= 40U) {
+                        for (const auto& source_row : alternative_row.at("sources")) {
+                            SemanticMemoryStateSourceFragment source;
+                            source.source_operation_occurrence = source_row.at("operation").get<std::uint32_t>();
+                            source.value_occurrence = source_row.at("value").get<std::uint32_t>();
+                            source.context_ids = source_row.at("contexts").get<std::vector<std::uint32_t>>();
+                            auto source_bit_mappings = decode_memory_bit_mappings(
+                                source_row.at("source_bit_mappings"));
+                            if (!source_bit_mappings)
+                                return std::unexpected(source_bit_mappings.error());
+                            source.source_bit_mappings = std::move(*source_bit_mappings);
+                            alternative.sources.push_back(std::move(source));
+                        }
+                    } else {
+                        // Older schemas stored one STORE per alternative and could not retain typed source contexts
+                        // beyond schema 32; lift that row into the fragment representation without inventing data.
+                        SemanticMemoryStateSourceFragment source;
+                        source.source_operation_occurrence =
+                            alternative_row.at("source_operation").get<std::uint32_t>();
+                        source.value_occurrence = alternative_row.at("value").get<std::uint32_t>();
+                        const auto context_id = schema >= 33U
+                            ? alternative_row.at("context").get<std::uint32_t>()
+                            : std::numeric_limits<std::uint32_t>::max();
+                        if (context_id != std::numeric_limits<std::uint32_t>::max())
+                            source.context_ids.push_back(context_id);
+                        if (schema >= 35U) {
+                            auto source_bit_mappings = decode_memory_bit_mappings(
+                                alternative_row.at("source_bit_mappings"));
+                            if (!source_bit_mappings)
+                                return std::unexpected(source_bit_mappings.error());
+                            source.source_bit_mappings = std::move(*source_bit_mappings);
+                        }
+                        alternative.sources.push_back(std::move(source));
                     }
                     if (schema >= 34U) {
                         for (const auto& route_row : alternative_row.at("invocation_routes")) {

@@ -5052,13 +5052,15 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
     ASSERT_NE(memory_facts, std::string::npos);
     const auto alternatives = malformed_store_context_snapshot.find("\"alternatives\":[", memory_facts);
     ASSERT_NE(alternatives, std::string::npos);
-    ASSERT_LT(state_before_first_payload->alternatives.front().context_id, model.contexts.size());
-    const auto source_context_id = state_before_first_payload->alternatives.front().context_id;
-    const auto context_marker = "\"context\":" + std::to_string(source_context_id) + ",\"guard\":";
+    ASSERT_EQ(state_before_first_payload->alternatives.front().sources.size(), 1U);
+    ASSERT_EQ(state_before_first_payload->alternatives.front().sources.front().context_ids.size(), 1U);
+    const auto source_context_id = state_before_first_payload->alternatives.front().sources.front().context_ids.front();
+    ASSERT_LT(source_context_id, model.contexts.size());
+    const auto context_marker = "\"contexts\":[" + std::to_string(source_context_id) + "]";
     const auto encoded_store_context = malformed_store_context_snapshot.find(context_marker, alternatives);
     ASSERT_NE(encoded_store_context, std::string::npos);
     malformed_store_context_snapshot.replace(
-        encoded_store_context + std::string_view{"\"context\":"}.size(),
+        encoded_store_context + std::string_view{"\"contexts\":["}.size(),
         std::to_string(source_context_id).size(), std::to_string(model.contexts.size() + 1U));
     EXPECT_FALSE(semantic_service->decode_snapshot(malformed_store_context_snapshot))
         << "A STORE context outside the model's context table is rejected during snapshot validation.";
@@ -5083,11 +5085,14 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
     // A memory alternative's source context belongs to the STORE route even when it differs from the later LOAD context.
     for (const auto* state : {&*state_before_first_payload, &*state_before_second_payload}) {
         for (const auto& alternative : state->alternatives) {
-            ASSERT_LT(alternative.context_id, model.contexts.size());
-            const auto& source_context = model.contexts[alternative.context_id];
-            ASSERT_LT(alternative.source_operation_occurrence, model.occurrences.size());
+            ASSERT_EQ(alternative.sources.size(), 1U);
+            const auto& source = alternative.sources.front();
+            ASSERT_EQ(source.context_ids.size(), 1U);
+            ASSERT_LT(source.context_ids.front(), model.contexts.size());
+            const auto& source_context = model.contexts[source.context_ids.front()];
+            ASSERT_LT(source.source_operation_occurrence, model.occurrences.size());
             EXPECT_EQ(source_context.function_index,
-                      model.occurrences[alternative.source_operation_occurrence].function_index);
+                      model.occurrences[source.source_operation_occurrence].function_index);
             EXPECT_TRUE(contains_predicate(source_context, *initial_occurrence, 1U))
                 << "The typed STORE context retains the historical branch that allowed this write.";
         }
@@ -5165,19 +5170,21 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
                             "|---|---|---:|---|\n";
     for (const auto* state : {&*state_before_first_payload, &*state_before_second_payload}) {
         for (const auto& alternative : state->alternatives) {
-            store_context_report << "| `"
-                                 << report_table_cell(report_occurrence_label(state->access_operation_occurrence))
-                                 << "` | `"
-                                 << report_table_cell(report_occurrence_label(alternative.source_operation_occurrence))
-                                 << "` | ";
-            if (alternative.context_id < model.contexts.size()) {
-                const auto& source_context = model.contexts[alternative.context_id];
-                store_context_report << "C" << source_context.id << " | `"
-                                     << report_table_cell(source_context.predicate) << "`";
-            } else {
-                store_context_report << "- | unknown";
+            for (const auto& source : alternative.sources) {
+                store_context_report << "| `"
+                                     << report_table_cell(report_occurrence_label(state->access_operation_occurrence))
+                                     << "` | `"
+                                     << report_table_cell(report_occurrence_label(source.source_operation_occurrence))
+                                     << "` | ";
+                if (!source.context_ids.empty() && source.context_ids.front() < model.contexts.size()) {
+                    const auto& source_context = model.contexts[source.context_ids.front()];
+                    store_context_report << "C" << source_context.id << " | `"
+                                         << report_table_cell(source_context.predicate) << "`";
+                } else {
+                    store_context_report << "- | unknown";
+                }
+                store_context_report << " |\n";
             }
-            store_context_report << " |\n";
         }
     }
 
@@ -5209,10 +5216,9 @@ TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) 
               static_cast<std::int64_t>(model.memory_state_facts.size()));
     std::size_t expected_source_context_count{};
     for (const auto& fact : model.memory_state_facts)
-        expected_source_context_count += std::ranges::count_if(
-            fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
-                return alternative.context_id != std::numeric_limits<std::uint32_t>::max();
-            });
+        for (const auto& alternative : fact.alternatives)
+            for (const auto& source : alternative.sources)
+                expected_source_context_count += source.context_ids.size();
     const auto source_context_count = std::ranges::find_if(
         build_span->attributes, [](const telemetry::Field& field) {
             return field.key == "class_recovery.memory_state_source_context_alternative_count";
@@ -6999,7 +7005,7 @@ TEST(ClassRecoveryStress, ScalarComparisonsProduceBooleanResultsAndTypedOperands
     EXPECT_TRUE(has_type(boolean_xor->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(boolean_negate->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(conditional_branch->inputs[1], SemanticTypeKind::boolean_value));
-    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v27");
+    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v28");
 
     const auto encoded_model = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model) << encoded_model.error().message;

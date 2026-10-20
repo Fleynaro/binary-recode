@@ -7,8 +7,8 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v20-7bb5aa1e98ef4a7e3579717047c080d94f1bd2be546395eb29c5784a779ae7ce` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-12083632fdd1c4761f3b644ef216a1e0b6ff52ca412b2051aea84e961397971e` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -972,9 +972,9 @@ flowchart LR
 - **call_target_residual_unknown** at `metadata_dispatch_B/O5` / context C6: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `metadata_dispatch_C/O5` / context C7: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `metadata_dispatch_A/O5` / context C8: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `metadata_dispatch_B/O1` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `metadata_dispatch_B/O3` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `metadata_dispatch_C/O1` / G4 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `metadata_dispatch_C/O3` / G5 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `metadata_dispatch_A/O1` / G7 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `metadata_dispatch_A/O3` / G8 / context C5: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_B/O1` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_B/O3` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_C/O1` / G4 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_C/O3` / G5 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_A/O1` / G7 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `metadata_dispatch_A/O3` / G8 / context C5: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

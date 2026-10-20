@@ -7,8 +7,8 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v20-44eb80b0aa0ea274c5d58cdb770a68b84605b90c7f0b892ea684b3efcb5850fb` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-6200846d1f2f045b5a52fa3bde47efb8d3142bded77e13632df6b5a24bd4612f` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -252,5 +252,5 @@ flowchart LR
 
 - **object_lifetime_may_have_changed** at `external_lifetime_contract_reader/O7` / G1 / context C0: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **call_target_unresolved** at `external_lifetime_contract_reader/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G1 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

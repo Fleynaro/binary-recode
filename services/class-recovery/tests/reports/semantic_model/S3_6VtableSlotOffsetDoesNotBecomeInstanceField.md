@@ -7,8 +7,8 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v20-994dcae1bc401cc5ee370e0e081d7cea9d5e8172cbf1f788b1d1a3e30e689566` |
-| Rule set | `program-semantic-model.rules.v27` |
+| Model identity | `psm-model-sha256-v20-c58b6b8de7f212d0b8e0d1baf0c80c61f7880bb6a56cb67fa57ac2bf02af66cf` |
+| Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -391,5 +391,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `table_slot_offset_collision_dispatcher/O5` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O1` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O3` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O1` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O3` / G2 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
