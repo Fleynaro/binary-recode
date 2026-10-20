@@ -1253,7 +1253,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
 }
 
 /// Verifies two mutually exclusive partial callee writes each compose with the caller's own memory epoch.
-/// Backward traversal and the paired report must preserve both guarded routes without combining their bytes.
+/// Both traversal directions must preserve the guarded byte routes, including a forward query rooted at a callee value.
 TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlternativesSeparate) {
     telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
@@ -1480,6 +1480,50 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     EXPECT_TRUE(std::ranges::any_of(forwarded_seed_ranges, [&](const auto& alternative) {
         return alternative.second == false_branch_seed_ranges;
     }));
+    // A callee-origin query must discover caller memory consumers through the reverse call index, then reuse the
+    // same resolver route so branch-local store witnesses and projected bit ranges remain authoritative.
+    std::map<GlobalDfgId, std::uint32_t> callee_origin_destinations;
+    for (const auto& [offset, store_id] : callee_store_by_offset) {
+        const auto store = std::ranges::find(callee_graph->operations, store_id, &GlobalDfgOperation::id);
+        ASSERT_NE(store, callee_graph->operations.end());
+        ASSERT_EQ(store->low_pcode.opcode, PcodeOpcode::store);
+        ASSERT_GE(store->inputs.size(), 3U);
+        const auto source_value = store->inputs[2];
+        const GlobalDfgValueFlowOrigin callee_store_value_origin{
+            callee.function.key, source_value, callee_graph->graph_version, {{0U, 8U}}};
+        memory_flow_origins.push_back(callee_store_value_origin);
+        const auto callee_forward_flow = global_dfg->forward_value_flow(callee_store_value_origin);
+        EXPECT_FALSE(callee_forward_flow.incomplete) << callee_forward_flow.incomplete_reason;
+        const GlobalDfgNodeRef source_ref{callee.function.key, callee_graph->graph_version, source_value, false};
+        const GlobalDfgNodeRef destination_ref{caller.function.key, caller_graph->graph_version,
+                                               *load_operation->output, false};
+        const GlobalDfgNodeRef store_ref{callee.function.key, callee_graph->graph_version, store_id, true};
+        const GlobalDfgNodeRef call_ref{caller.function.key, caller_graph->graph_version, call.operation, true};
+        std::vector<const GlobalDfgValueFlowTransition*> matching_transitions;
+        for (const auto& transition : callee_forward_flow.transitions) {
+            if (transition.source == source_ref && transition.destination == destination_ref &&
+                transition.operation == PcodeOpcode::load &&
+                transition.call_chain == std::vector<GlobalDfgCallSiteId>{call.id} &&
+                transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
+                transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+                transition.source_ranges == std::vector<GlobalDfgBitRange>{{0U, 8U}} &&
+                transition.destination_ranges == std::vector<GlobalDfgBitRange>{
+                    {static_cast<std::uint32_t>((offset - 4) * 8U),
+                     static_cast<std::uint32_t>((offset - 3) * 8U)}} &&
+                std::ranges::find(transition.witnesses, store_ref) != transition.witnesses.end() &&
+                std::ranges::find(transition.witnesses, call_ref) != transition.witnesses.end())
+                matching_transitions.push_back(&transition);
+        }
+        ASSERT_EQ(matching_transitions.size(), 1U)
+            << "A forward query from each callee STORE value must reach exactly its caller LOAD byte.";
+        ASSERT_FALSE(matching_transitions.front()->guard.empty());
+        EXPECT_FALSE(matching_transitions.front()->guard.starts_with("unknown"));
+        callee_origin_destinations.emplace(store_id,
+                                           matching_transitions.front()->destination_ranges.front().begin_bit);
+    }
+    ASSERT_EQ(callee_origin_destinations.size(), 2U);
+    EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.begin()->second), 0U);
+    EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.rbegin()->second), 16U);
     // Both public traversal directions must report successful aggregate span counts for the routes asserted above.
     const auto has_complete_value_flow_span = [&](std::string_view span_name) {
         return std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
@@ -1499,6 +1543,14 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     };
     EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.backward_value_flow"));
     EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.forward_value_flow"));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.value_flow.reverse_memory_consumers" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.value_flow.reverse_memory.resolved_load_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) > 0;
+               });
+    })) << "Reverse memory consumer discovery must expose bounded aggregate load counts.";
     const auto model_result = service->build(*global_dfg, "interprocedural-branch-memory-epochs-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
@@ -1608,7 +1660,12 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
         "  WriteLow -->|byte 0| LowValue\n"
         "  HighValue -->|guarded memory alternative| Load\n"
         "  LowValue -->|guarded memory alternative| Load\n"
-        "```\n");
+        "```\n\n"
+        "## Forward traversal from callee STORE values\n\n"
+        "The transparent-flow diagrams also start separately at each callee byte value (`0x88` and `0x99`). Each "
+        "route crosses its witnessed STORE and CALL, reaches only the matching caller LOAD byte, and retains the "
+        "branch condition that selected that write. The exact projected destinations are bits `[0,8)` and `[16,24)` "
+        "of the loaded dword.\n");
 }
 
 /// Verifies ordinary whole-byte field reads retain exact STORE provenance from an installed direct callee.
@@ -1868,6 +1925,98 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
     EXPECT_EQ(model.contexts[*source->invocation_routes.back().caller_context_id].function_index,
               model.occurrences[*relay_call_occurrence].function_index);
 
+    // Forward traversal starts at the leaf value and must climb two caller levels before reaching the reader LOAD.
+    ASSERT_GE(writer_store->inputs.size(), 3U);
+    const auto reader_load_operation = std::ranges::find(
+        reader_graph->operations, reader_load->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(reader_load_operation, reader_graph->operations.end());
+    ASSERT_TRUE(reader_load_operation->output);
+    const GlobalDfgValueFlowOrigin writer_value_origin{
+        writer.function.key, writer_store->inputs[2], writer_graph->graph_version, {{0U, 32U}}};
+    const auto forward_writer_value = global_dfg->forward_value_flow(writer_value_origin);
+    EXPECT_FALSE(forward_writer_value.incomplete) << forward_writer_value.incomplete_reason;
+    const GlobalDfgNodeRef writer_value_ref{
+        writer.function.key, writer_graph->graph_version, writer_store->inputs[2], false};
+    const GlobalDfgNodeRef reader_load_ref{
+        reader.function.key, reader_graph->graph_version, *reader_load_operation->output, false};
+    const GlobalDfgNodeRef writer_store_ref{
+        writer.function.key, writer_graph->graph_version, writer_store->id, true};
+    const GlobalDfgNodeRef reader_call_ref{
+        reader.function.key, reader_graph->graph_version, reader_call.operation, true};
+    const GlobalDfgNodeRef relay_call_ref{
+        relay.function.key, relay_graph->graph_version, relay_call.operation, true};
+    std::string forward_route_diagnostics = std::format(
+        "incomplete={} reason={} transitions={}; ", forward_writer_value.incomplete,
+        forward_writer_value.incomplete_reason, forward_writer_value.transitions.size());
+    for (const auto& transition : forward_writer_value.transitions) {
+        std::string call_route;
+        for (const auto& site : transition.call_chain)
+            call_route += std::format("{}{}", call_route.empty() ? "" : " -> ", site);
+        forward_route_diagnostics += std::format(
+            "source={} destination={} operation={} call_depth={} call_route={} witnesses={} semantics={} precision={} guard={}; ",
+            transition.source ? std::format("{}:{}", transition.source->function.entry.offset,
+                                            transition.source->id) : "unknown",
+            std::format("{}:{}", transition.destination.function.entry.offset, transition.destination.id),
+            pcode_opcode_name(transition.operation), transition.call_chain.size(), call_route,
+            transition.witnesses.size(),
+            static_cast<unsigned>(transition.semantics), static_cast<unsigned>(transition.precision),
+            transition.guard);
+    }
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.value_flow.reverse_memory_consumers")
+            continue;
+        forward_route_diagnostics += "reverse_scan{";
+        for (const auto& attribute : span.attributes) {
+            if (attribute.key.find("reverse_memory.") == std::string::npos)
+                continue;
+            if (std::holds_alternative<std::int64_t>(attribute.value))
+                forward_route_diagnostics += std::format("{}={},", attribute.key,
+                                                          std::get<std::int64_t>(attribute.value));
+            else if (std::holds_alternative<bool>(attribute.value))
+                forward_route_diagnostics += std::format("{}={},", attribute.key,
+                                                          std::get<bool>(attribute.value));
+        }
+        forward_route_diagnostics += "}; ";
+    }
+    const auto forward_writer_route = std::ranges::find_if(
+        forward_writer_value.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+            return transition.source == writer_value_ref && transition.operation == PcodeOpcode::load &&
+                   transition.call_chain == std::vector<GlobalDfgCallSiteId>{reader_call.id, relay_call.id};
+        });
+    ASSERT_NE(forward_writer_route, forward_writer_value.transitions.end())
+        << "A leaf STORE source must reach the caller LOAD through the complete reader-to-relay call chain. "
+        << forward_route_diagnostics;
+    ASSERT_EQ(forward_writer_route->destination_ranges,
+              (std::vector<GlobalDfgBitRange>{{0U, 32U}}));
+    EXPECT_EQ(forward_writer_route->destination, reader_load_ref);
+    EXPECT_EQ(forward_writer_route->source_ranges, (std::vector<GlobalDfgBitRange>{{0U, 32U}}));
+    EXPECT_EQ(forward_writer_route->semantics, GlobalDfgValueFlowSemantics::exact_identity);
+    EXPECT_EQ(forward_writer_route->precision, GlobalDfgValueFlowPrecision::exact_mapping);
+    EXPECT_FALSE(forward_writer_route->guard.starts_with("unknown"));
+    EXPECT_NE(std::ranges::find(forward_writer_route->witnesses, writer_store_ref),
+              forward_writer_route->witnesses.end());
+    EXPECT_NE(std::ranges::find(forward_writer_route->witnesses, reader_call_ref),
+              forward_writer_route->witnesses.end());
+    EXPECT_NE(std::ranges::find(forward_writer_route->witnesses, relay_call_ref),
+              forward_writer_route->witnesses.end());
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.value_flow.reverse_memory_consumers")
+            return false;
+        // The reverse-index span must report both the ancestor graph walk and at least one resolved caller LOAD.
+        const auto attribute_value = [&](std::string_view name) -> std::optional<std::int64_t> {
+            const auto attribute = std::ranges::find_if(span.attributes, [&](const telemetry::Field& field) {
+                return field.key == name && std::holds_alternative<std::int64_t>(field.value);
+            });
+            return attribute == span.attributes.end()
+                       ? std::nullopt
+                       : std::optional<std::int64_t>{std::get<std::int64_t>(attribute->value)};
+        };
+        return attribute_value("recode.global_dfg.value_flow.reverse_memory.function_count").value_or(0) >= 2 &&
+               attribute_value("recode.global_dfg.value_flow.reverse_memory.resolved_load_count").value_or(0) >= 1 &&
+               attribute_value("recode.global_dfg.value_flow.reverse_memory.call_path_count").value_or(0) >= 2 &&
+               attribute_value("recode.global_dfg.value_flow.reverse_memory.max_call_path_depth").value_or(0) >= 2;
+    })) << "Reverse caller discovery must report both bounded caller levels and the resolved reader LOAD.";
+
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = service->decode_snapshot(*encoded);
@@ -1907,11 +2056,12 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransi
         model,
         {"The reader LOAD resolves to the exact STORE in the leaf writer.",
          "Both receiver-relative +0x10 routes and the full 32-bit source-to-memory mapping are preserved.",
+         "Forward transparent traversal from the leaf value reaches the reader LOAD through both call sites.",
          "Snapshot reload retains the ordered reader-to-relay and relay-to-writer invocation bindings."},
         {},
         {"The resolver stops at the forwarding function or replaces the source with entry memory.",
          "Either invocation hop, its typed caller context, or exact source bit range is lost."},
-        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+        {writer_value_origin}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& attribute) {

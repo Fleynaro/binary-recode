@@ -513,3 +513,7 @@ flowchart LR
   HighValue -->|guarded memory alternative| Load
   LowValue -->|guarded memory alternative| Load
 ```
+
+## Forward traversal from callee STORE values
+
+The transparent-flow diagrams also start separately at each callee byte value (`0x88` and `0x99`). Each route crosses its witnessed STORE and CALL, reaches only the matching caller LOAD byte, and retains the branch condition that selected that write. The exact projected destinations are bits `[0,8)` and `[16,24)` of the loaded dword.

@@ -118,7 +118,8 @@ transparent value-flow API validates that pin before consuming overlay rows. Res
 as `conflict`; bounded traversal APIs return a partial result with `stale_analysis_target_overlay` (or
 `invalid_analysis_target_overlay` for malformed identity/epoch). These query-local rows never mutate the shared target
 registry or canonical function graphs. Manual/external target facts and direct call targets remain visible within the
-query view.
+query view. Overlay producers rebuild the derived `call_sites_by_candidate_entry` map when publishing an epoch; it
+makes reverse caller discovery proportional to the queried callee's callers instead of the full overlay row count.
 
 Calling-convention interpretation is optional and belongs to the service contract, not the decompiler. A client may
 set `GlobalDfgServiceOptions::default_calling_convention_profile` for every function built by one service instance or
@@ -145,8 +146,10 @@ preserve selected bits; unsupported opcode behavior, missing byte order, unequal
 memory boundary is returned as explicit unresolved flow and marks the result incomplete. Range-aware memory queries
 can reconstruct a reached LOAD's exact branch-local STORE fragments through validated call-site target paths even when
 the coarser ordinary slice reports only an unknown-memory frontier; each reconstructed transition retains its STORE
-and CALL witnesses, branch guard, and exact source/destination bit intervals. This does not add a general reverse
-memory-use index for starting a forward query at an arbitrary callee STORE. Function inputs may carry
+and CALL witnesses, branch guard, and exact source/destination bit intervals. A forward query rooted at a callee
+value also walks the bounded reverse caller index (including query-local target overlays), resolves caller LOADs, and
+retains the validated call path. This is a bounded caller-closure search rather than a full-program memory-alias index.
+Function inputs may carry
 `memory_big_endian` so an address-ordered fragment can be projected onto scalar bit coordinates; absence stays
 conservative. Query spans record range counts, transitions by precision, and frontier reasons.
 

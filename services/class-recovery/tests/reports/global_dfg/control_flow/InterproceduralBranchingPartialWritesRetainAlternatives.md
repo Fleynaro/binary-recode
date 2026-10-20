@@ -681,3 +681,71 @@ classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
+
+#### Value-flow selection 3: branching_partial_memory_writer / V10 / 0x88:1 / selected bits [0,8)
+
+#### Backward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **0**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF2_B_N0(["branching_partial_memory_writer / V10 constant<br/>0x88:1<br/>0x88<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
+class VF2_B_N0 constantValueOrigin;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Forward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **3**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF2_F_N1(["branching_partial_memory_reader / V6 SSA output<br/>u_82b110:4<br/>def O7<br/>selected bits [0,8&#41;"])
+VF2_F_N0(["branching_partial_memory_reader / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,8&#41;"])
+VF2_F_N3(["branching_partial_memory_writer / O4 STORE<br/>ram:0x82b801<br/>inputs 0x1:8, u_82b908:8, 0x88:1<br/>selected bits [0,8&#41;"])
+VF2_F_N2(["branching_partial_memory_writer / V10 constant<br/>0x88:1<br/>0x88<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_N1 -.->|exact identity / source bits &#91;0,8&#41; to destination bits &#91;0,8&#41; / COPY / role payload / COPY / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 == 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O8 COPY<br/>ram:0x82b002<br/>writes register:0x0:4<br/>inputs u_82b110:4| VF2_F_N0
+VF2_F_N2 -.->|extract/compose / source bits &#91;0,8&#41; to destination bits &#91;0,8&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 == 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O7 LOAD<br/>ram:0x82b002<br/>writes u_82b110:4<br/>inputs 0x1:8, u_82b108:8, branching_partial_memory_writer / O4 STORE<br/>ram:0x82b801<br/>inputs 0x1:8, u_82b908:8, 0x88:1, branching_partial_memory_reader / O5 CALL<br/>ram:0x82b001<br/>inputs 0x82b800:8, RCX, RDX| VF2_F_N1
+VF2_F_N2 -->|exact identity / source bits &#91;0,8&#41; to destination bits &#91;0,8&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by branching_partial_memory_writer / O4 STORE<br/>ram:0x82b801<br/>inputs 0x1:8, u_82b908:8, 0x88:1| VF2_F_N3
+class VF2_F_N2 constantValueOrigin;
+class VF2_F_N3 loadStoreOperation;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Value-flow selection 4: branching_partial_memory_writer / V13 / 0x99:1 / selected bits [0,8)
+
+#### Backward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **0**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF3_B_N0(["branching_partial_memory_writer / V13 constant<br/>0x99:1<br/>0x99<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
+class VF3_B_N0 constantValueOrigin;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Forward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **3**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF3_F_N1(["branching_partial_memory_reader / V6 SSA output<br/>u_82b110:4<br/>def O7<br/>selected bits [16,24&#41;"])
+VF3_F_N0(["branching_partial_memory_reader / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [16,24&#41;"])
+VF3_F_N3(["branching_partial_memory_writer / O7 STORE<br/>ram:0x82b803<br/>inputs 0x1:8, u_82b910:8, 0x99:1<br/>selected bits [0,8&#41;"])
+VF3_F_N2(["branching_partial_memory_writer / V13 constant<br/>0x99:1<br/>0x99<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF3_F_N1 -.->|exact identity / source bits &#91;16,24&#41; to destination bits &#91;16,24&#41; / COPY / role payload / COPY / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 != 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O8 COPY<br/>ram:0x82b002<br/>writes register:0x0:4<br/>inputs u_82b110:4| VF3_F_N0
+VF3_F_N2 -.->|extract/compose / source bits &#91;0,8&#41; to destination bits &#91;16,24&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / may / guard &#40;target&#40;branching_partial_memory_writer@ram:8566784&#41; &amp;&amp; register:16:8 != 0x0:8&#41; / calls branching_partial_memory_reader@ram:8564736/g:2/call:8564737:0 / witnessed by branching_partial_memory_reader / O7 LOAD<br/>ram:0x82b002<br/>writes u_82b110:4<br/>inputs 0x1:8, u_82b108:8, branching_partial_memory_writer / O7 STORE<br/>ram:0x82b803<br/>inputs 0x1:8, u_82b910:8, 0x99:1, branching_partial_memory_reader / O5 CALL<br/>ram:0x82b001<br/>inputs 0x82b800:8, RCX, RDX| VF3_F_N1
+VF3_F_N2 -->|exact identity / source bits &#91;0,8&#41; to destination bits &#91;0,8&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by branching_partial_memory_writer / O7 STORE<br/>ram:0x82b803<br/>inputs 0x1:8, u_82b910:8, 0x99:1| VF3_F_N3
+class VF3_F_N2 constantValueOrigin;
+class VF3_F_N3 loadStoreOperation;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```

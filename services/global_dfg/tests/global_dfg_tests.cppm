@@ -2502,6 +2502,7 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
         overlay->epoch = epoch;
         overlay->facts_by_call_site.emplace(
             call->id, GlobalDfgAnalysisCallTargetFact{call->id, {target.function.key}, {}, false});
+        rebuild_global_dfg_query_target_reverse_index(*overlay);
         auto environment = std::make_shared<GlobalDfgQueryTargetEnvironment>();
         environment->session_identity = identity + "-environment";
         environment->service_instance = inventory.service_instance;
@@ -2515,6 +2516,11 @@ TEST(GlobalDfgCallBoundary, QueryTargetOverlaysAreIsolatedAndRevisionPinned) {
     };
     const auto second_policy = make_policy("query-view-second", 1U, second);
     const auto third_policy = make_policy("query-view-third", 9U, third);
+    // Query-local target facts must be discoverable in reverse by function entry without rescanning every row.
+    ASSERT_EQ(second_policy.analysis_target_overlay->call_sites_by_candidate_entry.at(second.function.key.entry),
+              (std::vector<GlobalDfgCallSiteId>{call->id}));
+    ASSERT_EQ(third_policy.analysis_target_overlay->call_sites_by_candidate_entry.at(third.function.key.entry),
+              (std::vector<GlobalDfgCallSiteId>{call->id}));
 
     const auto shared_snapshot = service.get_call_site_snapshot(call->id);
     ASSERT_TRUE(shared_snapshot);

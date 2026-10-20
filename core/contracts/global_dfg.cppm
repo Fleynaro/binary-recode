@@ -1640,7 +1640,29 @@ struct GlobalDfgQueryAnalysisTargetOverlay final {
     std::uint64_t epoch{};
     /// Sorted rows keyed by stable call-site identity for logarithmic lookup during traversal.
     std::map<std::string, GlobalDfgAnalysisCallTargetFact, std::less<>> facts_by_call_site;
+    /// Reverse candidate index keyed by function entry so interprocedural consumers can find query-local callers
+    /// without rescanning every target fact. Producers rebuild this derived map after changing fact rows.
+    std::map<Address, std::vector<GlobalDfgCallSiteId>> call_sites_by_candidate_entry;
 };
+
+/// Rebuilds the derived reverse index for one query-target view before it is published as an immutable epoch.
+/// @param overlay Mutable overlay whose call-site facts are complete for its next published epoch.
+/// @return No value; candidate function identities and pending entry addresses map to sorted unique call sites.
+/// @sideeffects Replaces only `call_sites_by_candidate_entry`; canonical target rows and session identity are unchanged.
+inline void rebuild_global_dfg_query_target_reverse_index(GlobalDfgQueryAnalysisTargetOverlay& overlay) {
+    overlay.call_sites_by_candidate_entry.clear();
+    for (const auto& [site, fact] : overlay.facts_by_call_site) {
+        for (const auto& candidate : fact.candidates)
+            overlay.call_sites_by_candidate_entry[candidate.entry].push_back(site);
+        for (const auto& entry : fact.candidate_entries)
+            overlay.call_sites_by_candidate_entry[entry].push_back(site);
+    }
+    for (auto& [entry, sites] : overlay.call_sites_by_candidate_entry) {
+        static_cast<void>(entry);
+        std::ranges::sort(sites);
+        sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
+    }
+}
 
 /// Supplies immutable abstract-region coordinates to Global DFG memory queries without changing installed graphs.
 /// Coordinates are keyed by function, graph revision, and access identity so a stale local operation can never reuse

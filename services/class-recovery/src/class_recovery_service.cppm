@@ -9668,6 +9668,8 @@ public:
         analysis_target_overlay->epoch = 1U;
         for (const auto& fact : initial_analysis_call_targets)
             analysis_target_overlay->facts_by_call_site.emplace(fact.call_site, fact);
+        // Downstream queries can enumerate session-owned callers without scanning every overlay row.
+        rebuild_global_dfg_query_target_reverse_index(*analysis_target_overlay);
         std::uint64_t static_dispatch_feedback_round_count{};
         std::uint64_t static_dispatch_feedback_productive_round_count{};
         std::uint64_t static_dispatch_feedback_evaluation_count{};
@@ -9795,6 +9797,7 @@ public:
                     break;
 
                 ++static_dispatch_feedback_productive_round_count;
+                rebuild_global_dfg_query_target_reverse_index(*next_overlay);
                 analysis_target_overlay = std::move(next_overlay);
                 refresh_overlay_identity(*analysis_target_overlay);
                 query_environment = make_query_environment(analysis_target_overlay,

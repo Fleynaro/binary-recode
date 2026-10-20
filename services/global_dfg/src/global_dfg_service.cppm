@@ -660,6 +660,8 @@ struct ValueFlowMemoryLoad final {
     GlobalDfgResolutionResult resolution;
     /// Raw slice edges that establish the call/context route to this memory access.
     std::vector<GlobalDfgSliceEdge> routes;
+    /// Target-validated outer-to-inner call chains found while walking from this callee toward its callers.
+    std::vector<std::vector<GlobalDfgCallSiteId>> caller_paths;
     /// True only after the resolver produced a value result for the access.
     bool resolved{};
 };
@@ -5571,6 +5573,12 @@ private:
                 for (const auto& address : fact.candidate_entries)
                     add(address.space.name().capacity());
             }
+            for (const auto& [entry, sites] : overlay.call_sites_by_candidate_entry) {
+                add(sizeof(decltype(overlay.call_sites_by_candidate_entry)::value_type));
+                add(entry.space.name().capacity() + sites.capacity() * sizeof(GlobalDfgCallSiteId));
+                for (const auto& site : sites)
+                    add(site.capacity());
+            }
         }
         return total;
     }
@@ -5946,6 +5954,8 @@ private:
             add(load.first.size());
             add(sizeof(load.second));
             add(load.second.routes.size() * sizeof(GlobalDfgSliceEdge));
+            for (const auto& caller_path : load.second.caller_paths)
+                add(caller_path.size() * sizeof(GlobalDfgCallSiteId));
             add(load.second.resolution.alternatives.size() * sizeof(GlobalDfgResolutionAlternative));
         }
         for (const auto& edge : checkpoint.raw_slice.edges) {
@@ -16778,31 +16788,67 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         return function_key(reference.function) + "/" + std::to_string(reference.graph_version) + "/" +
                (reference.is_operation ? "op/" : "value/") + std::to_string(reference.id);
     };
+    const GlobalDfgNodeRef root_ref{root->second->function, root->second->graph_version, origin.value, false};
+    /// Pins every graph revision that contributes data to a resumable memory projection.
+    /// @param reference Function-qualified node retained by a LOAD route or its resolver provenance.
+    /// @return No value; continuations reject the cursor if any contributing graph is later replaced.
+    /// @sideeffects Adds or refreshes the checkpoint's graph-revision precondition when paging is enabled.
+    const auto retain_graph_version = [&](const GlobalDfgNodeRef& reference) {
+        if (checkpoint)
+            checkpoint->referenced_graph_versions.insert_or_assign(function_key(reference.function),
+                                                                     reference.graph_version);
+    };
     std::map<std::string, ValueFlowMemoryLoad> local_memory_load_flows;
     auto& memory_load_flows = checkpoint ? checkpoint->memory_load_flows : local_memory_load_flows;
-    if (!resuming) for (const auto& edge : raw_slice.edges) {
-        if (edge.kind != GlobalDfgEdgeKind::memory_content || !edge.dependent.is_operation)
-            continue;
-        const auto owner = functions_.find(function_key(edge.dependent.function));
-        if (owner == functions_.end() || owner->second->graph_version != edge.dependent.graph_version)
-            continue;
-        const auto operation = find_operation(*owner->second, edge.dependent.id);
+    /// Resolves one LOAD once and shares the result between slice-discovered and reverse-index-discovered routes.
+    /// @param load_ref Function-qualified LOAD operation that a transparent route may consume.
+    /// @param route Optional raw-slice edge that already carries matched call/context evidence for this LOAD.
+    /// @param caller_path Optional target-validated reverse caller path, ordered from this LOAD toward the source.
+    /// @return True when the resolver produced a LOAD result; invalid or unresolved candidates return false.
+    /// @sideeffects Adds a bounded memory-flow record or a structured memory-resolution frontier to this query.
+    const auto cache_memory_load_flow = [&](const GlobalDfgNodeRef& load_ref,
+                                            const GlobalDfgSliceEdge* route,
+                                            const std::vector<GlobalDfgCallSiteId>* caller_path) {
+        if (!load_ref.is_operation)
+            return false;
+        const auto owner = functions_.find(function_key(load_ref.function));
+        if (owner == functions_.end() || owner->second->graph_version != load_ref.graph_version)
+            return false;
+        const auto operation = find_operation(*owner->second, load_ref.id);
         if (operation == owner->second->operations.end() || operation->low_pcode.opcode != PcodeOpcode::load ||
             !operation->output || !operation->memory_access || operation->low_pcode.inputs.size() < 2U)
-            continue;
-        const auto key = node_key(edge.dependent);
+            return false;
+        const auto key = node_key(load_ref);
         auto [flow, inserted] = memory_load_flows.try_emplace(key);
-        if (!inserted) {
-            flow->second.routes.push_back(edge);
-            continue;
+        if (route) {
+            flow->second.routes.push_back(*route);
+            for (const auto& site : route->call_chain) {
+                const auto call = locate_call_locked(site);
+                if (call.graph && call.boundary)
+                    retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                          call.boundary->operation, true});
+            }
         }
-        flow->second.operation = edge.dependent;
+        if (caller_path && !caller_path->empty() &&
+            std::ranges::find(flow->second.caller_paths, *caller_path) == flow->second.caller_paths.end()) {
+            flow->second.caller_paths.push_back(*caller_path);
+            for (const auto& site : *caller_path) {
+                const auto call = locate_call_locked(site);
+                if (call.graph && call.boundary)
+                    retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                          call.boundary->operation, true});
+            }
+        }
+        if (!inserted)
+            return flow->second.resolved;
+        flow->second.operation = load_ref;
         flow->second.output = GlobalDfgNodeRef{owner->second->function, owner->second->graph_version,
                                                *operation->output, false};
-        flow->second.routes.push_back(edge);
+        retain_graph_version(load_ref);
+        retain_graph_version(flow->second.output);
         const auto access = find_memory_access(*owner->second, *operation->memory_access);
         if (access == owner->second->memory_accesses.end() || access->size_bytes == 0U)
-            continue;
+            return false;
 
         // The resolver owns alias, write-kill, and incoming-memory semantics; value flow only projects its fragments.
         auto address = operation->low_pcode.inputs[1];
@@ -16839,16 +16885,217 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         if (resolution) {
             flow->second.resolution = std::move(*resolution);
             flow->second.resolved = true;
-        } else {
-            result.incomplete = true;
-            if (result.incomplete_reason.empty())
-                result.incomplete_reason = "memory_route_resolution_failed";
-            record_frontier(edge.dependent, initial_ranges, "memory_route_resolution_failed", edge.guard,
-                            edge.call_chain, edge.certainty);
+            for (const auto& alternative : flow->second.resolution.alternatives) {
+                for (const auto& component : alternative.value.memory_components) {
+                    retain_graph_version(component.source_value);
+                    if (component.source_store)
+                        retain_graph_version(*component.source_store);
+                }
+                for (const auto& provenance : alternative.provenance)
+                    retain_graph_version(provenance);
+                for (const auto& context : alternative.call_context_guards) {
+                    const auto call = locate_call_locked(context.call_site);
+                    if (call.graph && call.boundary)
+                        retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                              call.boundary->operation, true});
+                }
+            }
+            return true;
+        }
+        result.incomplete = true;
+        if (result.incomplete_reason.empty())
+            result.incomplete_reason = "memory_route_resolution_failed";
+        const auto guard = route ? route->guard : std::string{"true"};
+        const auto call_chain = route ? route->call_chain : std::vector<GlobalDfgCallSiteId>{};
+        const auto certainty = route ? route->certainty : GlobalDfgProofState::unknown;
+        record_frontier(load_ref, initial_ranges, "memory_route_resolution_failed", guard, call_chain, certainty);
+        return false;
+    };
+    if (!resuming) {
+        for (const auto& edge : raw_slice.edges) {
+            if (edge.kind == GlobalDfgEdgeKind::memory_content && edge.dependent.is_operation)
+                static_cast<void>(cache_memory_load_flow(edge.dependent, &edge, nullptr));
         }
     }
 
-    const GlobalDfgNodeRef root_ref{root->second->function, root->second->graph_version, origin.value, false};
+    if (forward && !resuming) {
+        telemetry::Span reverse_memory_span{"global_dfg.value_flow.reverse_memory_consumers",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "global_dfg"};
+        std::size_t reverse_work_items{};
+        std::size_t reverse_callsite_count{};
+        std::size_t reverse_call_path_count{};
+        std::size_t reverse_max_call_path_depth{};
+        std::size_t reverse_function_count{};
+        std::size_t reverse_load_count{};
+        std::size_t reverse_resolved_load_count{};
+        std::size_t reverse_cached_caller_path_count{};
+        std::size_t reverse_max_cached_caller_path_depth{};
+        bool reverse_search_incomplete{};
+        bool reverse_search_stopped{};
+        const auto consume_reverse_work = [&](const GlobalDfgNodeRef& frontier_node) {
+            if (reverse_work_items >= policy.query.maximum_visited_states) {
+                reverse_search_incomplete = true;
+                reverse_search_stopped = true;
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "value_flow_state_budget";
+                record_frontier(frontier_node, initial_ranges, "value_flow_state_budget", "unknown", {},
+                                GlobalDfgProofState::unknown);
+                return false;
+            }
+            ++reverse_work_items;
+            return true;
+        };
+
+        std::map<Address, std::vector<GlobalDfgCallSiteId>> overlay_callers_by_entry;
+        const auto query_overlay = policy.query.analysis_target_overlay;
+        if (query_overlay && query_overlay->call_sites_by_candidate_entry.empty() &&
+            !query_overlay->facts_by_call_site.empty()) {
+            // Legacy/custom overlays may omit the derived map; build a bounded query-local fallback for correctness.
+            for (const auto& [site, fact] : query_overlay->facts_by_call_site) {
+                if (!consume_reverse_work(root_ref))
+                    break;
+                for (const auto& candidate : fact.candidates) {
+                    if (!consume_reverse_work(root_ref))
+                        break;
+                    overlay_callers_by_entry[candidate.entry].push_back(site);
+                }
+                for (const auto& entry : fact.candidate_entries) {
+                    if (reverse_search_stopped || !consume_reverse_work(root_ref))
+                        break;
+                    overlay_callers_by_entry[entry].push_back(site);
+                }
+                if (reverse_search_stopped)
+                    break;
+            }
+        }
+
+        /// Keeps the bounded reverse call walk cycle-safe while recording its current caller depth.
+        struct CallerSearchState final {
+            /// Function whose callsites are being followed toward its callers.
+            std::string function;
+            /// Number of caller edges from the original source function.
+            std::size_t depth{};
+            /// Ordered call sites from this function outward to the original source function.
+            std::vector<GlobalDfgCallSiteId> call_chain_to_origin;
+        };
+        /// Encodes a route-specific walk state so separate callsites and recursive depths remain distinct.
+        /// @param state Reverse caller state whose function and path determine future LOAD contexts.
+        /// @return Length-delimited identity suitable for bounded cycle suppression.
+        const auto caller_state_key = [](const CallerSearchState& state) {
+            std::string key = state.function + "/";
+            for (const auto& site : state.call_chain_to_origin)
+                key += std::to_string(site.size()) + ":" + site;
+            return key;
+        };
+        std::vector<CallerSearchState> caller_worklist{{function_key(root->second->function), 0U, {}}};
+        std::set<std::string> visited_caller_states{caller_state_key(caller_worklist.front())};
+        std::set<std::string> scanned_load_functions;
+        std::size_t worklist_position{};
+        for (; worklist_position < caller_worklist.size() && !reverse_search_stopped; ++worklist_position) {
+            const auto& current_function = caller_worklist[worklist_position].function;
+            const auto depth = caller_worklist[worklist_position].depth;
+            const auto current_graph = functions_.find(current_function);
+            if (current_graph == functions_.end())
+                continue;
+            const auto installed_sites = incoming_calls_.find(current_function);
+            std::set<GlobalDfgCallSiteId> candidate_sites;
+            if (installed_sites != incoming_calls_.end())
+                candidate_sites.insert(installed_sites->second.begin(), installed_sites->second.end());
+            const auto& overlay_reverse = query_overlay && !query_overlay->call_sites_by_candidate_entry.empty()
+                                              ? query_overlay->call_sites_by_candidate_entry
+                                              : overlay_callers_by_entry;
+            if (const auto overlay_sites = overlay_reverse.find(current_graph->second->function.entry);
+                overlay_sites != overlay_reverse.end())
+                candidate_sites.insert(overlay_sites->second.begin(), overlay_sites->second.end());
+            for (const auto& site : candidate_sites) {
+                if (!consume_reverse_work(root_ref))
+                    break;
+                ++reverse_callsite_count;
+                const auto call = locate_call_locked(site);
+                if (!call.graph || !call.boundary)
+                    continue;
+                const auto [targets, residual, target_revision] =
+                    target_keys_locked(site, *call.boundary, &policy.query);
+                static_cast<void>(residual);
+                static_cast<void>(target_revision);
+                if (std::ranges::find(targets, current_function) == targets.end())
+                    continue;
+                if (depth >= policy.query.maximum_call_depth) {
+                    reverse_search_incomplete = true;
+                    result.incomplete = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "call_depth_budget";
+                    record_frontier(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                    call.boundary->operation, true},
+                                    initial_ranges, "call_depth_budget", "target(" + current_function + ")", {},
+                                    GlobalDfgProofState::unknown);
+                    continue;
+                }
+                const auto caller_key = function_key(call.graph->function);
+                if (scanned_load_functions.insert(caller_key).second)
+                    ++reverse_function_count;
+                std::vector<GlobalDfgCallSiteId> caller_path{site};
+                caller_path.insert(caller_path.end(),
+                                   caller_worklist[worklist_position].call_chain_to_origin.begin(),
+                                   caller_worklist[worklist_position].call_chain_to_origin.end());
+                ++reverse_call_path_count;
+                reverse_max_call_path_depth = std::max(reverse_max_call_path_depth, caller_path.size());
+                // Each invocation path stays distinct even when it reaches the same caller graph and LOAD.
+                for (const auto& access : call.graph->memory_accesses) {
+                    // Charge every inspected access so write-heavy caller graphs cannot evade the query work budget.
+                    if (!consume_reverse_work(root_ref))
+                        break;
+                    if (access.is_write)
+                        continue;
+                    const auto operation = find_operation(*call.graph, access.operation);
+                    if (operation == call.graph->operations.end() || !operation->output)
+                        continue;
+                    const GlobalDfgNodeRef load_ref{call.graph->function, call.graph->graph_version,
+                                                   operation->id, true};
+                    ++reverse_load_count;
+                    if (cache_memory_load_flow(load_ref, nullptr, &caller_path))
+                        ++reverse_resolved_load_count;
+                    else
+                        reverse_search_incomplete = true;
+                }
+                if (reverse_search_stopped)
+                    break;
+                CallerSearchState next_state{caller_key, depth + 1U, std::move(caller_path)};
+                if (visited_caller_states.insert(caller_state_key(next_state)).second)
+                    caller_worklist.push_back(std::move(next_state));
+            }
+        }
+        for (const auto& [key, load_flow] : memory_load_flows) {
+            static_cast<void>(key);
+            reverse_cached_caller_path_count += load_flow.caller_paths.size();
+            for (const auto& path : load_flow.caller_paths)
+                reverse_max_cached_caller_path_depth = std::max(reverse_max_cached_caller_path_depth, path.size());
+        }
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.callsite_count",
+                                      static_cast<std::int64_t>(reverse_callsite_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.call_path_count",
+                                      static_cast<std::int64_t>(reverse_call_path_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.max_call_path_depth",
+                                      static_cast<std::int64_t>(reverse_max_call_path_depth));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.function_count",
+                                      static_cast<std::int64_t>(reverse_function_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.load_count",
+                                      static_cast<std::int64_t>(reverse_load_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.resolved_load_count",
+                                      static_cast<std::int64_t>(reverse_resolved_load_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.cached_call_path_count",
+                                      static_cast<std::int64_t>(reverse_cached_caller_path_count));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.max_cached_call_path_depth",
+                                      static_cast<std::int64_t>(reverse_max_cached_caller_path_depth));
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.overlay_fallback",
+                                      query_overlay && query_overlay->call_sites_by_candidate_entry.empty());
+        reverse_memory_span.attribute("recode.global_dfg.value_flow.reverse_memory.incomplete",
+                                      reverse_search_incomplete);
+        reverse_memory_span.result(reverse_search_incomplete ? "partial" : "ok");
+    }
+
     std::vector<State> local_pending;
     auto& pending = checkpoint ? checkpoint->pending : local_pending;
     std::set<std::string> local_visited;
@@ -16859,11 +17106,6 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             checkpoint->root_ref = root_ref;
             checkpoint->initial_ranges = initial_ranges;
             checkpoint->raw_slice = raw_slice;
-            checkpoint->referenced_graph_versions.clear();
-            const auto retain_graph_version = [&](const GlobalDfgNodeRef& node) {
-                checkpoint->referenced_graph_versions.insert_or_assign(function_key(node.function),
-                                                                         node.graph_version);
-            };
             retain_graph_version(root_ref);
             for (const auto& node : raw_slice.nodes)
                 retain_graph_version(node);
@@ -17476,6 +17718,10 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             if (load_access == load_owner->second->memory_accesses.end() || !load_width)
                 continue;
 
+            bool forward_source_reaches_load{};
+            bool forward_source_has_unresolved_memory{};
+            std::string forward_source_guard{current.guard};
+            std::vector<GlobalDfgCallSiteId> forward_source_call_chain{current.call_chain};
             for (const auto& alternative : load_flow.resolution.alternatives) {
                 if (alternative.value.memory_components.empty() && alternative.value.value_id &&
                     alternative.value.function && alternative.value.graph_version) {
@@ -17494,6 +17740,10 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                 current.ranges, 0U, 0U, *load_width,
                                 GlobalDfgValueFlowSemantics::exact_identity,
                                 "Equal-width whole memory transfer preserves scalar value bits", forward);
+                            if (forward && source_ref == current.value && !identities.empty()) {
+                                forward_source_reaches_load = true;
+                                forward_source_guard = join_guard(current.guard, alternative.guard);
+                            }
                             for (auto& identity : identities) {
                                 const auto route_iterator = std::ranges::find_if(
                                     load_flow.routes, [&](const auto& candidate) {
@@ -17503,19 +17753,75 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                 const auto route = route_iterator == load_flow.routes.end()
                                                        ? std::optional<GlobalDfgSliceEdge>{}
                                                        : std::optional<GlobalDfgSliceEdge>{*route_iterator};
-                                const auto certainty = route && route->certainty == GlobalDfgProofState::must &&
-                                                               alternative.certainty == GlobalDfgProofState::must
+                                auto call_chain = route ? route->call_chain : current.call_chain;
+                                bool reverse_route_proven{};
+                                if (call_chain.empty() &&
+                                    function_key(source_ref.function) == function_key(root_ref.function)) {
+                                    // Resolver value alternatives can be exact while omitting their enclosing call
+                                    // frames; the prevalidated reverse path supplies that missing context.
+                                    for (const auto& candidate_path : load_flow.caller_paths) {
+                                        if (candidate_path.empty())
+                                            continue;
+                                        const auto first_call = locate_call_locked(candidate_path.front());
+                                        const auto last_call = locate_call_locked(candidate_path.back());
+                                        if (!first_call.graph || !first_call.boundary || !last_call.boundary ||
+                                            function_key(first_call.graph->function) !=
+                                                function_key(load_flow.output.function))
+                                            continue;
+                                        const auto [targets, residual, target_revision] =
+                                            target_keys_locked(last_call.boundary->id, *last_call.boundary,
+                                                               &policy.query);
+                                        static_cast<void>(residual);
+                                        static_cast<void>(target_revision);
+                                        if (std::ranges::find(targets, function_key(source_ref.function)) !=
+                                            targets.end()) {
+                                            call_chain = candidate_path;
+                                            reverse_route_proven = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                const auto certainty = alternative.certainty == GlobalDfgProofState::must &&
+                                                               ((route && route->certainty == GlobalDfgProofState::must) ||
+                                                                reverse_route_proven)
                                                            ? current.certainty
                                                            : GlobalDfgProofState::may;
                                 auto guard = join_guard(current.guard, alternative.guard);
                                 if (route)
                                     guard = join_guard(guard, route->guard);
+                                std::vector<GlobalDfgNodeRef> witnesses;
+                                if (route)
+                                    witnesses.push_back(route->dependency);
+                                for (const auto& provenance : alternative.provenance) {
+                                    if (!provenance.is_operation || provenance.function != source_ref.function ||
+                                        provenance.graph_version != source_ref.graph_version)
+                                        continue;
+                                    const auto source_operation = find_operation(*source_graph->second, provenance.id);
+                                    if (source_operation != source_graph->second->operations.end() &&
+                                        source_operation->low_pcode.opcode == PcodeOpcode::store &&
+                                        source_operation->inputs.size() >= 3U &&
+                                        source_operation->inputs[2] == source_ref.id &&
+                                        std::ranges::find(witnesses, provenance) == witnesses.end())
+                                        witnesses.push_back(provenance);
+                                }
+                                for (const auto& site : call_chain) {
+                                    const auto call = locate_call_locked(site);
+                                    if (!call.graph || !call.boundary)
+                                        continue;
+                                    const GlobalDfgNodeRef call_witness{
+                                        call.graph->function, call.graph->graph_version,
+                                        call.boundary->operation, true};
+                                    if (std::ranges::find(witnesses, call_witness) == witnesses.end())
+                                        witnesses.push_back(call_witness);
+                                }
+                                if (forward && source_ref == current.value) {
+                                    forward_source_call_chain = call_chain;
+                                    forward_source_guard = guard;
+                                }
                                 add_transition(source_ref, load_flow.output, std::move(identity),
                                                load_flow.operation, {}, GlobalDfgValueFlowRole::payload,
-                                               std::move(guard), certainty,
-                                               route ? route->call_chain : current.call_chain, pending,
-                                               route ? std::vector<GlobalDfgNodeRef>{route->dependency}
-                                                     : std::vector<GlobalDfgNodeRef>{});
+                                               std::move(guard), certainty, call_chain, pending,
+                                               std::move(witnesses));
                             }
                         }
                     }
@@ -17628,6 +17934,9 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     std::optional<std::vector<GlobalDfgCallSiteId>> resolver_route;
                     if (exact_store_in_resolver_provenance)
                         resolver_route = resolver_call_prefix(alternative, component.source_value, load_flow.output);
+                    if ((!resolver_route || resolver_route->empty()) && !load_flow.caller_paths.empty())
+                        // Reverse discovery already validated every target edge against this pinned query snapshot.
+                        resolver_route = load_flow.caller_paths.front();
                     const bool has_cross_function_route =
                         component.source_value.function == load_flow.output.function || resolver_route.has_value();
                     if ((!selected_route && !load_flow.routes.empty() && !resolver_route) ||
@@ -17720,6 +18029,14 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     const auto certainty = alternative.certainty == GlobalDfgProofState::must && route_is_proven
                                                ? current.certainty
                                                : GlobalDfgProofState::may;
+                    if (forward && component.source_value == current.value) {
+                        forward_source_reaches_load = true;
+                        forward_source_has_unresolved_memory =
+                            forward_source_has_unresolved_memory || alternative.value.memory_reaches_entry;
+                        forward_source_guard = guard;
+                        forward_source_call_chain = resolver_route ? *resolver_route
+                            : selected_route ? selected_route->call_chain : current.call_chain;
+                    }
                     for (auto& mapping : mappings) {
                         if (mapping.precision == GlobalDfgValueFlowPrecision::unresolved) {
                             result.incomplete = true;
@@ -17750,6 +18067,18 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                                        ? "unresolved_memory_content_range"
                                                        : load_flow.resolution.incomplete_reason;
                 }
+            }
+            if (forward && forward_source_reaches_load &&
+                (forward_source_has_unresolved_memory || load_flow.resolution.has_unresolved_remainder)) {
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = load_flow.resolution.incomplete_reason.empty()
+                                                   ? "unresolved_memory_content_range"
+                                                   : load_flow.resolution.incomplete_reason;
+                // The unresolved bytes belong to another possible source; identify the reached LOAD without
+                // assigning those unknown bits to the selected value's source coordinate system.
+                record_frontier(load_flow.output, {}, result.incomplete_reason, forward_source_guard,
+                                forward_source_call_chain, GlobalDfgProofState::unknown);
             }
             if (is_selected_load_output && load_flow.resolution.has_unresolved_remainder) {
                 result.incomplete = true;

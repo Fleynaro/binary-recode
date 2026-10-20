@@ -499,3 +499,41 @@ classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#22
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
+
+### Transparent bit-range value flow
+
+The service keeps every P-code operation in the canonical graph, then returns these compact routes with operation witnesses, guards, and dependency roles. Bit ranges are half-open and numbered from bit zero at the least significant end, so `[3,10)` selects bits 3 through 9. Edge labels keep canonical source-to-destination ranges even when backward arrows run toward the source. Constant fill edges state whether the selected destination bits are zero or one. When an operation splits the selected interval, each connected origin subrange is highlighted separately. `computed dependency` means the bits can influence a result; it never means that the source and destination bits are equal.
+
+#### Value-flow selection 1: ordinary_transitive_memory_writer / V5 / 0x4c3b2a19:4 / selected bits [0,32)
+
+#### Backward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **0**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF0_B_N0(["ordinary_transitive_memory_writer / V5 constant<br/>0x4c3b2a19:4<br/>0x4c3b2a19<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+class VF0_B_N0 constantValueOrigin;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```
+
+#### Forward value-flow traversal
+
+Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **3**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+
+```mermaid
+graph LR
+VF0_F_N1(["ordinary_transitive_memory_reader / V4 SSA output<br/>u_824108:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_F_N0(["ordinary_transitive_memory_reader / V5 SSA output<br/>register:0x0:4<br/>def O5<br/>selected bits [0,32&#41;"])
+VF0_F_N3(["ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["ordinary_transitive_memory_writer / V5 constant<br/>0x4c3b2a19:4<br/>0x4c3b2a19<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O5 COPY<br/>ram:0x824002<br/>writes register:0x0:4<br/>inputs u_824108:4| VF0_F_N0
+VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Equal-width whole memory transfer preserves scalar value bits / guard target&#40;ordinary_transitive_memory_relay@ram:8538112&#41; &amp;&amp; target&#40;ordinary_transitive_memory_writer@ram:8540160&#41; &amp;&amp; true / calls ordinary_transitive_memory_reader@ram:8536064/g:3/call:8536065:0 -&gt; ordinary_transitive_memory_relay@ram:8538112/g:2/call:8538112:0 / witnessed by ordinary_transitive_memory_reader / O4 LOAD<br/>ram:0x824002<br/>writes u_824108:4<br/>inputs 0x1:8, u_824100:8, ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4, ordinary_transitive_memory_reader / O2 CALL<br/>ram:0x824001<br/>inputs 0x824800:8, ordinary_transitive_memory_relay / O1 CALL<br/>ram:0x824800<br/>inputs 0x825000:8| VF0_F_N1
+VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by ordinary_transitive_memory_writer / O2 STORE<br/>ram:0x825000<br/>inputs 0x1:8, u_825100:8, 0x4c3b2a19:4| VF0_F_N3
+class VF0_F_N2 constantValueOrigin;
+class VF0_F_N3 loadStoreOperation;
+classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+```

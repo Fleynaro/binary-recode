@@ -319,6 +319,7 @@ flowchart LR
 
 - The reader LOAD resolves to the exact STORE in the leaf writer.
 - Both receiver-relative +0x10 routes and the full 32-bit source-to-memory mapping are preserved.
+- Forward transparent traversal from the leaf value reaches the reader LOAD through both call sites.
 - Snapshot reload retains the ordered reader-to-relay and relay-to-writer invocation bindings.
 
 ### MAY
