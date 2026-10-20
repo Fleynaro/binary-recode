@@ -206,8 +206,9 @@ read-pointee and write-pointee requirements, while earlier schemas leave those c
 persists exact packed value-to-memory bit mappings, v33 typed STORE guard contexts, v34 interprocedural current-memory
 routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller
 guard-context handles for each memory route hop. Rule set v23 admits complete ordinary byte facts backed by an
-exhaustive set of exact source-to-memory routes, including disjunctive branch values, while older rule-set snapshots
-retain their recorded semantics. The analyzer
+exhaustive set of exact source-to-memory routes, including disjunctive branch values; v24 extends those exact routes to
+installed callee STOREs while keeping unresolved target alternatives open. Older rule-set snapshots retain their
+recorded semantics. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain

@@ -2196,3 +2196,11 @@ the residual-target companion keeps a known writer beside an explicit unknown fr
 full-width interprocedural routes; byte/bit fragment composition across calls, interprocedural guard substitution into
 callee-local facts, general alias-driven strong/weak updates, activation and lifetime epochs, volatile/atomic effects,
 and broader P4/G07 work remain open.
+
+2026-10-20 continuation: `ProjectsOrdinaryFieldStoreAcrossTransitiveCalls` adds a full-width ordinary field route from
+a caller LOAD through a forwarding relay to a leaf STORE. It checks both receiver-relative +0x10 substitutions, route
+ordering from reader callsite to relay callsite, each typed caller context, MUST/full-coverage certainty, all 32 source
+and destination bits, and durable snapshot reload. Paired semantic and raw Global DFG reports show the three local
+graphs, call graph, exact source value, and both route hops. The focused test and Mermaid validation pass. This verifies
+the transitive route shape for a single exact dword source; fragmented byte/bit composition across calls, path-varying
+transitive writes, and the broader P4/G07 memory and lifetime gates remain open.

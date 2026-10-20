@@ -34,7 +34,12 @@ documentation-only oracles and are never passed to the analyzer.
   [OrdinaryFieldStoreAcrossDirectCall](reports/semantic_model/OrdinaryFieldStoreAcrossDirectCall.md) and
   [OrdinaryFieldStoreWithResidualTarget](reports/semantic_model/OrdinaryFieldStoreWithResidualTarget.md), with raw
   graph diagrams under [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/). The residual-target case
-  leaves a possible unknown writer beside the listed callee.
+  leaves a possible unknown writer beside the listed callee. The
+  `ProjectsOrdinaryFieldStoreAcrossTransitiveCalls` case follows a reader through a relay to a leaf writer and checks
+  the exact STORE, ordered two-hop route, receiver-relative offsets, typed contexts, and snapshot round-trip; its
+  semantic and raw call-graph reports are
+  [OrdinaryFieldStoreAcrossTransitiveCalls](reports/semantic_model/OrdinaryFieldStoreAcrossTransitiveCalls.md) and
+  [the interprocedural Global DFG report](reports/global_dfg/interprocedural/OrdinaryFieldStoreAcrossTransitiveCalls.md).
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written

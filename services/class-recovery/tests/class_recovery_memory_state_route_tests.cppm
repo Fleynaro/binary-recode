@@ -253,6 +253,89 @@ ordinary_field_store_across_direct_call_fixture(
     return {std::move(caller), std::move(writer)};
 }
 
+/// Builds a reader -> relay -> writer chain where the leaf STORE updates the field later read by the reader.
+/// @param reader_entry Stable code address for the function that observes the field after both calls return.
+/// @param relay_entry Stable code address for the forwarding helper's single direct call.
+/// @param writer_entry Stable code address for the leaf STORE function.
+/// @param profile Established ABI profile used to preserve and bind the receiver through both call boundaries.
+/// @return Three bodies with one exact four-byte STORE-to-LOAD route crossing two direct call edges.
+/// @pre All three bodies are installed and both direct call targets are marked complete before analysis.
+/// @post The reader and writer use the same receiver-relative offset and known little-endian byte order.
+[[nodiscard]] std::tuple<GlobalDfgFunctionInput, GlobalDfgFunctionInput, GlobalDfgFunctionInput>
+ordinary_field_store_across_transitive_calls_fixture(
+    std::uint64_t reader_entry, std::uint64_t relay_entry, std::uint64_t writer_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string reader_name{"ordinary_transitive_memory_reader"};
+    const std::string relay_name{"ordinary_transitive_memory_relay"};
+    const std::string writer_name{"ordinary_transitive_memory_writer"};
+    const auto object = storage("register", 0x38U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto payload_address = storage("unique", reader_entry + 0x100U, 8U);
+    const auto payload = storage("unique", reader_entry + 0x108U, 4U);
+    auto reader = function_input(reader_name, "ram", reader_entry, {
+        instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry}, {
+            operation(PcodeOpcode::copy, rcx, {object}),
+        }),
+        one_operation_instruction(reader_name, "ram", reader_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{recode::core::AddressSpaceId{"ram"}, relay_entry},
+                                   std::nullopt, true, false}),
+        instruction(reader_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, reader_entry + 2U}, {
+            operation(PcodeOpcode::int_add, payload_address, {object, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    auto relay = function_input(relay_name, "ram", relay_entry, {
+        one_operation_instruction(relay_name, "ram", relay_entry,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
+                                   std::nullopt, true, false}),
+        one_operation_instruction(relay_name, "ram", relay_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address, storage("const", 0x4c3b2a19U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    reader.calling_convention_profile = profile;
+    relay.calling_convention_profile = profile;
+    writer.calling_convention_profile = profile;
+    reader.memory_big_endian = false;
+    relay.memory_big_endian = false;
+    writer.memory_big_endian = false;
+    recode::core::contracts::GlobalDfgMachineEffectProfile reader_effect_profile;
+    reader_effect_profile.id = "test.msvc_x64.rdi_preserved.v1";
+    reader_effect_profile.return_address_size = 8U;
+    reader_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
+    reader_effect_profile.preserved_storage = {object};
+    reader_effect_profile.volatile_storage = {
+        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+        storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
+        storage("register", 0x48U, 8U)};
+    reader_effect_profile.convention_is_established = true;
+    reader.effect_profile = std::move(reader_effect_profile);
+    return {std::move(reader), std::move(relay), std::move(writer)};
+}
+
 
 /// Verifies a shared writer's one STORE remains associated with both guarded callsites that reach a joined read.
 /// The two branches use the same callee, store the same value, and meet at one payload LOAD, so only the invocation
@@ -614,6 +697,149 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
                        std::get<std::int64_t>(attribute.value) > 0;
             });
     })) << "The memory-projection span must include the interprocedural field query.";
+}
+
+/// Verifies the exact ordinary-memory source route survives a reader -> relay -> writer call chain.
+/// Every hop must bind the same receiver-relative field while the final LOAD still names the leaf STORE and value.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossTransitiveCalls) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t reader_entry = 0x824000U;
+    constexpr std::uint64_t relay_entry = 0x824800U;
+    constexpr std::uint64_t writer_entry = 0x825000U;
+    auto [reader, relay, writer] = ordinary_field_store_across_transitive_calls_fixture(
+        reader_entry, relay_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto relay_graph_result = global_dfg->build_function(relay);
+    ASSERT_TRUE(relay_graph_result) << relay_graph_result.error().message;
+    const auto reader_graph_result = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph_result) << reader_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& relay_graph = *relay_graph_result;
+    const auto& reader_graph = *reader_graph_result;
+    ASSERT_EQ(reader_graph->call_boundaries.size(), 1U);
+    ASSERT_EQ(relay_graph->call_boundaries.size(), 1U);
+    const auto& reader_call = reader_graph->call_boundaries.front();
+    const auto& relay_call = relay_graph->call_boundaries.front();
+    ASSERT_TRUE(global_dfg->update_call_targets(reader_call.id, {relay.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(relay_call.id, {writer.function.key}, false));
+
+    const auto reader_load = std::ranges::find_if(reader_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(reader_load, reader_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+    const auto model_result = service->build(*global_dfg, "ordinary-transitive-call-field-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::operation, reader_load->operation);
+    const auto store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(store_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << "fields=" << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", frontiers=" << model.frontiers.size();
+    EXPECT_TRUE(state_fact->complete);
+    EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
+    const auto source = std::ranges::find_if(state_fact->alternatives,
+        [&](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.source_operation_occurrence == *store_occurrence;
+        });
+    ASSERT_NE(source, state_fact->alternatives.end())
+        << "The post-call read must retain the leaf function's STORE as its source.";
+    EXPECT_EQ(source->strength, SemanticEvidenceStrength::must);
+    EXPECT_EQ(source->constant_value, 0x4c3b2a19U);
+    ASSERT_EQ(source->source_bit_mappings.size(), 1U);
+    EXPECT_EQ(source->source_bit_mappings.front().source_value_bits, (SemanticBitRange{0U, 32U}));
+    EXPECT_EQ(source->source_bit_mappings.front().memory_bits, (SemanticBitRange{0U, 32U}));
+    ASSERT_TRUE(source->invocation_routes_complete);
+    ASSERT_EQ(source->invocation_routes.size(), 2U);
+    const auto reader_call_occurrence = find_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::operation, reader_call.operation);
+    const auto relay_call_occurrence = find_model_occurrence(
+        model, relay.function.key, SemanticNodeKind::operation, relay_call.operation);
+    ASSERT_TRUE(reader_call_occurrence);
+    ASSERT_TRUE(relay_call_occurrence);
+    EXPECT_EQ(source->invocation_routes.front().call_occurrence, reader_call_occurrence);
+    EXPECT_EQ(source->invocation_routes.back().call_occurrence, relay_call_occurrence);
+    for (const auto& route : source->invocation_routes) {
+        EXPECT_TRUE(route.binding_complete);
+        ASSERT_TRUE(route.caller_memory_base);
+        ASSERT_TRUE(route.callee_memory_base);
+        EXPECT_EQ(route.caller_memory_offset, 0x10);
+        EXPECT_EQ(route.callee_memory_offset, 0x10);
+        ASSERT_TRUE(route.caller_context_id);
+    }
+    EXPECT_EQ(model.contexts[*source->invocation_routes.front().caller_context_id].function_index,
+              model.occurrences[*reader_call_occurrence].function_index);
+    EXPECT_EQ(model.contexts[*source->invocation_routes.back().caller_context_id].function_index,
+              model.occurrences[*relay_call_occurrence].function_index);
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_TRUE(std::ranges::any_of(decoded_fact->alternatives, [&](const auto& alternative) {
+        return alternative.source_operation_occurrence == *store_occurrence &&
+               alternative.invocation_routes.size() == 2U &&
+               alternative.invocation_routes.front().call_occurrence == reader_call_occurrence &&
+               alternative.invocation_routes.back().call_occurrence == relay_call_occurrence &&
+               std::ranges::all_of(alternative.invocation_routes, [](const auto& route) {
+                   return route.binding_complete && route.caller_context_id.has_value();
+               });
+    })) << "Both typed call hops and the exact leaf STORE must survive snapshot serialization.";
+
+    verify_semantic_reports(
+        *global_dfg, "OrdinaryFieldStoreAcrossTransitiveCalls",
+        "A reader calls a forwarding helper, which calls a leaf writer. The reader then loads the same 32-bit "
+        "field that the leaf stored; the model must retain the complete two-hop route and exact bit mapping.",
+        {{reader, reader_graph,
+          "unsigned int read_after_update(Record *p) {\n"
+          "    relay_update(p);\n"
+          "    return p->payload;\n"
+          "}"},
+         {relay, relay_graph,
+          "void relay_update(Record *p) {\n"
+          "    write_payload(p);\n"
+          "}"},
+         {writer, writer_graph,
+          "void write_payload(Record *p) {\n"
+          "    p->payload = 0x4c3b2a19;\n"
+          "}"}},
+        model,
+        {"The reader LOAD resolves to the exact STORE in the leaf writer.",
+         "Both receiver-relative +0x10 routes and the full 32-bit source-to-memory mapping are preserved.",
+         "Snapshot reload retains the ordered reader-to-relay and relay-to-writer invocation bindings."},
+        {},
+        {"The resolver stops at the forwarding function or replaces the source with entry memory.",
+         "Either invocation hop, its typed caller context, or exact source bit range is lost."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.memory_state_invocation_route_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) >= 2;
+            });
+    })) << "Aggregate telemetry counts both hops in the interprocedural memory route.";
 }
 
 /// Verifies a known exact callee STORE stays useful when the same CALL retains an unresolved target alternative.
