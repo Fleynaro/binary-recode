@@ -82,6 +82,13 @@ documentation-only oracles and are never passed to the analyzer.
   route, schema-v40 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).
+  `ClassRecoveryMemoryStateIntegration.ComposesCallerRelayAndLeafFragmentsAcrossNestedRoute` extends this chain with
+  a caller-seeded dword, a relay byte overwrite, and a nested leaf's two-byte overwrite. It verifies that the raw
+  resolver removes only the paired uncovered-entry marker after exact fragments cover all queried bytes, while
+  retaining unrelated unknown effects; Class Recovery then reconstructs `0x11aabb88` from three STORE sources,
+  preserves the two-hop invocation route, and round-trips exact source-to-memory mappings through schema v40. Paired
+  reports are [here for the semantic model](reports/semantic_model/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md)
+  and [here for raw Global DFG](reports/global_dfg/control_flow/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md).
   `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
   absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
   unrelated incoming pointer roots remain unresolved instead of being declared disjoint. The query emits a bounded

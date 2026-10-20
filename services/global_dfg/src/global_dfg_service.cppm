@@ -12370,7 +12370,34 @@ private:
                             }
                             accumulate_nested_cost(caller_input->visited_states);
                             result.summary_cache_hits += caller_input->summary_cache_hits;
+                            std::set<std::string> sparse_entry_map_guards;
+                            for (const auto& candidate : caller_input->alternatives)
+                                if (candidate.value.kind == GlobalDfgValueKind::memory_result &&
+                                    candidate.value.memory_reaches_entry &&
+                                    !candidate.value.memory_components.empty())
+                                    sparse_entry_map_guards.insert(candidate.guard);
                             for (const auto& caller_alternative : caller_input->alternatives) {
+                                const bool is_uncovered_entry_remainder =
+                                    caller_alternative.value.kind == GlobalDfgValueKind::unknown &&
+                                    (caller_alternative.value.detail ==
+                                         "uncovered memory bytes enter the function from caller state" ||
+                                     caller_alternative.value.detail ==
+                                         "uncovered memory bytes enter from caller state on this CFG path");
+                                // The path-aware CFG probe carries its guard on both records. The bounded
+                                // straight-line probe emits a generic Unknown guard, but its incomplete reason is
+                                // specifically byte coverage and accompanies its sparse map.
+                                const bool matches_sparse_entry_path =
+                                    sparse_entry_map_guards.contains(caller_alternative.guard) ||
+                                    (caller_alternative.guard == "unknown" &&
+                                     caller_input->incomplete_reason == "partial_memory_byte_coverage" &&
+                                     !sparse_entry_map_guards.empty());
+                                if (is_uncovered_entry_remainder && matches_sparse_entry_path) {
+                                    // A sparse map plus its uncovered-entry marker is one caller state, not two
+                                    // competing paths. The map's memory_reaches_entry bit carries the holes forward;
+                                    // retaining the paired marker here would turn them into a false independent
+                                    // Unknown and prevent a later caller from supplying those bytes.
+                                    continue;
+                                }
                                 const auto composed = compose_entry_fragments(alternative, caller_alternative,
                                                                               target_guard);
                                 if (!composed) {
@@ -12396,8 +12423,22 @@ private:
                                 }
                                 append_alternative(result, *composed);
                             }
+                            const bool caller_has_non_entry_unknown = std::ranges::any_of(
+                                caller_input->alternatives, [](const GlobalDfgResolutionAlternative& candidate) {
+                                    if (candidate.value.kind != GlobalDfgValueKind::unknown)
+                                        return false;
+                                    const auto& detail = candidate.value.detail;
+                                    return detail != "uncovered memory bytes enter the function from caller state" &&
+                                           detail != "uncovered memory bytes enter from caller state on this CFG path" &&
+                                           detail != "memory state enters the function without a local store";
+                                });
+                            const bool caller_has_only_expected_entry_remainder =
+                                caller_input->has_unresolved_remainder && !caller_has_non_entry_unknown &&
+                                (caller_input->incomplete_reason == "partial_memory_byte_coverage" ||
+                                 caller_input->incomplete_reason == "no_dominating_exact_store");
                             composition_incomplete = composition_incomplete ||
-                                                     caller_input->has_unresolved_remainder;
+                                (caller_input->has_unresolved_remainder &&
+                                 !caller_has_only_expected_entry_remainder);
                             if (composition_incomplete && result.incomplete_reason.empty())
                                 result.incomplete_reason = caller_input->incomplete_reason.empty()
                                     ? "partial_memory_byte_coverage"
