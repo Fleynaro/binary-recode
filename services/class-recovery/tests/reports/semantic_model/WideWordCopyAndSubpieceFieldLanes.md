@@ -7,8 +7,8 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Item | Value |
 |---|---|
 | Program identity | `wide-word-copy-subpiece-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-c02b75ddc1768b98425ac6e4a696ded348f8274a644ebf7caff575b69bb02d68` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-bf3ee8944494b0d1a1f478dedb12f3537e6a6e004dd586869016fae8dfe4e2a0` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -324,4 +324,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **partial_or_composed_store_source** at `wide_word_copy_and_subpiece/O11` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **memory_source_owner_unresolved** at `wide_word_copy_and_subpiece/O11` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

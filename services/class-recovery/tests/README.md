@@ -28,8 +28,13 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
-  durable invocation routes survive model construction and snapshot round-trip. A companion case leaves a residual
-  target on the relay and verifies that known routes remain queryable as MAY evidence beside an explicit frontier.
+  durable invocation routes survive model construction and snapshot round-trip. Direct-call cases also check ordinary
+  full-width field reads: a known callee STORE becomes a byte-mapped source with a typed call route, and a residual
+  target weakens that known source while preserving an explicit frontier. Their paired semantic and raw-DFG reports are
+  [OrdinaryFieldStoreAcrossDirectCall](reports/semantic_model/OrdinaryFieldStoreAcrossDirectCall.md) and
+  [OrdinaryFieldStoreWithResidualTarget](reports/semantic_model/OrdinaryFieldStoreWithResidualTarget.md), with raw
+  graph diagrams under [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/). The residual-target case
+  leaves a possible unknown writer beside the listed callee.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written

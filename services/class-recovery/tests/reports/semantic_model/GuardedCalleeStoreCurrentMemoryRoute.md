@@ -7,16 +7,16 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-e57480a6351b57f45b1cde65e68f64a50d9996e8b6036280e4cfa0f62f07e1de` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-28444e03b991389cbcbcd6397eb70ee4dec593f5e21215bf6c1ea47870375aee` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 3 / 16 / 24 |
-| Memory accesses / transparent queries | 3 / 1 |
+| Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 27 / 3 / 27 / 0 |
+| Relations / fields / type uses / frontiers | 27 / 3 / 27 / 2 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -391,4 +391,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **local_store_not_proven_reaching** at `guarded_memory_state_caller/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_memory_state_caller/O9` / G1 / context C7: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

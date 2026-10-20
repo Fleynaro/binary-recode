@@ -7,16 +7,16 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v20-b1d4c52af3de8b9b7f6a28f669c77c4304f35c7a46a606bb5a6027b7577b4123` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-faa36718f64834bbebcfcbcf27eee03b4c9bc4cb7a2c5d91635df916d2847003` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 20 / 29 |
-| Memory accesses / transparent queries | 5 / 0 |
+| Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 47 / 7 / 39 / 2 |
+| Relations / fields / type uses / frontiers | 47 / 7 / 39 / 5 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -556,3 +556,6 @@ flowchart LR
 
 - **static_dispatch_runtime_memory_incomplete** at `lowering_sequence/O8` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `lowering_sequence/O8` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **unknown_call_or_memory_history** at `lowering_sequence/O4` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `lowering_sequence/O6` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `lowering_sequence/O10` / G3 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

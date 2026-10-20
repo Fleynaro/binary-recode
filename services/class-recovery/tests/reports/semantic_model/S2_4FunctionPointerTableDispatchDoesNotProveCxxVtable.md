@@ -7,16 +7,16 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v20-fa97834607ac07ecaaae1f2f928fa9711dfdc18088a8e8a47e889a904944df91` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-653d4642fc0e5df2fabdcf61c68d3d76316a2854fd6467b6defc37a821759a25` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 14 / 22 |
-| Memory accesses / transparent queries | 4 / 0 |
+| Memory accesses / transparent queries | 4 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 33 / 5 / 25 / 1 |
+| Relations / fields / type uses / frontiers | 33 / 5 / 25 / 3 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -473,3 +473,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `callback_registry_consumer/O5` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `callback_registry_consumer/O1` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `callback_registry_consumer/O3` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

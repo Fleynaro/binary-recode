@@ -7,16 +7,16 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-a77fcc4c0f6b42cc7841b3a7c9bee6a62f913b65cf71fe1f7604efcbd4fc0893` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-0f71f96e2560ed2b7472347335bb9a5d4d47b7d1aebb7ef055041285a640056f` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 18 / 28 |
-| Memory accesses / transparent queries | 6 / 0 |
+| Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 39 / 6 / 30 / 4 |
+| Relations / fields / type uses / frontiers | 39 / 6 / 30 / 8 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -536,3 +536,7 @@ flowchart LR
 - **static_dispatch_relocation_unresolved** at `relative_relocation_virtual_dispatch_caller/O6`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_unresolved** at `relocation_virtual_dispatch_caller/O4`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_unresolved** at `relative_relocation_virtual_dispatch_caller/O6`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O1` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O3` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O1` / G4 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O3` / G5 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

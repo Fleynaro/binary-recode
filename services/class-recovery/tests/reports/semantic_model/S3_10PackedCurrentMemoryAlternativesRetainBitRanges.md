@@ -7,8 +7,8 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v20-b9ce4eeea4058204e58fe4f940bd93e840da73340879cd936ed4e426d296dcfc` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-f4a5309fe68a3bfb715e6d3202533c74783fba033943645f547bd38db31df000` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -407,9 +407,9 @@ flowchart LR
 
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V6` / context C1: Transparent value flow stopped before every packed-field route was resolved.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [6,8): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [0,3): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [6,8): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
-- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [0,3): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [6,8): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [0,3): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [6,8): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [0,3): No single full-width local or interprocedural STORE source could be mapped exactly to the packed LOAD container.

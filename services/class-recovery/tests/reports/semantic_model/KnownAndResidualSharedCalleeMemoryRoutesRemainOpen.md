@@ -7,16 +7,16 @@ Two guarded caller branches reach a known writer through one relay, but the rela
 | Item | Value |
 |---|---|
 | Program identity | `guarded-residual-shared-writer-routes-v1` |
-| Model identity | `psm-model-sha256-v20-bbe77d482804ddfcda641ea37b3df6d5910799cdf62ca4dc228e68996de8ac49` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-11fe9cac525424115226dbfea161d6ac51211a107af0ef2f7fe3e25667b0b29c` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 18 / 27 |
-| Memory accesses / transparent queries | 3 / 1 |
+| Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 29 / 3 / 28 / 2 |
+| Relations / fields / type uses / frontiers | 29 / 3 / 28 / 4 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -418,3 +418,5 @@ flowchart LR
 
 - **call_target_residual_unknown** at `guarded_shared_writer_relay/O1`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **unknown_call_or_memory_history** at `guarded_shared_writer_caller/V17` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **local_store_not_proven_reaching** at `guarded_shared_writer_caller/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C9: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ S3.1 stage T0_Unknown: T0 begins with no known candidate and an open remainder. 
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-a24368637a73a0c1f4a43ab1ea3784052bcab4d8571e721d8828ca805c4de128` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-f22dfcd35a18b504b30ef67ea587d1215b1e9580f54ea37bf5c266d368648d36` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
-| Memory accesses / transparent queries | 7 / 3 |
+| Memory accesses / transparent queries | 7 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 50 / 7 / 53 / 5 |
+| Relations / fields / type uses / frontiers | 50 / 7 / 53 / 6 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -539,4 +539,5 @@ flowchart LR
 - **call_target_unresolved** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
-- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/O10` / G3 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

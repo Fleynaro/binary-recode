@@ -7,8 +7,8 @@ A provider installs one explicit relation between the first registry call and on
 | Item | Value |
 |---|---|
 | Program identity | `S3.3_opaque_callback_registry` |
-| Model identity | `psm-model-sha256-v20-0c6ed93a4006b53f767500be6cedbe8fda4567c7c191c8d1509fdd9e0e373b97` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-c036979118b9ad1947f8f6d2279d223337332e24521c56a5408d427df12615f9` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

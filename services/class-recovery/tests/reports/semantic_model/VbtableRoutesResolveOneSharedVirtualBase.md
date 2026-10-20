@@ -7,8 +7,8 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v20-cf801ed16e9744691eae12c98df9832e23c51b9aba693f51cd496e6be7c82b05` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-afbad86bc6eeb3b108fcfc8ce5acddc629ed3d69ec7590510d10778c69bb4518` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -741,12 +741,12 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `vbtable_diamond_shared_virtual_base/O26` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O4` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O6` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O4` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O6` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O10` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O12` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O14` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O16` / G3 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O12` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O14` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O16` / G3 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O22` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
-- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O24` / G4 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O24` / G4 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

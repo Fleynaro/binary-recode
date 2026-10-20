@@ -7,8 +7,8 @@ An RSP-relative slot is reused after an unknown-effect call, a local object's ad
 | Item | Value |
 |---|---|
 | Program identity | `s1-15-stack-origin-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v20-c5f820198d616501311265d83d1f72133d2489f8836ac34143d6179536dad8ad` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-9a5d3e60c94fb18ce698178f931e70a0ccfbd02c853abfb9d021bc3782dab01d` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -685,6 +685,6 @@ flowchart LR
 - **global_memory_order_unknown** at `stack_address_escape_publisher/O5` / context C3: Shared absolute-memory routes were retained, but their execution order or alias set is open.
 - **call_target_unresolved** at `stack_slot_reuse_after_unknown_effect/O4`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `stack_slot_reuse_after_unknown_effect/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
-- **unknown_memory_endianness** at `receiver_spill_and_object_field/O4` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **pointer_value_not_constant** at `receiver_spill_and_object_field/O6` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `stack_slot_reuse_after_unknown_effect/O6` / G5 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `receiver_spill_and_object_field/O4` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **pointer_value_not_constant** at `receiver_spill_and_object_field/O6` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `stack_slot_reuse_after_unknown_effect/O6` / G5 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-d9687cd63b9a11a9592bcb169d3acadfc1acdd6c8cf0f0e9583912240fbd2d55` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-d8967b45e7d5d52e29a0464be7cec4d4c79a3d6a4ed21fbd7840f1c7139b2d3c` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 5 / 24 / 34 |
-| Memory accesses / transparent queries | 6 / 0 |
+| Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 55 / 9 / 45 / 2 |
+| Relations / fields / type uses / frontiers | 55 / 9 / 45 / 6 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -715,3 +715,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `mi_primary_virtual_call/O5` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `mi_secondary_virtual_call/O5` / context C6: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O2` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_primary_virtual_call/O4` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O2` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `mi_secondary_virtual_call/O4` / G4 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

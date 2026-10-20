@@ -7,16 +7,16 @@ Mutually exclusive caller branches invoke the same relay and writer, which store
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-memory-routes-v1` |
-| Model identity | `psm-model-sha256-v20-5d27ce97ada20b49e5d42c00cf3632aeffcfdad7ce9abc8af7565f956a8337a6` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-3079f8f6283c1b2577ae12567b07643820384acd6fc2b03b3c73db1297d1aa7e` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 3 / 18 / 27 |
-| Memory accesses / transparent queries | 3 / 1 |
+| Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 29 / 3 / 28 / 0 |
+| Relations / fields / type uses / frontiers | 29 / 3 / 28 / 2 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -417,4 +417,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **local_store_not_proven_reaching** at `guarded_shared_writer_caller/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C9: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

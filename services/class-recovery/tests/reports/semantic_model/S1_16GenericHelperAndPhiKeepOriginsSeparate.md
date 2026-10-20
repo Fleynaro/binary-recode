@@ -7,8 +7,8 @@ Distinct same-shaped Account and Car origins each have a typed +0x10 read and al
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_generic_helper_and_phi_keep_origins_separate` |
-| Model identity | `psm-model-sha256-v20-7665a832c99bbaef1d5f7d0111b5263334313c1711cfb2a8b624271f593864a1` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-b3b0e5b368b7ec0b3b5f1d0831aa133095f6c78209d69f580110a1a8c6e12645` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

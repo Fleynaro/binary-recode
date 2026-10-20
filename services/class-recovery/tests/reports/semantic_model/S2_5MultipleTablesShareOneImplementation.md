@@ -7,16 +7,16 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v20-78ea6b18afe8bc6671f2f6f3ebfa743eede7eddf69d7af8893e083b7b5f01841` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-5b4fbb6b755e754dbeda2331a302c21afb8bdf30457c02518382f83006cb7bf7` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 18 / 26 |
-| Memory accesses / transparent queries | 5 / 0 |
+| Memory accesses / transparent queries | 5 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 7 / 38 / 2 |
+| Relations / fields / type uses / frontiers | 42 / 7 / 38 / 6 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -545,3 +545,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `dispatch_view_b/O5` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `dispatch_view_a/O5` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `dispatch_view_b/O1` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_b/O3` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_a/O1` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `dispatch_view_a/O3` / G4 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

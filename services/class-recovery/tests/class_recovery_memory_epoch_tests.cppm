@@ -468,7 +468,7 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
     EXPECT_GE(std::get<std::int64_t>(fact_count->value), 1);
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
-               log.message == "Current field memory sources projected" &&
+               log.message == "Projected local and interprocedural field memory sources" &&
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
                    return field.key == "fact_count" && std::holds_alternative<std::int64_t>(field.value) &&
                           std::get<std::int64_t>(field.value) > 0;
@@ -655,7 +655,8 @@ TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(ordinary_count->value));
     EXPECT_GE(std::get<std::int64_t>(ordinary_count->value), 1);
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
-        return log.component == "class_recovery" && log.message == "Current field memory sources projected" &&
+        return log.component == "class_recovery" &&
+               log.message == "Projected local and interprocedural field memory sources" &&
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
                    return field.key == "fact_count" && std::holds_alternative<std::int64_t>(field.value) &&
                           std::get<std::int64_t>(field.value) > 0;

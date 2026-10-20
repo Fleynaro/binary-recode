@@ -7,8 +7,8 @@ A returning call has both its normal continuation and a provider-supplied except
 | Item | Value |
 |---|---|
 | Program identity | `exception-noreturn-routes-v1` |
-| Model identity | `psm-model-sha256-v20-4263851d1fcde7301aad7985016a533bf682872d84b8407332183924ade11f2e` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-594929cc100a6a49738bbf30c16a812179bdfff890bfb2bbfc2543b99ac0ce68` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

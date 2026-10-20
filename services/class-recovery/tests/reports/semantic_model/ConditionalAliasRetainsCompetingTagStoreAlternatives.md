@@ -7,8 +7,8 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v20-6075228d29c562932f0590cb1cabaa306752e3d54e56a8051264cf2acaf345e8` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-0fc4bceab43b7d76bbb4216fa71d77bd2a390d3e6bf2a3f689726cf4a85a69bd` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -348,5 +348,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **may_alias_write** at `conditional_alias_tag/V19` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **unknown_memory_endianness** at `conditional_alias_tag/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `conditional_alias_tag/O14` / G2 / context C11: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `conditional_alias_tag/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `conditional_alias_tag/O14` / G2 / context C11: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

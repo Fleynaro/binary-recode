@@ -7,8 +7,8 @@ The same payload load is reachable through a direct first-tag match or a second-
 | Item | Value |
 |---|---|
 | Program identity | `guard-route-disjunction-v1` |
-| Model identity | `psm-model-sha256-v20-8f4b04b865295ab865bdbdf9625a8f77919994b6a74a5d2a862f4a77ae22390a` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-7025fa82bf6479ee5cc849506abfaf6b2effcea9b1446868418e67ee638175a7` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

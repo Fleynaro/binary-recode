@@ -7,16 +7,16 @@ An exact-address external effect contract states that the call cannot end an exi
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-no-end-v1` |
-| Model identity | `psm-model-sha256-v20-610774457315cf04a4a8ef5fe17d81991915fdb84575caa3bff34f886decdbee` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-fb28b7d1f3eb34ae61da125594294339b407fd7d60f04ee667f6d363de36d468` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 12 |
-| Memory accesses / transparent queries | 2 / 0 |
+| Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 15 / 1 |
+| Relations / fields / type uses / frontiers | 20 / 2 / 15 / 3 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -250,3 +250,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_unresolved** at `external_lifetime_contract_reader/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

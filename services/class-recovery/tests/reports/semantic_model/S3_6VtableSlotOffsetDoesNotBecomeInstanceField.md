@@ -7,16 +7,16 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v20-b2d933855f878997ad63c736a8dc2e6101ccf4eafbb507dc69e8032328d69e67` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-de44a311d02032ca98e3d29b901fa38cafa812e32bb85caab3556b0eded3988f` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 11 / 16 |
-| Memory accesses / transparent queries | 3 / 0 |
+| Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 25 / 4 / 22 / 1 |
+| Relations / fields / type uses / frontiers | 25 / 4 / 22 / 3 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -391,3 +391,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `table_slot_offset_collision_dispatcher/O5` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O1` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `table_slot_offset_collision_dispatcher/O3` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -3436,6 +3436,11 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         "\"rule_set_version\":\"program-semantic-model.rules.v22\""};
     constexpr std::string_view newest_rules_marker{
         "\"rule_set_version\":\"program-semantic-model.rules.v23\""};
+    constexpr std::string_view latest_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v24\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v23\"");
     if (const auto rules_marker = snapshot.find(newest_rules_marker); rules_marker != std::string::npos)
         snapshot.replace(rules_marker, newest_rules_marker.size(),
                          "\"rule_set_version\":\"program-semantic-model.rules.v22\"");
@@ -4479,10 +4484,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v23\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v24\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v23\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v24\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";

@@ -10,14 +10,20 @@ conversion source and destination interpretations separate. Packed field observa
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
 LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
 callsite alternatives context-qualified and declining to infer nominal type equality.
-Current-memory facts cover both packed lanes and ordinary whole-byte field reads: when a same-function STORE shares
-the read's memory space, the analyzer asks Global DFG for the state immediately before the LOAD and retains each exact
-local STORE/value alternative with its guard, context, certainty, and source-to-memory bit mapping. Different branch
-values remain separate, and a computed STORE operand remains the actual stored SSA value rather than an invented copy.
-A complete byte fact means its fact-level must result accounts for every modeled path through exact mapped alternatives
-or a proved common constant. The shared `maximum_value_flow_queries` limit also bounds these current-memory lookups.
-Unmapped addresses, unresolved aliases, volatile/atomic effects, open calls, or partial source coverage remain explicit
-frontiers; this ordinary-byte projection does not yet claim general interprocedural STORE routes.
+Current-memory facts cover packed lanes and ordinary whole-byte field reads. A bounded may-write summary follows
+installed call-target edges backward from functions with memory writes; residual, unavailable, and out-of-inventory
+targets stay open. For candidate LOADs, the analyzer asks Global DFG for state immediately before the access and
+retains exact local or callee STORE/value alternatives with their guards, context, certainty, invocation hops, and
+source-to-memory bit mapping. Different branch and callsite alternatives remain separate, and a computed STORE
+operand remains the actual stored SSA value rather than an invented copy. Callee nodes are accepted only when their
+function identity and body revision match this build's staged inventory, and memory-bit mappings require compatible
+known byte order at the writer and reader. A complete byte fact means its fact-level must result accounts for every
+modeled path through exact mapped alternatives or a proved common constant; an unresolved call route weakens the fact
+even when a listed callee has one exact STORE. The shared `maximum_value_flow_queries` limit bounds memory-state
+resolution, while call-target summary work is bounded by `maximum_work_items`. Unmapped addresses, unresolved aliases,
+volatile/atomic effects, open calls, or partial source coverage remain explicit frontiers. This adds exact full-width
+callee STORE routes; general alias-driven strong/weak updates, activation-qualified stack memory, and complete byte/bit
+epoch modeling remain open.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`

@@ -7,8 +7,8 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v20-7219e21c8621024c8b650c7d5aad4c20ae43296ffa04defe9550957765536b66` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-79c0651e582f1030aa41e50739a24a5d09afb8719b635fc1526fbd598dd07ac5` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -624,7 +624,7 @@ flowchart LR
 
 - **atomic_memory_access** at `atomic_tag_store/V10` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **volatile_memory_access** at `volatile_tag_store/V10` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `atomic_tag_store/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **atomic_memory_access** at `atomic_tag_store/O9` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `volatile_tag_store/O2` / G1 / context C3: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **volatile_memory_access** at `volatile_tag_store/O9` / G1 / context C4: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `atomic_tag_store/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **atomic_memory_access** at `atomic_tag_store/O9` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `volatile_tag_store/O2` / G1 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **volatile_memory_access** at `volatile_tag_store/O9` / G1 / context C4: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

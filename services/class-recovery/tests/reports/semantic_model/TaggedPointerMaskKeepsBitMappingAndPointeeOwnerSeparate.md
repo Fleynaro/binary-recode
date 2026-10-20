@@ -7,8 +7,8 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_tagged_pointer_mask` |
-| Model identity | `psm-model-sha256-v20-f35ef6cc171528766339ffbe5678f55f65c37cec2a76e4ae13036c2a47b77e91` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-c4a86281c4dbcca5c460439f16ba81e4c9e4be21f52dc56958ffde10c415df76` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

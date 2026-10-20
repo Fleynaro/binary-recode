@@ -7,16 +7,16 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v20-901d4c69ebe58101e68078f3320fe075d661fc0aeab5ae1a5674fdb1172deb41` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-f6aaa237c720796bc4bb3dc2fb4c875a0aaf0a485ccbe2f6c9686272481d8dce` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 30 / 33 |
-| Memory accesses / transparent queries | 8 / 0 |
+| Memory accesses / transparent queries | 8 / 7 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 88 / 8 / 69 / 3 |
+| Relations / fields / type uses / frontiers | 88 / 8 / 69 / 11 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -772,3 +772,11 @@ flowchart LR
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O22`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O24` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `diamond_dispatch_from_left_right_and_vbase/O26` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O4` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O6` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O10` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O12` / G2 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O14` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O16` / G3 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `diamond_dispatch_from_left_right_and_vbase/O18` / G4 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **local_store_not_proven_reaching** at `diamond_dispatch_from_left_right_and_vbase/O20` / G5 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

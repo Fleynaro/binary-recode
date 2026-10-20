@@ -7,8 +7,8 @@ An input object pointer is stored into its own pointer field, then the resulting
 | Item | Value |
 |---|---|
 | Program identity | `regular-recursive-self-linked-node-v1` |
-| Model identity | `psm-model-sha256-v20-84944e8d4d95722ae9c83e90c73e7b323b2a8bfa0a1a6e9077086cb9b432473a` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-bf95c5bc78ff180ef2c3b8db44ce04c2927f924d6795f304fde9f42db7ba2acb` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -279,8 +279,8 @@ flowchart LR
 
 - **no_caller_for_implicit_entry** at `self_linked_stack_node/O2` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
 - **pointer_value_not_constant** at `self_linked_stack_node/O8` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
-- **unknown_memory_endianness** at `self_linked_stack_node/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **pointer_value_not_constant** at `self_linked_stack_node/O5` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `self_linked_stack_node/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **pointer_value_not_constant** at `self_linked_stack_node/O5` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
 
 ## Finite recursive type-shape graph
 

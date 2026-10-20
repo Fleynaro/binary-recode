@@ -7,16 +7,16 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v20-c2d7b3cca00a76273c30f72bf25445f354c27a2b1cf0b765e1f12cf77d632ad5` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-dfae67117fab9bfb9c8cf68b799ccce4a2327731e6c87d87b0710e793b776d07` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 16 / 20 |
-| Memory accesses / transparent queries | 5 / 3 |
+| Memory accesses / transparent queries | 5 / 5 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 35 / 5 / 50 / 8 |
+| Relations / fields / type uses / frontiers | 35 / 5 / 50 / 10 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -362,5 +362,7 @@ flowchart LR
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V1` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `memory_epoch_guard/O10` / G2 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O9` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O10` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O15` / G1 / context C11: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

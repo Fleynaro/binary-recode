@@ -7,8 +7,8 @@ The upper byte selected from a sign-extended one-byte LOAD depends on its origin
 | Item | Value |
 |---|---|
 | Program identity | `packed-sign-extension-reader-v1` |
-| Model identity | `psm-model-sha256-v20-744f13008db445a2cda4acbb79222b7aca76b9ea9810409b20eb8ffb1f236731` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-4b0e7fd4fdec751140c2d965a03bfa183d9b9ed41a308e3818c28cd3773b81d4` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

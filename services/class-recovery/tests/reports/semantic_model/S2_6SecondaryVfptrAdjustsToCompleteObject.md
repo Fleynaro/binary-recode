@@ -7,8 +7,8 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v20-9e4d0c2c58e9a8315d8e69397ef491dfce3934ff1a0766b3df53bdedd450a91b` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-6887254cd4fd0f89c6f74064dda2cb906fe0e99ceceae2d107aca205a378bbcf` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -738,7 +738,7 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `complete_object_secondary_dispatch/O15` / context C5: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `complete_object_secondary_dispatch/O10` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `complete_object_secondary_dispatch/O15` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
-- **may_alias_write** at `complete_object_secondary_dispatch/O6` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **may_alias_write** at `complete_object_secondary_dispatch/O8` / G5 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O11` / G6 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O13` / G7 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **may_alias_write** at `complete_object_secondary_dispatch/O6` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **may_alias_write** at `complete_object_secondary_dispatch/O8` / G5 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O11` / G6 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O13` / G7 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

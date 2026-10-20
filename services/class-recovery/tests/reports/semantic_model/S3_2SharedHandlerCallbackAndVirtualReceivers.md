@@ -7,16 +7,16 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v20-30d5b3d8c05fa0944bc400c9e161340389e7408f8bc127ef8ed136e76eba95d8` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-55f5b1fdd5ddda5dff6a61497f760229cd888181452fa516c295eb3b05ea16e4` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 15 / 21 |
-| Memory accesses / transparent queries | 4 / 0 |
+| Memory accesses / transparent queries | 4 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 40 / 6 / 38 / 2 |
+| Relations / fields / type uses / frontiers | 40 / 6 / 38 / 5 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -527,3 +527,6 @@ flowchart LR
 
 - **call_target_residual_unknown** at `virtual_slot_dispatch_machine/O6` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `ordinary_callback_dispatch_machine/O4` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `virtual_slot_dispatch_machine/O5` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `ordinary_callback_dispatch_machine/O3` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

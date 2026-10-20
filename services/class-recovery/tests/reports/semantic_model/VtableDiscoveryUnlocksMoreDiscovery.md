@@ -7,16 +7,16 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v20-52e5a5f8aaecf3d79764eb8275f1d77ae63392c5469c4b73e42d0fb0bec93649` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-ab2a971e327dd083a844b9d26eebfc1a30ef280acc3949174224edfd865744ac` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 13 / 21 |
-| Memory accesses / transparent queries | 4 / 2 |
+| Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 24 / 5 / 16 / 5 |
+| Relations / fields / type uses / frontiers | 24 / 5 / 16 / 7 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -441,3 +441,5 @@ flowchart LR
 - **call_target_residual_unknown** at `feedback_dispatch_driver/O3` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `feedback_dispatch_driver/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **call_target_residual_unknown** at `feedback_dispatch_driver/O6` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `feedback_dispatch_driver/O2` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `feedback_dispatch_driver/O5` / G3 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

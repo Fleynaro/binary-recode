@@ -183,6 +183,76 @@ guarded_shared_callee_memory_state_fixture(
     return {std::move(caller), std::move(relay), std::move(writer)};
 }
 
+/// Builds a direct caller/callee pair where a callee writes one ordinary field that the caller reads after return.
+/// @param caller_entry Stable caller code address used to scope local SSA and operation identities.
+/// @param writer_entry Direct writer address embedded in the caller's CALL operation.
+/// @param profile Established ABI profile used to bind the caller's object pointer to the callee's RCX entry.
+/// @return Caller and writer bodies whose exact four-byte memory route crosses one direct call boundary.
+/// @pre Both function bodies are installed and the callsite target is published as complete before model building.
+/// @post The caller read is address-equal to the callee's STORE and has one exact interprocedural source route.
+[[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
+ordinary_field_store_across_direct_call_fixture(
+    std::uint64_t caller_entry, std::uint64_t writer_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string caller_name{"ordinary_memory_route_caller"};
+    const std::string writer_name{"ordinary_memory_route_writer"};
+    const auto object = storage("register", 0x38U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto payload_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto payload = storage("unique", caller_entry + 0x108U, 4U);
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::copy, rcx, {object}),
+        }),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U)}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry},
+                                   std::nullopt, true, false}),
+        instruction(caller_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, caller_entry + 2U}, {
+            operation(PcodeOpcode::int_add, payload_address, {object, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address, storage("const", 0x5a6b7c8dU, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+    writer.calling_convention_profile = profile;
+    caller.memory_big_endian = false;
+    writer.memory_big_endian = false;
+    recode::core::contracts::GlobalDfgMachineEffectProfile caller_effect_profile;
+    caller_effect_profile.id = "test.msvc_x64.rdi_preserved.v1";
+    caller_effect_profile.return_address_size = 8U;
+    caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
+    caller_effect_profile.preserved_storage = {object};
+    caller_effect_profile.volatile_storage = {
+        storage("register", 0x00U, 8U), storage("register", 0x08U, 8U),
+        storage("register", 0x10U, 8U), storage("register", 0x40U, 8U),
+        storage("register", 0x48U, 8U)};
+    caller_effect_profile.convention_is_established = true;
+    caller.effect_profile = std::move(caller_effect_profile);
+    return {std::move(caller), std::move(writer)};
+}
+
 
 /// Verifies a shared writer's one STORE remains associated with both guarded callsites that reach a joined read.
 /// The two branches use the same callee, store the same value, and meet at one payload LOAD, so only the invocation
@@ -376,6 +446,259 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                        std::get<std::int64_t>(attribute.value) >= 4;
             });
     })) << "Aggregate telemetry counts typed caller contexts without recording high-cardinality IDs.";
+}
+
+/// Verifies ordinary whole-byte field reads retain exact STORE provenance from an installed direct callee.
+/// The fixture uses matching caller and callee offsets so the test checks address substitution and route binding,
+/// rather than relying on a source declaration or an inferred class layout.
+TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirectCall) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t caller_entry = 0x822000U;
+    constexpr std::uint64_t writer_entry = 0x822800U;
+    auto [caller, writer] = ordinary_field_store_across_direct_call_fixture(
+        caller_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        caller_graph->call_boundaries.front().id, {writer.function.key}, false));
+    const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(caller_load, caller_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+    GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, caller_load->size_bytes},
+                                   true, caller_load->memory_space};
+    memory_query.memory_base = caller_load->normalized_base;
+    memory_query.memory_offset = caller_load->normalized_offset;
+    const auto raw_memory_result = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{caller_load->operation, GlobalDfgPointPosition::before,
+                              caller_graph->graph_version},
+        memory_query);
+    ASSERT_TRUE(raw_memory_result) << raw_memory_result.error().message;
+    std::string raw_memory_diagnostic = std::format(
+        "raw unresolved={} reason={} alternatives={}; ", raw_memory_result->has_unresolved_remainder,
+        raw_memory_result->incomplete_reason, raw_memory_result->alternatives.size());
+    for (const auto& alternative : raw_memory_result->alternatives)
+        raw_memory_diagnostic += std::format(
+            "kind={} function={} components={} call_guards={} certainty={} detail={}; ",
+            std::to_underlying(alternative.value.kind),
+            alternative.value.function
+                ? std::format("0x{:x}", alternative.value.function->entry.offset)
+                : std::string{"none"},
+            alternative.value.memory_components.size(), alternative.call_context_guards.size(),
+            std::to_underlying(alternative.certainty), alternative.value.detail);
+    if (!raw_memory_result->alternatives.empty()) {
+        const auto& alternative = raw_memory_result->alternatives.front();
+        raw_memory_diagnostic += std::format(
+            "value_id={} provenance={}; ",
+            alternative.value.value_id.value_or(0U), alternative.provenance.size());
+        for (const auto& node : alternative.provenance)
+            raw_memory_diagnostic += std::format("{}:{}:{} ", node.is_operation, node.id, node.function.entry.offset);
+    }
+
+    const auto model_result = service->build(*global_dfg, "ordinary-call-field-source-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    ASSERT_TRUE(load_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    std::string memory_projection_diagnostic;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "class_recovery.memory_state_projection")
+            continue;
+        for (const auto& attribute : span.attributes)
+            if (attribute.key.starts_with("class_recovery.memory_state_"))
+                if (const auto* value = std::get_if<std::int64_t>(&attribute.value))
+                    memory_projection_diagnostic += std::format("{}={}, ", attribute.key, *value);
+    }
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << "fields=" << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", frontiers=" << model.frontiers.size() << "; " << memory_projection_diagnostic
+        << raw_memory_diagnostic << [&]() {
+               std::string reasons;
+               for (const auto& frontier : model.frontiers)
+                   reasons += std::format("frontier={} ", frontier.reason);
+               return reasons;
+           }();
+    const auto source_store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(source_store_occurrence);
+    const auto source_alternative = std::ranges::find_if(state_fact->alternatives,
+        [&](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.source_operation_occurrence == *source_store_occurrence;
+        });
+    ASSERT_NE(source_alternative, state_fact->alternatives.end())
+        << "The field read must point to the callee's exact STORE, not only to caller entry memory.";
+    EXPECT_TRUE(state_fact->complete);
+    EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
+    EXPECT_EQ(source_alternative->strength, SemanticEvidenceStrength::must);
+    EXPECT_EQ(source_alternative->constant_value, 0x5a6b7c8dU);
+    ASSERT_EQ(source_alternative->source_bit_mappings.size(), 1U);
+    EXPECT_EQ(source_alternative->source_bit_mappings.front().source_value_bits, (SemanticBitRange{0U, 32U}));
+    EXPECT_EQ(source_alternative->source_bit_mappings.front().memory_bits, (SemanticBitRange{0U, 32U}));
+    ASSERT_TRUE(source_alternative->invocation_routes_complete);
+    ASSERT_EQ(source_alternative->invocation_routes.size(), 1U);
+    const auto& route = source_alternative->invocation_routes.front();
+    ASSERT_TRUE(route.call_occurrence);
+    EXPECT_EQ(route.call_occurrence, find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation,
+        caller_graph->call_boundaries.front().operation));
+    EXPECT_TRUE(route.binding_complete);
+    ASSERT_TRUE(route.caller_memory_base);
+    ASSERT_TRUE(route.callee_memory_base);
+    EXPECT_EQ(route.caller_memory_offset, 0x10);
+    EXPECT_EQ(route.callee_memory_offset, 0x10);
+    ASSERT_TRUE(route.caller_context_id);
+    EXPECT_EQ(model.contexts[*route.caller_context_id].function_index,
+              model.occurrences[*route.call_occurrence].function_index);
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_TRUE(decoded_fact->complete);
+    EXPECT_TRUE(std::ranges::any_of(decoded_fact->alternatives, [&](const auto& alternative) {
+        return alternative.source_operation_occurrence == *source_store_occurrence &&
+               alternative.invocation_routes.size() == 1U &&
+               alternative.invocation_routes.front().binding_complete &&
+               alternative.invocation_routes.front().caller_context_id == route.caller_context_id;
+    })) << "The exact callee STORE and its typed invocation binding must survive snapshot round-trip.";
+
+    verify_semantic_reports(
+        *global_dfg, "OrdinaryFieldStoreAcrossDirectCall",
+        "A direct callee stores a 32-bit field at object offset +0x10. After return, the caller reads that same "
+        "field; the semantic memory fact must retain the source STORE, byte mapping, and exact call binding.",
+        {{caller, caller_graph,
+          "unsigned int read_after_update(Record *p) {\n"
+          "    write_payload(p);\n"
+          "    return p->payload;\n"
+          "}"},
+         {writer, writer_graph,
+          "void write_payload(Record *p) {\n"
+          "    p->payload = 0x5a6b7c8d;\n"
+          "}"}},
+        model,
+        {"The caller LOAD is linked to the callee's exact full-width STORE operand.",
+         "Caller/callee address substitution, callsite context, and source-to-memory bit mapping are retained."},
+        {},
+        {"The callee value is replaced with caller entry memory or an invented COPY.",
+         "The exact caller/callee offset pair or source bit map is lost."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.memory_state_projection" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.memory_state_query_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) > 0;
+            });
+    })) << "The memory-projection span must include the interprocedural field query.";
+}
+
+/// Verifies a known exact callee STORE stays useful when the same CALL retains an unresolved target alternative.
+/// The exact route must be weakened to MAY and accompanied by a frontier rather than promoted to exhaustive state.
+TEST(ClassRecoveryMemoryStateIntegration, KeepsOrdinaryCalleeStoreBesideResidualTarget) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t caller_entry = 0x823000U;
+    constexpr std::uint64_t writer_entry = 0x823800U;
+    auto [caller, writer] = ordinary_field_store_across_direct_call_fixture(
+        caller_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        caller_graph->call_boundaries.front().id, {writer.function.key}, true));
+    const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(caller_load, caller_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+
+    const auto model_result = service->build(*global_dfg, "ordinary-call-field-residual-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    ASSERT_TRUE(load_occurrence);
+    const auto source_store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(source_store_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << "fields=" << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", frontiers=" << model.frontiers.size();
+    EXPECT_FALSE(model.complete);
+    EXPECT_FALSE(state_fact->complete);
+    EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::may);
+    const auto known_source = std::ranges::find_if(state_fact->alternatives,
+        [&](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.source_operation_occurrence == *source_store_occurrence;
+        });
+    ASSERT_NE(known_source, state_fact->alternatives.end())
+        << "The listed callee must remain a visible memory source despite the residual target.";
+    EXPECT_EQ(known_source->strength, SemanticEvidenceStrength::may);
+    ASSERT_TRUE(known_source->invocation_routes_complete);
+    ASSERT_EQ(known_source->invocation_routes.size(), 1U);
+    EXPECT_TRUE(known_source->invocation_routes.front().binding_complete)
+        << "The known route can be exact even though the complete call target set is open.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.occurrence == *load_occurrence || frontier.object_group == state_fact->owner_group;
+    })) << "The unresolved target must remain visible beside the known STORE route.";
+
+    verify_semantic_reports(
+        *global_dfg, "OrdinaryFieldStoreWithResidualTarget",
+        "A caller reads a field after a call with one known writer and one unresolved target. The known STORE is "
+        "retained as a guarded MAY source, and the state fact remains incomplete because another callee may write.",
+        {{caller, caller_graph,
+          "unsigned int read_after_open_update(Record *p) {\n"
+          "    write_payload_or_unknown(p);\n"
+          "    return p->payload;\n"
+          "}"},
+         {writer, writer_graph,
+          "void write_payload(Record *p) {\n"
+          "    p->payload = 0x5a6b7c8d;\n"
+          "}"}},
+        model,
+        {"The exact listed writer STORE remains linked to the post-call field LOAD.",
+         "The known source is MAY and carries a complete binding for its listed call route."},
+        {"The target set has a residual unknown alternative, so the memory fact remains incomplete."},
+        {"The known target is incorrectly treated as exhaustive or dropped with the unknown target."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies a residual target stays open beside exact writer routes that share one joined memory access.

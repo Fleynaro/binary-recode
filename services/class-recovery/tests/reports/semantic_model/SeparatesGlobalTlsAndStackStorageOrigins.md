@@ -7,16 +7,16 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v20-0e70ad3af18fc4ddc3ce1ec44104bb80fe6a30833300d04274b35f5a1f0d7c8b` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-d54592fd4c73bcd4e245858c533b09eca095fbc49243a94b7eb5469ea3743770` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 8 / 28 / 51 |
-| Memory accesses / transparent queries | 8 / 5 |
+| Memory accesses / transparent queries | 8 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 57 / 8 / 29 / 3 |
+| Relations / fields / type uses / frontiers | 57 / 8 / 29 / 4 |
 | Source instructions / exact encodings / observed bytes | 26 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -660,3 +660,4 @@ flowchart LR
 - **opaque_address_root** at `dynamically_realigned_stack_reader/O5` / G4 / context C6: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **global_memory_order_unknown** at `absolute_global_slot_writer/O1` / context C0: Shared absolute-memory routes were retained, but their execution order or alias set is open.
 - **global_memory_order_unknown** at `tls_slot_writer/O1` / context C7: Shared absolute-memory routes were retained, but their execution order or alias set is open.
+- **unknown_call_or_memory_history** at `tls_template_call_reader/O2` / G2 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

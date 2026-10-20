@@ -7,16 +7,16 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v20-494c760d3e62d24820a5fe031ea9a1f3d0a29c3b46c3b1de13c551a26a53f210` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-850bbe54851ee553b6df4ce95f56005aac551c73231ee715d49cfdd3e2e0ce69` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 12 |
-| Memory accesses / transparent queries | 2 / 0 |
+| Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 15 / 2 |
+| Relations / fields / type uses / frontiers | 20 / 2 / 15 / 4 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -252,3 +252,5 @@ flowchart LR
 
 - **object_lifetime_may_have_changed** at `external_lifetime_contract_reader/O7` / G1 / context C0: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **call_target_unresolved** at `external_lifetime_contract_reader/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `external_lifetime_contract_reader/O3` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `external_lifetime_contract_reader/O7` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v20-9ebea825c61cce1e79a162e598c1a8ecc1aaaa01b9621aafee8141d9cad3852a` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-690ff133ed7100870374353b594b47b80d5b25a42f0ce2e951ada786d9588b37` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 10 / 16 |
-| Memory accesses / transparent queries | 2 / 0 |
+| Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 18 / 3 |
+| Relations / fields / type uses / frontiers | 20 / 2 / 18 / 5 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -273,3 +273,5 @@ flowchart LR
 - **lifetime_history_join_is_ambiguous** at `cfg_lifetime_history_join/O7` / G1 / context C1: The CFG merge combines paths with different possible lifetime-boundary histories. This field view keeps their observations queryable, but object-instance continuity is unknown.
 - **call_target_unresolved** at `cfg_lifetime_history_join/O9`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `cfg_lifetime_history_join/V1` / context C3: Callee return binding includes an unresolved target, clobber, or execution path.
+- **local_store_not_proven_reaching** at `cfg_lifetime_history_join/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `cfg_lifetime_history_join/O7` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v20-3feceded9a7e2f05668d1f651f8601f9e5fb73a4747c3bf986210f236a38d6a3` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-1b7d89cc14b1836c0d0955cc1d241f9dd4fca0b7c9732a9362e28540344cb4cf` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 16 / 28 |
-| Memory accesses / transparent queries | 3 / 2 |
+| Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 74 / 5 / 72 / 1 |
+| Relations / fields / type uses / frontiers | 74 / 5 / 72 / 2 |
 | Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -529,4 +529,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `hidden_sret_receiver_callee/O4` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `hidden_sret_receiver_callee/O4` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `hidden_sret_receiver_caller/O7` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

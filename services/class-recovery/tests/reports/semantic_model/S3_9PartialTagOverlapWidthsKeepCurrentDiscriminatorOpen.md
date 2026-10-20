@@ -7,8 +7,8 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v20-9d2b622d8370203e7dad84ed90b0171a2e83a39399861202551c07bf257ce3d5` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-896df264c25737e656dff6b56123652e1aed44de4d17ab31207b123c8985983f` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -999,9 +999,9 @@ flowchart LR
 - **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/V11` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
 - **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `partial_tag_overlap_2_bytes/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/O10` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `partial_tag_overlap_1_byte/O2` / G1 / context C3: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/O10` / G1 / context C4: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **local_store_not_proven_reaching** at `partial_tag_overlap_4_bytes/O2` / G2 / context C6: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/O10` / G2 / context C7: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_2_bytes/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/O10` / G0 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_1_byte/O2` / G1 / context C3: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/O10` / G1 / context C4: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_4_bytes/O2` / G2 / context C6: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/O10` / G2 / context C7: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

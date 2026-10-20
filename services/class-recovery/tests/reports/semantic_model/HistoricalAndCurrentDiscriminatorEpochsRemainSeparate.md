@@ -7,8 +7,8 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-ff5f87ec4f45df771aec427fbae126099f2f6f3a6d6be00d73ad19ee4f5a70e3` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-09e67e6a4c4d1a877852e7c399b87ca244c6090181956ad88b0d0a37c017860f` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -371,8 +371,8 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
-- **unknown_memory_endianness** at `memory_epoch_guard/O9` / G0 / context C12: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `memory_epoch_guard/O9` / G0 / context C12: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
 
 
 ## Reaching STORE source contexts

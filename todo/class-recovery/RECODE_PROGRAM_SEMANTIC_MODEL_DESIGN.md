@@ -2179,6 +2179,20 @@ displacement only when every incoming value independently normalizes to the same
 alternatives, and opaque arithmetic remain unresolved. `OrdinaryFieldReadRetainsExactComputedStoreSource` checks a
 two-way branch with distinct INT_ADD STORE operands, the address PHI normalization, two complete memory alternatives,
 full-width mappings, snapshot validation, telemetry/log assertions, and paired semantic/raw DFG reports. Focused
-Class Recovery report generation and Mermaid parsing pass. This implements an exact same-function whole-byte source
-index subset; cross-function ordinary field STORE routes, alias-driven strong/weak updates, call clobbers, volatile/
-atomic epochs, stack activation identity, lifetime effects, and broader P4/G07 work remain open.
+Class Recovery report generation and Mermaid parsing pass. This implements an exact whole-byte source-index subset;
+alias-driven strong/weak updates, call clobbers, volatile/atomic epochs, stack activation identity, lifetime effects,
+and broader P4/G07 work remain open.
+
+2026-10-20 continuation: Rule set v24 extends current-memory projection across installed call routes. Class Recovery
+builds a bounded may-write summary from Global DFG target snapshots and propagates it to callers using a reverse
+worklist. Residual, unavailable, out-of-inventory, and summary-budget-exhausted targets remain possible writers.
+Eligible field loads query the existing Global DFG memory resolver; full-container source alternatives can name
+cross-function STORE/value occurrences only when both nodes belong to the exact staged graph revisions and the writer
+and reader have matching known byte order. Each invocation guard is converted into a durable route from access toward
+source, then rebound to the call occurrence and typed caller CFG context. A query with an unresolved remainder retains
+its known STORE rows at MAY strength and does not claim a complete current-state fact. The direct-call fixture checks
+the exact +0x10 dword route, full 32-bit source-to-memory map, call binding/context, snapshot round-trip, and telemetry;
+the residual-target companion keeps a known writer beside an explicit unknown frontier. This advances only exact
+full-width interprocedural routes; byte/bit fragment composition across calls, interprocedural guard substitution into
+callee-local facts, general alias-driven strong/weak updates, activation and lifetime epochs, volatile/atomic effects,
+and broader P4/G07 work remain open.

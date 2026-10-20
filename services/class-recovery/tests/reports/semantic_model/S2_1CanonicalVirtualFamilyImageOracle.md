@@ -7,16 +7,16 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v20-d19017f1f63286a1072a7ad10d17f99b195c40b9aa1b231e86a66ad45212ea08` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-7fabd5ae68b914e92761e3ecdefd22a44ec8e357e7c76f06607dc4d6ba2f7966` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 21 / 31 |
-| Memory accesses / transparent queries | 6 / 0 |
+| Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 49 / 8 / 41 / 2 |
+| Relations / fields / type uses / frontiers | 49 / 8 / 41 / 6 |
 | Source instructions / exact encodings / observed bytes | 21 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -713,3 +713,7 @@ flowchart LR
 
 - **call_target_residual_unknown** at `image_callsite_A/O5` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `image_callsite_B/O5` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `image_callsite_A/O1` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `image_callsite_A/O3` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `image_callsite_B/O1` / G2 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `image_callsite_B/O3` / G3 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

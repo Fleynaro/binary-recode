@@ -7,8 +7,8 @@ The graph initializes kind to one, conditionally overwrites it with two across a
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-no-write-call-state-v1` |
-| Model identity | `psm-model-sha256-v20-78c7e5a5091bf2b9104d7520a16f3d0f633ef9c6a8255eb0edf79e07d5e4223c` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-e3a253888688abcce56d14cade1698dd744f36de339a1c45ba7e69040904e99b` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -962,4 +962,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **unknown_memory_endianness** at `conditional_constructor_direct_caller/O10` / G1 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `conditional_constructor_direct_caller/O10` / G1 / context C2: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v20-d7343e7b654ba7b9a5f3ec9a07ba1cb4ebc612fcf80825d7666cff36ec374b3c` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-8c98b6ccc27eabff7716b017127a3465fd78687156a47761f7ab27df2d53c2ba` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 4 / 14 / 23 |
-| Memory accesses / transparent queries | 3 / 1 |
+| Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 38 / 3 / 43 / 0 |
+| Relations / fields / type uses / frontiers | 38 / 3 / 43 / 1 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -447,4 +447,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **unknown_call_or_memory_history** at `fx_relay_user/O3` / G1 / context C1: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.

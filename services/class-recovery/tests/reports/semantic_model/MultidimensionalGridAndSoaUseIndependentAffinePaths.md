@@ -7,8 +7,8 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v20-81c1f53c01e38e521a479e1cac1a904ffa34de8f2c2bf5ccb191c17ab202e916` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-937c2706906dee3fd46f7a29de62a8ef198f2f5e557f8d5b03caa97f810a1881` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -1156,7 +1156,7 @@ flowchart LR
 - **opaque_address_root** at `wrapped_shift_reader/O6` / G4 / context C2: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **unmodeled_dependency_relation** at `particle_batch_reader/V12` / context C7 / bits [1,32): Transparent value flow stopped before every packed-field route was resolved.
 - **unclassified_local_discriminator_guard** at `struct_of_arrays_reader/V17` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
-- **local_store_not_proven_reaching** at `particle_batch_reader/O2` / G7 / context C6: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `particle_batch_reader/O2` / G7 / context C6: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
 - **field_memory_address_unresolved** at `particle_batch_reader/O14` / G7 / context C7: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
 - **field_memory_address_unresolved** at `particle_batch_reader/O16` / G7 / context C7 / bits [1,32): The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
 - **packed_memory_address_unresolved** at `particle_batch_reader/O16` / G7 / context C7 / bits [1,32): The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup.

@@ -7,16 +7,16 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Item | Value |
 |---|---|
 | Program identity | `s3-13-external-object-unknown-table-v1` |
-| Model identity | `psm-model-sha256-v20-b595e33d25082d1e06502ae05b36e28000d90a1c744641af29a4a3bb18361faf` |
-| Rule set | `program-semantic-model.rules.v23` |
+| Model identity | `psm-model-sha256-v20-e5bd7fb121bdf205b8af54b15921b15caf7f3e3b5af90d2a8bb1bacc35b85c9e` |
+| Rule set | `program-semantic-model.rules.v24` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 6 / 8 |
-| Memory accesses / transparent queries | 2 / 0 |
+| Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 14 / 2 / 15 / 1 |
+| Relations / fields / type uses / frontiers | 14 / 2 / 15 / 3 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -235,3 +235,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_unresolved** at `fx_external_virtual_call/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `fx_external_virtual_call/O2` / G0 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `fx_external_virtual_call/O4` / G1 / context C0: No single full-width local or interprocedural STORE source could be mapped exactly to the ordinary LOAD container.
