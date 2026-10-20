@@ -1,6 +1,7 @@
 // Module purpose: Finds new function starts in executable bytes by combining repeated instruction shapes with bounded
-// flow proofs. It owns the late, opt-in candidate search while delegating decoding and listing mutations to the shared
-// analyzer context, and batches bounded residual-scan discoveries before native callbacks return to the manager.
+// flow proofs. It owns the late, opt-in candidate search while delegating Listing mutations to the shared analyzer
+// context; independent Sleigh runtimes compute bounded signature windows concurrently, then the caller validates and
+// materializes candidates in ascending order before returning control to the manager.
 export module analyzer_aggressive_instruction_finder;
 
 import analyzer;
@@ -13,9 +14,11 @@ export namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 class AggressiveInstructionFinderAnalyzer final : public Analyzer {
 public:
-    /// Creates the analyzer with a bounded candidate batch before returning control to the manager.
+    /// Creates the analyzer with bounded candidate batches and an optional private-decoder worker count.
     /// @param maximum_candidates_per_invocation Positive discovery limit; zero is clamped to one to ensure progress.
-    AggressiveInstructionFinderAnalyzer(std::size_t maximum_candidates_per_invocation = 128U);
+    /// @param shape_decode_workers Worker count for read-only signature scans; zero selects up to four available cores.
+    AggressiveInstructionFinderAnalyzer(std::size_t maximum_candidates_per_invocation = 128U,
+                                        std::size_t shape_decode_workers = 0U);
 
     /// Returns the late, opt-in aggressive finder contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
@@ -60,6 +63,10 @@ private:
     bool scan_complete_{};
     /// Maximum candidates materialized before the manager processes accumulated code events.
     std::size_t maximum_candidates_per_invocation_{};
+    /// Maximum parallel signature decoders selected once from the requested/hardware worker count.
+    std::size_t shape_decode_worker_count_{};
+    /// Independent mutable Sleigh translators; each is used by one async signature worker at a time.
+    std::vector<sleigh_runtime::Decoder> shape_decode_workers_;
 };
 } // namespace recode::analyzer
 
@@ -121,9 +128,11 @@ struct ShapeDecodeLookaheadCache {
     /// @param address Exact address whose mnemonic and length form part of a candidate key.
     /// @param consume_cached Whether a matching ring entry can be cleared because the byte scan reached it.
     /// @param address_known_undefined True when the monotonic scan cursor already proved no listing instruction owns it.
+    /// @param worker_decoder Optional isolated decoder used only during immutable parallel signature prefetch.
     /// @return The address-tagged shape, or no value when decoding the address fails.
     [[nodiscard]] std::optional<ShapeInstruction> read(AnalysisContext& context, Address address,
-                                                       bool consume_cached, bool address_known_undefined) {
+                                                       bool consume_cached, bool address_known_undefined,
+                                                       sleigh_runtime::Decoder* worker_decoder = nullptr) {
         auto& slot = entries[static_cast<std::size_t>(address % capacity)];
         if (!address_known_undefined) {
             const auto listed = context.instructions().find(address);
@@ -146,7 +155,9 @@ struct ShapeDecodeLookaheadCache {
             return result;
         }
         ++decode_attempts;
-        auto decoded = context.decode_shape(address);
+        // Private worker decoders avoid the shared translator mutex; serial callers keep the context-owned decoder.
+        auto decoded = worker_decoder == nullptr ? context.decode_shape(address)
+                                                 : context.decode_shape(address, *worker_decoder);
         if (!decoded) {
             return std::nullopt;
         }
@@ -161,6 +172,36 @@ struct ShapeDecodeLookaheadCache {
         }
     }
 };
+
+/// Retains bounded, read-only signature results for the next sequential scan window.
+struct PrefetchedShapeBatch {
+    /// Exclusive end of the address window represented by this batch.
+    Address end_exclusive{};
+    /// Undefined candidate starts captured in ascending address order before worker decoding begins.
+    std::vector<Address> addresses;
+    /// Optional signatures indexed exactly like `addresses`; failed decodes remain empty.
+    std::vector<std::optional<std::vector<std::uint8_t>>> keys;
+    /// First not-yet-consumed address index as the main thread advances through the Listing.
+    std::size_t next_index{};
+};
+
+/// Captures cache activity from one private-decoder worker so progress reflects speculative scan work.
+struct ShapeDecodeWorkerMeasurements {
+    /// Look-ahead shapes reused at the exact address by this worker.
+    std::size_t cache_hits{};
+    /// Fresh Sleigh shape decodes requested by this worker.
+    std::size_t decode_attempts{};
+};
+
+/// Bounds default AIF decode fan-out so separate Sleigh tables do not multiply memory without limit.
+/// @param requested Explicit count, or zero to use the reported hardware concurrency.
+/// @return At least one worker and no more than four, also respecting a smaller explicit or hardware count.
+[[nodiscard]] std::size_t effective_shape_decode_workers(std::size_t requested) {
+    constexpr std::size_t maximum_workers = 4U;
+    const std::size_t hardware_workers = std::max<std::size_t>(1U, std::thread::hardware_concurrency());
+    const std::size_t desired = requested == 0U ? hardware_workers : requested;
+    return std::clamp<std::size_t>(desired, 1U, maximum_workers);
+}
 
 /// Builds the masked instruction-byte key used by the original two-instruction hash.
 [[nodiscard]] std::vector<std::uint8_t> masked_bytes(std::span<const std::uint8_t> bytes,
@@ -215,20 +256,26 @@ struct ShapeDecodeLookaheadCache {
 /// @param context Analysis state providing cached instruction records and decoding for undefined candidate bytes.
 /// @param entry Candidate function entry whose first two sequential instructions define its signature.
 /// @param lookahead_cache Optional invocation-local cache used by the executable-byte scan; null for direct decoding.
+/// @param entry_known_undefined Whether the caller already proved the entry has no Listing instruction.
+/// @param worker_decoder Optional worker-owned decoder; null selects the context's serial shared decoder.
 /// @return A stable masked-byte signature, or no value when either instruction cannot be decoded safely.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> instruction_shape_key(
     AnalysisContext& context, Address entry, ShapeDecodeLookaheadCache* lookahead_cache = nullptr,
-    bool entry_known_undefined = false) {
+    bool entry_known_undefined = false, sleigh_runtime::Decoder* worker_decoder = nullptr) {
     // Listing records avoid decoding code that earlier analyzers already materialized; undefined candidate bytes still
     // pass through Sleigh so their fixed-byte signature matches the Java hash key.
     /// Resolves one exact masked-byte signature component without retaining full p-code or operand state.
     /// @param address Exact instruction address to read or decode.
     /// @param consume_cached Whether a matching future shape has reached its scan address.
     /// @return The compact shape, or no value when the instruction cannot be decoded.
+    /// @param address Exact instruction start selected as the candidate or its sequential look-ahead.
+    /// @param consume_cached Whether the byte scanner has reached this address and can clear its ring slot.
+    /// @param address_known_undefined Whether the Listing cursor already ruled out an owner at this address.
+    /// @return The exact masked shape, or no value when the current decoder cannot parse the bytes.
     const auto shape_at = [&](Address address, bool consume_cached,
                               bool address_known_undefined) -> std::optional<ShapeInstruction> {
         if (lookahead_cache != nullptr) {
-            return lookahead_cache->read(context, address, consume_cached, address_known_undefined);
+            return lookahead_cache->read(context, address, consume_cached, address_known_undefined, worker_decoder);
         }
         if (!address_known_undefined) {
             if (const auto cached = context.instructions().find(address); cached != context.instructions().end()) {
@@ -238,7 +285,8 @@ struct ShapeDecodeLookaheadCache {
                                         cached->second.instruction.length};
             }
         }
-        auto decoded = context.decode_shape(address);
+        auto decoded = worker_decoder == nullptr ? context.decode_shape(address)
+                                                 : context.decode_shape(address, *worker_decoder);
         if (!decoded) {
             return std::nullopt;
         }
@@ -602,7 +650,8 @@ void AggressiveInstructionFinderAnalyzer::analysis_ended(AnalysisContext& contex
     reset_search_state();
 }
 
-/// Discards cached state so a new context cannot inherit another binary's scan cursor or frequencies.
+/// Discards cached state and private decoder runtimes so a new context cannot inherit another binary's scan facts.
+/// @sideeffects Releases worker-local SLA runtimes and clears the one-time scan cursor/frequency state.
 void AggressiveInstructionFinderAnalyzer::reset_search_state() {
     scan_context_ = nullptr;
     next_region_index_ = 0U;
@@ -612,14 +661,19 @@ void AggressiveInstructionFinderAnalyzer::reset_search_state() {
     last_frequency_function_count_ = 0U;
     start_frequencies_.clear();
     continuation_code_addresses_.clear();
+    shape_decode_workers_.clear();
     scan_initialized_ = false;
     scan_complete_ = false;
 }
 
 /// Stores a positive batch bound so each continuation yields after a finite number of discoveries.
 /// @param maximum_candidates_per_invocation Requested discovery limit; zero becomes one.
-AggressiveInstructionFinderAnalyzer::AggressiveInstructionFinderAnalyzer(std::size_t maximum_candidates_per_invocation)
-    : maximum_candidates_per_invocation_(std::max<std::size_t>(1U, maximum_candidates_per_invocation)) {}
+/// @param shape_decode_workers Requested scan worker count; zero uses hardware concurrency, capped at four.
+/// @post The worker runtimes remain unloaded until a sufficiently large undefined signature window is encountered.
+AggressiveInstructionFinderAnalyzer::AggressiveInstructionFinderAnalyzer(std::size_t maximum_candidates_per_invocation,
+                                                                         std::size_t shape_decode_workers)
+    : maximum_candidates_per_invocation_(std::max<std::size_t>(1U, maximum_candidates_per_invocation)),
+      shape_decode_worker_count_(effective_shape_decode_workers(shape_decode_workers)) {}
 
 /// Returns the opt-in late byte-analysis contract for Aggressive Instruction Finder.
 AnalyzerDescriptor AggressiveInstructionFinderAnalyzer::descriptor() const {
@@ -661,6 +715,11 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     std::size_t disassembly_rejections = 0;
     bool candidate_found = false;
     std::size_t candidates_materialized = 0U;
+    std::size_t parallel_prefetch_batches = 0U;
+    std::size_t parallel_prefetch_addresses = 0U;
+    std::size_t parallel_cache_hits = 0U;
+    std::size_t parallel_decode_attempts = 0U;
+    std::uint64_t parallel_decode_microseconds = 0U;
     std::string first_candidate_address;
     std::string gate_result = "ready";
     if (scan_context_ != &context) {
@@ -766,6 +825,100 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
             continue;
         }
         definition_cursor.seek(region.start + offset);
+        PrefetchedShapeBatch prefetched_shapes;
+        // Prefetch reads only the immutable PE image and builds a bounded snapshot of starts not yet owned by Listing.
+        const auto prefetch_shape_window = [&](Address first_address) {
+            prefetched_shapes = PrefetchedShapeBatch{};
+            constexpr std::uint64_t scan_window_bytes = 16U * 1024U;
+            constexpr std::size_t minimum_parallel_starts = 64U;
+            const Address region_end = region.start + region.size;
+            const std::uint64_t remaining = region_end - first_address;
+            const Address scan_end = first_address + std::min(scan_window_bytes, remaining);
+            ListingDefinitionCursor snapshot_cursor{context};
+            snapshot_cursor.seek(first_address);
+            for (Address address = first_address; address < scan_end;) {
+                if (cancellation.is_cancelled()) {
+                    return;
+                }
+                // Preserve the serial scanner's definition filter so workers spend time only on candidate starts.
+                if (const auto defined_bytes = snapshot_cursor.defined_bytes_remaining(address)) {
+                    address += std::min(*defined_bytes, scan_end - address);
+                    continue;
+                }
+                prefetched_shapes.addresses.push_back(address);
+                ++address;
+            }
+            // Keep a serial fallback window so sparse residual regions are not re-indexed for every address.
+            if (prefetched_shapes.addresses.size() < minimum_parallel_starts) {
+                prefetched_shapes.end_exclusive = scan_end;
+                prefetched_shapes.addresses.clear();
+                return;
+            }
+
+            if (shape_decode_workers_.empty()) {
+                try {
+                    shape_decode_workers_.reserve(shape_decode_worker_count_);
+                    for (std::size_t worker = 0; worker < shape_decode_worker_count_; ++worker) {
+                        // Separate translators remove the shared parser mutex from the read-only scan stage.
+                        shape_decode_workers_.push_back(context.make_isolated_decoder());
+                    }
+                } catch (const std::exception&) {
+                    // An unavailable private runtime must not disable AIF; preserve the serial decode path instead.
+                    shape_decode_workers_.clear();
+                    shape_decode_worker_count_ = 1U;
+                    prefetched_shapes.end_exclusive = scan_end;
+                    prefetched_shapes.addresses.clear();
+                    telemetry::log(telemetry::Severity::warning, "analyzer",
+                                   "AIF private decoder initialization failed; using serial shape decoding",
+                                   std::array{telemetry::Field{"recode.analyzer.result",
+                                                               std::string{"serial_fallback"}}});
+                    return;
+                }
+            }
+            if (shape_decode_workers_.size() < 2U) {
+                prefetched_shapes.end_exclusive = scan_end;
+                prefetched_shapes.addresses.clear();
+                return;
+            }
+
+            prefetched_shapes.end_exclusive = scan_end;
+            prefetched_shapes.keys.resize(prefetched_shapes.addresses.size());
+            const std::size_t worker_count = std::min(shape_decode_workers_.size(),
+                                                       prefetched_shapes.addresses.size());
+            std::vector<std::future<ShapeDecodeWorkerMeasurements>> tasks;
+            tasks.reserve(worker_count);
+            const auto decode_started = std::chrono::steady_clock::now();
+            // Worker ranges are disjoint and ordered; their private caches cannot affect candidate acceptance order.
+            for (std::size_t worker = 0; worker < worker_count; ++worker) {
+                const std::size_t first_index = prefetched_shapes.addresses.size() * worker / worker_count;
+                const std::size_t last_index = prefetched_shapes.addresses.size() * (worker + 1U) / worker_count;
+                tasks.push_back(std::async(std::launch::async, [&, worker, first_index, last_index] {
+                    ShapeDecodeWorkerMeasurements measurements;
+                    ShapeDecodeLookaheadCache worker_cache;
+                    for (std::size_t index = first_index; index < last_index; ++index) {
+                        if (cancellation.is_cancelled()) {
+                            break;
+                        }
+                        prefetched_shapes.keys[index] = instruction_shape_key(
+                            context, prefetched_shapes.addresses[index], &worker_cache, true,
+                            &shape_decode_workers_[worker]);
+                    }
+                    measurements.cache_hits = worker_cache.hits;
+                    measurements.decode_attempts = worker_cache.decode_attempts;
+                    return measurements;
+                }));
+            }
+            for (auto& task : tasks) {
+                const ShapeDecodeWorkerMeasurements measurements = task.get();
+                parallel_cache_hits += measurements.cache_hits;
+                parallel_decode_attempts += measurements.decode_attempts;
+            }
+            parallel_decode_microseconds += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_started)
+                    .count());
+            ++parallel_prefetch_batches;
+            parallel_prefetch_addresses += prefetched_shapes.addresses.size();
+        };
         for (; offset < region.size; ++offset) {
             if (cancellation.is_cancelled()) {
                 return;
@@ -800,7 +953,28 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                 offset = next_offset - 1U;
                 continue;
             }
-            const auto key = instruction_shape_key(context, entry, &shape_decode_cache, true);
+            std::optional<std::vector<std::uint8_t>> key;
+            if (shape_decode_worker_count_ > 1U) {
+                if (prefetched_shapes.end_exclusive == 0U || entry >= prefetched_shapes.end_exclusive) {
+                    prefetch_shape_window(entry);
+                }
+                while (prefetched_shapes.next_index < prefetched_shapes.addresses.size() &&
+                       prefetched_shapes.addresses[prefetched_shapes.next_index] < entry) {
+                    ++prefetched_shapes.next_index;
+                }
+                if (prefetched_shapes.next_index < prefetched_shapes.addresses.size() &&
+                    prefetched_shapes.addresses[prefetched_shapes.next_index] == entry) {
+                    key = std::move(prefetched_shapes.keys[prefetched_shapes.next_index]);
+                    ++prefetched_shapes.next_index;
+                } else {
+                    key = instruction_shape_key(context, entry, &shape_decode_cache, true);
+                }
+            } else {
+                key = instruction_shape_key(context, entry, &shape_decode_cache, true);
+            }
+            if (cancellation.is_cancelled()) {
+                return;
+            }
             if (!key) {
                 continue;
             }
@@ -879,9 +1053,22 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                    static_cast<std::int64_t>(definition_cursor.data_ranges_advanced()));
     span.attribute("recode.analyzer.shape_candidates", static_cast<std::int64_t>(shape_candidates));
     span.attribute("recode.analyzer.frequency_rejections", static_cast<std::int64_t>(frequency_rejections));
-    span.attribute("recode.analyzer.shape_decode_cache_hits", static_cast<std::int64_t>(shape_decode_cache.hits));
+    span.attribute("recode.analyzer.shape_decode_cache_hits",
+                   static_cast<std::int64_t>(shape_decode_cache.hits + parallel_cache_hits));
     span.attribute("recode.analyzer.shape_decode_attempts",
-                   static_cast<std::int64_t>(shape_decode_cache.decode_attempts));
+                   static_cast<std::int64_t>(shape_decode_cache.decode_attempts + parallel_decode_attempts));
+    span.attribute("recode.analyzer.shape_decode_parallel_workers",
+                   static_cast<std::int64_t>(shape_decode_worker_count_));
+    span.attribute("recode.analyzer.shape_decode_parallel_batches",
+                   static_cast<std::int64_t>(parallel_prefetch_batches));
+    span.attribute("recode.analyzer.shape_decode_parallel_addresses",
+                   static_cast<std::int64_t>(parallel_prefetch_addresses));
+    span.attribute("recode.analyzer.shape_decode_parallel_cache_hits",
+                   static_cast<std::int64_t>(parallel_cache_hits));
+    span.attribute("recode.analyzer.shape_decode_parallel_decode_attempts",
+                   static_cast<std::int64_t>(parallel_decode_attempts));
+    span.attribute("recode.analyzer.shape_decode_parallel_microseconds",
+                   static_cast<std::int64_t>(parallel_decode_microseconds));
     span.attribute("recode.analyzer.pseudo_flow_proofs_attempted", static_cast<std::int64_t>(proofs_attempted));
     span.attribute("recode.analyzer.invalid_proofs", static_cast<std::int64_t>(invalid_proofs));
     span.attribute("recode.analyzer.short_body_rejections", static_cast<std::int64_t>(short_body_rejections));
@@ -896,9 +1083,11 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
         candidate_found ? "candidate materialized; one-time continuation scheduled"
                         : scan_complete_ ? "executable residual set exhausted" : "executable residual scan";
     const std::string scan_detail = std::format(
-        "scan bytes {}; signature starts {}; fresh shape decodes {}; look-ahead cache hits {}; flow proofs {}",
-        bytes_scanned, shape_candidates, shape_decode_cache.decode_attempts, shape_decode_cache.hits,
-        proofs_attempted);
+        "scan bytes {}; signature starts {}; shape decodes serial/parallel {}/{}; look-ahead hits {}; "
+        "parallel windows/addresses/workers {}/{}/{}; parallel decode time {} ms; flow proofs {}",
+        bytes_scanned, shape_candidates, shape_decode_cache.decode_attempts, parallel_decode_attempts,
+        shape_decode_cache.hits + parallel_cache_hits, parallel_prefetch_batches, parallel_prefetch_addresses,
+        shape_decode_worker_count_, parallel_decode_microseconds / 1000U, proofs_attempted);
     context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
         .analyzer = "Aggressive Instruction Finder",
         .phase = work_phase + " | " + scan_detail,
@@ -917,6 +1106,14 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                                                    std::string{"0x" + first_candidate_address}},
                                   telemetry::Field{"recode.analyzer.candidates_materialized",
                                                    static_cast<std::int64_t>(candidates_materialized)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_workers",
+                                                   static_cast<std::int64_t>(shape_decode_worker_count_)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_batches",
+                                                   static_cast<std::int64_t>(parallel_prefetch_batches)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_addresses",
+                                                   static_cast<std::int64_t>(parallel_prefetch_addresses)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_microseconds",
+                                                   static_cast<std::int64_t>(parallel_decode_microseconds)},
                                   telemetry::Field{"recode.analyzer.instruction_definition_ranges_advanced",
                                                    static_cast<std::int64_t>(
                                                        definition_cursor.instruction_ranges_advanced())},
@@ -935,7 +1132,13 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                                   telemetry::Field{"recode.analyzer.data_definition_ranges_advanced",
                                                    static_cast<std::int64_t>(definition_cursor.data_ranges_advanced())},
                                   telemetry::Field{"recode.analyzer.proofs_attempted",
-                                                   static_cast<std::int64_t>(proofs_attempted)}});
+                                                   static_cast<std::int64_t>(proofs_attempted)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_workers",
+                                                   static_cast<std::int64_t>(shape_decode_worker_count_)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_batches",
+                                                   static_cast<std::int64_t>(parallel_prefetch_batches)},
+                                  telemetry::Field{"recode.analyzer.shape_decode_parallel_microseconds",
+                                                   static_cast<std::int64_t>(parallel_decode_microseconds)}});
     }
 }
 

@@ -43,6 +43,15 @@ still uses ordinary decode where control-flow facts are required. Sleigh tests
 compare shape fields against full decoding for representative immediate,
 memory, register, and call instructions.
 
+Large residual scan windows prefetch up to 16 KiB of undefined starts with up
+to four private Sleigh runtimes. Workers only read PE bytes and produce masked
+signature keys. The main analysis thread consumes those keys in address order,
+rechecks current Listing ownership, and remains the only thread that proves or
+disassembles candidates. Small windows and private-runtime setup failures use
+the original serial decode path. A serial-versus-parallel fixture compares
+every instruction address/byte and AIF bookmark; GTA5 timing and aggregate
+result parity are recorded in the active task report.
+
 The 128-candidate continuation bound reduces callback fan-out for analyzers
 listening to AIF code changes. The matched GTA5 benchmark verifies the final
 functions and string results against the same Ghidra oracle; local tests verify

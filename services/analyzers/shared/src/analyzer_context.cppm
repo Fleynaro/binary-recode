@@ -2259,6 +2259,8 @@ private:
     }
 
     pe::LoadedPeImage image_;
+    /// Resolved SLA path retained so read-only analyzer workers can own independent decoder runtimes.
+    std::filesystem::path decoder_specification_path_;
     mutable sleigh_runtime::Decoder decoder_;
     /// Machine-independent SLA filename retained as a bounded decode-assumption identity for candidate recipes.
     std::string decoder_identity_;
@@ -2659,7 +2661,8 @@ public:
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
     /// @post AMD64 `.pdata` structures and IBO32 DATA references are present before an analyzer manager is constructed.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
-        : image_(std::move(image)), decoder_(sla_path),
+        : image_(std::move(image)), decoder_specification_path_(sleigh_runtime::resolve_sla_path(sla_path)),
+          decoder_(decoder_specification_path_),
           decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
         // Ghidra's x86 language defaults are part of the processor context, not
         // instruction bytes. Keeping them here is required for correct relative
@@ -2922,6 +2925,28 @@ public:
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
         return decoder_.decode_shape(address, *bytes, processor_context_);
+    }
+
+    /// Creates a private Sleigh decoder for a worker that scans immutable program bytes concurrently.
+    /// @return A move-only decoder with an independent legacy translator and the same SLA configuration as this context.
+    /// @throws std::runtime_error When the configured SLA cannot be loaded or its content changes during setup.
+    /// @sideeffects Loads one compiled SLA runtime; the returned decoder must be used by only one worker at a time.
+    [[nodiscard]] sleigh_runtime::Decoder make_isolated_decoder() const {
+        return sleigh_runtime::Decoder{decoder_specification_path_, sleigh_runtime::RuntimeSharingPolicy::isolated};
+    }
+
+    /// Decodes one instruction shape through a worker-owned decoder and this context's immutable image/settings.
+    /// @param address Preferred VA that must be mapped and permitted by the program Disassembler policy.
+    /// @param worker_decoder Isolated decoder exclusively owned by the calling worker for this operation.
+    /// @return Instruction shape and fixed-bit mask, or a checked memory/decode error.
+    /// @remarks The PE memory window is borrowed only until the decode returns; no Listing state is read or mutated.
+    [[nodiscard]] std::expected<sleigh_runtime::InstructionShape, sleigh_runtime::DecodeError>
+    decode_shape(Address address, sleigh_runtime::Decoder& worker_decoder) const {
+        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
+        if (!bytes) {
+            return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
+        }
+        return worker_decoder.decode_shape(address, *bytes, processor_context_);
     }
 
     /// Reports whether the program-level Disassembler permits decoding an address using the PE loader's region index.

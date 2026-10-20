@@ -1,5 +1,6 @@
 // Module purpose: This module adapts the legacy Sleigh implementation into the public decoder API while keeping
-// mutable parser state serialized and binding each shared runtime cache entry to the exact compiled SLA bytes loaded.
+// mutable parser state behind a safe shared-runtime mutex or a decoder-owned worker runtime, binding every runtime to
+// the exact compiled SLA bytes loaded.
 module sleigh_runtime;
 
 import std;
@@ -873,6 +874,15 @@ std::shared_ptr<SharedSleighRuntime> shared_sleigh_runtime(const std::filesystem
     return runtime;
 }
 
+/// Loads a private translator for a worker whose decode calls must not queue on another Decoder's mutex.
+/// @param path Compiled specification path already resolved by the public Decoder constructor.
+/// @return A uniquely initialized mutable translator runtime with the exact SLA content identity attached.
+std::shared_ptr<SharedSleighRuntime> isolated_sleigh_runtime(const std::filesystem::path& path) {
+    std::string specification_fingerprint;
+    static_cast<void>(specification_cache_key(path, specification_fingerprint));
+    return std::make_shared<SharedSleighRuntime>(path, std::move(specification_fingerprint));
+}
+
 } // namespace
 
 /// Returns the module-owned directory containing checked-in compiled SLA specifications.
@@ -888,18 +898,24 @@ std::filesystem::path resolve_sla_path(std::filesystem::path sla_path) {
     return default_specification_directory() / std::move(sla_path);
 }
 
-/// Holds decoder-local input/context state and a reference to the shared legacy runtime.
+/// Holds decoder-local input/context state and a reference to the selected shared or isolated legacy runtime.
 class Decoder::Implementation {
 public:
-    /// Constructs an implementation and loads the compiled specification once.
-    explicit Implementation(std::filesystem::path path)
+    /// Constructs an implementation and selects a shared or private compiled specification runtime.
+    /// @param path Compiled SLA path resolved to the module specification directory when it is a bare filename.
+    /// @param sharing_policy Shared reuses the process translator; isolated gives this decoder independent parser state.
+    /// @throws std::runtime_error When the SLA cannot be opened, initialized, or kept consistent with its fingerprint.
+    /// @sideeffects Attaches this decoder's private byte image/context to the selected translator under its mutex.
+    explicit Implementation(std::filesystem::path path, RuntimeSharingPolicy sharing_policy)
         : sla_path_(resolve_sla_path(std::move(path))), image_(),
           context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()), runtime_() {
         if (!std::filesystem::is_regular_file(sla_path_)) {
             throw std::runtime_error("SLA file does not exist: " + sla_path_.string());
         }
         try {
-            runtime_ = shared_sleigh_runtime(sla_path_);
+            // Worker-local parsers need independent mutable translator state; sharing would serialize their decodes.
+            runtime_ = sharing_policy == RuntimeSharingPolicy::isolated ? isolated_sleigh_runtime(sla_path_)
+                                                                         : shared_sleigh_runtime(sla_path_);
             std::scoped_lock lock(runtime_->mutex);
             runtime_->translator_->attach(&image_, context_.get());
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
@@ -1074,8 +1090,8 @@ private:
 };
 
 /// Loads a compiled binary SLA specification.
-Decoder::Decoder(std::filesystem::path sla_path)
-    : implementation_(std::make_unique<Implementation>(std::move(sla_path))) {}
+Decoder::Decoder(std::filesystem::path sla_path, RuntimeSharingPolicy sharing_policy)
+    : implementation_(std::make_unique<Implementation>(std::move(sla_path), sharing_policy)) {}
 
 /// Releases the owning runtime implementation.
 Decoder::~Decoder() = default;

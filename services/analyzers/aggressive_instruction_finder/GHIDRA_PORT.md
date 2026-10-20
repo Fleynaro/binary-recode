@@ -76,6 +76,16 @@ and PyGhidra fixture under [`tests/data/`](tests/data/README.md). Shared analyze
   emitting p-code, or materializing operand objects. The Sleigh regression compares shape bytes, lengths, and masks
   against full decodes for representative register, immediate, relative-call, and RIP-relative constructors.
   Pseudo-flow proof still performs full decode because it needs flow and fallthrough facts.
+- **Parallel scan optimization, behavior preserved by fixture:** large residual windows snapshot undefined addresses and
+  compute their signature keys concurrently with up to four isolated Sleigh translators. Results are consumed in the
+  original ascending address order, and the main thread rechecks Listing ownership before candidate validation. Pseudo-
+  flow proof, disassembly, bookmarks, and scheduler events remain serial. Sparse windows use the shared serial decoder;
+  a private-runtime setup failure also falls back to that path. `ParallelShapeScanMatchesSerialFixtureResults` compares
+  the complete instruction address/byte listing and candidate bookmarks for both paths. In one uncached GTA5 run,
+  AIF callback time was 118.190 seconds versus 169.563 seconds in the earlier baseline (30.3% lower), with identical
+  aggregate entity counts. The entire run was slower because several earlier analyzers also took longer; this sample
+  does not establish an overall-analysis speedup. Detailed timings are in
+  [`the analyzer cache/AIF task report`](../../../tasks/2026-10-20_10-09-46_analyzer_invocation_cache.md).
 
 ## Differences and Risks
 

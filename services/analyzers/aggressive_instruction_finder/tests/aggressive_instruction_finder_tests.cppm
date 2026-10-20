@@ -32,6 +32,19 @@ void seed_repeated_functions(AnalysisContext& context) {
     return found == exports.end() ? std::nullopt : std::optional<Address>{found->address_va};
 }
 
+/// Captures the ordered Listing bytes so serial and worker-decoded scans can be compared without pointer identity.
+/// @param context Completed fixture analysis whose instruction records form the observable AIF output.
+/// @return Address-ordered instruction starts and exact bytes, suitable for deterministic differential assertions.
+[[nodiscard]] std::vector<std::pair<Address, std::vector<std::uint8_t>>>
+instruction_listing_snapshot(const AnalysisContext& context) {
+    std::vector<std::pair<Address, std::vector<std::uint8_t>>> snapshot;
+    snapshot.reserve(context.instructions().size());
+    for (const auto& [address, record] : context.instructions()) {
+        snapshot.emplace_back(address, record.instruction.bytes);
+    }
+    return snapshot;
+}
+
 /// Verifies the repeated-start hash rediscovers the undefined candidate and emits only its bookmark.
 /// The candidate repeats one decoded load identity non-consecutively, and its mapped CALL target contains a NOP run.
 /// Ghidra follows the candidate's fallthrough after CALL rather than including the callee body in the candidate proof.
@@ -148,6 +161,50 @@ TEST(AggressiveInstructionFinderIntegrationTest, BatchesMultipleCandidatesBefore
     }
     std::vector<Address> expected{*first_candidate, *second_candidate};
     EXPECT_EQ(discovered_bookmarks, expected);
+}
+
+/// Verifies parallel shape decoding preserves serial Listing bytes and candidate bookmarks on the same PE fixture.
+/// Independent Sleigh runtimes perform only immutable byte decoding; proof and Listing changes stay on the caller.
+TEST(AggressiveInstructionFinderIntegrationTest, ParallelShapeScanMatchesSerialFixtureResults) {
+    auto serial_context = load_fixture("aggressive_instruction_finder");
+    auto parallel_context = load_fixture("aggressive_instruction_finder");
+    for (AnalysisContext* context : {&serial_context, &parallel_context}) {
+        context->options().seed_provider_functions = false;
+        context->options().aggressive_instruction_finder = true;
+        context->options().create_analysis_bookmarks = true;
+        seed_repeated_functions(*context);
+    }
+
+    std::vector<AnalyzerWorkProgressSnapshot> parallel_progress;
+    parallel_context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& snapshot) {
+        if (snapshot.analyzer == "Aggressive Instruction Finder") {
+            parallel_progress.push_back(snapshot);
+        }
+    });
+    CancellationToken serial_cancellation;
+    CancellationToken parallel_cancellation;
+    AggressiveInstructionFinderAnalyzer serial_analyzer{128U, 1U};
+    AggressiveInstructionFinderAnalyzer parallel_analyzer{128U, 4U};
+    serial_analyzer.analyze(serial_context, {}, serial_cancellation);
+    parallel_analyzer.analyze(parallel_context, {}, parallel_cancellation);
+
+    EXPECT_EQ(instruction_listing_snapshot(parallel_context), instruction_listing_snapshot(serial_context));
+    std::vector<Address> serial_candidates;
+    std::vector<Address> parallel_candidates;
+    for (const auto& bookmark : serial_context.bookmarks()) {
+        if (bookmark.category == "Aggressive Instruction Finder") {
+            serial_candidates.push_back(bookmark.address);
+        }
+    }
+    for (const auto& bookmark : parallel_context.bookmarks()) {
+        if (bookmark.category == "Aggressive Instruction Finder") {
+            parallel_candidates.push_back(bookmark.address);
+        }
+    }
+    EXPECT_EQ(parallel_candidates, serial_candidates);
+    ASSERT_FALSE(parallel_progress.empty());
+    EXPECT_NE(parallel_progress.back().phase.find("parallel windows/addresses/workers"), std::string::npos);
+    EXPECT_FALSE(parallel_progress.back().phase.contains("parallel windows/addresses/workers 0/"));
 }
 
 /// Verifies that jumping across an existing data interval preserves the first undefined AIF candidate after it.

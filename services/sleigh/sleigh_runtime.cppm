@@ -23,6 +23,14 @@ using ContextValue = std::pair<std::string, std::uint64_t>;
 using Instruction = recode::core::DecodedInstruction;
 using DecodeError = recode::core::DecodeError;
 
+/// Selects how a Decoder owns the mutable legacy Sleigh translator behind its public decode calls.
+enum class RuntimeSharingPolicy {
+    /// Reuse the process-wide translator protected by its decode mutex; this is the default for ordinary callers.
+    shared,
+    /// Load an independent translator so one worker can decode without contending with other worker runtimes.
+    isolated
+};
+
 /// Carries only the byte-level instruction identity needed by hash-based scans.
 /// This avoids constructing operands, flow, and p-code when a caller only needs
 /// the exact instruction length and Ghidra-compatible fixed-bit mask.
@@ -44,7 +52,11 @@ public:
     ///
     /// Throws `std::runtime_error` when the file cannot be opened or has an
     /// unsupported SLA format version.
-    explicit Decoder(std::filesystem::path sla_path);
+    /// @param sla_path Compiled SLA specification selected for this decoder.
+    /// @param sharing_policy Shared preserves the process cache; isolated owns a translator for independent workers.
+    /// @sideeffects Reuses the fingerprint-keyed shared translator or loads an isolated translator according to policy.
+    explicit Decoder(std::filesystem::path sla_path,
+                     RuntimeSharingPolicy sharing_policy = RuntimeSharingPolicy::shared);
 
     /// Releases all compiled SLA state and owned runtime resources.
     ~Decoder();
