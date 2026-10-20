@@ -1620,8 +1620,9 @@ export [[nodiscard]] std::string render_semantic_model_report(
     output << "\n## Current memory state at access points\n\n"
               "Each row describes bytes immediately before the selected field access. Branch predicates in the context "
               "column retain historical reachability; the reaching STORE alternatives separately identify the "
-              "memory epoch and value currently present. A complete row means every modeled path agreed on the "
-              "current value, while each alternative still preserves its own provenance and route.\n\n"
+              "memory epoch and value currently present. A complete row means every modeled path is accounted for "
+              "by its listed alternatives or by a proved common constant; each alternative preserves its own "
+              "provenance and route.\n\n"
               "| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |\n"
               "|---:|---|---|---|---|---|---|\n";
     const auto memory_state_indexes = sample_indexes(model.memory_state_facts.size());
@@ -1649,6 +1650,19 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                    model, functions, alternative.value_occurrence)) << "`";
             if (alternative.constant_value)
                 output << " (`0x" << std::format("{:x}", *alternative.constant_value) << "`)";
+            // Keep whole-byte provenance visible inline; packed facts have a dedicated per-bit route table below.
+            if (!fact.logical_bits && fact.bit_mappings.empty() && !alternative.source_bit_mappings.empty()) {
+                output << " / ";
+                for (std::size_t mapping_index = 0U;
+                     mapping_index < alternative.source_bit_mappings.size(); ++mapping_index) {
+                    if (mapping_index != 0U)
+                        output << ", ";
+                    const auto& mapping = alternative.source_bit_mappings[mapping_index];
+                    output << "source bits [" << mapping.source_value_bits.begin_bit << ","
+                           << mapping.source_value_bits.end_bit << ") &rarr; memory bits ["
+                           << mapping.memory_bits.begin_bit << "," << mapping.memory_bits.end_bit << ")";
+                }
+            }
             output << " / " << strength_name(alternative.strength) << " / guard `"
                    << escape_markdown_table_cell(alternative.guard) << "`";
         }
@@ -3420,6 +3434,11 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         return std::nullopt;
     constexpr std::string_view current_rules_marker{
         "\"rule_set_version\":\"program-semantic-model.rules.v22\""};
+    constexpr std::string_view newest_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v23\""};
+    if (const auto rules_marker = snapshot.find(newest_rules_marker); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, newest_rules_marker.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v22\"");
     if (const auto rules_marker = snapshot.find(current_rules_marker); rules_marker != std::string::npos)
         snapshot.replace(rules_marker, current_rules_marker.size(),
                          "\"rule_set_version\":\"program-semantic-model.rules.v21\"");
@@ -4460,10 +4479,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v22\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v23\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v22\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v23\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";

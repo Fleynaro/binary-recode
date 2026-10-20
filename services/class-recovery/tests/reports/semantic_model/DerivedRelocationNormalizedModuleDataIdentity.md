@@ -7,8 +7,8 @@ Derive exact known-byte identity and a rebase-comparable complete-module identit
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-identity-v1` |
-| Model identity | `psm-model-sha256-v20-5cb5ce1458fefc16f6f3d1747dcf89ac6d9e114911f740ac8a4e2fecfe3f1a14` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-327bee043246da7c5482523ccfaeac4ef705ea02e5a68b1621444f9b4c57e3ff` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -171,7 +171,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

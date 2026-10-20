@@ -7,16 +7,16 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v20-5075f4b768ee1af9860297c67d1af53045cecb6872974b2e1a5fc508b845b09b` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-393efc7a6270fa186a2735834c11b68d3c347c9b80f11348bdf8c01bb7317503` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 8 / 39 / 66 |
-| Memory accesses / transparent queries | 6 / 2 |
+| Memory accesses / transparent queries | 6 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 1 |
-| Relations / fields / type uses / frontiers | 92 / 8 / 69 / 0 |
+| Relations / fields / type uses / frontiers | 92 / 8 / 69 / 1 |
 | Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -484,7 +484,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -855,4 +855,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **local_store_not_proven_reaching** at `s1_14_hidden_sret_callee/O4` / G2 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

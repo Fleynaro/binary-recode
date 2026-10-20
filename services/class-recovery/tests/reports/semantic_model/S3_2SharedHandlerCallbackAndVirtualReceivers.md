@@ -7,8 +7,8 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v20-0018d984d5103c7d0257b2154216fa44e9e2f7ebc9211aef57d3502f4319eb87` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-30d5b3d8c05fa0944bc400c9e161340389e7408f8bc127ef8ed136e76eba95d8` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -323,7 +323,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

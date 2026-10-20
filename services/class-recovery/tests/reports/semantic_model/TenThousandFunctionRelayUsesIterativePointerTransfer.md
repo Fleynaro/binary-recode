@@ -7,8 +7,8 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v20-f4aaef8dd625785b4359976acfa3290eb5fbd3e5917be6aa0b3f9492442dd9eb` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-aeda04038f1b0e611c825124a0aa66c63534e09577d435ba62035e1148963d44` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -969,7 +969,7 @@ _Showing 128 evenly sampled rows out of 10001; model counts and test assertions 
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

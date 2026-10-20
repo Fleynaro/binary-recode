@@ -7,16 +7,16 @@ The graph initializes kind to one, conditionally overwrites it with two across a
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-no-write-call-state-v1` |
-| Model identity | `psm-model-sha256-v20-b055fa9ad71194888ba1cf9b84f4839db2b1daf7019a128205b523cc5aa587be` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-78c7e5a5091bf2b9104d7520a16f3d0f633ef9c6a8255eb0edf79e07d5e4223c` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 2 / 30 / 37 |
-| Memory accesses / transparent queries | 6 / 2 |
+| Memory accesses / transparent queries | 6 / 3 |
 | Current memory-state facts | 3 |
 | Call input / return queries | 0 / 2 |
-| Relations / fields / type uses / frontiers | 99 / 6 / 144 / 0 |
+| Relations / fields / type uses / frontiers | 99 / 6 / 144 / 1 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -252,7 +252,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -962,4 +962,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **unknown_memory_endianness** at `conditional_constructor_direct_caller/O10` / G1 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

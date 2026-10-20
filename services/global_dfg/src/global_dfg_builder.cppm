@@ -1717,65 +1717,119 @@ private:
     /// @return Optional base storage and signed byte displacement when the expression has one symbolic base.
     [[nodiscard]] std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>
     normalize_address(GlobalDfgId value_id, std::size_t depth = 0U) const {
+        using NormalizedAddress =
+            std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>;
+        std::unordered_map<GlobalDfgId, NormalizedAddress> normalized_values;
+        std::unordered_set<GlobalDfgId> active_values;
+        return normalize_address(value_id, depth, normalized_values, active_values);
+    }
+
+    /// Normalizes one SSA address using a memoized path walk so identical PHI inputs keep their common affine base.
+    /// @param value_id SSA value used as a memory address.
+    /// @param depth Number of address-producing values already followed; the bound prevents malformed cycles from
+    ///              consuming unbounded builder stack.
+    /// @param normalized_values Per-query memo table for exact address expressions already resolved.
+    /// @param active_values SSA values on the current recursion path; repeated values make that route opaque.
+    /// @return Optional base storage and signed byte displacement when all PHI inputs agree on one result.
+    [[nodiscard]] std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>> normalize_address(
+        GlobalDfgId value_id, std::size_t depth,
+        std::unordered_map<GlobalDfgId,
+                           std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>>& normalized_values,
+        std::unordered_set<GlobalDfgId>& active_values) const {
+        using NormalizedAddress =
+            std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>;
         const auto& address_value = graph_.values[value_indices_.at(value_id)];
         const auto opaque_address = std::pair{address_value.storage, std::optional<std::int64_t>{}};
-        if (!address_value.defining_operation)
-            return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
-        if (depth >= 64U)
+        if (const auto cached = normalized_values.find(value_id); cached != normalized_values.end())
+            return cached->second;
+        if (depth >= 64U || active_values.contains(value_id))
             return opaque_address;
-        const auto& definition = graph_.operations[operation_positions_.at(*address_value.defining_operation).graph_ordinal];
-        const bool is_add = definition.low_pcode.opcode == PcodeOpcode::int_add;
-        const bool is_subtract = definition.low_pcode.opcode == PcodeOpcode::int_sub;
-        if ((!is_add && !is_subtract) || definition.inputs.size() != 2U)
-            return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
-        const auto& first = graph_.values[value_indices_.at(definition.inputs[0])];
-        const auto& second = graph_.values[value_indices_.at(definition.inputs[1])];
-        /// Interprets a P-code constant as a signed two's-complement byte displacement at its declared width.
-        /// @param value Candidate constant whose storage width bounds sign extension.
-        /// @return Signed displacement when it fits the service's 64-bit address model.
-        const auto signed_offset = [](const GlobalDfgValue& value) -> std::optional<std::int64_t> {
-            if (value.kind != GlobalDfgValueKind::constant || !value.constant_value || !value.storage ||
-                value.storage->size == 0U || value.storage->size > sizeof(std::uint64_t))
-                return std::nullopt;
-            const auto bit_width = static_cast<unsigned>(value.storage->size * 8U);
-            const auto mask = bit_width == 64U ? std::numeric_limits<std::uint64_t>::max()
-                                               : (std::uint64_t{1} << bit_width) - 1U;
-            const auto raw = *value.constant_value & mask;
-            const auto sign_bit = std::uint64_t{1} << (bit_width - 1U);
-            if ((raw & sign_bit) == 0U)
-                return static_cast<std::int64_t>(raw);
-            const auto magnitude = ((~raw) & mask) + 1U;
-            if (magnitude == (std::uint64_t{1} << 63U))
-                return std::numeric_limits<std::int64_t>::min();
-            return -static_cast<std::int64_t>(magnitude);
-        };
+        active_values.insert(value_id);
+        const auto normalized = [&]() -> NormalizedAddress {
+            if (address_value.kind == GlobalDfgValueKind::phi) {
+                if (address_value.inputs.empty())
+                    return {address_value.storage,
+                            address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+                std::optional<NormalizedAddress> common;
+                // A PHI is a safe address coordinate only when all edge values independently normalize to the same
+                // symbolic base and displacement. When alternatives differ, keep the PHI's own SSA storage as a
+                // local coordinate: field offsets relative to this selected pointer remain exact without asserting
+                // that the incoming pointers identify the same object.
+                for (const auto input_id : address_value.inputs) {
+                    const auto alternative = normalize_address(input_id, depth + 1U, normalized_values, active_values);
+                    if (!alternative.first || !alternative.second || (common && *common != alternative))
+                        return {address_value.storage,
+                                address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+                    common = alternative;
+                }
+                return *common;
+            }
+            if (!address_value.defining_operation)
+                return {address_value.storage,
+                        address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
 
-        const GlobalDfgValue* base{};
-        const GlobalDfgValue* displacement{};
-        if (is_add && first.kind == GlobalDfgValueKind::constant) {
-            base = &second;
-            displacement = &first;
-        } else if (second.kind == GlobalDfgValueKind::constant) {
-            base = &first;
-            displacement = &second;
-        } else {
-            return opaque_address;
-        }
-        auto delta = signed_offset(*displacement);
-        if (!delta)
-            return opaque_address;
-        if (is_subtract) {
-            if (*delta == std::numeric_limits<std::int64_t>::min())
+            const auto& definition = graph_.operations[
+                operation_positions_.at(*address_value.defining_operation).graph_ordinal];
+            const bool is_add = definition.low_pcode.opcode == PcodeOpcode::int_add;
+            const bool is_subtract = definition.low_pcode.opcode == PcodeOpcode::int_sub;
+            if ((!is_add && !is_subtract) || definition.inputs.size() != 2U)
+                return {address_value.storage,
+                        address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+            const auto& first = graph_.values[value_indices_.at(definition.inputs[0])];
+            const auto& second = graph_.values[value_indices_.at(definition.inputs[1])];
+            /// Interprets a P-code constant as a signed two's-complement byte displacement at its declared width.
+            /// @param value Candidate constant whose storage width bounds sign extension.
+            /// @return Signed displacement when it fits the service's 64-bit address model.
+            const auto signed_offset = [](const GlobalDfgValue& value) -> std::optional<std::int64_t> {
+                if (value.kind != GlobalDfgValueKind::constant || !value.constant_value || !value.storage ||
+                    value.storage->size == 0U || value.storage->size > sizeof(std::uint64_t))
+                    return std::nullopt;
+                const auto bit_width = static_cast<unsigned>(value.storage->size * 8U);
+                const auto mask = bit_width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                                   : (std::uint64_t{1} << bit_width) - 1U;
+                const auto raw = *value.constant_value & mask;
+                const auto sign_bit = std::uint64_t{1} << (bit_width - 1U);
+                if ((raw & sign_bit) == 0U)
+                    return static_cast<std::int64_t>(raw);
+                const auto magnitude = ((~raw) & mask) + 1U;
+                if (magnitude == (std::uint64_t{1} << 63U))
+                    return std::numeric_limits<std::int64_t>::min();
+                return -static_cast<std::int64_t>(magnitude);
+            };
+
+            const GlobalDfgValue* base{};
+            const GlobalDfgValue* displacement{};
+            if (is_add && first.kind == GlobalDfgValueKind::constant) {
+                base = &second;
+                displacement = &first;
+            } else if (second.kind == GlobalDfgValueKind::constant) {
+                base = &first;
+                displacement = &second;
+            } else {
                 return opaque_address;
-            *delta = -*delta;
-        }
-        const auto [normalized_base, normalized_offset] = normalize_address(base->id, depth + 1U);
-        if (!normalized_base || !normalized_offset)
-            return opaque_address;
-        if ((*delta > 0 && *normalized_offset > std::numeric_limits<std::int64_t>::max() - *delta) ||
-            (*delta < 0 && *normalized_offset < std::numeric_limits<std::int64_t>::min() - *delta))
-            return opaque_address;
-        return {normalized_base, *normalized_offset + *delta};
+            }
+            auto delta = signed_offset(*displacement);
+            if (!delta)
+                return opaque_address;
+            if (is_subtract) {
+                if (*delta == std::numeric_limits<std::int64_t>::min())
+                    return opaque_address;
+                *delta = -*delta;
+            }
+            const auto [normalized_base, normalized_offset] =
+                normalize_address(base->id, depth + 1U, normalized_values, active_values);
+            if (!normalized_base || !normalized_offset)
+                return opaque_address;
+            if ((*delta > 0 && *normalized_offset > std::numeric_limits<std::int64_t>::max() - *delta) ||
+                (*delta < 0 && *normalized_offset < std::numeric_limits<std::int64_t>::min() - *delta))
+                return opaque_address;
+            return {normalized_base, *normalized_offset + *delta};
+        }();
+        active_values.erase(value_id);
+        // Cache exact results only; opacity caused by a cycle is specific to the active recursion path.
+        if (normalized.second)
+            normalized_values.emplace(value_id, normalized);
+        return normalized;
     }
 
     /// Builds conservative memory content and address indexes without claiming exact heap aliases.

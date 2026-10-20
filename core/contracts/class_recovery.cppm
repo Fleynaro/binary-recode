@@ -1309,9 +1309,9 @@ struct SemanticMemoryStateFact final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Known reaching STORE alternatives; each keeps its source guard context separate from this access context.
     std::vector<SemanticMemoryStateAlternative> alternatives;
-    /// False when a memory path, alias, call, or resolver budget can still provide another value. For a packed fact,
-    /// true means every path has a retained exact source-to-container mapping for the selected field bits; for a
-    /// byte fact it retains the legacy requirement that all paths agree on one known constant.
+    /// False when a memory path, alias, call, or resolver budget can still provide another value. True means either
+    /// every path agrees on one known constant or every alternative has an exact source-to-memory bit mapping for
+    /// the selected byte or packed-bit range; distinct exact branch values remain separate alternatives.
     bool complete{};
     /// Strength of the current value set as a whole, separate from each reaching STORE route.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
@@ -1852,7 +1852,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v22"};
+    std::string rule_set_version{"program-semantic-model.rules.v23"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
@@ -2185,7 +2185,7 @@ struct ClassRecoveryBuildPolicy final {
     std::uint64_t maximum_occurrences{100000000U};
     /// Maximum memory accesses retained as field observations.
     std::uint64_t maximum_field_observations{10000000U};
-    /// Maximum number of bounded Global DFG flow/slice queries used for packed fields and shared-memory transfers.
+    /// Maximum number of bounded Global DFG value-flow, memory-state, and slice queries used by semantic recovery.
     std::uint64_t maximum_value_flow_queries{1000000U};
     /// Maximum number of semantic worklist steps before the result is marked partial.
     std::uint64_t maximum_work_items{100000000U};

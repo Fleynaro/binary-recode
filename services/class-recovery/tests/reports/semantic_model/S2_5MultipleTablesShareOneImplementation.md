@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v20-adcfc9164a5d06a3112ae61c72283f18f6e8899f34503a989a83bc483ca61c1e` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-78ea6b18afe8bc6671f2f6f3ebfa743eede7eddf69d7af8893e083b7b5f01841` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -336,7 +336,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

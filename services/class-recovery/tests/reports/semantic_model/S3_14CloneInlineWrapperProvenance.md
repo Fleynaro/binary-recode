@@ -7,8 +7,8 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Item | Value |
 |---|---|
 | Program identity | `S3.14_clone_inline_wrapper_provenance` |
-| Model identity | `psm-model-sha256-v20-e8393e348e934ca8276b123debefcad156d01f5abb04a92b018aa11f5b32aa8c` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-e46fdd1450c157dd30258ced28b23b37259331484cddce3cf297f019bb7351ec` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -293,7 +293,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

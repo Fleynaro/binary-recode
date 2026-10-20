@@ -7,8 +7,8 @@ A tagged pointer is loaded from an owner slot, normalized by clearing three low 
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_tagged_pointer_mask` |
-| Model identity | `psm-model-sha256-v20-dfdea6f803e9a4ce0c259b15c13cde83f0078242159053914006384e63bdefb0` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-f35ef6cc171528766339ffbe5678f55f65c37cec2a76e4ae13036c2a47b77e91` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -131,7 +131,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

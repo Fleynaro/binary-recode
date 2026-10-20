@@ -7,8 +7,8 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-df1d7dd1d69a4642863dfc47f4e7dbac566a0f1e3a4f7e95f565d0d02ce72362` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-602165cc745bd5d4df998f052b160176c2584b5093b0e52f085fe8ca53e4dc37` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
@@ -390,7 +390,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

@@ -7,16 +7,16 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v20-6b2f69b042a10f8b607c0370e234e22520733cba7018bc1ad3bd0e4cff6f9fda` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-81c1f53c01e38e521a479e1cac1a904ffa34de8f2c2bf5ccb191c17ab202e916` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 5 / 72 / 103 |
-| Memory accesses / transparent queries | 15 / 2 |
+| Memory accesses / transparent queries | 15 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 172 / 18 / 148 / 4 |
+| Relations / fields / type uses / frontiers | 172 / 18 / 148 / 7 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -465,7 +465,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -1156,4 +1156,7 @@ flowchart LR
 - **opaque_address_root** at `wrapped_shift_reader/O6` / G4 / context C2: The field is anchored at a computed pointer view; its relationship to an earlier object remains unresolved.
 - **unmodeled_dependency_relation** at `particle_batch_reader/V12` / context C7 / bits [1,32): Transparent value flow stopped before every packed-field route was resolved.
 - **unclassified_local_discriminator_guard** at `struct_of_arrays_reader/V17` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
+- **local_store_not_proven_reaching** at `particle_batch_reader/O2` / G7 / context C6: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `particle_batch_reader/O14` / G7 / context C7: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **field_memory_address_unresolved** at `particle_batch_reader/O16` / G7 / context C7 / bits [1,32): The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
 - **packed_memory_address_unresolved** at `particle_batch_reader/O16` / G7 / context C7 / bits [1,32): The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup.

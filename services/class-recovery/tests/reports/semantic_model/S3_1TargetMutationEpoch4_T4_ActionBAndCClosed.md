@@ -7,16 +7,16 @@ S3.1 stage T4_ActionBAndCClosed: T4 closes the same {action_B, action_C} set; bo
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-e0e5dd8324426828c7b6c91208f6a39c65f99f7dfd0c754e4bb0b585fd5759c9` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-14876442c009ba868ff709bdcec814ed797107c984e5f2ebab62bc6926f51d76` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
-| Memory accesses / transparent queries | 7 / 2 |
+| Memory accesses / transparent queries | 7 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 74 / 10 / 93 / 1 |
+| Relations / fields / type uses / frontiers | 74 / 10 / 93 / 2 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -306,7 +306,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -656,4 +656,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
+- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
 - **memory_state_invocation_binding_incomplete** at `fx_dynamic_action_dispatch/O8` / G3: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

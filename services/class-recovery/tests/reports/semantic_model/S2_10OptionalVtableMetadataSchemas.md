@@ -7,8 +7,8 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v20-8b5d23d15495aace4cffadd82b54b5bf29416438075ad48bb79e3107378fd767` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-922ad5694bbcfcc439c9f6de326c4d75ddff0b9a3ca3eb7ed86b0013f0c4a17d` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -663,7 +663,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

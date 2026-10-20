@@ -7,8 +7,8 @@ Two unrelated machine entry values have identical four-byte read layouts. The mo
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_same_layout_different_types` |
-| Model identity | `psm-model-sha256-v20-5f1eec9855db6b90351989be16010451b9b948eaec2e33182acfa9f9b0e9d7b4` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-9838d13e2399bd9c6d3a0dc382df472be64ecb17ce68bae3b3272bc8ea15dc46` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -164,7 +164,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

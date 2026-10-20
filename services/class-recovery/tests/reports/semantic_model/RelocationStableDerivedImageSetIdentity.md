@@ -7,8 +7,8 @@ Derive a load-base-independent identity for two complete modules using every kno
 | Item | Value |
 |---|---|
 | Program identity | `relocation-stable-image-set-v1` |
-| Model identity | `psm-model-sha256-v20-b9a32a2ad7fd47091dfecfdf8a1e6fc19113d790e3cc0a3c93eb7f8d50354092` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-40ca3fe1fbdb8694ac1c70a32796f5be239f5cfe2967a3d33d77a17327d3c716` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -183,7 +183,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

@@ -7,8 +7,8 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v20-f0a468ad2e8054c3ef36dfe64addbd045e0147e0b307f98700cc89872ac6ce18` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-f726b38c2403db8dda87e02fafce14492142dbcebb201b0d0d29fca45d0d5c6d` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -428,7 +428,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

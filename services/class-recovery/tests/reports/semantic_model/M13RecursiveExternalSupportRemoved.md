@@ -7,8 +7,8 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v20-c8a3f84ffe1e3f796abe6bbf681bf2fb9391fd51b227d7c167cca8c1d4cd88f6` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-35d2accad1d8a664bb4137ed5fec9eb0112a322200646de2f7f5325999dcbe6a` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -207,7 +207,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

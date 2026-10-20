@@ -7,8 +7,8 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-79bd6d8e577dcb902a7729fc3ee7cb22dd0d6046059a944415f0fec415b545b2` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-a77fcc4c0f6b42cc7841b3a7c9bee6a62f913b65cf71fe1f7604efcbd4fc0893` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
 | Completeness | partial |
@@ -351,7 +351,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

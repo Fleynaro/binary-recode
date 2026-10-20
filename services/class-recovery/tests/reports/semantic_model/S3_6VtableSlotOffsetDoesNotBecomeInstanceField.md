@@ -7,8 +7,8 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v20-55000187d80c75e0a59147617f6df35206b0cf5db3d78b284c989dc95e4ffa53` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-b2d933855f878997ad63c736a8dc2e6101ccf4eafbb507dc69e8032328d69e67` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -243,7 +243,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

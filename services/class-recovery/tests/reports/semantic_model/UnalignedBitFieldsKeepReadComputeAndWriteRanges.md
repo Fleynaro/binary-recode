@@ -7,16 +7,16 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v20-ff44b33fbefdd9de16195a10e237bf185cca900adda116d9c942b0c1ea72a05b` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-c2601be27e4098954620ad8a842233c6872f06cebde81736a01637c4766461a4` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 14 / 27 |
-| Memory accesses / transparent queries | 2 / 2 |
+| Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 62 / 8 / 26 / 1 |
+| Relations / fields / type uses / frontiers | 62 / 8 / 26 / 5 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -140,7 +140,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -369,3 +369,7 @@ flowchart LR
 ## Unresolved frontiers
 
 - **unmodeled_dependency_relation** at `unaligned_bit_fields/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [10,16): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [3,10): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `unaligned_bit_fields/O2` / G0 / context C0 / bits [0,3): No single full-width local STORE source could be mapped exactly to the packed LOAD container.

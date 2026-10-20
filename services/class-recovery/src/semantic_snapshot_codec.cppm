@@ -1746,6 +1746,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 });
         }
         if (fact.owner_group >= model.object_groups.size() || fact.access_width_bytes == 0U ||
+            fact.access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U ||
             fact.access_operation_occurrence >= model.occurrences.size() || !valid_context ||
             !logical_range_in_bounds ||
             !valid_bit_range_mappings(fact.bit_mappings, fact.logical_bits, fact.access_width_bytes) ||
@@ -1758,6 +1759,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         std::optional<std::uint64_t> common_constant;
         bool all_alternatives_constant = true;
         bool all_packed_bits_mapped = true;
+        bool all_byte_source_routes_mapped = true;
         std::vector<SemanticBitRange> selected_memory_ranges;
         if (!fact.bit_mappings.empty()) {
             for (const auto& mapping : fact.bit_mappings)
@@ -1930,6 +1932,33 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             if (!valid_memory_bit_mappings(alternative.source_bit_mappings, fact.access_width_bytes))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state source-bit route is invalid"));
+            if (!packed_field_state) {
+                // Whole-byte facts may describe different exact values on separate CFG routes. Require each route to
+                // cover the complete memory container instead of requiring all alternatives to collapse to one
+                // constant; computed STORE operands stay represented by their actual SSA source occurrence.
+                std::vector<SemanticBitRange> supplied_memory_ranges;
+                supplied_memory_ranges.reserve(alternative.source_bit_mappings.size());
+                for (const auto& mapping : alternative.source_bit_mappings)
+                    supplied_memory_ranges.push_back(mapping.memory_bits);
+                std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
+                                                             const SemanticBitRange& right) {
+                    return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
+                });
+                const auto container_bits = static_cast<std::uint32_t>(fact.access_width_bytes * 8U);
+                auto covered_through = 0U;
+                for (const auto& supplied : supplied_memory_ranges) {
+                    if (supplied.end_bit <= covered_through)
+                        continue;
+                    if (supplied.begin_bit > covered_through)
+                        break;
+                    covered_through = std::max(covered_through, supplied.end_bit);
+                    if (covered_through >= container_bits)
+                        break;
+                }
+                // The fact-level must strength proves that these alternatives exhaust the modeled state; an
+                // individual branch/source route may still be MAY when the resolver retains alias uncertainty.
+                all_byte_source_routes_mapped = all_byte_source_routes_mapped && covered_through >= container_bits;
+            }
             if (packed_field_state) {
                 // A selected field interval can cross several STORE fragments (for example, a big-endian word
                 // assembled from byte stores). Prove coverage over their union so schema validation accepts complete
@@ -1976,7 +2005,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         const bool complete_packed_state_invalid = packed_field_state &&
             (!all_packed_bits_mapped || fact.strength != SemanticEvidenceStrength::must);
         const bool complete_byte_state_invalid = !packed_field_state &&
-            (!all_alternatives_constant || !common_constant || fact.strength != SemanticEvidenceStrength::must);
+            (((!all_alternatives_constant || !common_constant) && !all_byte_source_routes_mapped) ||
+             fact.strength != SemanticEvidenceStrength::must);
         if (fact.complete && (complete_packed_state_invalid || complete_byte_state_invalid))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Complete current-state fact does not prove its selected value range"));

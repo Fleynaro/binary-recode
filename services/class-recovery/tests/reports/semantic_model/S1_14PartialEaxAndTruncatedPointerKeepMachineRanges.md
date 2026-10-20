@@ -7,8 +7,8 @@ Partial AL writes preserve high RAX bytes only under an explicit rule. An EAX wr
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_partial_and_truncated_checked_v1` |
-| Model identity | `psm-model-sha256-v20-bf339621cd21e9c42151b88057489a243ecd5e7e20d590a46ac4c71ecfa2738d` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-824c5c87e601a856134e083f7f11503b6dc153675a97b6e36e94dd0380e9587a` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -329,7 +329,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

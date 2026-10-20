@@ -7,8 +7,8 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Item | Value |
 |---|---|
 | Program identity | `unknown-relocation-image-set-v1` |
-| Model identity | `psm-model-sha256-v20-e8fb5b4e89a3fe1710e1b723dba6fd0b45547acaa8eec6b803aebdfbf5393607` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-a5da46d1d86f29a7ea1852b04efafa7dc8a8526f34aafed4037dee9178595331` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -171,7 +171,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

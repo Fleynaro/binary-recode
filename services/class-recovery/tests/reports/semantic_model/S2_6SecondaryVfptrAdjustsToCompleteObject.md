@@ -7,16 +7,16 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v20-bbe7b646ed3791036cbacf0ef145397ee4c9d2b8b8b2707e7c38ff6a42451cc9` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-9e4d0c2c58e9a8315d8e69397ef491dfce3934ff1a0766b3df53bdedd450a91b` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 28 / 38 |
-| Memory accesses / transparent queries | 9 / 6 |
+| Memory accesses / transparent queries | 9 / 10 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 59 / 12 / 63 / 11 |
+| Relations / fields / type uses / frontiers | 59 / 12 / 63 / 15 |
 | Source instructions / exact encodings / observed bytes | 28 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -451,7 +451,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -738,3 +738,7 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `complete_object_secondary_dispatch/O15` / context C5: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `complete_object_secondary_dispatch/O10` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `complete_object_secondary_dispatch/O15` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
+- **may_alias_write** at `complete_object_secondary_dispatch/O6` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **may_alias_write** at `complete_object_secondary_dispatch/O8` / G5 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O11` / G6 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `complete_object_secondary_dispatch/O13` / G7 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

@@ -7,16 +7,16 @@ S3.1 stage T1_ActionA: T1 adds action_A; only its +0x10 field is projected throu
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-5684b2577aa51b8c51d8dac3c6e6ee3a53bc8907dd72408e4ed8dad05dd80fe0` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-ba6a356d72f174ef5f5b3137b14ec21ebfb83d25bfecbf1b45cd2cf86ac9848c` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
-| Memory accesses / transparent queries | 7 / 2 |
+| Memory accesses / transparent queries | 7 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 61 / 8 / 73 / 5 |
+| Relations / fields / type uses / frontiers | 61 / 8 / 73 / 6 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -304,7 +304,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -606,4 +606,5 @@ flowchart LR
 - **call_target_residual_unknown** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_memory_endianness** at `fx_dynamic_action_dispatch/O4` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
 - **memory_state_invocation_binding_incomplete** at `fx_dynamic_action_dispatch/O8` / G3: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

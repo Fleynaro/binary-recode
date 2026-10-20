@@ -7,8 +7,8 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v20-7ea1a77a8f0eb2a27ec3cba1d35a4ada3d5f965dd2f68a35925dd95608f3fff9` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-d19017f1f63286a1072a7ad10d17f99b195c40b9aa1b231e86a66ad45212ea08` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -482,7 +482,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

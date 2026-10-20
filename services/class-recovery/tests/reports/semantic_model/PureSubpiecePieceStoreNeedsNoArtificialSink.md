@@ -7,8 +7,8 @@ A word is split into exact four-byte lanes, recomposed with PIECE, and written a
 | Item | Value |
 |---|---|
 | Program identity | `pure-subpiece-piece-store-v1` |
-| Model identity | `psm-model-sha256-v20-552c79fb5f7a54654cc67226ed4bd6a9f143d622af544370b2f7f1c80f520514` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-d51f4c88df1d9bafeac7c99b67f5537e4c88a8b610df51f3bdd0a67b4facc572` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -133,7 +133,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

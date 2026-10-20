@@ -2160,3 +2160,25 @@ Mermaid validation. Snapshot migration fixtures now remove the v38 marker before
 re-find the shifted schema position after the property deletion. This closes only static recursion detection for known
 direct calls; indirect recursion, runtime activation tokens, cross-thread stack identity, general lifetime effects,
 and broader P4/G07 memory modeling remain open.
+
+2026-10-20 continuation: Rule set v23 adds ordinary whole-byte field reads to the current-memory index. When a local
+STORE may share the LOAD's address space, Class Recovery issues a bounded `resolve_value_at` query immediately before
+the read and retains each exact local STORE/value occurrence, branch guard, source context, certainty, and full
+source-value-to-memory bit mapping. Distinct CFG branches remain separate even when they write different computed
+values. A byte fact is complete only when the fact-level must result accounts for all modeled paths through exact
+mapped alternatives or a proved common constant; its alternatives do not imply that the stored arithmetic itself was
+a copy. Snapshot validation now accepts a complete nonconstant byte fact only when every listed alternative covers
+the entire memory container with source mappings. Reports spell those mappings inline and clarify that completeness
+is path coverage rather than value equality. The aggregate `class_recovery.memory_state_projection` span and log
+include ordinary and packed candidates, queries, facts, entry-memory reads, and unresolved routes, all subject to the
+existing `maximum_value_flow_queries` budget.
+
+The branch fixture also exposed address PHIs at CFG joins: their inputs can all be the same affine address while a
+load's PHI storage name differs from the STORE's normalized base. Global DFG now folds a PHI into a symbolic base and
+displacement only when every incoming value independently normalizes to the same pair. Address cycles, differing
+alternatives, and opaque arithmetic remain unresolved. `OrdinaryFieldReadRetainsExactComputedStoreSource` checks a
+two-way branch with distinct INT_ADD STORE operands, the address PHI normalization, two complete memory alternatives,
+full-width mappings, snapshot validation, telemetry/log assertions, and paired semantic/raw DFG reports. Focused
+Class Recovery report generation and Mermaid parsing pass. This implements an exact same-function whole-byte source
+index subset; cross-function ordinary field STORE routes, alias-driven strong/weak updates, call clobbers, volatile/
+atomic epochs, stack activation identity, lifetime effects, and broader P4/G07 work remain open.

@@ -7,16 +7,16 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v20-234f5eab75a2d14b979d42d18eea0e909b88d15b945084f1cfbe858a3e0992ca` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-b9ce4eeea4058204e58fe4f940bd93e840da73340879cd936ed4e426d296dcfc` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 20 / 27 |
-| Memory accesses / transparent queries | 5 / 5 |
-| Current memory-state facts | 1 |
+| Memory accesses / transparent queries | 5 / 13 |
+| Current memory-state facts | 2 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 52 / 20 / 39 / 2 |
+| Relations / fields / type uses / frontiers | 52 / 20 / 39 / 8 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -171,10 +171,11 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
+| G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / source bits [0,8) &rarr; memory bits [0,8) / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
 | G0 | +0x0 / 1 bytes | `O14 (packed_memory_epoch_rmw / op15)` | complete alternatives | `O12 (packed_memory_epoch_rmw / op13)` = `O28 (packed_memory_epoch_rmw / V9)` / may / guard `(true && register:16:8 != const:0:8)`<br>`O6 (packed_memory_epoch_rmw / op7)` = `O24 (packed_memory_epoch_rmw / V5)` / may / guard `(true && register:16:8 == const:0:8)` | C2 / `((true && register:16:8 != const:0:8) &#124;&#124; (true && register:16:8 == const:0:8))` | yes |
 
 ## Packed current-memory bit routes
@@ -406,3 +407,9 @@ flowchart LR
 
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
 - **unmodeled_dependency_relation** at `packed_memory_epoch_rmw/V6` / context C1: Transparent value flow stopped before every packed-field route was resolved.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [6,8): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O3` / G0 / context C0 / bits [0,3): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [6,8): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `packed_memory_epoch_rmw/O9` / G0 / context C1 / bits [0,3): No single full-width local STORE source could be mapped exactly to the packed LOAD container.

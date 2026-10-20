@@ -7,16 +7,16 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v20-38e175650eabd59906e868ec2a1f764a4cbc6d8685baf612c1794062d585eec9` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-5b152c2a47bc0f0e4a0e21da9a2232f293ce47d734969f6980cd975f13fa5612` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 31 / 38 |
-| Memory accesses / transparent queries | 11 / 1 |
+| Memory accesses / transparent queries | 11 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 99 / 12 / 74 / 1 |
+| Relations / fields / type uses / frontiers | 99 / 12 / 74 / 10 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -370,7 +370,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -737,3 +737,12 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_target_residual_unknown** at `vbtable_diamond_shared_virtual_base/O26` / context C2: The call has an unresolved target alternative; known targets remain indexed separately.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O4` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O6` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O10` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O12` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O14` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O16` / G3 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `vbtable_diamond_shared_virtual_base/O22` / G2 / context C0: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **local_store_not_proven_reaching** at `vbtable_diamond_shared_virtual_base/O24` / G5 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

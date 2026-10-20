@@ -5586,8 +5586,16 @@ TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknown
     const auto known_model_result = semantic_service->build(*global_dfg, "s1-6-no-write-call-state-v1");
     ASSERT_TRUE(known_model_result) << known_model_result.error().message;
     const auto& known_model = **known_model_result;
-    EXPECT_TRUE(known_model.complete)
-        << "Both conditional constructor paths and the exhaustive no-write target are modeled.";
+    std::ostringstream known_model_frontiers;
+    for (const auto& frontier : known_model.frontiers)
+        known_model_frontiers << frontier.reason << ": " << frontier.explanation << '\n';
+    // This fixture omits a memory-endianness profile, so exact whole-container value sources must stay visible as an
+    // explicit mapping frontier even though the discriminator and no-write call routes are otherwise exhaustive.
+    EXPECT_FALSE(known_model.complete)
+        << "An ordinary STORE-to-LOAD bit map cannot be marked complete without the function's byte order. Frontiers:\n"
+        << known_model_frontiers.str();
+    ASSERT_EQ(known_model.frontiers.size(), 1U);
+    EXPECT_EQ(known_model.frontiers.front().reason, "unknown_memory_endianness");
     bool saw_complete_no_write_hop{};
     for (const auto& state : known_model.memory_state_facts) {
         for (const auto& alternative : state.alternatives) {
@@ -6991,7 +6999,7 @@ TEST(ClassRecoveryStress, ScalarComparisonsProduceBooleanResultsAndTypedOperands
     EXPECT_TRUE(has_type(boolean_xor->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(boolean_negate->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(conditional_branch->inputs[1], SemanticTypeKind::boolean_value));
-    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v22");
+    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v23");
 
     const auto encoded_model = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model) << encoded_model.error().message;
@@ -8475,10 +8483,13 @@ TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
                edge.dependent.id == receiver_load->id;
     })) << "The explicit-receiver route must reach its RDX-rooted LOAD.";
     const auto build_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
-        return span.name == "class_recovery.build" && span.outcome == "ok";
+        return span.name == "class_recovery.build";
     });
-    EXPECT_NE(build_span, spans.spans().end())
-        << "The generation-level build boundary should emit a successful structured span.";
+    ASSERT_NE(build_span, spans.spans().end())
+        << "The generation-level build boundary must emit a structured span for this reportable model.";
+    // Current-memory mapping can legitimately mark this model partial when its fixture omits byte order; telemetry
+    // must report the same bounded outcome instead of treating successful partial analysis as an error.
+    EXPECT_EQ(build_span->outcome, model.complete ? "complete" : "partial");
     verify_semantic_reports(
         *global_dfg, "HiddenSretAndExplicitReceiverKeepAbiPortsSeparate",
         "The Win64 hidden structure-result pointer travels through RCX while the explicit Owner receiver travels "

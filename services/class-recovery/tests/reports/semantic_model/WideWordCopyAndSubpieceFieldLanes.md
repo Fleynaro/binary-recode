@@ -7,16 +7,16 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Item | Value |
 |---|---|
 | Program identity | `wide-word-copy-subpiece-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-0f23c19b8123cfa190fedeaec54d4a52e29f7b54a53ec32f2cfb68dea544751e` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-c02b75ddc1768b98425ac6e4a696ded348f8274a644ebf7caff575b69bb02d68` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 1 / 12 / 21 |
-| Memory accesses / transparent queries | 3 / 2 |
+| Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 5 / 24 / 0 |
+| Relations / fields / type uses / frontiers | 42 / 5 / 24 / 1 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -143,7 +143,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -324,4 +324,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **partial_or_composed_store_source** at `wide_word_copy_and_subpiece/O11` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

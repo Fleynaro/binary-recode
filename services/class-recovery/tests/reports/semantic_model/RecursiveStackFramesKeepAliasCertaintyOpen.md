@@ -7,8 +7,8 @@ A self-recursive function and a mutually recursive pair each access function-rel
 | Item | Value |
 |---|---|
 | Program identity | `recursive-stack-alias-certainty-v1` |
-| Model identity | `psm-model-sha256-v20-c221a9785584d7086576736ce737c8765867f505abcb6a02e45257499ccd6fe5` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-5f7d80cdc7c42f7fbcb247c143604141ce24a0e240a06176525551bfa06f79be` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -325,7 +325,7 @@ A function-relative stack view in a recursive call component does not identify o
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|

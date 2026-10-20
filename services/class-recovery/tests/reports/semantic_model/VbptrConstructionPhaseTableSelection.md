@@ -7,16 +7,16 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v20-508dc9b0773e62b6e0f9ddd144bee141b1c77c19d6f94cae832ff19b5d01900f` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-59d9d589650dbf3488b8d495030117af9f8de5d69b9bcfa91c741bcc517e3db5` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 34 / 42 |
-| Memory accesses / transparent queries | 14 / 8 |
+| Memory accesses / transparent queries | 14 / 14 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 76 / 16 / 72 / 10 |
+| Relations / fields / type uses / frontiers | 76 / 16 / 72 / 18 |
 | Source instructions / exact encodings / observed bytes | 34 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -465,7 +465,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -795,3 +795,11 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `vbptr_construction_phase_dispatch/O27` / context C4: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `vbptr_construction_phase_dispatch/O15` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `vbptr_construction_phase_dispatch/O27` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O5` / G1 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O7` / G2 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `vbptr_construction_phase_dispatch/O11` / G4 / context C1: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **local_store_not_proven_reaching** at `vbptr_construction_phase_dispatch/O13` / G5 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `vbptr_construction_phase_dispatch/O17` / G6 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O19` / G7 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **field_memory_address_unresolved** at `vbptr_construction_phase_dispatch/O23` / G9 / context C1: The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.
+- **unknown_call_or_memory_history** at `vbptr_construction_phase_dispatch/O25` / G10 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

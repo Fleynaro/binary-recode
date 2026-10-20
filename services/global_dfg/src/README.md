@@ -33,7 +33,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   target-pinned checkpoint, so a long relay does not rescan every remaining suffix. Cache reuse is counted in
   `GlobalDfgSliceResult::summary_cache_hits` and included in cursor byte accounting. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
   address expressions into one symbolic base and signed displacement, so routes such as `p + 0x20 - 4` match
-  `p + 0x1c` without conflating distinct dynamic bases. Register-preservation summaries use a descending worklist over the
+  `p + 0x1c` without conflating distinct dynamic bases. At CFG joins it carries that coordinate through a PHI only
+  when every incoming edge normalizes to the same base and displacement; cyclic or differing address alternatives
+  remain opaque. Register-preservation summaries use a descending worklist over the
   reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles
   converge unless a member writes the queried storage. Call-output memory queries also use a separate bounded
   no-write fixed point over the reachable call closure, keyed by P-code memory space and graph/target revisions; a

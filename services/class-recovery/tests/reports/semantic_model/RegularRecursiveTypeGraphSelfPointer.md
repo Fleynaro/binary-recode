@@ -7,16 +7,16 @@ An input object pointer is stored into its own pointer field, then the resulting
 | Item | Value |
 |---|---|
 | Program identity | `regular-recursive-self-linked-node-v1` |
-| Model identity | `psm-model-sha256-v20-f3c4b89d9183b1f8926c7a50d85ad4b6a401c5036abeb8d581e639f0264a50d4` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-84944e8d4d95722ae9c83e90c73e7b323b2a8bfa0a1a6e9077086cb9b432473a` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 11 |
-| Memory accesses / transparent queries | 4 / 2 |
+| Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 29 / 4 / 27 / 2 |
+| Relations / fields / type uses / frontiers | 29 / 4 / 27 / 4 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -132,7 +132,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -279,6 +279,8 @@ flowchart LR
 
 - **no_caller_for_implicit_entry** at `self_linked_stack_node/O2` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
 - **pointer_value_not_constant** at `self_linked_stack_node/O8` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
+- **unknown_memory_endianness** at `self_linked_stack_node/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **pointer_value_not_constant** at `self_linked_stack_node/O5` / G1 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
 
 ## Finite recursive type-shape graph
 

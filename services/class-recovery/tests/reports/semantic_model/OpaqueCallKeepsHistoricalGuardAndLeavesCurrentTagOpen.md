@@ -7,16 +7,16 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v20-5e897ff06ff89b601855bc15152480f86569c0a167b55f54b8fc913c1bc178a0` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-c2d7b3cca00a76273c30f72bf25445f354c27a2b1cf0b765e1f12cf77d632ad5` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 16 / 20 |
-| Memory accesses / transparent queries | 5 / 1 |
+| Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 35 / 5 / 50 / 6 |
+| Relations / fields / type uses / frontiers | 35 / 5 / 50 / 8 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -154,7 +154,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -362,3 +362,5 @@ flowchart LR
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V1` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **local_store_not_proven_reaching** at `memory_epoch_guard/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `memory_epoch_guard/O10` / G2 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

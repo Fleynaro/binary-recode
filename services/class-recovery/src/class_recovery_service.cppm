@@ -1951,7 +1951,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v22";
+    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v23" ||
+                                                    model.rule_set_version == "program-semantic-model.rules.v22";
     const bool has_pointer_capability_contract = has_scattered_bit_mapping_contract ||
                                                   model.rule_set_version == "program-semantic-model.rules.v21";
     const bool has_directional_type_contract = has_pointer_capability_contract ||
@@ -11264,21 +11265,145 @@ public:
             }
         }
 
-        // Packed field observations describe selected bits of a byte-addressed LOAD. Resolve the memory state before
-        // that LOAD separately from the field's value-flow map, so a client can compose STORE-value-to-memory bits
-        // with the selected field interval without treating the read-modify-write producer as an exact copy.
-        telemetry::Span packed_memory_state_span{"class_recovery.packed_memory_state_projection",
-                                                 telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                                 "class_recovery"};
+        // Resolve memory immediately before field LOADs when same-function stores may affect that address space.
+        // Packed fields need this even for partial lanes; ordinary byte fields use it to connect a read to exact
+        // reaching STORE operands without replacing their computed producer with a fictitious copy.
+        telemetry::Span memory_state_span{"class_recovery.memory_state_projection",
+                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                          "class_recovery"};
+        std::uint64_t memory_state_candidate_count{};
+        std::uint64_t memory_state_query_count{};
+        std::uint64_t memory_state_fact_count{};
+        std::uint64_t memory_state_unresolved_count{};
+        std::uint64_t memory_state_entry_memory_count{};
         std::uint64_t packed_memory_state_candidate_count{};
-        std::uint64_t packed_memory_state_query_count{};
-        std::uint64_t packed_memory_state_fact_count{};
-        std::uint64_t packed_memory_state_unresolved_count{};
-        std::uint64_t packed_memory_state_entry_memory_count{};
+        std::uint64_t ordinary_memory_state_candidate_count{};
+        using ExactStoreRanges = std::map<std::int64_t, std::uint64_t>;
+        using ExactStoreBasesBySpace = std::unordered_map<std::string, ExactStoreRanges>;
+        std::vector<std::set<std::string>> function_store_spaces(work.size());
+        std::vector<std::unordered_map<std::string, ExactStoreBasesBySpace>> function_exact_store_ranges(work.size());
+        std::vector<std::unordered_map<std::string, std::unordered_map<std::string, std::uint64_t>>>
+            function_maximum_store_widths(work.size());
+        std::vector<std::unordered_set<std::string>> function_unknown_store_addresses(work.size());
+        std::vector<bool> function_has_store(work.size());
+        std::vector<bool> function_has_unscoped_store(work.size());
+        /// Builds a stable key for one symbolic address base without depending on object or process identity.
+        /// @param storage Base storage slice supplied by Global DFG address normalization.
+        /// @return Deterministic key separating address space, offset, and width.
+        const auto make_storage_key = [](const StorageLocation& storage) {
+            std::string key = storage.space.name();
+            key.push_back('\0');
+            key += std::to_string(storage.offset);
+            key.push_back(':');
+            key += std::to_string(storage.size);
+            return key;
+        };
+        /// Compares signed byte coordinates without overflowing at the negative/positive boundary.
+        /// @param lower Coordinate that must be less than or equal to upper.
+        /// @param upper Coordinate that bounds the measured distance.
+        /// @param distance_limit Exclusive maximum distance in bytes.
+        /// @return True when the nonnegative distance is strictly below the supplied limit.
+        const auto signed_distance_is_less = [](std::int64_t lower, std::int64_t upper,
+                                                std::uint64_t distance_limit) {
+            if (lower > upper)
+                return false;
+            std::uint64_t distance{};
+            if (lower >= 0) {
+                distance = static_cast<std::uint64_t>(upper) - static_cast<std::uint64_t>(lower);
+            } else if (upper < 0) {
+                // The difference of two ordered negative int64 values is representable as a positive int64 value.
+                distance = static_cast<std::uint64_t>(upper - lower);
+            } else {
+                const auto negative_magnitude = static_cast<std::uint64_t>(-(lower + 1)) + 1U;
+                distance = static_cast<std::uint64_t>(upper) + negative_magnitude;
+            }
+            return distance < distance_limit;
+        };
+        for (std::size_t function_index = 0U; function_index < work.size(); ++function_index) {
+            // Address spaces are separate memory domains in Global DFG; querying only spaces that contain a local
+            // STORE avoids spending the whole-program budget on reads that cannot have a local current-state source.
+            for (const auto& access : work[function_index].graph->memory_accesses) {
+                if (!access.is_write)
+                    continue;
+                function_has_store[function_index] = true;
+                if (access.memory_space) {
+                    function_store_spaces[function_index].insert(access.memory_space->name());
+                    if (!access.normalized_base || !access.normalized_offset || access.size_bytes == 0U) {
+                        // An unnormalized same-space write may alias every byte range in that space.
+                        function_unknown_store_addresses[function_index].insert(access.memory_space->name());
+                    } else {
+                        const auto base_key = make_storage_key(*access.normalized_base);
+                        auto& exact_ranges = function_exact_store_ranges[function_index]
+                            [access.memory_space->name()][base_key];
+                        auto& maximum_width = function_maximum_store_widths[function_index]
+                            [access.memory_space->name()][base_key];
+                        maximum_width = std::max(maximum_width, static_cast<std::uint64_t>(access.size_bytes));
+                        const auto [range, inserted] = exact_ranges.try_emplace(
+                            *access.normalized_offset, static_cast<std::uint64_t>(access.size_bytes));
+                        if (!inserted)
+                            range->second = std::max(range->second,
+                                                     static_cast<std::uint64_t>(access.size_bytes));
+                    }
+                } else {
+                    function_has_unscoped_store[function_index] = true;
+                }
+            }
+        }
+        /// Determines whether one ordinary LOAD can be affected by any local STORE without assuming distinct bases
+        /// are disjoint. Exact same-base nonoverlapping ranges are the only writes excluded from a candidate query.
+        /// @param function_index Work-list index owning the LOAD and its memory summary.
+        /// @param access LOAD memory access whose normalized address is checked against local writes.
+        /// @return True when a local write may overlap the LOAD or lacks enough coordinates to rule it out.
+        const auto may_have_local_store_source = [&](std::size_t function_index,
+                                                     const GlobalDfgMemoryAccess& access) {
+            if (!access.memory_space)
+                return static_cast<bool>(function_has_store[function_index]);
+            if (function_has_unscoped_store[function_index])
+                return true;
+            const auto& space = access.memory_space->name();
+            if (!function_store_spaces[function_index].contains(space))
+                return false;
+            if (function_unknown_store_addresses[function_index].contains(space) ||
+                !access.normalized_base || !access.normalized_offset || access.size_bytes == 0U)
+                return true;
+
+            const auto space_ranges = function_exact_store_ranges[function_index].find(space);
+            if (space_ranges == function_exact_store_ranges[function_index].end() ||
+                space_ranges->second.empty())
+                return true;
+            const auto load_base_key = make_storage_key(*access.normalized_base);
+            if (space_ranges->second.size() != 1U || !space_ranges->second.contains(load_base_key))
+                return true;
+
+            // When every known write uses this same symbolic base, sorted starts let us inspect only ranges close
+            // enough to overlap. This avoids turning ordinary field indexing into a quadratic per-function scan.
+            const auto& ranges = space_ranges->second.at(load_base_key);
+            const auto space_widths = function_maximum_store_widths[function_index].find(space);
+            if (space_widths == function_maximum_store_widths[function_index].end() ||
+                !space_widths->second.contains(load_base_key))
+                return true;
+            const auto maximum_store_width = space_widths->second.at(load_base_key);
+            auto earlier = ranges.upper_bound(*access.normalized_offset);
+            while (earlier != ranges.begin()) {
+                --earlier;
+                if (!signed_distance_is_less(earlier->first, *access.normalized_offset,
+                                             maximum_store_width))
+                    break;
+                if (signed_distance_is_less(earlier->first, *access.normalized_offset, earlier->second))
+                    return true;
+            }
+            auto later = ranges.lower_bound(*access.normalized_offset);
+            for (; later != ranges.end(); ++later) {
+                if (!signed_distance_is_less(*access.normalized_offset, later->first, access.size_bytes))
+                    break;
+                return true;
+            }
+            return false;
+        };
         // Collapse repeated field-view failures that share one access/context/range while retaining disjoint packed
         // lanes as separately queryable frontiers in the durable model and its report.
-        const auto append_packed_memory_frontier = [&](const SemanticFieldObservation& field,
-                                                       std::string reason, std::string explanation) {
+        const auto append_memory_state_frontier = [&](const SemanticFieldObservation& field,
+                                                      std::string reason, std::string explanation) {
             auto selected_bits = field.logical_bits;
             if (!selected_bits && field.bit_mappings.size() == 1U)
                 selected_bits = field.bit_mappings.front().memory_bits;
@@ -11293,9 +11418,7 @@ public:
                     std::move(reason), field.operation_occurrence, field.owner_group, std::move(explanation),
                     field.context_id, selected_bits});
         };
-        // Current-memory projection is only needed when an observed field selects less than its LOAD container.
-        // Whole-container fields already have byte-level evidence and querying them here would manufacture duplicate
-        // unknown-memory frontiers for ordinary entry-memory reads.
+        // A selected bit/lane field needs memory-to-container mapping even when the LOAD itself is byte-addressed.
         const auto requires_packed_memory_projection = [](const SemanticFieldObservation& field) {
             if (field.access_width_bytes == 0U ||
                 field.access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
@@ -11331,18 +11454,19 @@ public:
         };
         for (std::size_t field_index = 0U; field_index < model->fields.size(); ++field_index) {
             const auto& field = model->fields[field_index];
-            if (field.is_write || (!field.logical_bits && field.bit_mappings.empty()) ||
-                !requires_packed_memory_projection(field) ||
-                field.operation_occurrence >= model->occurrences.size() ||
+            if (field.is_write || field.operation_occurrence >= model->occurrences.size() ||
                 field.owner_group >= model->object_groups.size())
                 continue;
-            ++packed_memory_state_candidate_count;
             const auto& access_occurrence = model->occurrences[field.operation_occurrence];
-            if (access_occurrence.kind != SemanticNodeKind::operation ||
-                access_occurrence.function_index >= work.size()) {
-                ++packed_memory_state_unresolved_count;
+            const bool packed_field = requires_packed_memory_projection(field);
+            if (access_occurrence.kind != SemanticNodeKind::operation || access_occurrence.function_index >= work.size()) {
+                if (!packed_field)
+                    continue;
+                ++memory_state_candidate_count;
+                ++packed_memory_state_candidate_count;
+                ++memory_state_unresolved_count;
                 model->complete = false;
-                append_packed_memory_frontier(
+                append_memory_state_frontier(
                     field, "packed_memory_access_identity_unresolved",
                     "A packed field read has no valid function-local operation identity for current-memory lookup.");
                 continue;
@@ -11354,16 +11478,52 @@ public:
             const auto load_operation = std::ranges::find(access_work.graph->operations,
                                                           access_occurrence.local_id,
                                                           &GlobalDfgOperation::id);
+            bool has_potential_local_store{};
+            if (!packed_field) {
+                // Ordinary entry-memory reads need no duplicate state fact. Same-base disjoint writes are skipped;
+                // unresolved or alternate bases remain candidates because they may alias the accessed bytes.
+                if (access == access_work.graph->memory_accesses.end()) {
+                    if (!function_has_store[access_occurrence.function_index])
+                        continue;
+                    has_potential_local_store = true;
+                } else if (!may_have_local_store_source(access_occurrence.function_index, *access)) {
+                    continue;
+                } else {
+                    has_potential_local_store = true;
+                }
+            } else if (access != access_work.graph->memory_accesses.end()) {
+                // Packed bit lanes still need the full byte container, but writes proven disjoint from that
+                // container cannot explain its current value and must not create a false unresolved frontier.
+                if (!may_have_local_store_source(access_occurrence.function_index, *access))
+                    continue;
+                has_potential_local_store = true;
+            }
+            ++memory_state_candidate_count;
+            if (packed_field)
+                ++packed_memory_state_candidate_count;
+            else
+                ++ordinary_memory_state_candidate_count;
             if (access == access_work.graph->memory_accesses.end() || access->is_write ||
                 load_operation == access_work.graph->operations.end() ||
                 load_operation->low_pcode.opcode != PcodeOpcode::load || access->size_bytes == 0U ||
                 access->size_bytes != field.access_width_bytes || !access->normalized_base ||
                 !access->normalized_offset || !access->memory_space) {
-                ++packed_memory_state_unresolved_count;
+                ++memory_state_unresolved_count;
                 model->complete = false;
-                append_packed_memory_frontier(
-                    field, "packed_memory_address_unresolved",
-                    "The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup.");
+                append_memory_state_frontier(
+                    field, packed_field ? "packed_memory_address_unresolved" : "field_memory_address_unresolved",
+                    packed_field
+                        ? "The packed LOAD lacks an exact normalized address and byte width for reaching-memory lookup."
+                        : "The ordinary field LOAD lacks an exact normalized address and byte width for reaching-memory lookup.");
+                continue;
+            }
+
+            if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
+                ++memory_state_unresolved_count;
+                model->complete = false;
+                append_memory_state_frontier(
+                    field, packed_field ? "packed_memory_state_query_budget" : "field_memory_state_query_budget",
+                    "The configured Global DFG query budget omitted this current-memory lookup.");
                 continue;
             }
 
@@ -11373,18 +11533,22 @@ public:
                 StorageLocation{"unique", 0U, access->size_bytes}, true, access->memory_space};
             memory_location.memory_base = access->normalized_base;
             memory_location.memory_offset = access->normalized_offset;
-            ++packed_memory_state_query_count;
+            query_policy.maximum_visited_states = std::min<std::size_t>(
+                query_policy.maximum_visited_states, static_cast<std::size_t>(policy.maximum_work_items));
+            ++memory_state_query_count;
+            ++model->statistics.value_flow_queries;
             const auto resolved = global_dfg.resolve_value_at(
                 access_work.graph->function,
                 GlobalDfgProgramPoint{access->operation, GlobalDfgPointPosition::before,
                                       access_work.graph->graph_version},
                 memory_location, query_policy);
             if (!resolved) {
-                ++packed_memory_state_unresolved_count;
+                ++memory_state_unresolved_count;
                 model->complete = false;
-                append_packed_memory_frontier(
-                    field, "packed_memory_state_resolution_failed",
-                    "Global DFG did not return a current-memory result for this packed LOAD.");
+                append_memory_state_frontier(
+                    field, packed_field ? "packed_memory_state_resolution_failed"
+                                        : "field_memory_state_resolution_failed",
+                    "Global DFG did not return a current-memory result for this field LOAD.");
                 continue;
             }
 
@@ -11516,15 +11680,21 @@ public:
                 // earlier local STORE. That is a normal external value source, not a lost CFG route; the field
                 // observation already records the LOAD, so do not downgrade model completeness with a duplicate
                 // memory-state frontier. Mixed known/unknown routes still keep their exact facts and frontier below.
-                if (unresolved_reason == "no_dominating_exact_store") {
-                    ++packed_memory_state_entry_memory_count;
+                if (unresolved_reason == "no_dominating_exact_store" && !has_potential_local_store) {
+                    ++memory_state_entry_memory_count;
                     continue;
                 }
-                ++packed_memory_state_unresolved_count;
+                if (unresolved_reason == "no_dominating_exact_store")
+                    unresolved_reason = "local_store_not_proven_reaching";
+                ++memory_state_unresolved_count;
                 model->complete = false;
-                append_packed_memory_frontier(
-                    field, unresolved_reason.empty() ? "packed_memory_state_has_no_exact_store" : unresolved_reason,
-                    "No single full-width local STORE source could be mapped exactly to the packed LOAD container.");
+                const auto default_reason = packed_field ? "packed_memory_state_has_no_exact_store"
+                                                         : "field_memory_state_has_no_exact_store";
+                append_memory_state_frontier(
+                    field, unresolved_reason.empty() ? default_reason : unresolved_reason,
+                    packed_field
+                        ? "No single full-width local STORE source could be mapped exactly to the packed LOAD container."
+                        : "No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.");
                 continue;
             }
             SemanticMemoryStateFact state_fact;
@@ -11553,7 +11723,7 @@ public:
                 const auto fact_index = static_cast<std::uint32_t>(model->memory_state_facts.size());
                 model->memory_state_facts.push_back(std::move(state_fact));
                 model->object_groups[field.owner_group].memory_state_fact_indexes.push_back(fact_index);
-                ++packed_memory_state_fact_count;
+                ++memory_state_fact_count;
             } else {
                 existing_fact->alternatives.insert(existing_fact->alternatives.end(),
                                                    state_fact.alternatives.begin(),
@@ -11563,35 +11733,45 @@ public:
                                                                    : SemanticEvidenceStrength::may;
             }
             if (!every_route_is_exact) {
-                ++packed_memory_state_unresolved_count;
+                ++memory_state_unresolved_count;
                 model->complete = false;
-                append_packed_memory_frontier(
-                    field, unresolved_reason.empty() ? "packed_memory_state_has_unresolved_routes" : unresolved_reason,
+                const auto default_reason = packed_field ? "packed_memory_state_has_unresolved_routes"
+                                                         : "field_memory_state_has_unresolved_routes";
+                append_memory_state_frontier(
+                    field, unresolved_reason.empty() ? default_reason : unresolved_reason,
                     "Some memory paths or STORE-to-container mappings remain unresolved; retained routes are exact "
                     "only for the listed source bit intervals.");
             }
         }
-        packed_memory_state_span.attribute("class_recovery.packed_memory_state_candidate_count",
-                                           static_cast<std::int64_t>(packed_memory_state_candidate_count));
-        packed_memory_state_span.attribute("class_recovery.packed_memory_state_query_count",
-                                           static_cast<std::int64_t>(packed_memory_state_query_count));
-        packed_memory_state_span.attribute("class_recovery.packed_memory_state_fact_count",
-                                           static_cast<std::int64_t>(packed_memory_state_fact_count));
-        packed_memory_state_span.attribute("class_recovery.packed_memory_state_entry_memory_count",
-                                           static_cast<std::int64_t>(packed_memory_state_entry_memory_count));
-        packed_memory_state_span.attribute("class_recovery.packed_memory_state_unresolved_count",
-                                           static_cast<std::int64_t>(packed_memory_state_unresolved_count));
-        packed_memory_state_span.result(packed_memory_state_unresolved_count == 0U ? "complete" : "partial");
+        memory_state_span.attribute("class_recovery.memory_state_candidate_count",
+                                    static_cast<std::int64_t>(memory_state_candidate_count));
+        memory_state_span.attribute("class_recovery.memory_state_packed_candidate_count",
+                                    static_cast<std::int64_t>(packed_memory_state_candidate_count));
+        memory_state_span.attribute("class_recovery.memory_state_ordinary_candidate_count",
+                                    static_cast<std::int64_t>(ordinary_memory_state_candidate_count));
+        memory_state_span.attribute("class_recovery.memory_state_query_count",
+                                    static_cast<std::int64_t>(memory_state_query_count));
+        memory_state_span.attribute("class_recovery.memory_state_fact_count",
+                                    static_cast<std::int64_t>(memory_state_fact_count));
+        memory_state_span.attribute("class_recovery.memory_state_entry_memory_count",
+                                    static_cast<std::int64_t>(memory_state_entry_memory_count));
+        memory_state_span.attribute("class_recovery.memory_state_unresolved_count",
+                                    static_cast<std::int64_t>(memory_state_unresolved_count));
+        memory_state_span.result(memory_state_unresolved_count == 0U ? "complete" : "partial");
         telemetry::log_required(
-            packed_memory_state_unresolved_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
-            "class_recovery", "Packed current-memory bit routes projected",
-            std::array{telemetry::Field{"candidate_count", static_cast<std::int64_t>(packed_memory_state_candidate_count)},
-                       telemetry::Field{"query_count", static_cast<std::int64_t>(packed_memory_state_query_count)},
-                       telemetry::Field{"fact_count", static_cast<std::int64_t>(packed_memory_state_fact_count)},
+            memory_state_unresolved_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", "Current field memory sources projected",
+            std::array{telemetry::Field{"candidate_count", static_cast<std::int64_t>(memory_state_candidate_count)},
+                       telemetry::Field{"packed_candidate_count",
+                                        static_cast<std::int64_t>(packed_memory_state_candidate_count)},
+                       telemetry::Field{"ordinary_candidate_count",
+                                        static_cast<std::int64_t>(ordinary_memory_state_candidate_count)},
+                       telemetry::Field{"query_count", static_cast<std::int64_t>(memory_state_query_count)},
+                       telemetry::Field{"fact_count", static_cast<std::int64_t>(memory_state_fact_count)},
                        telemetry::Field{"entry_memory_count",
-                                        static_cast<std::int64_t>(packed_memory_state_entry_memory_count)},
+                                        static_cast<std::int64_t>(memory_state_entry_memory_count)},
                        telemetry::Field{"unresolved_count",
-                                        static_cast<std::int64_t>(packed_memory_state_unresolved_count)}});
+                                        static_cast<std::int64_t>(memory_state_unresolved_count)}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];

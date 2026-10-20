@@ -7,16 +7,16 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v20-a11a8816bf6df7d35d00faec067c7d584f9ccced0bfe231e14a0256861c276c6` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-5f2eb418bbeb35fa6444cc7d7f6b612a1dbf38555460b4a107724dcc49c3b899` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 28 / 36 |
-| Memory accesses / transparent queries | 8 / 6 |
+| Memory accesses / transparent queries | 8 / 10 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 11 |
+| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 15 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -335,7 +335,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -576,3 +576,7 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `late_may_target_driver/O13`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `late_may_target_driver/O13`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `late_may_target_driver/V1` / context C11 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **unknown_memory_endianness** at `late_may_target_driver/O3` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `late_may_target_driver/O7` / G3 / context C3: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `late_may_target_driver/O20` / G4 / context C4: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `late_may_target_driver/O22` / G5 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

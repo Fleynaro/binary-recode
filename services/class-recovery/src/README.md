@@ -32,6 +32,10 @@ semantic model.
   the distinction between memory addresses and values, call targets and arguments, branch destinations and conditions,
   plus relation-backed call returns, PHI alternatives, and configured callback bindings.
   Exact reaching stores can also publish context-qualified current-memory-state facts beside historical guard paths.
+  Rule set v23 applies this to ordinary whole-byte field reads as well as existing discriminator/packed queries;
+  exact computed STORE operands retain full source-to-memory mappings, and branch alternatives remain distinct. Its
+  path-complete byte-state contract accepts either a common known constant or an exhaustive set of exact mapped
+  routes. Query count is bounded by `maximum_value_flow_queries` and unresolved same-space writes remain frontiers.
   Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; unsupported
   address expressions remain incomplete rather than being treated as object identity.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and

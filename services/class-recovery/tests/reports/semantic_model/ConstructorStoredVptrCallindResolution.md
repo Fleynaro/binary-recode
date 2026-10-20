@@ -7,16 +7,16 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v20-4f98e58dc5b59c33a5ad9d54008bf13ee197bbf830d99043360d6d0d18acfd75` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-faa16e98c0899f8036f0b376084b9b9e9b03d799c96d652a9cae96cf2472059a` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 13 / 21 |
-| Memory accesses / transparent queries | 5 / 1 |
+| Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 37 / 6 / 42 / 2 |
+| Relations / fields / type uses / frontiers | 37 / 6 / 42 / 4 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -288,7 +288,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -482,3 +482,5 @@ flowchart LR
 
 - **static_dispatch_symbolic_input** at `constructor_dispatch_caller/O6` / context C3: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `constructor_dispatch_caller/O6` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
+- **unknown_memory_endianness** at `constructor_dispatch_caller/O3` / G2 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `constructor_dispatch_caller/O5` / G3 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

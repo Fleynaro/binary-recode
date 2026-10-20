@@ -7,16 +7,16 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-scatter-v1` |
-| Model identity | `psm-model-sha256-v20-4466b542ab2b1833a1f5fdbb4a68e9d1de7b03ab716eacb8fee419a26e003394` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-5848c1cdd4288533820977ef400e55001c4ae1dff01e8520af15457e9ee605bc` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 8 / 15 |
-| Memory accesses / transparent queries | 2 / 2 |
+| Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 33 / 8 / 18 / 1 |
+| Relations / fields / type uses / frontiers | 33 / 8 / 18 / 4 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -138,7 +138,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -289,3 +289,6 @@ flowchart LR
 ## Unresolved frontiers
 
 - **unmodeled_dependency_relation** at `big_endian_scattered_field_update/V2` / context C0: Transparent value flow stopped before every packed-field route was resolved.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [4,8): No single full-width local STORE source could be mapped exactly to the packed LOAD container.
+- **local_store_not_proven_reaching** at `big_endian_scattered_field_update/O2` / G0 / context C0 / bits [8,12): No single full-width local STORE source could be mapped exactly to the packed LOAD container.

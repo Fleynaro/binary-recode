@@ -10,6 +10,14 @@ conversion source and destination interpretations separate. Packed field observa
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
 LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
 callsite alternatives context-qualified and declining to infer nominal type equality.
+Current-memory facts cover both packed lanes and ordinary whole-byte field reads: when a same-function STORE shares
+the read's memory space, the analyzer asks Global DFG for the state immediately before the LOAD and retains each exact
+local STORE/value alternative with its guard, context, certainty, and source-to-memory bit mapping. Different branch
+values remain separate, and a computed STORE operand remains the actual stored SSA value rather than an invented copy.
+A complete byte fact means its fact-level must result accounts for every modeled path through exact mapped alternatives
+or a proved common constant. The shared `maximum_value_flow_queries` limit also bounds these current-memory lookups.
+Unmapped addresses, unresolved aliases, volatile/atomic effects, open calls, or partial source coverage remain explicit
+frontiers; this ordinary-byte projection does not yet claim general interprocedural STORE routes.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
@@ -191,7 +199,9 @@ unknown. Schema v30 persists directional lower alternatives and upper type requi
 read-pointee and write-pointee requirements, while earlier schemas leave those capabilities unspecified. Schema v32
 persists exact packed value-to-memory bit mappings, v33 typed STORE guard contexts, v34 interprocedural current-memory
 routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller
-guard-context handles for each memory route hop. The analyzer
+guard-context handles for each memory route hop. Rule set v23 admits complete ordinary byte facts backed by an
+exhaustive set of exact source-to-memory routes, including disjunctive branch values, while older rule-set snapshots
+retain their recorded semantics. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain

@@ -7,16 +7,16 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v20-05df30200f17bb89549db6c240bd541850528d892a1dc57b2f3f74c0ff53db9e` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-6075228d29c562932f0590cb1cabaa306752e3d54e56a8051264cf2acaf345e8` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 15 / 20 |
-| Memory accesses / transparent queries | 4 / 2 |
+| Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 27 / 4 / 35 / 1 |
+| Relations / fields / type uses / frontiers | 27 / 4 / 35 / 3 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -158,7 +158,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -348,3 +348,5 @@ flowchart LR
 ## Unresolved frontiers
 
 - **may_alias_write** at `conditional_alias_tag/V19` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_memory_endianness** at `conditional_alias_tag/O3` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `conditional_alias_tag/O14` / G2 / context C11: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

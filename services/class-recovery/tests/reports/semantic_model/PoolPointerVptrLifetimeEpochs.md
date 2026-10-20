@@ -7,16 +7,16 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-a77f60f81d10fb65f546d1bf7a0cc2fe30071abe89dbc0bd135de3430c45ec16` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-8b10901f3fd755d7c1459268fc1ac0be5f36e844bf0fbff833434ae30eb24e73` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 29 / 40 |
-| Memory accesses / transparent queries | 10 / 2 |
+| Memory accesses / transparent queries | 10 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 82 / 12 / 89 / 8 |
+| Relations / fields / type uses / frontiers | 82 / 12 / 89 / 12 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -390,7 +390,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -745,3 +745,7 @@ flowchart LR
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O7` / context C3: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_unresolved** at `pool_slot_lifetime_dispatcher/O10`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `pool_slot_lifetime_dispatcher/O16` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O3` / G1 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `pool_slot_lifetime_dispatcher/O5` / G2 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `pool_slot_lifetime_dispatcher/O12` / G4 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `pool_slot_lifetime_dispatcher/O14` / G5 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

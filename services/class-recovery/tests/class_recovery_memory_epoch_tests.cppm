@@ -120,6 +120,51 @@ namespace telemetry = recode::runtime::telemetry;
     return input;
 }
 
+/// Builds two guarded ordinary field writes followed by one whole-byte read of their joined memory state.
+/// @param entry Unique code entry used to qualify the function and temporary identities.
+/// @return Little-endian Low P-code that writes one of two computed dwords to object offset 0x18 and reads it back.
+/// @pre RCX supplies the object base, RDX supplies one dword operand, and RAX selects the branch.
+/// @post Both branch-specific STORE operands remain separate exact memory-state alternatives.
+[[nodiscard]] recode::core::contracts::GlobalDfgFunctionInput ordinary_memory_state_fixture(std::uint64_t entry) {
+    const std::string name{"ordinary_memory_state_source"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto condition = storage("unique", entry + 0x108U, 1U);
+    const auto false_value = storage("unique", entry + 0x110U, 4U);
+    const auto true_value = storage("unique", entry + 0x118U, 4U);
+    const auto loaded_value = storage("unique", entry + 0x120U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address, {receiver, storage("const", 0x18U, 8U)}),
+            operation(PcodeOpcode::int_not_equal, condition,
+                      {storage("register", 0U, 4U), storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), condition}),
+        }, conditional_flow("ram", entry + 3U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::int_add, false_value,
+                      {storage("register", 0x10U, 4U), storage("const", 3U, 4U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, false_value}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 5U, 8U)}),
+        }, branch_flow("ram", entry + 5U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::int_add, true_value,
+                      {storage("register", 0x10U, 4U), storage("const", 7U, 4U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, true_value}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 5U, 8U)}),
+        }, branch_flow("ram", entry + 5U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 5U}, {
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {loaded_value}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    return input;
+}
+
 /// Builds a tag-mutation fixture whose address, byte width, path guard, and access annotations are explicit.
 /// @param entry Unique code entry used to qualify function and temporary identities.
 /// @param width_bytes Number of bytes written to the discriminator.
@@ -413,17 +458,17 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         << "A complete packed memory-state route must cover every selected destination bit.";
 
     const auto packed_memory_span = std::ranges::find(
-        spans.spans(), "class_recovery.packed_memory_state_projection", &telemetry::CapturedSpanRecord::name);
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(packed_memory_span, spans.spans().end());
     const auto fact_count = std::ranges::find(packed_memory_span->attributes,
-                                             "class_recovery.packed_memory_state_fact_count",
+                                             "class_recovery.memory_state_fact_count",
                                              &telemetry::Field::key);
     ASSERT_NE(fact_count, packed_memory_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(fact_count->value));
     EXPECT_GE(std::get<std::int64_t>(fact_count->value), 1);
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
-               log.message == "Packed current-memory bit routes projected" &&
+               log.message == "Current field memory sources projected" &&
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
                    return field.key == "fact_count" && std::holds_alternative<std::int64_t>(field.value) &&
                           std::get<std::int64_t>(field.value) > 0;
@@ -451,6 +496,193 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
         {"Each branch's STORE operand is the computed INT_OR output, not a copy of the prior LOAD."},
         {"The selected three-bit range is widened into an unsupported whole-byte semantic field.",
          "The two mutually exclusive STORE routes are collapsed into one unconditional exact value."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Verifies an ordinary whole-byte field read keeps each exact computed STORE alternative from a CFG join.
+/// The routes must remain a complete memory-state fact with full-width bit provenance, while each producer stays an
+/// INT_ADD value rather than being relabeled as a copy of its input.
+TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0xA21200U;
+    const auto input = ordinary_memory_state_fixture(entry);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_FALSE(graph->cfg_incomplete);
+    ASSERT_EQ(graph->memory_big_endian, std::optional<bool>{false});
+
+    const auto load_operation = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load && candidate.output;
+    });
+    ASSERT_NE(load_operation, graph->operations.end());
+    const auto store_operations = std::ranges::count_if(graph->operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_EQ(store_operations, 2U);
+    const auto load_access = std::ranges::find(graph->memory_accesses, load_operation->id,
+                                               &GlobalDfgMemoryAccess::operation);
+    ASSERT_NE(load_access, graph->memory_accesses.end());
+    ASSERT_EQ(load_access->normalized_offset, std::optional<std::int64_t>{0x18});
+    for (const auto& access : graph->memory_accesses) {
+        if (!access.is_write)
+            continue;
+        EXPECT_EQ(access.normalized_base, load_access->normalized_base)
+            << "A CFG PHI whose incoming address values are identical must retain their common normalized base.";
+        EXPECT_EQ(access.normalized_offset, load_access->normalized_offset);
+    }
+    const auto model_result = semantic_service->build(*global_dfg, "ordinary-current-memory-source-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto function = std::ranges::find(model.functions, input.function.key,
+                                            &SemanticFunctionManifest::function);
+    ASSERT_NE(function, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(std::ranges::distance(model.functions.begin(), function));
+    const auto load_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::operation &&
+               occurrence.local_id == load_operation->id;
+    });
+    ASSERT_NE(load_occurrence, model.occurrences.end());
+    const auto load_occurrence_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.occurrences.begin(), load_occurrence));
+    const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& observation) {
+        return observation.operation_occurrence == load_occurrence_index && !observation.is_write &&
+               observation.access_width_bytes == 4U && !observation.logical_bits &&
+               observation.bit_mappings.empty();
+    });
+    ASSERT_NE(field, model.fields.end()) << "The ordinary dword LOAD must remain a whole-byte field observation.";
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+        return fact.owner_group == field->owner_group && fact.byte_offset == field->byte_offset &&
+               fact.access_width_bytes == 4U && fact.access_operation_occurrence == load_occurrence_index &&
+               !fact.logical_bits && fact.bit_mappings.empty();
+    });
+    std::string state_diagnostics;
+    for (const auto& fact : model.memory_state_facts)
+        state_diagnostics += std::format("fact owner={}, offset={}, width={}, access={}, bits={}, alternatives={}; ",
+                                         fact.owner_group, fact.byte_offset, fact.access_width_bytes,
+                                         fact.access_operation_occurrence, fact.logical_bits.has_value(),
+                                         fact.alternatives.size());
+    for (const auto& frontier : model.frontiers)
+        state_diagnostics += std::format("frontier {} at {}: {}; ", frontier.reason,
+                                         frontier.occurrence.value_or(std::numeric_limits<std::uint32_t>::max()),
+                                         frontier.explanation);
+    for (const auto& access : graph->memory_accesses)
+        state_diagnostics += std::format("access op={} write={} width={} space={} base={} offset={}; ",
+                                         access.operation, access.is_write, access.size_bytes,
+                                         access.memory_space ? access.memory_space->name() : std::string{"none"},
+                                         access.normalized_base
+                                             ? std::format("{}:0x{:x}:{}", access.normalized_base->space.name(),
+                                                           access.normalized_base->offset,
+                                                           access.normalized_base->size)
+                                             : std::string{"none"},
+                                         access.normalized_offset ? std::to_string(*access.normalized_offset)
+                                                                  : std::string{"none"});
+    for (const auto& span : spans.spans()) {
+        if (span.name != "class_recovery.memory_state_projection")
+            continue;
+        for (const auto& attribute : span.attributes)
+            if (std::holds_alternative<std::int64_t>(attribute.value))
+                state_diagnostics += std::format("{}={}; ", attribute.key, std::get<std::int64_t>(attribute.value));
+    }
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << "Ordinary whole-container reads must retain a current-memory source fact when a local STORE may reach them. "
+        << state_diagnostics;
+    ASSERT_TRUE(state_fact->complete);
+    ASSERT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(state_fact->alternatives.size(), 2U);
+    std::set<std::uint32_t> reaching_store_occurrences;
+    std::set<std::uint32_t> reaching_value_occurrences;
+    for (const auto& alternative : state_fact->alternatives) {
+        reaching_store_occurrences.insert(alternative.source_operation_occurrence);
+        reaching_value_occurrences.insert(alternative.value_occurrence);
+        EXPECT_FALSE(alternative.constant_value);
+        EXPECT_NE(alternative.guard, "unknown");
+        EXPECT_EQ(alternative.source_bit_mappings,
+                  (std::vector<SemanticMemoryValueBitMapping>{{{0U, 32U}, {0U, 32U}}}));
+        ASSERT_LT(alternative.source_operation_occurrence, model.occurrences.size());
+        const auto& source_operation_occurrence = model.occurrences[alternative.source_operation_occurrence];
+        EXPECT_EQ(source_operation_occurrence.function_index, function_index);
+        const auto store_operation = std::ranges::find(graph->operations, source_operation_occurrence.local_id,
+                                                       &GlobalDfgOperation::id);
+        ASSERT_NE(store_operation, graph->operations.end());
+        EXPECT_EQ(store_operation->low_pcode.opcode, PcodeOpcode::store);
+        ASSERT_LT(alternative.value_occurrence, model.occurrences.size());
+        const auto& source_value_occurrence = model.occurrences[alternative.value_occurrence];
+        const auto source_value = std::ranges::find(graph->values, source_value_occurrence.local_id,
+                                                    &GlobalDfgValue::id);
+        ASSERT_NE(source_value, graph->values.end());
+        ASSERT_TRUE(source_value->defining_operation);
+        const auto source_definition = std::ranges::find(graph->operations, *source_value->defining_operation,
+                                                         &GlobalDfgOperation::id);
+        ASSERT_NE(source_definition, graph->operations.end());
+        EXPECT_EQ(source_definition->low_pcode.opcode, PcodeOpcode::int_add)
+            << "Current-memory provenance must identify each computed STORE operand, not invent a copy to the input.";
+    }
+    EXPECT_EQ(reaching_store_occurrences.size(), 2U)
+        << "Mutually exclusive write branches must remain independent current-memory alternatives.";
+    EXPECT_EQ(reaching_value_occurrences.size(), 2U);
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if(
+        (*decoded)->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == load_occurrence_index && !fact.logical_bits;
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_EQ(*decoded_fact, *state_fact)
+        << "Durable validation must preserve exact nonconstant byte routes and their full-width source mapping.";
+    auto missing_exact_source_mapping = model;
+    auto invalid_fact = std::ranges::find_if(
+        missing_exact_source_mapping.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == load_occurrence_index && !fact.logical_bits;
+        });
+    ASSERT_NE(invalid_fact, missing_exact_source_mapping.memory_state_facts.end());
+    invalid_fact->alternatives.front().source_bit_mappings.clear();
+    EXPECT_FALSE(semantic_service->encode_snapshot(missing_exact_source_mapping))
+        << "A complete ordinary-byte fact without exact source-bit coverage must fail durable validation.";
+
+    const auto memory_state_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto ordinary_count = std::ranges::find(memory_state_span->attributes,
+        "class_recovery.memory_state_ordinary_candidate_count", &telemetry::Field::key);
+    ASSERT_NE(ordinary_count, memory_state_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(ordinary_count->value));
+    EXPECT_GE(std::get<std::int64_t>(ordinary_count->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" && log.message == "Current field memory sources projected" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "fact_count" && std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) > 0;
+               });
+    }));
+
+    verify_semantic_reports(
+        *global_dfg, "OrdinaryFieldReadRetainsExactComputedStoreSource",
+        "Two mutually exclusive branches store different computed dwords to the same ordinary object field at offset "
+        "0x18 before a "
+        "joined read. The current-memory index must retain both exact SSA sources with full-width bit provenance, "
+        "without claiming either arithmetic producer copied its input.",
+        {{input, graph,
+          "struct Record { unsigned char reserved[0x18]; unsigned int value; };\n"
+          "unsigned int read_after_write(Record *p, unsigned int input, bool choose) {\n"
+          "    if (choose) p->value = input + 7;\n"
+          "    else p->value = input + 3;\n"
+          "    return p->value;\n"
+          "}"}},
+        model,
+        {"The joined dword LOAD has two separate exact memory-state alternatives from its local STOREs.",
+         "Both source-to-memory routes map value bits [0,32) to memory bits [0,32) and survive snapshot round-trip.",
+         "The stored value remains the INT_ADD output, so the memory fact does not imply an identity copy."},
+        {"The ordinary field read remains visible as a four-byte field observation.",
+         "The aggregate memory-state span and structured log report an ordinary-field candidate and a fact."},
+        {"The current-memory fact is missing for the ordinary whole-container LOAD.",
+         "The computed INT_ADD producer is mislabeled as a direct copy of the input register."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 

@@ -7,16 +7,16 @@ A separate CALLIND caller uses an unconstrained incoming target after the same c
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-open-target-state-v1` |
-| Model identity | `psm-model-sha256-v20-7dd2a7517fe82544a66d1a332c4d7b9928da024b1ca792ff71be3a81e9fff30a` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-bda8347f44d3fcb4d3007512a4edc00f61cfd6c0257dfe850ab89c0e3b1400df` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 58 / 73 |
-| Memory accesses / transparent queries | 12 / 4 |
+| Memory accesses / transparent queries | 12 / 6 |
 | Current memory-state facts | 3 |
 | Call input / return queries | 0 / 4 |
-| Relations / fields / type uses / frontiers | 163 / 12 / 220 / 8 |
+| Relations / fields / type uses / frontiers | 163 / 12 / 220 / 10 |
 | Source instructions / exact encodings / observed bytes | 23 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -386,7 +386,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -1474,3 +1474,5 @@ flowchart LR
 - **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V1` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
 - **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V2` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
 - **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V35` / G4: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_memory_endianness** at `conditional_constructor_unknown_caller/O10` / G1 / context C2: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `conditional_constructor_direct_caller/O10` / G6 / context C8: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

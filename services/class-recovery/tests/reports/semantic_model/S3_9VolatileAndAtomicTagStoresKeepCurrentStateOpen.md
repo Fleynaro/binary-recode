@@ -7,16 +7,16 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v20-23b22ced7431610130674a904bb1595c7b267dd2b3f150d8ffd1e6e4cd880f55` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-7219e21c8621024c8b650c7d5aad4c20ae43296ffa04defe9550957765536b66` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 30 / 36 |
-| Memory accesses / transparent queries | 10 / 2 |
+| Memory accesses / transparent queries | 10 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 80 / 10 / 112 / 2 |
+| Relations / fields / type uses / frontiers | 80 / 10 / 112 / 6 |
 | Source instructions / exact encodings / observed bytes | 10 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -231,7 +231,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -624,3 +624,7 @@ flowchart LR
 
 - **atomic_memory_access** at `atomic_tag_store/V10` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **volatile_memory_access** at `volatile_tag_store/V10` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
+- **local_store_not_proven_reaching** at `atomic_tag_store/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **atomic_memory_access** at `atomic_tag_store/O9` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `volatile_tag_store/O2` / G1 / context C3: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **volatile_memory_access** at `volatile_tag_store/O9` / G1 / context C4: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

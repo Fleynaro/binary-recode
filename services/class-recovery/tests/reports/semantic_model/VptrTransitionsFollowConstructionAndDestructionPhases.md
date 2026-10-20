@@ -7,16 +7,16 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v20-2e38afcd49e072bdc1070ef40c826fcacf51c389a8bdb984b72fa93bac4d76ca` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-3b066dcea0822ae9c6e4f120530712d4fd68375a00f213ee1d7043f8f55998e1` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 9 / 66 / 83 |
-| Memory accesses / transparent queries | 23 / 10 |
+| Memory accesses / transparent queries | 23 / 22 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 7 / 0 |
-| Relations / fields / type uses / frontiers | 148 / 28 / 114 / 20 |
+| Relations / fields / type uses / frontiers | 148 / 28 / 114 / 32 |
 | Source instructions / exact encodings / observed bytes | 66 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -788,7 +788,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -1357,3 +1357,15 @@ flowchart LR
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O19` / context C10: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O25` / context C11: The call has an unresolved target alternative; known targets remain indexed separately.
 - **call_target_residual_unknown** at `construct_destroy_reuse_image/O37` / context C13: The call has an unresolved target alternative; known targets remain indexed separately.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O2` / G5 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `construct_destroy_reuse_image/O4` / G6 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O9` / G7 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O11` / G8 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O15` / G9 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O17` / G10 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O21` / G11 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O23` / G12 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O27` / G13 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O32` / G14 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_memory_endianness** at `construct_destroy_reuse_image/O33` / G14 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `construct_destroy_reuse_image/O35` / G15 / context C5: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

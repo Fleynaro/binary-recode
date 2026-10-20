@@ -7,16 +7,16 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v20-b7abd97a818676600f92f5484882dcc0f632d85c45746e3bce7d1dc3d8a91b40` |
-| Rule set | `program-semantic-model.rules.v22` |
+| Model identity | `psm-model-sha256-v20-9d2b622d8370203e7dad84ed90b0171a2e83a39399861202551c07bf257ce3d5` |
+| Rule set | `program-semantic-model.rules.v23` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 48 / 60 |
-| Memory accesses / transparent queries | 15 / 3 |
+| Memory accesses / transparent queries | 15 / 9 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 150 / 15 / 198 / 6 |
+| Relations / fields / type uses / frontiers | 150 / 15 / 198 / 12 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -322,7 +322,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 
 ## Current memory state at access points
 
-Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path is accounted for by its listed alternatives or by a proved common constant; each alternative preserves its own provenance and route.
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
@@ -999,3 +999,9 @@ flowchart LR
 - **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/V11` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
 - **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_2_bytes/O2` / G0 / context C0: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/O10` / G0 / context C1: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_1_byte/O2` / G1 / context C3: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/O10` / G1 / context C4: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **local_store_not_proven_reaching** at `partial_tag_overlap_4_bytes/O2` / G2 / context C6: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/O10` / G2 / context C7: No single full-width local STORE source could be mapped exactly to the ordinary LOAD container.

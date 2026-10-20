@@ -18,9 +18,13 @@ documentation-only oracles and are never passed to the analyzer.
   obligations; plan-bound machine manifests fail early when required typed anchor vectors are empty. The catalog is a
   traceability contract and does not claim that every scenario's full acceptance gate has already passed.
 - [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 byte-overlap,
-  volatile/atomic, and packed current-memory fixtures from the broad stress module. It emits paired semantic/raw-DFG
-  snapshots for unaligned tag writes, externally mutable state frontiers, and a branch-joined three-bit read-modify-write
-  whose current byte alternatives retain separate guards and exact STORE-value-to-container bit maps.
+  volatile/atomic, packed, and ordinary whole-byte current-memory fixtures from the broad stress module. It emits
+  paired semantic/raw-DFG snapshots for unaligned tag writes, externally mutable state frontiers, a branch-joined
+  three-bit read-modify-write, and a two-branch ordinary dword store/read. The ordinary case checks that a joined
+  address PHI preserves one common affine base, while distinct computed STORE values remain complete guarded
+  alternatives with full-width source-to-memory bit maps. See
+  [its semantic report](reports/semantic_model/OrdinaryFieldReadRetainsExactComputedStoreSource.md) and
+  [its raw CFG/DFG report](reports/global_dfg/control_flow/OrdinaryFieldReadRetainsExactComputedStoreSource.md).
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
