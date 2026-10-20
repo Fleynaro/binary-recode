@@ -683,6 +683,9 @@ public:
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(owner_function_id);
+                // Publish the edited function synchronously so a disabled whole-project generation pass cannot leave
+                // the open generated-source document showing its previous parameter spelling.
+                static_cast<void>(context.materialize_function_source(owner_function_id));
             }
             if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
                 telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
@@ -744,6 +747,9 @@ public:
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(function_id);
+                // A single interactive rename must refresh its function even when automatic project generation is
+                // disabled; otherwise the tree may report a deferred artifact while the editor keeps stale text.
+                static_cast<void>(context.materialize_function_source(function_id));
                 span.result("applied");
                 telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
@@ -809,6 +815,9 @@ public:
                         ++context.source_revision;
                         context.refresh_model(true);
                         context.invalidate_function_source_artifacts(owner_function_id);
+                        // This fallback handles variables absent from the pre-indexed symbol map; keep its published
+                        // source behavior identical to the normal stable-ID local rename path above.
+                        static_cast<void>(context.materialize_function_source(owner_function_id));
                         break;
                     }
                     if (function.signature) {
@@ -830,6 +839,9 @@ public:
                             ++context.source_revision;
                             context.refresh_model(true);
                             context.invalidate_function_source_artifacts(owner_function_id);
+                            // The canonical signature has changed, so publish its one function immediately instead
+                            // of depending on whole-project background generation to rewrite the open source file.
+                            static_cast<void>(context.materialize_function_source(owner_function_id));
                             break;
                         }
                     }

@@ -115,8 +115,8 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "generateAll must be a boolean");
 }
 
-/// Verifies source-tree returns promptly, concurrent RPCs remain available, function files materialize in the
-/// background, manifests avoid repeat decompilation, and generated source maps/cursor resolution remain correct.
+/// Verifies background source generation, conditional source-selection ranges, manifest reuse, and generated source maps.
+/// The type rename assertion also protects cursor resolution from a stale Listing query after a canonical edit.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto start = std::chrono::steady_clock::now();
@@ -213,6 +213,28 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
+    const auto renamed_type = service().handle(
+        "source/renameSymbol", object({{"symbolId", "type.player_kind"}, {"newName", "PlayerCategory"}}));
+    ASSERT_EQ(renamed_type.at("entityId").string(), "type.player_kind");
+    const auto updated_type_map =
+        service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
+    const auto renamed_type_entry = std::ranges::find_if(updated_type_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "type" && entry.at("entityId").string() == "type.player_kind";
+    });
+    ASSERT_NE(renamed_type_entry, updated_type_map.at("entries").array().end());
+    const auto& renamed_type_range = renamed_type_entry->at("range");
+    // Cursor resolution must see the canonical rename even while Listing still pins the prior type query.
+    const auto renamed_type_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", type_file->at("absolutePath")},
+                {"line", renamed_type_range.at("startLine")},
+                {"character", renamed_type_range.at("endCharacter").integer() - 1}}));
+    ASSERT_FALSE(renamed_type_symbol.is_null());
+    EXPECT_EQ(renamed_type_symbol.at("entityId").string(), "type.player_kind");
+    EXPECT_EQ(renamed_type_symbol.at("name").string(), "PlayerCategory");
+    EXPECT_EQ(renamed_type_symbol.at("range").at("endCharacter").integer(),
+              renamed_type_range.at("endCharacter").integer());
+
     const auto function_id = function_id_for_export("update_entity_pointer");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
@@ -251,6 +273,73 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_FALSE(resolved_function.is_null());
     EXPECT_EQ(resolved_function.at("entityType").string(), "function");
     EXPECT_EQ(resolved_function.at("editTarget").string(), "prototype");
+
+    const auto recursive_function_id = function_id_at_entry("0x140001150");
+    const auto recursive_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" &&
+               file.at("entityId").string() == recursive_function_id;
+    });
+    ASSERT_NE(recursive_file, files.end());
+    std::ifstream recursive_generated_file(recursive_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(recursive_generated_file) << recursive_file->at("absolutePath").string();
+    const std::string recursive_source((std::istreambuf_iterator<char>(recursive_generated_file)),
+                                       std::istreambuf_iterator<char>());
+    const auto recursive_source_map = service().handle(
+        "source/map",
+        object({{"documentPath", recursive_file->at("absolutePath")}, {"includeHighPcodeSourceNodes", true}}));
+    const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
+    /// Finds the conditional branch mapping that also carries the adjacent native comparison address.
+    /// @param candidate Source mapping being examined for the comparison and branch addresses.
+    /// @return Whether this mapping owns both native instructions for the recursive condition.
+    const auto recursive_condition_mapping = std::ranges::find_if(recursive_mappings, [](const auto& candidate) {
+        bool has_comparison = false;
+        bool has_branch = false;
+        for (const auto& address : candidate.at("addresses").array()) {
+            has_comparison = has_comparison || address.string() == "0x140001158";
+            has_branch = has_branch || address.string() == "0x14000115B";
+        }
+        return has_comparison && has_branch;
+    });
+    ASSERT_NE(recursive_condition_mapping, recursive_mappings.end());
+    const auto predicate_offset = recursive_source.find("param_1 < 2");
+    ASSERT_NE(predicate_offset, std::string::npos) << recursive_source;
+    const auto predicate_line_start = recursive_source.rfind('\n', predicate_offset);
+    const auto predicate_line = static_cast<std::int64_t>(
+        std::ranges::count(std::string_view{recursive_source}.substr(0U, predicate_offset), '\n'));
+    const auto predicate_start_column = static_cast<std::int64_t>(
+        predicate_offset - (predicate_line_start == std::string::npos ? 0U : predicate_line_start + 1U));
+    const auto predicate_end_column =
+        predicate_start_column + static_cast<std::int64_t>(std::string_view{"param_1 < 2"}.size());
+    const auto& recursive_range = recursive_condition_mapping->at("range");
+    EXPECT_EQ(recursive_range.at("startLine").integer(), predicate_line);
+    EXPECT_LE(recursive_range.at("startCharacter").integer(), predicate_start_column)
+        << recursive_condition_mapping->stringify();
+    EXPECT_GE(recursive_range.at("endCharacter").integer(), predicate_end_column)
+        << recursive_condition_mapping->stringify() << "\nSource:\n" << recursive_source;
+    /// Finds the native return instruction's generated-source mapping.
+    /// @param candidate Source mapping being checked for the return instruction address.
+    /// @return Whether this mapping owns address `0x14000115D`.
+    const auto return_mapping = std::ranges::find_if(recursive_mappings, [](const auto& candidate) {
+        return std::ranges::any_of(candidate.at("addresses").array(), [](const auto& address) {
+            return address.string() == "0x14000115D";
+        });
+    });
+    ASSERT_NE(return_mapping, recursive_mappings.end());
+    const auto return_expression_offset = recursive_source.find("return 1");
+    ASSERT_NE(return_expression_offset, std::string::npos) << recursive_source;
+    const auto return_line_start = recursive_source.rfind('\n', return_expression_offset);
+    const auto return_line = static_cast<std::int64_t>(
+        std::ranges::count(std::string_view{recursive_source}.substr(0U, return_expression_offset), '\n'));
+    const auto return_start_column = static_cast<std::int64_t>(
+        return_expression_offset - (return_line_start == std::string::npos ? 0U : return_line_start + 1U));
+    const auto return_end_column = return_start_column + static_cast<std::int64_t>(std::string_view{"return 1"}.size());
+    const auto& return_range = return_mapping->at("range");
+    // Reverse navigation must retain the executable return statement context when the native instruction maps to its literal.
+    EXPECT_EQ(return_range.at("startLine").integer(), return_line);
+    EXPECT_LE(return_range.at("startCharacter").integer(), return_start_column) << return_mapping->stringify();
+    EXPECT_GE(return_range.at("endCharacter").integer(), return_end_column)
+        << return_mapping->stringify() << "\nSource:\n" << recursive_source << "\nMarkup nodes:\n"
+        << recursive_source_map.at("highPcodeSourceNodes").stringify();
 
     const auto function_header = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
@@ -312,7 +401,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         -32602, "non-negative");
 }
 
-/// Verifies exact operation markup keeps CMP on the condition and CMOVNZ on sparse_mode's assignment statement.
+/// Verifies exact operation markup keeps CMP on sparse_mode's condition and CMOVNZ on its assignment statement.
 TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001260");

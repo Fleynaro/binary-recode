@@ -489,8 +489,11 @@ public:
                     return generated_function_header(function, artifact.source, artifact.signature);
                 },
             .prepare_global_source =
-                [this, defer_function_materialization, manifest_current] {
-                    auto symbols = collect_generated_global_symbols(defer_function_materialization || manifest_current);
+                [this, defer_function_materialization, manifest_current, generation_revision_matches] {
+                    // A completed matching pass already accumulated declarations without rebuilding every function.
+                    const bool use_cached_symbols =
+                        defer_function_materialization || manifest_current || generation_revision_matches;
+                    auto symbols = collect_generated_global_symbols(use_cached_symbols);
                     context_.source_state.repository.set_generated_global_symbols(symbols);
                     return generated_global_file(symbols);
                 }};
@@ -625,16 +628,35 @@ public:
                     }
                 }
 
-                for (auto& [function_index, task] : tasks) {
+                /// Holds each bounded batch result until all decompiler workers release their listing scopes.
+                struct CompletedTask final {
+                    /// Stable index selecting the function snapshot being materialized.
+                    std::size_t function_index{};
+                    /// Native decompilation output, or its structured failure result.
                     std::optional<core::Result<core::Decompilation>> decompilation;
-                    std::string task_exception;
+                    /// Exception text when the task failed before returning a decompilation result.
+                    std::string exception;
+                };
+                std::vector<CompletedTask> completed_tasks;
+                completed_tasks.reserve(tasks.size());
+                // Drain the whole batch before call-target scans so they do not compete with active decompiler scopes.
+                for (auto& [function_index, task] : tasks) {
+                    CompletedTask completed{.function_index = function_index};
                     try {
-                        decompilation.emplace(task.get());
+                        completed.decompilation.emplace(task.get());
                     } catch (const std::exception& error) {
-                        task_exception = std::string{"Background function decompilation threw: "} + error.what();
+                        completed.exception = std::string{"Background function decompilation threw: "} + error.what();
                     } catch (...) {
-                        task_exception = "Background function decompilation threw an unknown exception";
+                        completed.exception = "Background function decompilation threw an unknown exception";
                     }
+                    if (stop.stop_requested()) {
+                        discard_completed_batch = true;
+                        continue;
+                    }
+                    completed_tasks.emplace_back(std::move(completed));
+                }
+
+                for (auto& completed : completed_tasks) {
                     if (stop.stop_requested()) {
                         discard_completed_batch = true;
                         continue;
@@ -644,17 +666,18 @@ public:
                         discard_completed_batch = true;
                         continue;
                     }
-                    const auto& function = functions[function_index];
-                    if (!task_exception.empty() || !*decompilation) {
+                    const auto& function = functions[completed.function_index];
+                    if (!completed.exception.empty() || !completed.decompilation || !*completed.decompilation) {
                         if (context_.source_state.generation_errors.size() < 100U)
                             context_.source_state.generation_errors.push_back(source::SourceTreeGenerationError{
-                                function.key.entity.value(),
-                                task_exception.empty() ? decompilation->error().message : task_exception});
+                                function.key.entity.value(), completed.exception.empty()
+                                                                    ? completed.decompilation->error().message
+                                                                    : completed.exception});
                         ++context_.source_state.generation_completed_functions;
                         continue;
                     }
                     try {
-                        const auto artifact = generated_function_artifact(function, &**decompilation);
+                        const auto artifact = generated_function_artifact(function, &**completed.decompilation);
                         const auto generated_root =
                             std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
                         const auto source_path =
@@ -1471,11 +1494,12 @@ public:
         span.result("mapped");
         return response;
     }
-    /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
-    /// @return Resolver using the same pinned function and listing revision as the surrounding RPC request.
+    /// Builds source resolution from current type descriptors, pinned functions, and narrow generation/mapping callbacks.
+    /// @return Resolver using the newest canonical type revision with the surrounding request's pinned function view.
     [[nodiscard]] SourceResolutionService source_resolution_service() {
         return SourceResolutionService{SourceResolutionContext{
-            .query = context_.query_state.project_query,
+            // A type edit can advance canonical descriptors before Listing replaces its request-pinned query.
+            .query = type_lookup_query(),
             .functions = context_.query_state.functions,
             .project_root = context_.project_state.descriptor.rootPath,
             .parse_address = [this](std::string_view address) { return context_.parse_address(address); },
@@ -1940,7 +1964,7 @@ public:
                 .invalidate_function_source_artifacts =
                     [this](std::string_view function_id) { context_.invalidate_function_source_artifacts(function_id); },
                 .materialize_function_source = [this](std::string_view function_id) {
-                    // Local type edits must publish their affected function without waiting for the project worker.
+                    // Interactive function edits publish their target without waiting for whole-project generation.
                     return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
                 },
                 .generated_function_artifact = [this](const auto& function) -> source::GeneratedArtifactHandle {

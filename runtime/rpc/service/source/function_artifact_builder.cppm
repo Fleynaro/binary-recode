@@ -883,7 +883,15 @@ public:
         std::map<std::uint64_t, std::uint64_t> operation_addresses;
         for (const auto& operation : result->pcode_provenance)
             operation_addresses.emplace(operation.sequence, operation.address);
-        using ExactOperationRange = std::pair<std::uint64_t, std::pair<std::size_t, std::size_t>>;
+        /// Retains the exact markup owner and parent needed to widen conditional branch mappings to their predicate.
+        struct ExactOperationRange final {
+            /// Highest P-code operation sequence retained for this native instruction.
+            std::uint64_t operation_sequence{};
+            /// Exact generated-source token range owning that operation.
+            std::pair<std::size_t, std::size_t> source_range;
+            /// Parent expression node whose sibling tokens make up the complete condition.
+            std::optional<std::uint64_t> parent_id;
+        };
         std::map<std::string, ExactOperationRange> exact_markup_operation_ranges;
         for (const auto& node : result->markup_nodes) {
             if (!node.primary_operation_ref)
@@ -892,8 +900,8 @@ public:
             const auto exact_source_range = node_ranges.find(node.id);
             const auto source_anchor = node.statement_id ? source_anchor_ranges.find(*node.statement_id)
                                                          : source_anchor_ranges.end();
-            // Prefer the exact markup token so a condition stays on its IF line when statement-wide anchors overlap
-            // the first command in its body. Use the enclosing statement only when that token span is unavailable.
+            // Prefer exact markup tokens so branch instructions stay on their conditional line instead of bleeding into a
+            // body statement; predicate sibling ranges are reunited below when selection needs the whole condition.
             if (operation == operation_addresses.end() ||
                 (exact_source_range == node_ranges.end() && source_anchor == source_anchor_ranges.end()))
                 continue;
@@ -903,9 +911,10 @@ public:
             // origin set. When one machine instruction lowers to several such operations, retain the final operation;
             // if the same operation appears in repeated source text, try_emplace preserves its first token occurrence.
             auto [candidate, inserted] = exact_markup_operation_ranges.try_emplace(
-                address_string(operation->second), ExactOperationRange{*node.primary_operation_ref, source_range});
-            if (!inserted && *node.primary_operation_ref > candidate->second.first)
-                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_range};
+                address_string(operation->second),
+                ExactOperationRange{*node.primary_operation_ref, source_range, node.parent_id});
+            if (!inserted && *node.primary_operation_ref > candidate->second.operation_sequence)
+                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_range, node.parent_id};
         }
         std::map<std::string, std::pair<std::size_t, std::size_t>> debug_statement_ranges;
         for (const auto& mapping : result->debug_instruction_mappings) {
@@ -932,24 +941,56 @@ public:
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
             mapped_source_addresses.insert(address);
+            const auto preceding_condition_address =
+                context.preceding_branch_condition_address(function, provenance.address);
             // ReCode's Clang branch token is attached to the conditional jump,
             // while x86 emits the comparison immediately before it. Carry that
-            // neighboring CMP/TEST address into the same source range so a C
-            // condition selects the instruction users actually expect.
-            if (const auto previous_address =
-                    context.preceding_branch_condition_address(function, provenance.address)) {
+            // neighboring CMP/TEST address into the complete predicate range so selecting its operands maps the branch.
+            if (preceding_condition_address) {
                 if (!std::ranges::any_of(addresses,
-                                         [&](const auto& value) { return value.string() == *previous_address; }))
-                    addresses.emplace_back(*previous_address);
-                mapped_source_addresses.insert(*previous_address);
+                                         [&](const auto& value) { return value.string() == *preceding_condition_address; }))
+                    addresses.emplace_back(*preceding_condition_address);
+                mapped_source_addresses.insert(*preceding_condition_address);
             }
             // Prefer the statement containing this node's exact operation reference. Debugger statement anchors
             // repair instructions with no direct markup op, while token spans remain the compatibility fallback.
             auto range = token == token_ranges.end() ? std::pair<std::size_t, std::size_t>{} : token->second;
             if (debug_statement != debug_statement_ranges.end())
                 range = debug_statement->second;
-            if (exact_operation != exact_markup_operation_ranges.end())
-                range = exact_operation->second.second;
+            if (exact_operation != exact_markup_operation_ranges.end()) {
+                range = exact_operation->second.source_range;
+                // A return-value operation can originate at only its literal token, but reverse navigation should
+                // select the complete return statement. The debugger anchor provides that statement span without
+                // widening ordinary expressions or merging instructions from nested statements.
+                if (debug_statement != debug_statement_ranges.end()) {
+                    const auto statement_source = std::string_view{artifact.source}.substr(
+                        debug_statement->second.first, debug_statement->second.second - debug_statement->second.first);
+                    const bool return_keyword_ends_statement_or_expression =
+                        statement_source.size() == std::string_view{"return"}.size() ||
+                        (statement_source.size() > std::string_view{"return"}.size() &&
+                         (statement_source[std::string_view{"return"}.size()] == ' ' ||
+                          statement_source[std::string_view{"return"}.size()] == '\t' ||
+                          statement_source[std::string_view{"return"}.size()] == '\r' ||
+                          statement_source[std::string_view{"return"}.size()] == '\n' ||
+                          statement_source[std::string_view{"return"}.size()] == '(' ||
+                          statement_source[std::string_view{"return"}.size()] == ';'));
+                    if (statement_source.starts_with("return") && return_keyword_ends_statement_or_expression)
+                        range = debug_statement->second;
+                }
+                // Conditional operators and operands are sibling Clang tokens; their union makes the visible predicate
+                // selectable without assigning body statements to the branch instruction.
+                if (preceding_condition_address && exact_operation->second.parent_id) {
+                    for (const auto& sibling : result->markup_nodes) {
+                        if (sibling.parent_id != exact_operation->second.parent_id)
+                            continue;
+                        const auto sibling_range = node_ranges.find(sibling.id);
+                        if (sibling_range == node_ranges.end())
+                            continue;
+                        range.first = std::min(range.first, sibling_range->second.first);
+                        range.second = std::max(range.second, sibling_range->second.second);
+                    }
+                }
+            }
             artifact.instruction_mappings.push_back(object({
                 {"range", range_for(range.first, range.second)},
                 {"functionId", function.key.entity.value()},

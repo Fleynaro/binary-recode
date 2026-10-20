@@ -1174,9 +1174,10 @@ private:
         auto resident_budget = cache_budget_->try_reserve(
             CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
             cache_access);
-        while (!resident_budget && access == contracts::QueryAccessPattern::interactive && eligible_for_local_cache &&
+        while (!resident_budget &&
+               (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache) &&
                !recent_scope_keys_.empty()) {
-            // Reclaim this reader's cold groups only after global admission shows that more headroom is needed.
+            // Transient scans may evict their own cold groups so retained bytes do not starve bounded scan admission.
             const auto evicted_key = std::move(recent_scope_keys_.back());
             recent_scope_keys_.pop_back();
             const auto evicted = cached_groups_.find(evicted_key);

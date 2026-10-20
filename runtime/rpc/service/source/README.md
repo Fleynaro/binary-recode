@@ -29,7 +29,10 @@ complete. A status endpoint reports progress/errors, and the manifest lets later
 opens reuse the finished tree without re-decompilation.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
-rename and local-type overlays. Native local source-map IDs use function scope
+rename and local-type overlays. Function-scoped parameter and local renames
+immediately materialize their affected function after invalidating its cached
+artifact, so an open editor receives current C text even when automatic
+whole-project generation is disabled. Native local source-map IDs use function scope
 and HighSymbol storage identity: mapped storage includes size and first use,
 while dynamic storage uses its first-use PC and DynamicHash. Function-scoped
 body, signature, comment, and symbol edits
@@ -123,7 +126,10 @@ low-priority worker and generation-status endpoint.
 - [`resolution.cppm`](resolution.cppm) owns cursor-to-symbol and static
   instruction-to-generated-source resolution. It borrows project/function
   snapshots and uses callbacks for source maps, type rendering, and decompiler
-  artifacts; the backend still owns those resources and the request lock.
+  artifacts; type cursor resolution selects the current canonical query after
+  edits even while Listing retains its earlier pin, while address resolution
+  continues to use the request-pinned function view. The backend still owns
+  those resources and the request lock.
 - [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
   reconciliation, async generation status, and editor inventory DTOs.
   `BackendService` supplies the canonical query and generated-artifact callbacks

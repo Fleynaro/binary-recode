@@ -227,6 +227,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto renamed =
         service().handle("source/renameSymbol", object({{"symbolId", local_id}, {"newName", "resultCode"}}));
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
+    // The RPC acknowledgment must correspond to the current on-disk file so an already-open editor cannot retain the
+    // pre-rename artifact while the project-wide generation limit defers unrelated function sources.
+    std::ifstream published_renamed_source_file{source_path, std::ios::binary};
+    ASSERT_TRUE(published_renamed_source_file.is_open()) << source_path;
+    const std::string published_renamed_source{std::istreambuf_iterator<char>{published_renamed_source_file},
+                                               std::istreambuf_iterator<char>{}};
+    published_renamed_source_file.close();
+    EXPECT_NE(published_renamed_source.find("resultCode"), std::string::npos) << published_renamed_source;
+    EXPECT_EQ(published_renamed_source.find(original_local_name), std::string::npos) << published_renamed_source;
     const auto rename_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(rename_source.at("source").string().find("resultCode"), std::string::npos);
     EXPECT_EQ(rename_source.at("source").string().find(original_local_name), std::string::npos);
@@ -241,9 +250,22 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     // A fresh rename forces source-tree regeneration while the local type lock is active, exercising the failure path
     // that previously made every subsequent symbol rename return a generated-source error.
     const auto first_parameter_id = function_id + ".parameter.0";
-    const auto renamed_parameter = service().handle(
-        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    JsonValue renamed_parameter;
+    try {
+        renamed_parameter = service().handle(
+            "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    } catch (const std::exception& error) {
+        FAIL() << "Parameter rename after local type assignment failed: " << error.what();
+    }
     EXPECT_EQ(renamed_parameter.at("entityId").string(), first_parameter_id);
+    const auto prototype_after_parameter_rename =
+        service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(prototype_after_parameter_rename.find("prototype"), nullptr)
+        << prototype_after_parameter_rename.stringify();
+    // The fixture's analyzed snapshot has no projected parameters, so retain the parameter established by the first
+    // rename when constructing the complete prototype used to change only the function return type.
+    int4_prototype.object().insert_or_assign("parameters",
+                                             prototype_after_parameter_rename.at("prototype").at("parameters"));
     const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int8 entity"),
               std::string::npos)
@@ -252,9 +274,21 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto prototype_assigned = service().handle(
         "function/prototype/set", object({{"functionId", function_id}, {"prototype", int4_prototype}}));
     EXPECT_EQ(prototype_assigned.at("entityId").string(), function_id);
+    const auto function_after_prototype_assignment =
+        service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(function_after_prototype_assignment.find("prototype"), nullptr)
+        << function_after_prototype_assignment.stringify();
+    ASSERT_FALSE(function_after_prototype_assignment.at("prototype").at("parameters").array().empty())
+        << function_after_prototype_assignment.stringify();
     // Prototype edits reconcile parameter spelling, so repeat the user rename against the new canonical declaration.
-    const auto renamed_parameter_with_int4_prototype = service().handle(
-        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    JsonValue renamed_parameter_with_int4_prototype;
+    try {
+        renamed_parameter_with_int4_prototype = service().handle(
+            "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    } catch (const std::exception& error) {
+        FAIL() << "Parameter rename after int4 prototype update failed: " << error.what()
+               << "; current function snapshot: " << function_after_prototype_assignment.stringify();
+    }
     EXPECT_EQ(renamed_parameter_with_int4_prototype.at("entityId").string(), first_parameter_id);
     const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
