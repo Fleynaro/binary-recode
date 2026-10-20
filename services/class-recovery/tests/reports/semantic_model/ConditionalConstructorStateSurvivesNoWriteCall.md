@@ -7,7 +7,7 @@ The graph initializes kind to one, conditionally overwrites it with two across a
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-no-write-call-state-v1` |
-| Model identity | `psm-model-sha256-v20-2fe3080e5c41f6d32bddf34aeb853f62b419f31ef95ae3e7a42e1ae7f54b09ed` |
+| Model identity | `psm-model-sha256-v20-b055fa9ad71194888ba1cf9b84f4839db2b1daf7019a128205b523cc5aa587be` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -262,18 +262,18 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|
-| `O22 (conditional_constructor_direct_caller / op19)` | `O10 (conditional_constructor_direct_caller / op7)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O22 (conditional_constructor_direct_caller / op19)` | `O6 (conditional_constructor_direct_caller / op3)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O27 (conditional_constructor_direct_caller / op24)` | `O10 (conditional_constructor_direct_caller / op7)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O27 (conditional_constructor_direct_caller / op24)` | `O6 (conditional_constructor_direct_caller / op3)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O30 (conditional_constructor_direct_caller / op27)` | `O10 (conditional_constructor_direct_caller / op7)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O30 (conditional_constructor_direct_caller / op27)` | `O6 (conditional_constructor_direct_caller / op3)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O30 (conditional_constructor_direct_caller / op27)` | `O10 (conditional_constructor_direct_caller / op7)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | not required: exact leaf callee has no memory writes | yes | yes |
-| `O30 (conditional_constructor_direct_caller / op27)` | `O6 (conditional_constructor_direct_caller / op3)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | not required: exact leaf callee has no memory writes | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|
+| `O22 (conditional_constructor_direct_caller / op19)` | `O10 (conditional_constructor_direct_caller / op7)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O22 (conditional_constructor_direct_caller / op19)` | `O6 (conditional_constructor_direct_caller / op3)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O27 (conditional_constructor_direct_caller / op24)` | `O10 (conditional_constructor_direct_caller / op7)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O27 (conditional_constructor_direct_caller / op24)` | `O6 (conditional_constructor_direct_caller / op3)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O30 (conditional_constructor_direct_caller / op27)` | `O10 (conditional_constructor_direct_caller / op7)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O30 (conditional_constructor_direct_caller / op27)` | `O6 (conditional_constructor_direct_caller / op3)` | `O25 (conditional_constructor_direct_caller / op22)` | `((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O30 (conditional_constructor_direct_caller / op27)` | `O10 (conditional_constructor_direct_caller / op7)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
+| `O30 (conditional_constructor_direct_caller / op27)` | `O6 (conditional_constructor_direct_caller / op3)` | `O20 (conditional_constructor_direct_caller / op17)` | `(((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4)` | unresolved | not required: exact leaf callee has no memory writes | yes | yes |
 
 ## Type-use evidence
 
@@ -693,6 +693,16 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C36 | 3 | yes | F1 | O65 | B1 | e2 | `!= 0` | O54 (8) | - | - | may |
 | C36 | 3 | yes | F1 | O65 | B4 | e7 | `!=` | O38 (32) | O52 (32) | O14 | may |
 | C36 | 3 | yes | F1 | O65 | B5 | e8 | `==` | O38 (32) | O56 (32) | O16 | may |
+| C37 | 0 | yes | F1 | O54 | B1 | e3 | `== 0` | O54 (8) | - | - | may |
+| C37 | 0 | yes | F1 | O54 | B4 | e6 | `==` | O38 (32) | O52 (32) | O14 | may |
+| C37 | 1 | yes | F1 | O54 | B1 | e2 | `!= 0` | O54 (8) | - | - | may |
+| C37 | 1 | yes | F1 | O54 | B4 | e6 | `==` | O38 (32) | O52 (32) | O14 | may |
+| C38 | 0 | yes | F1 | O54 | B1 | e3 | `== 0` | O54 (8) | - | - | may |
+| C38 | 0 | yes | F1 | O54 | B4 | e7 | `!=` | O38 (32) | O52 (32) | O14 | may |
+| C38 | 0 | yes | F1 | O54 | B5 | e8 | `==` | O38 (32) | O56 (32) | O16 | may |
+| C38 | 1 | yes | F1 | O54 | B1 | e2 | `!= 0` | O54 (8) | - | - | may |
+| C38 | 1 | yes | F1 | O54 | B4 | e7 | `!=` | O38 (32) | O52 (32) | O14 | may |
+| C38 | 1 | yes | F1 | O54 | B5 | e8 | `==` | O38 (32) | O56 (32) | O16 | may |
 
 ## Context-qualified relation graph
 

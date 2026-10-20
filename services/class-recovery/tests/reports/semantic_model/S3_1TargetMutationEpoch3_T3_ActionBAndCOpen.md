@@ -7,7 +7,7 @@ S3.1 stage T3_ActionBAndCOpen: T3 removes action_A and adds action_C; its call b
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-e2a242fd66496654a4488ab93d5adae441e1e601e12c619bd5aeee37b48f7a70` |
+| Model identity | `psm-model-sha256-v20-dd0e4998033078b3b4f978351cdc01592646e2bdc1138c0b68933a7f80d177a6` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -316,12 +316,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | no exact call-argument binding | no | no |
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | no exact call-argument binding | no | no |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -450,6 +450,7 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C14 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C15 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C17 | 0 | yes | F2 | O34 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
+| C18 | 0 | yes | F2 | O37 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 
 ## Context-qualified relation graph
 

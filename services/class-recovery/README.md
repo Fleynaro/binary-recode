@@ -167,8 +167,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v31 while
-retaining read compatibility with schemas v2-v31. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v37 while
+retaining read compatibility with schemas v2-v37. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -187,7 +187,10 @@ relations and preserves the new relation kinds while older snapshots remain read
 facts. Schema v27 adds explicit machine-use observations; schema v28 adds abstract memory regions and PointsTo/Escape
 rows; schema v29 persists signed region-relative byte coordinates while older v28 rows migrate with their offsets
 unknown. Schema v30 persists directional lower alternatives and upper type requirements; schema v31 persists
-read-pointee and write-pointee requirements, while earlier schemas leave those capabilities unspecified. The analyzer
+read-pointee and write-pointee requirements, while earlier schemas leave those capabilities unspecified. Schema v32
+persists exact packed value-to-memory bit mappings, v33 typed STORE guard contexts, v34 interprocedural current-memory
+routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller
+guard-context handles for each memory route hop. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain

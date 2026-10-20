@@ -348,10 +348,12 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 /// Rebinds retained Global DFG memory-call hops to canonical call rows, exact base/offset maps, or proven no-write hops.
 /// @param model Staging model whose relations have already been canonicalized.
 /// @param work Immutable graph inventory for verifying effect-free direct call targets.
+/// @param callsite_contexts Typed local caller-CFG contexts keyed by their exact durable CALL occurrence.
 /// @return Number of STORE alternatives whose complete invocation route could not be rebound.
-/// @sideeffects Stores compact relation indexes or exact ABI storage pairs and publishes frontiers for missing hops.
+/// @sideeffects Stores compact relation indexes, typed callsite contexts, exact ABI storage pairs, and missing-hop frontiers.
 [[nodiscard]] std::size_t bind_memory_state_invocation_routes(
-    ProgramSemanticModel& model, std::span<const FunctionWork> work) {
+    ProgramSemanticModel& model, std::span<const FunctionWork> work,
+    const std::map<std::uint32_t, std::uint32_t>& callsite_contexts) {
     std::size_t incomplete_alternative_count{};
     for (auto& fact : model.memory_state_facts) {
         if (fact.access_operation_occurrence >= model.occurrences.size())
@@ -422,6 +424,28 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                             expected_callee_function)
                         continue;
                     route.argument_relation_indexes.push_back(relation_index);
+                }
+                // The call operation itself has one local CFG path context, independent of how many ABI inputs
+                // resolve through distinct value alternatives. Bind by exact operation identity, never by text.
+                if (const auto context = callsite_contexts.find(*route.call_occurrence);
+                    context != callsite_contexts.end() && context->second < model.contexts.size() &&
+                    model.contexts[context->second].function_index == caller_function)
+                    route.caller_context_id = context->second;
+                if (!route.caller_context_id && route.guard != "true" && route.guard != "unknown") {
+                    // The resolver guard remains useful text, but a missing caller CFG handle must stay explicit.
+                    model.complete = false;
+                    const auto duplicate_frontier = std::ranges::find_if(
+                        model.frontiers, [&](const SemanticFrontier& frontier) {
+                            return frontier.reason == "memory_state_invocation_caller_context_unavailable" &&
+                                   frontier.occurrence == route.call_occurrence &&
+                                   frontier.object_group == fact.owner_group;
+                        });
+                    if (duplicate_frontier == model.frontiers.end())
+                        model.frontiers.push_back(SemanticFrontier{
+                            "memory_state_invocation_caller_context_unavailable", route.call_occurrence,
+                            fact.owner_group,
+                            "The guarded memory route has no durable typed context for its caller CFG path; "
+                            "only the resolver's textual invocation guard is available."});
                 }
                 // An unrelated scalar argument relation cannot prove that this memory object crosses the call.
                 // Require the resolver's exact full-width address-range substitution; argument rows remain supplemental.
@@ -2470,6 +2494,11 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                                          ? static_cast<std::uint64_t>(*route.call_occurrence) + 1U
                                          : 0U);
                     identity.component(route.guard);
+                    // Hash this only when present so snapshots predating typed invocation contexts retain identity.
+                    if (route.caller_context_id) {
+                        identity.component("memory-invocation-caller-context.v1");
+                        identity.integer(*route.caller_context_id);
+                    }
                     identity.integer(route.binding_complete ? 1U : 0U);
                     for (const auto* storage : {&route.caller_memory_base, &route.callee_memory_base}) {
                         identity.integer(storage->has_value() ? 1U : 0U);
@@ -12073,8 +12102,45 @@ public:
         const auto [removed_relation_facts, removed_type_evidence] = canonicalize_semantic_facts(*model);
         // Relation indexes are assigned only after canonicalization so these durable route links cannot point at
         // duplicate rows that were removed during semantic fact coalescing.
+        std::map<std::uint32_t, std::uint32_t> callsite_contexts;
+        for (const auto& fact : model->memory_state_facts) {
+            for (const auto& alternative : fact.alternatives) {
+                for (const auto& route : alternative.invocation_routes) {
+                    if (!route.call_occurrence || callsite_contexts.contains(*route.call_occurrence) ||
+                        *route.call_occurrence >= model->occurrences.size())
+                        continue;
+                    const auto& call_occurrence = model->occurrences[*route.call_occurrence];
+                    if (call_occurrence.kind != SemanticNodeKind::operation)
+                        continue;
+                    const auto caller = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                        return candidate.function_index == call_occurrence.function_index;
+                    });
+                    if (caller == work.end())
+                        continue;
+                    const auto operation = caller->graph->operation_index.find(call_occurrence.local_id);
+                    if (operation == caller->graph->operation_index.end() ||
+                        operation->second >= caller->graph->operations.size())
+                        continue;
+                    auto [predicates, guard_alternatives] =
+                        operation_guard_facts(*caller, call_occurrence.local_id);
+                    const auto subject = predicates.empty()
+                        ? std::optional<std::uint32_t>{}
+                        : std::optional<std::uint32_t>{predicates.front().left_occurrence};
+                    const std::string context_key = "memory-route-callsite:" + caller->function_anchor + ":" +
+                                                    std::to_string(call_occurrence.local_id);
+                    const std::string context_predicate = "callsite(" + caller->function_anchor + ",op=" +
+                        std::to_string(call_occurrence.local_id) + ") && (true)";
+                    // Create CFG contexts only for call hops present in retained memory facts. This avoids adding
+                    // unused context rows to every call in large binaries while preserving exact scope identities.
+                    const auto context_id = intern_context(
+                        context_key, context_predicate, subject, SemanticEvidenceStrength::may,
+                        call_occurrence.function_index, std::move(predicates), std::move(guard_alternatives));
+                    callsite_contexts.emplace(*route.call_occurrence, context_id);
+                }
+            }
+        }
         const auto incomplete_memory_state_invocation_route_count =
-            bind_memory_state_invocation_routes(*model, work);
+            bind_memory_state_invocation_routes(*model, work, callsite_contexts);
         // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
         // relation-table indexes that must remain stable in snapshots and offline client queries.
         const auto use_observation_budget_exhausted = derive_semantic_use_observations(
@@ -12191,12 +12257,17 @@ public:
         std::size_t memory_state_invocation_route_count{};
         std::size_t memory_state_invocation_exact_address_route_count{};
         std::size_t memory_state_invocation_binding_count{};
+        std::size_t memory_state_invocation_typed_context_count{};
+        std::size_t memory_state_invocation_untyped_guard_context_count{};
         for (const auto& fact : model->memory_state_facts)
             for (const auto& alternative : fact.alternatives) {
                 memory_state_source_context_alternative_count +=
                     alternative.context_id != std::numeric_limits<std::uint32_t>::max() ? 1U : 0U;
                 memory_state_invocation_route_count += alternative.invocation_routes.size();
                 for (const auto& route : alternative.invocation_routes) {
+                    memory_state_invocation_typed_context_count += route.caller_context_id.has_value() ? 1U : 0U;
+                    memory_state_invocation_untyped_guard_context_count +=
+                        route.guard != "true" && route.guard != "unknown" && !route.caller_context_id ? 1U : 0U;
                     memory_state_invocation_exact_address_route_count +=
                         route.caller_memory_base && route.callee_memory_base &&
                                 route.caller_memory_base->size != 0U &&
@@ -12214,6 +12285,10 @@ public:
                        static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count));
         span.attribute("class_recovery.memory_state_invocation_binding_count",
                        static_cast<std::int64_t>(memory_state_invocation_binding_count));
+        span.attribute("class_recovery.memory_state_invocation_typed_context_count",
+                       static_cast<std::int64_t>(memory_state_invocation_typed_context_count));
+        span.attribute("class_recovery.memory_state_invocation_untyped_guard_context_count",
+                       static_cast<std::int64_t>(memory_state_invocation_untyped_guard_context_count));
         span.attribute("class_recovery.incomplete_memory_state_invocation_route_count",
                        static_cast<std::int64_t>(incomplete_memory_state_invocation_route_count));
         span.attribute("class_recovery.abstract_region_count",
@@ -12287,7 +12362,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 57>{
+            std::array<telemetry::Field, 59>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -12325,6 +12400,10 @@ public:
                                  static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count)},
                 telemetry::Field{"memory_state_invocation_binding_count",
                                  static_cast<std::int64_t>(memory_state_invocation_binding_count)},
+                telemetry::Field{"memory_state_invocation_typed_context_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_typed_context_count)},
+                telemetry::Field{"memory_state_invocation_untyped_guard_context_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_untyped_guard_context_count)},
                 telemetry::Field{"incomplete_memory_state_invocation_route_count",
                                  static_cast<std::int64_t>(incomplete_memory_state_invocation_route_count)},
                 telemetry::Field{"abstract_region_count",

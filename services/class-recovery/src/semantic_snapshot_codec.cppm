@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 36U},
+    Json root{{"schema", 37U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -809,6 +809,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 invocation_routes.push_back(Json{{"call", route.call_occurrence
                                                        ? Json(*route.call_occurrence) : Json(nullptr)},
                                                   {"guard", route.guard},
+                                                  {"caller_context", route.caller_context_id
+                                                       ? Json(*route.caller_context_id) : Json(nullptr)},
                                                   {"caller_memory_base", route.caller_memory_base
                                                        ? encode_storage(*route.caller_memory_base) : Json(nullptr)},
                                                   {"caller_memory_offset", route.caller_memory_offset
@@ -1847,6 +1849,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     (route.call_occurrence &&
                      (*route.call_occurrence >= model.occurrences.size() ||
                       model.occurrences[*route.call_occurrence].kind != SemanticNodeKind::operation)) ||
+                    (route.caller_context_id && !route.call_occurrence) ||
                     route.binding_complete != (route.call_occurrence.has_value() && exact_memory_base_binding)) {
                     invocation_bindings_valid = false;
                     break;
@@ -1885,6 +1888,22 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         invocation_bindings_valid = false;
                         break;
                     }
+                }
+                if (route.caller_context_id) {
+                    const auto caller_context_id = *route.caller_context_id;
+                    const bool context_is_bound_to_this_call = route.call_occurrence &&
+                        caller_context_id < model.contexts.size() &&
+                        model.contexts[caller_context_id].function_index ==
+                            model.occurrences[*route.call_occurrence].function_index &&
+                        model.occurrences[*route.call_occurrence].function_index < model.functions.size() &&
+                        model.contexts[caller_context_id].predicate ==
+                            "callsite(" +
+                                model.functions[model.occurrences[*route.call_occurrence].function_index]
+                                    .function_anchor +
+                                ",op=" + std::to_string(
+                                    model.occurrences[*route.call_occurrence].local_id) + ") && (true)";
+                    if (!context_is_bound_to_this_call)
+                        invocation_bindings_valid = false;
                 }
                 if (!invocation_bindings_valid ||
                     (route.binding_complete && route.argument_relation_indexes.empty() &&
@@ -2299,7 +2318,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
                                   root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
                                   root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
-                                  root.value("schema", 0U) != 36U))
+                                  root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2860,6 +2879,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                             SemanticMemoryInvocationRoute route;
                             route.call_occurrence = *call_occurrence;
                             route.guard = route_row.at("guard").get<std::string>();
+                            if (schema >= 37U) {
+                                const auto caller_context = optional_handle(
+                                    route_row.at("caller_context"),
+                                    "memory-state invocation caller context");
+                                if (!caller_context)
+                                    return std::unexpected(caller_context.error());
+                                route.caller_context_id = *caller_context;
+                            }
                             route.caller_memory_base = std::move(caller_memory_base);
                             route.caller_memory_offset = caller_memory_offset;
                             route.callee_memory_base = std::move(callee_memory_base);

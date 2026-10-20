@@ -1232,12 +1232,17 @@ struct SemanticMemoryAliasResult final {
     friend bool operator==(const SemanticMemoryAliasResult&, const SemanticMemoryAliasResult&) = default;
 };
 
-/// Retains one exact caller-to-callee hop in a memory-state provenance route.
+/// Describes one caller-to-callee hop used to reach a STORE that contributes to later current memory.
+/// The row keeps memory-address substitution, typed caller guard context, and argument relations separate so clients
+/// can inspect each scope without treating textual guards as proof or equating caller and callee values.
 struct SemanticMemoryInvocationRoute final {
     /// Exact caller CALL occurrence for this hop, absent only when a stale resolver site cannot be rebound.
     std::optional<std::uint32_t> call_occurrence;
     /// Caller-side path predicate attached to this invocation by Global DFG.
     std::string guard{"unknown"};
+    /// Typed local caller-CFG path context for this exact call operation, when rebound.
+    /// The Global DFG invocation guard may also include value history and remains separate from this local path row.
+    std::optional<std::uint32_t> caller_context_id;
     /// Exact source object-base storage when a full-width identity-preserving memory argument was resolved.
     std::optional<recode::core::StorageLocation> caller_memory_base;
     /// Caller-relative byte displacement of the queried memory range, when exact address arithmetic was resolved.
@@ -1252,7 +1257,7 @@ struct SemanticMemoryInvocationRoute final {
     /// perform no writes.
     bool binding_complete{};
 
-    /// Compares the call identity, path predicate, binding rows, and their completeness as one route hop.
+    /// Compares the call identity, typed caller guard context, binding rows, and their completeness as one route hop.
     friend bool operator==(const SemanticMemoryInvocationRoute&, const SemanticMemoryInvocationRoute&) = default;
 };
 

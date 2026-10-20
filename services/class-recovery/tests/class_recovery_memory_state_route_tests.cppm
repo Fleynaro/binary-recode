@@ -257,6 +257,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_TRUE(writer_store_occurrence);
 
     std::set<std::uint32_t> semantic_call_sites;
+    std::set<std::uint32_t> semantic_caller_contexts;
     std::set<std::string> semantic_guards;
     std::size_t matching_alternative_count{};
     for (const auto& alternative : state_fact->alternatives) {
@@ -267,8 +268,27 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         ASSERT_EQ(alternative.invocation_routes.size(), 2U);
         ASSERT_TRUE(alternative.invocation_routes.front().call_occurrence);
         ASSERT_TRUE(alternative.invocation_routes.back().call_occurrence);
+        // The callsite CFG context is independent of ABI argument-relations, which may be absent for transit-only
+        // memory routes even when Global DFG retains an exact address substitution.
+        ASSERT_TRUE(alternative.invocation_routes.front().caller_context_id)
+            << "A guarded outer call hop must link directly to its typed caller CFG context.";
+        ASSERT_TRUE(alternative.invocation_routes.back().caller_context_id)
+            << "The unconditional relay hop still carries a typed context for its caller scope.";
         semantic_call_sites.insert(*alternative.invocation_routes.front().call_occurrence);
+        semantic_caller_contexts.insert(*alternative.invocation_routes.front().caller_context_id);
         semantic_guards.insert(alternative.invocation_routes.front().guard);
+        const auto& caller_context = model.contexts[*alternative.invocation_routes.front().caller_context_id];
+        EXPECT_NE(caller_context.predicate, "true");
+        EXPECT_FALSE(caller_context.guard_alternatives.empty())
+            << "The outer context must retain the branch-edge predicate that distinguishes this callsite.";
+        EXPECT_EQ(caller_context.function_index,
+                  model.occurrences[*alternative.invocation_routes.front().call_occurrence].function_index);
+        const auto& relay_context = model.contexts[*alternative.invocation_routes.back().caller_context_id];
+        EXPECT_EQ(relay_context.function_index,
+                  model.occurrences[*alternative.invocation_routes.back().call_occurrence].function_index);
+        EXPECT_TRUE(std::ranges::all_of(relay_context.guard_alternatives,
+            [](const SemanticGuardAlternative& route) { return route.predicates.empty(); }))
+            << "The relay's local CFG context must not inherit the outer caller's branch guard.";
         EXPECT_EQ(alternative.invocation_routes.back().call_occurrence,
                   find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation,
                                         relay_call.operation));
@@ -276,6 +296,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     EXPECT_EQ(matching_alternative_count, 2U)
         << "Equal STORE/value/context facts with different invocation bindings must remain separate alternatives.";
     EXPECT_EQ(semantic_call_sites.size(), 2U);
+    EXPECT_EQ(semantic_caller_contexts.size(), 2U)
+        << "The two mutually exclusive callsites must retain distinct typed caller CFG contexts.";
     EXPECT_EQ(semantic_guards.size(), 2U);
 
     const auto encoded = service->encode_snapshot(model);
@@ -287,10 +309,37 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
             return fact.access_operation_occurrence == *payload_occurrence;
         });
     ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    for (const auto& alternative : state_fact->alternatives) {
+        if (alternative.source_operation_occurrence != *writer_store_occurrence)
+            continue;
+        const auto decoded_alternative = std::ranges::find_if(
+            decoded_fact->alternatives, [&](const SemanticMemoryStateAlternative& candidate) {
+                return candidate.source_operation_occurrence == alternative.source_operation_occurrence &&
+                       candidate.invocation_routes.size() == alternative.invocation_routes.size() &&
+                       !candidate.invocation_routes.empty() &&
+                       candidate.invocation_routes.front().call_occurrence ==
+                           alternative.invocation_routes.front().call_occurrence;
+            });
+        ASSERT_NE(decoded_alternative, decoded_fact->alternatives.end());
+        ASSERT_TRUE(decoded_alternative->invocation_routes.front().caller_context_id);
+        EXPECT_EQ(decoded_alternative->invocation_routes.front().caller_context_id,
+                  alternative.invocation_routes.front().caller_context_id)
+            << "The durable caller-context handle must survive snapshot round-trip unchanged.";
+    }
     EXPECT_EQ(std::ranges::count_if(decoded_fact->alternatives, [&](const auto& alternative) {
         return alternative.source_operation_occurrence == *writer_store_occurrence &&
                alternative.invocation_routes.size() == 2U;
     }), 2U) << "Snapshot round-trip must retain both exact routes to the shared STORE.";
+
+    // Reject a corrupted context handle instead of letting a route point into another or nonexistent function scope.
+    auto invalid_context_snapshot = *encoded;
+    const auto context_property = invalid_context_snapshot.find("\"caller_context\":");
+    ASSERT_NE(context_property, std::string::npos);
+    const auto context_value_begin = context_property + std::string_view{"\"caller_context\":"}.size();
+    const auto context_value_end = invalid_context_snapshot.find_first_of(",}", context_value_begin);
+    ASSERT_NE(context_value_end, std::string::npos);
+    invalid_context_snapshot.replace(context_value_begin, context_value_end - context_value_begin, "4294967295");
+    EXPECT_FALSE(service->decode_snapshot(invalid_context_snapshot));
 
     verify_semantic_reports(
         *global_dfg, "GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct",
@@ -319,6 +368,14 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                        std::get<std::int64_t>(attribute.value) >= 4;
             });
     })) << "The aggregate span counts both call hops on each retained route.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.memory_state_invocation_typed_context_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) >= 4;
+            });
+    })) << "Aggregate telemetry counts typed caller contexts without recording high-cardinality IDs.";
 }
 
 /// Verifies a residual target stays open beside exact writer routes that share one joined memory access.
@@ -406,6 +463,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
         ASSERT_TRUE(alternative.invocation_routes_complete);
         ASSERT_EQ(alternative.invocation_routes.size(), 2U);
         ASSERT_TRUE(alternative.invocation_routes.front().call_occurrence);
+        ASSERT_TRUE(alternative.invocation_routes.front().caller_context_id)
+            << "The known route remains linked to the caller's typed context beside residual uncertainty.";
         known_call_sites.insert(*alternative.invocation_routes.front().call_occurrence);
         known_guards.insert(alternative.invocation_routes.front().guard);
     }

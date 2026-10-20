@@ -2137,3 +2137,12 @@ and semantic frontiers. Partial-byte coverage, volatile and atomic barriers, may
 memory history remain distinguishable instead of being flattened to one stale-state label. Tests and snapshots check
 those causes and verify that known partial alternatives remain MAY and incomplete where available. This is diagnostic
 and provenance precision; it does not make any of those open memory paths complete.
+
+2026-10-20 continuation: Semantic memory invocation routes now bind each call hop to the typed local CFG context of
+its exact caller operation, even when pointer-input resolution produced no `call_argument` relation. The handle exposes
+caller-side SSA predicate operands and CFG-edge identity while remaining separate from the Global DFG invocation
+guard, callee STORE context, and later access context. A guarded route without a durable callsite context retains its
+text and emits an explicit frontier. Schema v37 persists the optional handle, and the shared-callee route report
+renders the typed context beside each guard. This closes callsite-context lookup for retained memory routes only; it
+does not substitute caller predicates into callee-local facts or implement general memory epochs, alias updates,
+lifetimes, activation-qualified stack regions, or opaque-call clobbers.

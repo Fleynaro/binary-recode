@@ -7,7 +7,7 @@ Mutually exclusive caller branches invoke the same relay and writer, which store
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-memory-routes-v1` |
-| Model identity | `psm-model-sha256-v20-ce8680fceb3035236f56a3f11eed88693da863843c5aec339882c465c8c0c93f` |
+| Model identity | `psm-model-sha256-v20-87952207fec49fb5b03b37e07addd394c4bb4f45fed1c28622a691d8bb8a4c79` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
@@ -246,14 +246,14 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|
-| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O20 (guarded_shared_writer_caller / op8)` | `(true && value:v5[unique:slot1:4] == const:1:4)` | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O9 (guarded_shared_writer_relay / op1)` | `true` | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O18 (guarded_shared_writer_caller / op6)` | `(true && value:v5[unique:slot1:4] != const:1:4)` | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O9 (guarded_shared_writer_relay / op1)` | `true` | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|
+| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O20 (guarded_shared_writer_caller / op8)` | `(true && value:v5[unique:slot1:4] == const:1:4)` | C10 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (true)` | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O9 (guarded_shared_writer_relay / op1)` | `true` | C11 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O18 (guarded_shared_writer_caller / op6)` | `(true && value:v5[unique:slot1:4] != const:1:4)` | C12 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (true)` | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O23 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O9 (guarded_shared_writer_relay / op1)` | `true` | C11 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
 
 ## Type-use evidence
 
@@ -308,6 +308,9 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C8 | 3 | yes | F2 | - | B1 | e2 | `==` | O30 (32) | O38 (32) | O16 | may |
 | C9 | 0 | yes | F2 | O42 | B1 | e3 | `!=` | O30 (32) | O38 (32) | O16 | may |
 | C9 | 1 | yes | F2 | O42 | B1 | e2 | `==` | O30 (32) | O38 (32) | O16 | may |
+| C10 | 0 | yes | F2 | O30 | B1 | e2 | `==` | O30 (32) | O38 (32) | O16 | may |
+| C11 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+| C12 | 0 | yes | F2 | O30 | B1 | e3 | `!=` | O30 (32) | O38 (32) | O16 | may |
 
 ## Context-qualified relation graph
 

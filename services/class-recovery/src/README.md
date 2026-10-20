@@ -103,9 +103,10 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v36 value-only model
-  generations and reads schemas v2-v36 independently of source graph residency. Schema v36 persists exact caller and
-  callee byte displacements on interprocedural current-memory routes; schema v35 persists selected packed
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v37 value-only model
+  generations and reads schemas v2-v37 independently of source graph residency. Schema v37 persists typed caller
+  guard-context handles on interprocedural current-memory route hops; schema v36 persists exact caller and callee byte
+  displacements on those routes; schema v35 persists selected packed
   bit ranges on current-memory facts and exact STORE-value-to-byte-container bit mappings for each reaching route.
   Schema v34 persists ordered
   interprocedural current-memory routes with exact call occurrences, canonical argument-relation indexes, and
