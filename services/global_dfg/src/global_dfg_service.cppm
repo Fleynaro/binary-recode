@@ -11571,16 +11571,29 @@ private:
             /// @param callee_alternative Partial fragment map that reaches the callee's incoming memory.
             /// @param caller_alternative Exact caller-side value or complete fragment map before the call.
             /// @param target_guard Predicate identifying the candidate target that supplied the writes.
-            /// @return Complete composed alternative, or no value when either side lacks exact bytes.
+            /// @return Address-ordered composition when exact caller/callee fragments can be joined; entry bytes may
+            ///         remain sparse so an outer caller can resolve them at its own boundary.
             const auto compose_entry_fragments = [&](const GlobalDfgResolutionAlternative& callee_alternative,
                                                      const GlobalDfgResolutionAlternative& caller_alternative,
                                                      std::string_view target_guard)
                 -> std::optional<GlobalDfgResolutionAlternative> {
                 constexpr std::uint32_t maximum_composed_memory_bytes = 4096U;
                 const auto width = location.storage.size;
+                const bool callee_has_entry_fragments =
+                    callee_alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                    callee_alternative.value.memory_reaches_entry &&
+                    !callee_alternative.value.memory_components.empty();
+                // A relay with no local writes has no bytes to substitute for the leaf's entry fragments. Allow
+                // only the resolver's explicit function-entry Unknown in that case; unknown calls and may-alias
+                // clobbers still cannot be treated as transparent memory forwarding.
+                const bool caller_is_unmodified_entry =
+                    caller_alternative.value.kind == GlobalDfgValueKind::unknown &&
+                    caller_alternative.value.detail == "memory state enters the function without a local store";
                 if (width == 0U || width > maximum_composed_memory_bytes ||
-                    caller_alternative.value.kind == GlobalDfgValueKind::unknown ||
-                    caller_alternative.value.memory_reaches_entry)
+                    (caller_alternative.value.kind == GlobalDfgValueKind::unknown && !caller_is_unmodified_entry) ||
+                    (caller_alternative.value.memory_reaches_entry &&
+                     caller_alternative.value.kind != GlobalDfgValueKind::memory_result) ||
+                    (caller_is_unmodified_entry && !callee_has_entry_fragments))
                     return std::nullopt;
                 std::vector<std::optional<GlobalDfgMemoryComponent>> bytes(width);
                 if (!caller_alternative.value.memory_components.empty()) {
@@ -11599,14 +11612,37 @@ private:
                 } else if (caller_alternative.value.value_id && caller_alternative.value.function &&
                            caller_alternative.value.graph_version && caller_alternative.value.storage &&
                            caller_alternative.value.storage->size >= width) {
+                    // The scalar fast path keeps an exact STORE's source operation on the compact fragment rows.
+                    // This preserves write provenance when a full caller value is split around a nested callee write.
+                    std::optional<GlobalDfgNodeRef> source_store;
+                    if (*caller_alternative.value.function == call.graph->function &&
+                        *caller_alternative.value.graph_version == call.graph->graph_version) {
+                        const auto source_operation = std::ranges::find_if(
+                            caller_alternative.provenance.rbegin(), caller_alternative.provenance.rend(),
+                            [&](const GlobalDfgNodeRef& candidate) {
+                                if (!candidate.is_operation || candidate.function != call.graph->function ||
+                                    candidate.graph_version != call.graph->graph_version)
+                                    return false;
+                                const auto operation = std::ranges::find(
+                                    call.graph->operations, candidate.id, &GlobalDfgOperation::id);
+                                return operation != call.graph->operations.end() &&
+                                       operation->low_pcode.opcode == PcodeOpcode::store &&
+                                       operation->inputs.size() >= 3U &&
+                                       operation->inputs[2] == *caller_alternative.value.value_id;
+                            });
+                        if (source_operation != caller_alternative.provenance.rend())
+                            source_store = *source_operation;
+                    }
                     const GlobalDfgMemoryComponent caller_source{
                         GlobalDfgNodeRef{*caller_alternative.value.function,
                                          *caller_alternative.value.graph_version,
                                          *caller_alternative.value.value_id, false},
-                        0U, 0U, width};
+                        0U, 0U, width, source_store};
                     for (std::uint32_t offset = 0U; offset < width; ++offset)
                         bytes[offset] = GlobalDfgMemoryComponent{caller_source.source_value, offset, offset, 1U,
                                                                 caller_source.source_store};
+                } else if (caller_is_unmodified_entry && callee_has_entry_fragments) {
+                    // Keep the relay's incoming bytes as holes: the outer call boundary may know their values.
                 } else {
                     return std::nullopt;
                 }
@@ -11623,7 +11659,15 @@ private:
                             component.source_store};
                     }
                 }
-                if (!std::ranges::all_of(bytes, [](const auto& byte) { return byte.has_value(); }))
+                const bool complete_coverage = std::ranges::all_of(
+                    bytes, [](const auto& byte) { return byte.has_value(); });
+                const bool has_known_fragment = std::ranges::any_of(
+                    bytes, [](const auto& byte) { return byte.has_value(); });
+                // A remaining hole can cross the next call boundary only when it is explicitly known to come from
+                // the caller's entry memory; an arbitrary sparse map must not be upgraded into caller-state data.
+                const bool missing_bytes_reach_caller_entry = caller_is_unmodified_entry ||
+                    caller_alternative.value.memory_reaches_entry;
+                if (!has_known_fragment || (!complete_coverage && !missing_bytes_reach_caller_entry))
                     return std::nullopt;
 
                 GlobalDfgResolutionAlternative composed;
@@ -11631,15 +11675,29 @@ private:
                 composed.value.function = call.graph->function;
                 composed.value.graph_version = call.graph->graph_version;
                 composed.value.storage = location.storage;
-                composed.value.detail =
-                    "interprocedural_address_ordered_byte_fragments; scalar endianness is not inferred";
+                composed.value.memory_reaches_entry = !complete_coverage;
+                composed.value.detail = complete_coverage
+                    ? "interprocedural_address_ordered_byte_fragments; scalar endianness is not inferred"
+                    : "partial_interprocedural_address_ordered_byte_fragments; uncovered bytes reach caller state";
                 composed.guard = target_guard == "true" ? caller_alternative.guard
                     : caller_alternative.guard == "true" ? std::string{target_guard}
                     : "(" + std::string{target_guard} + " && " + caller_alternative.guard + ")";
                 if (callee_alternative.guard != "true")
                     composed.guard = composed.guard == "true" ? callee_alternative.guard
                         : "(" + composed.guard + " && " + callee_alternative.guard + ")";
-                composed.certainty = caller_alternative.certainty;
+                // An explicit entry-Unknown describes bytes outside the known fragment map, not uncertainty in the
+                // leaf's concrete writes. Preserve leaf certainty until a later caller supplies those missing bytes.
+                if (caller_is_unmodified_entry) {
+                    composed.certainty = callee_alternative.certainty;
+                } else if (caller_alternative.certainty == GlobalDfgProofState::unknown ||
+                           callee_alternative.certainty == GlobalDfgProofState::unknown) {
+                    composed.certainty = GlobalDfgProofState::unknown;
+                } else if (caller_alternative.certainty == GlobalDfgProofState::must &&
+                           callee_alternative.certainty == GlobalDfgProofState::must) {
+                    composed.certainty = GlobalDfgProofState::must;
+                } else {
+                    composed.certainty = GlobalDfgProofState::may;
+                }
                 composed.provenance = caller_alternative.provenance;
                 composed.provenance.insert(composed.provenance.end(), callee_alternative.provenance.begin(),
                                            callee_alternative.provenance.end());
@@ -11652,11 +11710,15 @@ private:
                     GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                      call.boundary->operation, true});
                 for (std::uint32_t start = 0U; start < width;) {
+                    if (!bytes[start]) {
+                        ++start;
+                        continue;
+                    }
                     const auto source = bytes[start]->source_value;
                     const auto source_offset = bytes[start]->source_byte_offset;
                     const auto source_store = bytes[start]->source_store;
                     std::uint32_t end = start + 1U;
-                    while (end < width && bytes[end]->source_value == source &&
+                    while (end < width && bytes[end] && bytes[end]->source_value == source &&
                            bytes[end]->source_byte_offset == source_offset + end - start &&
                            bytes[end]->source_store == source_store)
                         ++end;
@@ -12227,6 +12289,19 @@ private:
                                    alternative.value.memory_reaches_entry &&
                                    !alternative.value.memory_components.empty();
                         });
+                    const bool has_non_entry_unknown = std::ranges::any_of(
+                        exit_state->alternatives, [](const auto& alternative) {
+                            if (alternative.value.kind != GlobalDfgValueKind::unknown)
+                                return false;
+                            const auto& detail = alternative.value.detail;
+                            return detail != "uncovered memory bytes enter the function from caller state" &&
+                                   detail != "memory state enters the function without a local store";
+                        });
+                    // A sparse entry map is intentionally incomplete until an outer caller supplies the missing
+                    // bytes. Do not let that one expected frontier hide independent uncertainty such as a residual
+                    // indirect-call target that may have written different bytes.
+                    const bool propagate_exit_uncertainty = !has_entry_fragments ||
+                        (exit_state->has_unresolved_remainder && has_non_entry_unknown);
                     bool composition_incomplete = false;
                     for (const auto& alternative : exit_state->alternatives) {
                         if (has_entry_fragments && alternative.value.kind == GlobalDfgValueKind::unknown &&
@@ -12277,10 +12352,26 @@ private:
                                     append_alternative(result, std::move(unknown));
                                     continue;
                                 }
+                                if (composed->value.memory_reaches_entry) {
+                                    // Keep an explicit remainder beside the sparse map. A later outer boundary may
+                                    // replace it with caller bytes, while a client querying here sees incompleteness.
+                                    composition_incomplete = true;
+                                    if (result.incomplete_reason.empty())
+                                        result.incomplete_reason = "partial_memory_byte_coverage";
+                                    auto unknown = unknown_alternative(
+                                        call.graph->function, location.storage,
+                                        "uncovered memory bytes enter the function from caller state");
+                                    unknown.guard = target_guard + " && " + caller_alternative.guard;
+                                    append_alternative(result, std::move(unknown));
+                                }
                                 append_alternative(result, *composed);
                             }
                             composition_incomplete = composition_incomplete ||
                                                      caller_input->has_unresolved_remainder;
+                            if (composition_incomplete && result.incomplete_reason.empty())
+                                result.incomplete_reason = caller_input->incomplete_reason.empty()
+                                    ? "partial_memory_byte_coverage"
+                                    : caller_input->incomplete_reason;
                             continue;
                         }
                         // A callee memory-entry alternative is a preserved caller-memory route only when the
@@ -12320,9 +12411,9 @@ private:
                         append_alternative(result, std::move(guarded));
                     }
                     result.has_unresolved_remainder = result.has_unresolved_remainder || composition_incomplete ||
-                        (has_entry_fragments ? false : exit_state->has_unresolved_remainder);
-                    if (!has_entry_fragments && result.incomplete_reason.empty() &&
-                        !exit_state->incomplete_reason.empty())
+                        (propagate_exit_uncertainty && exit_state->has_unresolved_remainder);
+                    if (propagate_exit_uncertainty && result.incomplete_reason.empty() &&
+                        exit_state->has_unresolved_remainder)
                         result.incomplete_reason = exit_state->incomplete_reason;
                 }
                 if (!saw_exit) {

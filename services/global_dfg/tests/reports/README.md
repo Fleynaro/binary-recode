@@ -31,6 +31,11 @@ shows `RSP+0x104 -> relay RCX+4 -> writer RDX-0xc` across two call boundaries. T
 original pointer in RCX and passes its adjusted pointer in RDX. The report and test distinguish the actual STORE base
 from other ABI pointer slots that happen to hold the same root at a different displacement.
 
+The [nested partial-fragment report](interprocedural/CallsiteNestedStackAddressTranslationComposesPartialByteFragments.md)
+uses the same exact two-hop rebasing with a 2-byte STORE inside a caller-seeded 4-byte range. It shows the observed
+address-order map (caller byte 0, writer bytes 1-2, caller byte 3), both original STORE identities, the translated
+call route, and an additional 5-byte query whose uncovered byte remains Unknown.
+
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a
 separate report set under [`../simple_class_recovery/reports/class_recovery/`](../simple_class_recovery/reports/class_recovery/).

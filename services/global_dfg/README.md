@@ -280,8 +280,11 @@ after a body edit; direct targets are derived again from the new body.
 The implementation uses exact storage-slice equality for register definitions and conservative unknown results for
 partial overlaps. Memory resolution follows compact per-access predecessor links, retains guarded store candidates,
 resolves constant pointer chains, and can represent byte-addressed fragments from overlapping local or known-callee
-writes. Fragment composition is restricted to bounded straight-line stores with exact absolute addresses; dynamic
-aliases, path-dependent writes, endian-ambiguous scalar reconstruction, and unknown calls remain explicit uncertainty.
+writes. Local composition requires bounded exact address ranges; interprocedural composition can additionally rebase
+those ranges through full-width COPY and constant pointer offsets at known callsites. A partial fragment map can pass
+through a memory-transparent relay so an outer caller can supply preserved bytes; every still-uncovered byte remains
+an explicit Unknown until an enclosing state proves it. Dynamic aliases, path-dependent writes, endian-ambiguous scalar
+reconstruction, and unknown calls remain explicit uncertainty.
 For query-local symbolic aliases, `GlobalDfgQueryPolicy::memory_region_overlay` can attach revision-qualified memory
 access coordinates from an upstream analysis. A query may supply the matching `GlobalDfgLocation::semantic_memory_range`;
 the resolver can then compose address-ordered fragments across distinct SSA pointer bases when both ranges identify the
@@ -293,7 +296,8 @@ only unambiguous must-strength absolute-storage coordinates; stack/TLS, affine-a
 rows are intentionally omitted until their mapping and update semantics are covered.
 The focused Global DFG contract tests also distinguish a strong partial write (the exact written bytes replace older
 bytes while untouched fragments survive), a weak may-alias write (Unknown and the pre-write value remain separate
-alternatives), and the same strong-fragment composition across a direct call boundary.
+alternatives), and strong-fragment composition across direct and nested exact-rebase call boundaries. These fixtures
+do not establish general interprocedural alias analysis, runtime stack activation identity, or MemorySSA epochs.
 The guarded-diamond case also replays a two-path memory query with semantic region coordinates and confirms that each
 branch's value retains its own predicate instead of becoming one unconditional write.
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add

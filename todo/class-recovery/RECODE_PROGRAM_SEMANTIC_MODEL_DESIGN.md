@@ -2107,3 +2107,15 @@ DFG resolver now uses concrete access bases for leaf bodies and falls back to AB
 normalized access base exists. Focused Global DFG REWRITE passed. The nested route remains static and root-relative;
 general points-to/alias alternatives, recursive activation identity, dynamic pointers, and memory lifetimes remain
 open, so P4/G07 is still incomplete.
+
+2026-10-20 continuation: `CallsiteNestedStackAddressTranslationComposesPartialByteFragments` combines the exact
+two-hop stack query route with partial interprocedural byte composition. The caller stores four bytes at `RSP+0x104`,
+a relay forwards the pointer after adding `0x10`, and the leaf writes two bytes at `RDX-0xb`. The resolver carries the
+leaf's sparse entry-reaching map through the relay, then overlays it on the caller's exact pre-call bytes. The result
+retains caller STORE provenance for destination bytes `[0,1)` and `[3,4)`, writer STORE provenance for `[1,3)`, and
+the inner/outer address bindings in call order. A wider five-byte query remains incomplete and includes an explicit
+Unknown for the uncovered byte; it does not promote a partial map to an exact scalar. The categorized report records
+the observed byte map and its two-hop DFG traversal. This supports only exact, known call routes and checked constant
+offsets; a residual-target follow-up retains Unknown beside the known fragment route. Ambiguous aliases, dynamic
+pointers, path-dependent stores, and runtime frame identity remain unresolved. P4/G07 and interprocedural memory-state
+modeling remain open.

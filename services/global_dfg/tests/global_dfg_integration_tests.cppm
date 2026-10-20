@@ -9153,4 +9153,325 @@ TEST(GlobalDfgLowPcodeReports, CallsiteNestedStackAddressTranslationComposesRela
         false, {}, call_inputs, traversals, true);
 }
 
+/// Verifies a nested exact pointer route composes a partial callee STORE with caller-owned byte fragments.
+/// The relay adjusts its pointer by +0x10, and the leaf STORE at RDX-0xb replaces bytes 1-2 of the caller's
+/// four-byte RSP-relative seed. A wider follow-up query must keep its fifth, uncovered byte explicitly unresolved.
+TEST(GlobalDfgLowPcodeReports, CallsiteNestedStackAddressTranslationComposesPartialByteFragments) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x4b80U;
+    constexpr std::uint64_t relay_entry = 0x4ba0U;
+    constexpr std::uint64_t writer_entry = 0x4bc0U;
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto caller_object = storage("unique", 0x820U, 8U);
+    const auto caller_seed_address = storage("unique", 0x828U, 8U);
+    const auto caller_read_address = storage("unique", 0x830U, 8U);
+    const auto caller_read = storage("unique", 0x838U, 4U);
+    const auto relay_adjusted_pointer = storage("unique", 0x840U, 8U);
+    const auto writer_store_address = storage("unique", 0x848U, 8U);
+
+    const std::string writer_name{"fragment_stack_writer"};
+    const auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_sub, writer_store_address,
+                      {rdx, storage("const", 0x0bU, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_store_address, storage("const", 0xaabbU, 2U)},
+                      memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string relay_name{"fragment_stack_relay"};
+    const auto relay_call_address = relay_entry + 2U;
+    const auto relay = function_input(relay_name, "ram", relay_entry, {
+        one_operation_instruction(relay_name, "ram", relay_entry,
+            operation(PcodeOpcode::int_add, relay_adjusted_pointer,
+                      {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(relay_name, "ram", relay_entry + 1U,
+            operation(PcodeOpcode::copy, rdx, {relay_adjusted_pointer})),
+        one_operation_instruction(relay_name, "ram", relay_call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U), rdx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry}, std::nullopt, true, false}),
+        one_operation_instruction(relay_name, "ram", relay_entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string caller_name{"fragment_stack_caller"};
+    const auto pointer_copy_address = caller_entry + 3U;
+    const auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::int_add, caller_object, {rsp, storage("const", 0x100U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::int_add, caller_seed_address,
+                      {rsp, storage("const", 0x104U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), caller_seed_address, storage("const", 0x11223344U, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", pointer_copy_address,
+            operation(PcodeOpcode::copy, rcx, {caller_object})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, relay_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::int_add, caller_read_address,
+                      {rsp, storage("const", 0x104U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::load, caller_read,
+                      {storage("const", 1U, 8U), caller_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const auto abi_profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_profile) << abi_profile.error().message;
+    ASSERT_TRUE(*abi_profile);
+    GlobalDfgServiceOptions service_options;
+    service_options.default_calling_convention_profile = **abi_profile;
+    GlobalDataFlowService service{std::move(service_options)};
+    const auto writer_graph = service.build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto relay_graph = service.build_function(relay);
+    ASSERT_TRUE(relay_graph) << relay_graph.error().message;
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(service.update_call_targets((*caller_graph)->call_boundaries.front().id,
+                                            {relay.function.key}, false));
+    ASSERT_EQ((*relay_graph)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(service.update_call_targets((*relay_graph)->call_boundaries.front().id,
+                                            {writer.function.key}, false));
+
+    const auto caller_load = std::ranges::find_if((*caller_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(caller_load, (*caller_graph)->operations.end());
+    const auto caller_access = std::ranges::find_if((*caller_graph)->memory_accesses, [&](const auto& access) {
+        return access.operation == caller_load->id;
+    });
+    ASSERT_NE(caller_access, (*caller_graph)->memory_accesses.end());
+    ASSERT_EQ(caller_access->normalized_base, std::optional<StorageLocation>{rsp});
+    ASSERT_EQ(caller_access->normalized_offset, std::optional<std::int64_t>{0x104});
+    const auto caller_call = (*caller_graph)->call_boundaries.front();
+    const auto relay_call = (*relay_graph)->call_boundaries.front();
+    const auto caller_seed_store = std::ranges::find_if(
+        (*caller_graph)->operations, [](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::store;
+        });
+    ASSERT_NE(caller_seed_store, (*caller_graph)->operations.end());
+
+    GlobalDfgLocation query{caller_read, true, memory_space("ram")};
+    query.memory_base = rsp;
+    query.memory_offset = 0x104;
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*caller_graph)->graph_version;
+    policy.expected_target_snapshot_version = service.get_function_inventory_snapshot().target_snapshot_version;
+
+    // The main query must merge byte 0 and byte 3 from the caller seed with bytes 1-2 from the leaf STORE.
+    const auto rebased_output = service.resolve_call_output(caller_call.id, query, policy);
+    ASSERT_TRUE(rebased_output) << (rebased_output ? std::string{} : rebased_output.error().message);
+    ASSERT_FALSE(rebased_output->has_unresolved_remainder) << rebased_output->incomplete_reason;
+    ASSERT_EQ(rebased_output->alternatives.size(), 1U);
+    const auto& composed = rebased_output->alternatives.front();
+    ASSERT_EQ(composed.value.kind, GlobalDfgValueKind::memory_result);
+    ASSERT_FALSE(composed.value.memory_reaches_entry);
+    ASSERT_EQ(composed.value.memory_components.size(), 3U);
+    const auto& low_byte = composed.value.memory_components[0];
+    EXPECT_EQ(low_byte.destination_byte_offset, 0U);
+    EXPECT_EQ(low_byte.size_bytes, 1U);
+    EXPECT_EQ(low_byte.source_value.function, caller.function.key);
+    ASSERT_TRUE(low_byte.source_store);
+    EXPECT_EQ(low_byte.source_store->id, caller_seed_store->id);
+    const auto& written_middle = composed.value.memory_components[1];
+    EXPECT_EQ(written_middle.destination_byte_offset, 1U);
+    EXPECT_EQ(written_middle.source_byte_offset, 0U);
+    EXPECT_EQ(written_middle.size_bytes, 2U);
+    EXPECT_EQ(written_middle.source_value.function, writer.function.key);
+    ASSERT_TRUE(written_middle.source_store);
+    const auto writer_store = std::ranges::find_if(
+        (*writer_graph)->operations, [](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::store;
+        });
+    ASSERT_NE(writer_store, (*writer_graph)->operations.end());
+    EXPECT_EQ(written_middle.source_store->id, writer_store->id);
+    const auto& high_byte = composed.value.memory_components[2];
+    EXPECT_EQ(high_byte.destination_byte_offset, 3U);
+    EXPECT_EQ(high_byte.source_byte_offset, 3U);
+    EXPECT_EQ(high_byte.size_bytes, 1U);
+    EXPECT_EQ(high_byte.source_value.function, caller.function.key);
+    ASSERT_TRUE(high_byte.source_store);
+    EXPECT_EQ(high_byte.source_store->id, caller_seed_store->id);
+
+    // The call route is recorded from the writer outward, preserving each exact translated address pair.
+    ASSERT_EQ(composed.call_context_guards.size(), 2U);
+    EXPECT_EQ(composed.call_context_guards[0].call_site, relay_call.id);
+    EXPECT_EQ(composed.call_context_guards[0].caller_memory_base, std::optional<StorageLocation>{rcx});
+    EXPECT_EQ(composed.call_context_guards[0].caller_memory_offset, std::optional<std::int64_t>{4});
+    EXPECT_EQ(composed.call_context_guards[0].callee_memory_base, std::optional<StorageLocation>{rdx});
+    EXPECT_EQ(composed.call_context_guards[0].callee_memory_offset, std::optional<std::int64_t>{-0x0c});
+    EXPECT_EQ(composed.call_context_guards[1].call_site, caller_call.id);
+    EXPECT_EQ(composed.call_context_guards[1].caller_memory_base, std::optional<StorageLocation>{rsp});
+    EXPECT_EQ(composed.call_context_guards[1].caller_memory_offset, std::optional<std::int64_t>{0x104});
+    EXPECT_EQ(composed.call_context_guards[1].callee_memory_base, std::optional<StorageLocation>{rcx});
+    EXPECT_EQ(composed.call_context_guards[1].callee_memory_offset, std::optional<std::int64_t>{4});
+
+    // Asking for one extra byte must preserve known fragments but leave the uncovered byte unresolved.
+    GlobalDfgLocation wider_query{storage("unique", 0x850U, 5U), true, memory_space("ram")};
+    wider_query.memory_base = rsp;
+    wider_query.memory_offset = 0x104;
+    const auto wider_output = service.resolve_call_output(caller_call.id, wider_query, policy);
+    ASSERT_TRUE(wider_output) << (wider_output ? std::string{} : wider_output.error().message);
+    EXPECT_TRUE(wider_output->has_unresolved_remainder)
+        << "The fifth byte is outside both the caller seed and the leaf STORE; it must remain unknown.";
+    EXPECT_EQ(wider_output->incomplete_reason, "partial_memory_byte_coverage");
+    EXPECT_TRUE(std::ranges::any_of(wider_output->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+               alternative.value.memory_reaches_entry && !alternative.value.memory_components.empty();
+    })) << "Known nested STORE fragments remain reportable beside the uncovered caller-entry byte.";
+
+    const auto after_call = service.resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{caller_load->id, GlobalDfgPointPosition::before, (*caller_graph)->graph_version},
+        query, policy);
+    ASSERT_TRUE(after_call) << (after_call ? std::string{} : after_call.error().message);
+    ASSERT_FALSE(after_call->has_unresolved_remainder) << after_call->incomplete_reason;
+    ASSERT_EQ(after_call->alternatives.size(), 1U);
+    EXPECT_EQ(after_call->alternatives.front().value.memory_components, composed.value.memory_components);
+    const auto captured_spans = spans.spans();
+    const auto value_query_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_value_at";
+    });
+    ASSERT_NE(value_query_span, captured_spans.end());
+    const auto fragment_count = std::ranges::find(value_query_span->attributes,
+        "recode.global_dfg.memory_fragment_count", &telemetry::Field::key);
+    ASSERT_NE(fragment_count, value_query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(fragment_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(fragment_count->value), 3);
+    const auto composition_applied = std::ranges::find(value_query_span->attributes,
+        "recode.global_dfg.memory_composition_applied", &telemetry::Field::key);
+    ASSERT_NE(composition_applied, value_query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(composition_applied->value));
+    EXPECT_TRUE(std::get<bool>(composition_applied->value));
+
+    const auto exact_rebase_span_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "recode.global_dfg.memory_rebase.exact_route_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    });
+    EXPECT_GE(exact_rebase_span_count, 2)
+        << "Both complete and wider memory queries must record at least one exact nested rebase route.";
+
+    // Call-input observations make each pointer adjustment reviewable in the same categorized report as the graphs.
+    std::vector<report::GlobalDfgCallInputReportObservation> call_inputs;
+    for (const auto& [call, target, argument] : {
+             std::tuple{caller_call, relay_name, rcx}, std::tuple{relay_call, writer_name, rdx}}) {
+        const auto input = service.resolve_call_input(call.id, GlobalDfgLocation{argument, false, {}});
+        ASSERT_TRUE(input) << (input ? std::string{} : input.error().message);
+        ASSERT_FALSE(input->has_unresolved_remainder) << input->incomplete_reason;
+        ASSERT_EQ(input->alternatives.size(), 1U);
+        call_inputs.push_back(report::GlobalDfgCallInputReportObservation{
+            call.id, target, GlobalDfgLocation{argument, false, {}}, *input, std::nullopt});
+    }
+    const auto pointer_origin = std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == caller_object;
+    });
+    ASSERT_NE(pointer_origin, (*caller_graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversals{
+        {caller.function.key, pointer_origin->id, false, (*caller_graph)->graph_version}};
+
+    // Render the actual fragment map and hop coordinates beside the graph diagrams, not just the fixture intent.
+    std::string observed_fragments{"Observed address-order fragments: "};
+    for (std::size_t index = 0U; index < composed.value.memory_components.size(); ++index) {
+        const auto& component = composed.value.memory_components[index];
+        if (index != 0U)
+            observed_fragments += "; ";
+        const auto source_function = component.source_value.function == caller.function.key
+                                         ? caller_name
+                                     : component.source_value.function == writer.function.key
+                                         ? writer_name
+                                         : std::string{"external function"};
+        observed_fragments += std::format(
+            "destination bytes [{},{}) <- {} V{} source bytes [{},{})",
+            component.destination_byte_offset,
+            component.destination_byte_offset + component.size_bytes,
+            source_function, component.source_value.id,
+            component.source_byte_offset, component.source_byte_offset + component.size_bytes);
+        if (component.source_store)
+            observed_fragments += std::format(" via O{} STORE", component.source_store->id);
+    }
+    const auto wider_fragments = std::ranges::find_if(wider_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+               alternative.value.memory_reaches_entry;
+    });
+    ASSERT_NE(wider_fragments, wider_output->alternatives.end());
+    const auto wider_unknown = std::ranges::find_if(wider_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    });
+    ASSERT_NE(wider_unknown, wider_output->alternatives.end());
+    const std::string observed_wider_query = std::format(
+        "Observed five-byte query: partial (`{}`), with {} known fragments and an explicit Unknown remainder.",
+        wider_output->incomplete_reason, wider_fragments->value.memory_components.size());
+
+    // A known writer must not make a residual call target disappear when sparse fragments cross the relay.
+    ASSERT_TRUE(service.update_call_targets(relay_call.id, {writer.function.key}, true));
+    auto incomplete_target_policy = policy;
+    incomplete_target_policy.expected_target_snapshot_version =
+        service.get_function_inventory_snapshot().target_snapshot_version;
+    const auto incomplete_target_output =
+        service.resolve_call_output(caller_call.id, query, incomplete_target_policy);
+    ASSERT_TRUE(incomplete_target_output)
+        << (incomplete_target_output ? std::string{} : incomplete_target_output.error().message);
+    EXPECT_TRUE(incomplete_target_output->has_unresolved_remainder)
+        << "The partial writer's known byte map cannot prove that an unlisted target preserves the other bytes.";
+    EXPECT_FALSE(incomplete_target_output->incomplete_reason.empty());
+    EXPECT_TRUE(std::ranges::any_of(incomplete_target_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               alternative.value.detail == "an unresolved target may modify memory";
+    })) << "The incomplete target set must keep an explicit Unknown beside the known fragment-derived route.";
+    EXPECT_TRUE(std::ranges::any_of(incomplete_target_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::memory_result &&
+               !alternative.value.memory_components.empty();
+    })) << "Retaining Unknown must not discard the known writer's provenance-bearing byte map.";
+    const std::string observed_residual_target =
+        "After publishing the writer as known but leaving the target set open, the result retains both its "
+        "provenance-bearing fragment map and an explicit Unknown alternative for a target that may modify memory.";
+
+    report::verify_function_report(
+        service, "CallsiteNestedStackAddressTranslationComposesPartialByteFragments",
+        "The caller seeds four bytes at RSP+0x104, passes its object through a relay that adds 0x10, and the leaf "
+        "writes two bytes at RDX-0x0b. The full query must retain caller bytes 0 and 3, overlay writer bytes 1-2, "
+        "and expose an extra uncovered byte as unresolved. A follow-up opens the relay's target set and verifies "
+        "that the known writer route remains visible beside an unresolved target.",
+        {{caller, *caller_graph,
+          {{"register:0x20:8", "RSP"}, {"register:0x8:8", "RCX"},
+           {"unique:0x820:8", "caller object"}, {"unique:0x838:4", "four-byte post-call read"}},
+          R"c(void fragment_stack_caller(void) {
+    uint8_t frame[0x200];
+    uint8_t *object = &frame[0x100];
+    *(uint32_t *)&frame[0x104] = 0x11223344;
+    fragment_stack_relay(object);
+    uint32_t value = *(uint32_t *)&frame[0x104];
+})c"},
+         {relay, *relay_graph, {{"register:0x8:8", "RCX"}, {"register:0x10:8", "RDX"}},
+          R"c(void fragment_stack_relay(uint8_t *object) {
+    fragment_stack_writer(object + 0x10);
+})c"},
+         {writer, *writer_graph, {{"register:0x10:8", "RDX"}},
+          R"c(void fragment_stack_writer(uint8_t *adjusted) {
+    *(uint16_t *)(adjusted - 0x0b) = 0xaabb;
+})c"}},
+        {"The full query composes address-ordered fragments: caller byte 0, writer bytes 1-2, and caller byte 3.",
+         "The exact route is RSP+0x104 -> relay RCX+4 -> writer RDX-0x0c; the STORE begins one byte inside it.",
+         observed_fragments, observed_wider_query, observed_residual_target,
+         "Backward and forward traversals start at the caller object pointer and include the relay and writer calls."},
+        false, {}, call_inputs, traversals, true);
+}
+
 } // namespace recode::services::global_dfg::tests

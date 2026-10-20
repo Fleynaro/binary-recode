@@ -251,6 +251,13 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   [interprocedural report](reports/interprocedural/CallsiteNestedStackAddressTranslationComposesRelayAdjustments.md)
   shows all three local graphs and the traversal through the relay. This also guards against false ambiguity from
   unused ABI pointer slots when a leaf function already has an exact normalized memory-access base.
+- `GlobalDfgLowPcodeReports.CallsiteNestedStackAddressTranslationComposesPartialByteFragments` extends the same
+  two-hop route to a partial 2-byte STORE inside a caller-seeded 4-byte stack range. It verifies address-ordered
+  caller/writer/caller fragments, exact source-STORE provenance, both rebasing hops, post-call equivalence, and a
+  5-byte query whose uncovered byte remains an explicit Unknown. A follow-up residual-target query also requires an
+  explicit Unknown beside the known fragment route. The paired
+  [interprocedural report](reports/interprocedural/CallsiteNestedStackAddressTranslationComposesPartialByteFragments.md)
+  records the observed fragment map and traverses through the relay to the writer.
 - [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
   ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
 - [simple_class_recovery/](simple_class_recovery/) is a test-only applied analysis example. It owns the illustrative
