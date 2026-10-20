@@ -1333,6 +1333,8 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             identity.component("stack-frame");
             identity.component(model.functions[*region.function_scope].function_anchor);
             identity.integer(region.lifetime_epoch);
+            if (group.stack_activation_ambiguous)
+                identity.component("recursive-stack-activation-identity-unknown");
         } else {
             // Malformed or partial origins do not acquire a fabricated unique region; they join Unknown.
             region.kind = SemanticAbstractRegionKind::unknown_external;
@@ -2332,6 +2334,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                                  ? static_cast<std::uint64_t>(*group.origin->function_scope) + 1U
                                  : 0U);
         }
+        if (group.stack_activation_ambiguous)
+            identity.component("recursive-stack-activation-identity-unknown");
         identity.integer(group.memory_state_fact_indexes.size());
         for (const auto fact : group.memory_state_fact_indexes)
             identity.integer(fact);
@@ -7277,6 +7281,7 @@ public:
         std::set<std::pair<std::uint32_t, GlobalDfgId>> lifetime_history_ambiguous_operations;
         std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_lifetime_frontiers;
         std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_ambiguous_lifetime_frontiers;
+        std::set<std::uint32_t> emitted_recursive_activation_frontiers;
         std::uint64_t possible_lifetime_boundary_count{};
         using FunctionEntryKey = std::pair<std::string, std::uint64_t>;
         std::map<FunctionEntryKey, std::vector<std::uint32_t>> function_indexes_by_entry;
@@ -7327,6 +7332,82 @@ public:
             for (const auto callee : callees)
                 direct_callers[callee].push_back(caller);
         }
+
+        // A function-scoped stack coordinate is not a dynamic activation identity. Find direct-recursion SCCs with
+        // iterative Kosaraju passes so a long call chain cannot consume the host stack or turn one static frame into
+        // a must-alias claim across recursive invocations.
+        telemetry::Span recursive_activation_span{
+            "class_recovery.classify_recursive_stack_activations", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery"};
+        std::vector<bool> recursive_activation_functions(work.size(), false);
+        std::vector<bool> visited_functions(work.size(), false);
+        std::vector<std::uint32_t> function_finish_order;
+        function_finish_order.reserve(work.size());
+        for (std::uint32_t start = 0U; start < local_direct_callees.size(); ++start) {
+            if (visited_functions[start])
+                continue;
+            std::vector<std::pair<std::uint32_t, std::size_t>> dfs_stack{{start, 0U}};
+            visited_functions[start] = true;
+            while (!dfs_stack.empty()) {
+                auto& [current, next_callee] = dfs_stack.back();
+                const auto& callees = local_direct_callees[current];
+                if (next_callee < callees.size()) {
+                    const auto callee = callees[next_callee++];
+                    if (!visited_functions[callee]) {
+                        visited_functions[callee] = true;
+                        dfs_stack.emplace_back(callee, 0U);
+                    }
+                    continue;
+                }
+                function_finish_order.push_back(current);
+                dfs_stack.pop_back();
+            }
+        }
+        std::ranges::fill(visited_functions, false);
+        std::size_t recursive_function_count{};
+        std::size_t recursive_component_count{};
+        for (auto order = function_finish_order.rbegin(); order != function_finish_order.rend(); ++order) {
+            const auto start = *order;
+            if (visited_functions[start])
+                continue;
+            std::vector<std::uint32_t> component;
+            std::vector<std::uint32_t> pending{start};
+            visited_functions[start] = true;
+            while (!pending.empty()) {
+                const auto current = pending.back();
+                pending.pop_back();
+                component.push_back(current);
+                for (const auto caller : direct_callers[current]) {
+                    if (visited_functions[caller])
+                        continue;
+                    visited_functions[caller] = true;
+                    pending.push_back(caller);
+                }
+            }
+            const bool self_recursive = component.size() == 1U &&
+                std::ranges::find(local_direct_callees[start], start) != local_direct_callees[start].end();
+            if (component.size() == 1U && !self_recursive)
+                continue;
+            ++recursive_component_count;
+            recursive_function_count += component.size();
+            for (const auto function_index : component)
+                recursive_activation_functions[function_index] = true;
+        }
+        recursive_activation_span.attribute(
+            "class_recovery.recursive_call_component_count",
+            static_cast<std::int64_t>(recursive_component_count));
+        recursive_activation_span.attribute(
+            "class_recovery.recursive_function_count",
+            static_cast<std::int64_t>(recursive_function_count));
+        recursive_activation_span.result(recursive_function_count == 0U ? "none" : "classified");
+        telemetry::log_required(
+            recursive_function_count == 0U ? telemetry::Severity::debug : telemetry::Severity::info,
+            "class_recovery", "Recursive stack-frame activation certainty classified",
+            std::array{telemetry::Field{"recursive_component_count",
+                                       static_cast<std::int64_t>(recursive_component_count)},
+                       telemetry::Field{"recursive_function_count",
+                                        static_cast<std::int64_t>(recursive_function_count)}});
+
         for (std::uint32_t function_index = 0U; function_index < function_may_end_object_lifetime.size();
              ++function_index) {
             if (!function_may_end_object_lifetime[function_index])
@@ -8309,10 +8390,24 @@ public:
                                 SemanticObjectOriginKind::stack_frame, std::nullopt, item.function_index,
                                 address.may_preserved_register_relation ? SemanticEvidenceStrength::may
                                                                       : SemanticEvidenceStrength::must};
+                            local_group.stack_activation_ambiguous =
+                                recursive_activation_functions[item.function_index];
                         }
                         model->object_groups.push_back(std::move(local_group));
                         object = object_groups_by_root.emplace(root_key, object_id).first;
                     }
+                }
+                if (model->object_groups[object->second].stack_activation_ambiguous &&
+                    emitted_recursive_activation_frontiers.insert(object->second).second) {
+                    // The static function frame remains a useful layout owner, but its recursive instances may have
+                    // different runtime stack bases and must not prove one physical alias relation.
+                    model->complete = false;
+                    model->object_groups[object->second].incomplete = true;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "recursive_stack_activation_identity_unknown", operation_occurrence->second,
+                        object->second,
+                        "This stack view belongs to a recursive call-graph component. Its function-relative frame "
+                        "coordinates are reusable evidence, but the model does not identify one dynamic activation."});
                 }
                 if (address.opaque_root) {
                     // The field offset is exact relative to this computed pointer value, but its containing object
@@ -12249,6 +12344,10 @@ public:
                        static_cast<std::int64_t>(model->machine_data_snapshot_version));
         span.attribute("class_recovery.field_count", static_cast<std::int64_t>(model->fields.size()));
         span.attribute("class_recovery.object_group_count", static_cast<std::int64_t>(model->object_groups.size()));
+        const auto recursive_stack_view_count = std::ranges::count_if(
+            model->object_groups, &SemanticObjectGroup::stack_activation_ambiguous);
+        span.attribute("class_recovery.recursive_stack_view_count",
+                       static_cast<std::int64_t>(recursive_stack_view_count));
         span.attribute("class_recovery.memory_state_fact_count",
                        static_cast<std::int64_t>(model->memory_state_facts.size()));
         // Count durable source paths separately so operators can distinguish contextual STORE alternatives from
@@ -13079,6 +13178,7 @@ public:
         view.root_occurrences = group.root_occurrences;
         view.related_object_groups = group.related_object_groups;
         view.incomplete = group.incomplete;
+        view.stack_activation_ambiguous = group.stack_activation_ambiguous;
         view.observed_layout_shape = group.observed_layout_shape;
         view.origin = group.origin;
         view.abstract_region = group.abstract_region;
@@ -13601,11 +13701,30 @@ public:
             }
             result.reason = "field_owner_route_is_not_must";
         }
+        const bool recursive_stack_activation_pair =
+            left_group.stack_activation_ambiguous && right_group.stack_activation_ambiguous &&
+            left_group.origin && right_group.origin &&
+            left_group.origin->kind == SemanticObjectOriginKind::stack_frame &&
+            right_group.origin->kind == SemanticObjectOriginKind::stack_frame &&
+            left_group.origin->function_scope == right_group.origin->function_scope &&
+            left_group.lifetime_epoch == right_group.lifetime_epoch;
+        if (recursive_stack_activation_pair && exact_coordinates &&
+            result.kind != SemanticMemoryAliasKind::unknown) {
+            // Equal offsets describe one function-relative frame layout, not one dynamic activation; another
+            // recursive frame can occupy a different absolute range, so even candidate-relative disjointness is
+            // not a universal NoAlias proof without an activation token.
+            result.kind = SemanticMemoryAliasKind::may_alias;
+            result.overlap_bits.reset();
+            result.reason = "recursive_stack_activation_identity_unknown";
+        }
         result.complete = exact_coordinates && !symbolic_address && !left_group.incomplete &&
-                          !right_group.incomplete && field_strength == SemanticEvidenceStrength::must;
+                          !right_group.incomplete && field_strength == SemanticEvidenceStrength::must &&
+                          !recursive_stack_activation_pair;
         span.attribute("class_recovery.memory_alias_kind", static_cast<std::int64_t>(std::to_underlying(result.kind)));
         span.attribute("class_recovery.memory_alias_complete", result.complete);
         span.attribute("class_recovery.memory_alias_same_owner", left.owner_group == right.owner_group);
+        span.attribute("class_recovery.memory_alias_recursive_stack_activation",
+                       recursive_stack_activation_pair);
         span.result(result.complete ? "complete" : "partial");
         return result;
     }

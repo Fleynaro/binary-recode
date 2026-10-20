@@ -10,7 +10,8 @@ Continue the user's authorized full implementation of the Program Semantic Model
 - 2026-10-20 03:02 UTC (approx.): Review confirmed that memory invocation routes preserve caller guards as text and call-argument relation indexes, but have no direct link to the typed caller CFG context containing predicate operands and edge identities. Selected callsite-context binding for each retained memory-route hop.
 - During investigation: an initial attempt to infer context through `call_argument` relations failed on transit-only routes with no such relation. The implementation now builds contexts only for exact CALL occurrences referenced by retained memory routes.
 - During validation: focused tests exposed and corrected an overly strong test assumption that an unconditional function has no guard-alternative row; its row can instead be a complete empty-predicate path.
-- 2026-10-20 08:50 UTC: Focused memory-route tests, complete Class Recovery REWRITE, and complete Class Recovery VERIFY all passed. Final diff review is underway before checkpoint commit.
+- 2026-10-20 08:50 UTC: Focused memory-route tests, complete Class Recovery REWRITE, and complete Class Recovery VERIFY all passed.
+- 2026-10-20 08:51 UTC: Reviewed the staged diff, confirmed `git diff --cached --check` passed, and committed the verified slice as `8f129854` (`Persist typed caller contexts on memory routes`).
 
 ## Implementation Details
 
@@ -53,4 +54,4 @@ Continue the user's authorized full implementation of the Program Semantic Model
 
 - Completed this bounded P4/G07 slice: every retained exact memory-route CALL hop can link to typed caller CFG predicates where available, that link is durable and validated, reports expose it, and the full Class Recovery VERIFY suite passes.
 - Remaining P4/G07 work is substantial: caller-predicate substitution into callee-local facts, general byte/bit memory epochs, alias-driven strong/weak updates, activation-qualified stack regions, lifetime modeling, and broader volatile/atomic/opaque-call effect coverage. This checkpoint does not claim those requirements are complete.
-- Next: commit the verified slice, then continue with a concrete alias/epoch or call-effect boundary from P4/G07. The overall Program Semantic Model goal remains active.
+- The verified slice is checkpointed at `8f129854`. The overall Program Semantic Model goal remains active and work is continuing in a new bounded P4/G07 slice.

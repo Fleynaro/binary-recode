@@ -167,8 +167,9 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v37 while
-retaining read compatibility with schemas v2-v37. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v38 while
+retaining read compatibility with schemas v2-v38. Schema v38 persists recursive stack-frame activation ambiguity so
+static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported

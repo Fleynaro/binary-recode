@@ -2146,3 +2146,17 @@ text and emits an explicit frontier. Schema v37 persists the optional handle, an
 renders the typed context beside each guard. This closes callsite-context lookup for retained memory routes only; it
 does not substitute caller predicates into callee-local facts or implement general memory epochs, alias updates,
 lifetimes, activation-qualified stack regions, or opaque-call clobbers.
+
+2026-10-20 continuation: Class Recovery schema v38 now marks stack-frame object views whose functions belong to a
+statically proven recursive call-graph component. The service uses iterative Kosaraju passes over known direct calls,
+so self recursion and mutual recursion are found without host recursion. Recursive frame coordinates remain useful
+for field/layout evidence, but `query_memory_alias` returns MAY with no overlap map whenever exact function-relative
+coordinates could otherwise be mistaken for one physical dynamic activation. This also blocks candidate-relative
+NoAlias across different offsets, because separate recursive frames may have distinct absolute bases. An explicit
+frontier and aggregate OpenTelemetry span/log counters expose the ambiguity; public group views and durable snapshots
+retain the marker. `RecursiveStackFramesKeepAliasCertaintyOpen` checks self recursion, a two-function SCC, and an
+acyclic control with same-slot and adjacent-slot queries; paired semantic and raw Global DFG reports pass VERIFY and
+Mermaid validation. Snapshot migration fixtures now remove the v38 marker before rewriting the root schema, then
+re-find the shifted schema position after the property deletion. This closes only static recursion detection for known
+direct calls; indirect recursion, runtime activation tokens, cross-thread stack identity, general lifetime effects,
+and broader P4/G07 memory modeling remain open.

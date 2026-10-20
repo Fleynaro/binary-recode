@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 37U},
+    Json root{{"schema", 38U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -718,6 +718,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                      {"memory_state_facts", object.memory_state_fact_indexes},
                      {"abstract_region", object.abstract_region ? Json(*object.abstract_region) : Json(nullptr)},
                      {"lifetime_epoch", object.lifetime_epoch},
+                     {"stack_activation_ambiguous", object.stack_activation_ambiguous},
                      {"incomplete", object.incomplete},
                      {"observed_layout_shape", object.observed_layout_shape
                           ? Json(*object.observed_layout_shape) : Json(nullptr)},
@@ -1493,6 +1494,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid storage origin"));
         }
+        if (object.stack_activation_ambiguous &&
+            (!object.origin || object.origin->kind != SemanticObjectOriginKind::stack_frame))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Recursive activation ambiguity is valid only for a stack-frame object view"));
     }
     for (const auto& fact : model.points_to_facts) {
         if (fact.pointer_occurrence >= model.occurrences.size() ||
@@ -2318,7 +2324,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 30U && root.value("schema", 0U) != 31U &&
                                   root.value("schema", 0U) != 32U && root.value("schema", 0U) != 33U &&
                                   root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
-                                  root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U))
+                                  root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
+                                  root.value("schema", 0U) != 38U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2727,6 +2734,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 object.abstract_region = *region;
                 object.lifetime_epoch = row.at("lifetime_epoch").get<std::uint32_t>();
             }
+            if (schema >= 38U)
+                object.stack_activation_ambiguous = row.at("stack_activation_ambiguous").get<bool>();
             model.object_groups.push_back(std::move(object));
         }
         for (const auto& row : root.at("fields")) {

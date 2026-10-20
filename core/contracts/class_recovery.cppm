@@ -1128,6 +1128,9 @@ struct SemanticObjectGroup final {
     std::vector<std::uint32_t> related_object_groups;
     /// Whether the group has a field, alias, root, or context frontier.
     bool incomplete{};
+    /// True when this function belongs to a proven recursive call-graph component, so this abstract stack frame may
+    /// represent multiple dynamic activations and equal frame-relative offsets cannot establish must-alias.
+    bool stack_activation_ambiguous{};
     /// Observed layout-shape candidate; this is compatibility evidence and never proves SameType.
     std::optional<std::uint32_t> observed_layout_shape;
     /// Explicit storage origin when its address space or frame root is supported by machine facts.
@@ -2316,6 +2319,8 @@ struct SemanticObjectGroupView final {
     std::vector<std::uint32_t> related_object_groups;
     /// Whether the view retains unresolved owner, field, or context dependencies.
     bool incomplete{};
+    /// True when a recursive call component can reuse this abstract stack frame across dynamic activations.
+    bool stack_activation_ambiguous{};
     /// Observed layout-shape candidate, if the view has at least one machine field observation.
     std::optional<std::uint32_t> observed_layout_shape;
     /// Machine-supported storage origin; absent when the root region or lifetime is not established.

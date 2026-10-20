@@ -74,6 +74,61 @@ namespace telemetry = recode::runtime::telemetry;
     return effects;
 }
 
+/// Builds repeated RSP-relative reads with an optional known call that can re-enter the same stack-frame summary.
+/// @param entry Function code entry that scopes the frame's Low P-code values and operation addresses.
+/// @param function_name Stable function label used by the machine-only report and durable function identity.
+/// @param direct_callee Entry address of a statically known recursive callee, or no value for an acyclic control.
+/// @param profile Established ABI used to identify the entry stack pointer and call-preserved state.
+/// @param effects Machine contract describing the stack pointer and entry-frame coordinate system.
+/// @return Function with two reads of one local slot and a third read from the adjacent slot.
+[[nodiscard]] GlobalDfgFunctionInput recursive_stack_alias_fixture(
+    std::uint64_t entry, std::string function_name, std::optional<std::uint64_t> direct_callee,
+    const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const auto frame_slot = storage("unique", entry + 0x100U, 8U);
+    const auto adjacent_slot = storage("unique", entry + 0x108U, 8U);
+    const auto first_value = storage("unique", entry + 0x110U, 8U);
+    const auto second_value = storage("unique", entry + 0x118U, 8U);
+    const auto adjacent_value = storage("unique", entry + 0x120U, 8U);
+    std::vector<recode::core::Instruction> instructions{
+        one_operation_instruction(function_name, "ram", entry,
+            operation(PcodeOpcode::int_sub, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, frame_slot,
+                      {storage("register", 0x20U, 8U), storage("const", 0x20U, 8U)})),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::load, first_value,
+                      {storage("const", 1U, 8U), frame_slot}, memory_space("ram"))),
+    };
+    if (direct_callee) {
+        instructions.push_back(one_operation_instruction(function_name, "ram", entry + 3U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", *direct_callee, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, *direct_callee}, std::nullopt, true, false}));
+    } else {
+        // Keep the acyclic control's instruction addresses contiguous without introducing a memory access.
+        instructions.push_back(one_operation_instruction(function_name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, storage("unique", entry + 0x128U, 8U),
+                      {storage("const", 0U, 8U)})));
+    }
+    instructions.push_back(one_operation_instruction(function_name, "ram", entry + 4U,
+        operation(PcodeOpcode::load, second_value,
+                  {storage("const", 1U, 8U), frame_slot}, memory_space("ram"))));
+    instructions.push_back(one_operation_instruction(function_name, "ram", entry + 5U,
+        operation(PcodeOpcode::int_add, adjacent_slot, {frame_slot, storage("const", 0x08U, 8U)})));
+    instructions.push_back(one_operation_instruction(function_name, "ram", entry + 6U,
+        operation(PcodeOpcode::load, adjacent_value,
+                  {storage("const", 1U, 8U), adjacent_slot}, memory_space("ram"))));
+    instructions.push_back(one_operation_instruction(function_name, "ram", entry + 7U,
+        operation(PcodeOpcode::int_add, storage("register", 0x20U, 8U),
+                  {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})));
+    instructions.push_back(one_operation_instruction(function_name, "ram", entry + 8U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()));
+    auto input = function_input(function_name, "ram", entry, std::move(instructions), effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
 /// Reuses one RSP-relative slot on both sides of a direct call with no installed body or effect summary.
 /// @param entry Function code entry that scopes the Low P-code temporaries and operation addresses.
 /// @param profile Established calling convention attached to the graph for stable ABI interpretation.
@@ -593,6 +648,253 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
         return (span.name == "class_recovery.query_points_to_facts" ||
                 span.name == "class_recovery.query_escape_facts") && span.outcome == "ok";
     })) << "Both public PointsTo and Escape queries are observable service boundaries.";
+}
+
+/// Verifies recursive stack-frame summaries never turn relative coordinates into a must-alias proof.
+/// Direct self recursion and a mutual-recursion SCC must be detected, while an acyclic frame retains exact alias
+/// and disjointness results. The paired report shows all four machine graphs and the query-time alias outcomes.
+TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpen) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t self_entry = 0xA21400U;
+    constexpr std::uint64_t mutual_a_entry = 0xA21500U;
+    constexpr std::uint64_t mutual_b_entry = 0xA21600U;
+    constexpr std::uint64_t acyclic_entry = 0xA21700U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto effects = stack_effects(profile);
+    std::vector<GlobalDfgFunctionInput> inputs{
+        recursive_stack_alias_fixture(self_entry, "self_recursive_stack", self_entry, profile, effects),
+        recursive_stack_alias_fixture(mutual_a_entry, "mutual_stack_A", mutual_b_entry, profile, effects),
+        recursive_stack_alias_fixture(mutual_b_entry, "mutual_stack_B", mutual_a_entry, profile, effects),
+        recursive_stack_alias_fixture(acyclic_entry, "acyclic_stack", std::nullopt, profile, effects),
+    };
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    for (std::size_t index = 0U; index < graph_batch->size(); ++index) {
+        ASSERT_TRUE((*graph_batch)[index]);
+        EXPECT_EQ((*graph_batch)[index]->memory_accesses.size(), 3U)
+            << "Every fixture must expose two reads from one slot and one read from its adjacent slot.";
+    }
+    ASSERT_EQ((*graph_batch)[0]->call_boundaries.size(), 1U);
+    EXPECT_EQ((*graph_batch)[0]->call_boundaries.front().direct_target,
+              std::optional<std::uint64_t>{self_entry});
+    ASSERT_EQ((*graph_batch)[1]->call_boundaries.size(), 1U);
+    EXPECT_EQ((*graph_batch)[1]->call_boundaries.front().direct_target,
+              std::optional<std::uint64_t>{mutual_b_entry});
+    ASSERT_EQ((*graph_batch)[2]->call_boundaries.size(), 1U);
+    EXPECT_EQ((*graph_batch)[2]->call_boundaries.front().direct_target,
+              std::optional<std::uint64_t>{mutual_a_entry});
+    EXPECT_TRUE((*graph_batch)[3]->call_boundaries.empty());
+
+    const auto model_result = semantic_service->build(*global_dfg, "recursive-stack-alias-certainty-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves one exact machine LOAD address to the field-row handle used by the public alias query.
+    /// @param fixture_index Index of the function in the ordered fixture and graph batches.
+    /// @param instruction_offset Exact instruction address containing the one-operation LOAD.
+    /// @return Field-row index, or no value if graph or semantic construction omitted that access.
+    const auto field_index_for = [&](std::size_t fixture_index,
+                                     std::uint64_t instruction_offset) -> std::optional<std::uint32_t> {
+        const auto& graph = *(*graph_batch)[fixture_index];
+        const auto operation_record = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& item) {
+            return item.instruction_address.offset == instruction_offset &&
+                   item.low_pcode.opcode == PcodeOpcode::load;
+        });
+        if (operation_record == graph.operations.end())
+            return std::nullopt;
+        const auto function = std::ranges::find(model.functions, inputs[fixture_index].function.key,
+                                                &SemanticFunctionManifest::function);
+        if (function == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+            return item.kind == SemanticNodeKind::operation && item.function_index == function_index &&
+                   item.local_id == operation_record->id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        const auto occurrence_index = static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+        const auto field = std::ranges::find(model.fields, occurrence_index,
+                                             &SemanticFieldObservation::operation_occurrence);
+        if (field == model.fields.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(field - model.fields.begin());
+    };
+    const auto self_first = field_index_for(0U, self_entry + 2U);
+    const auto self_second = field_index_for(0U, self_entry + 4U);
+    const auto self_adjacent = field_index_for(0U, self_entry + 6U);
+    const auto acyclic_first = field_index_for(3U, acyclic_entry + 2U);
+    const auto acyclic_second = field_index_for(3U, acyclic_entry + 4U);
+    const auto acyclic_adjacent = field_index_for(3U, acyclic_entry + 6U);
+    ASSERT_TRUE(self_first);
+    ASSERT_TRUE(self_second);
+    ASSERT_TRUE(self_adjacent);
+    ASSERT_TRUE(acyclic_first);
+    ASSERT_TRUE(acyclic_second);
+    ASSERT_TRUE(acyclic_adjacent);
+    ASSERT_EQ(model.fields[*self_first].owner_group, model.fields[*self_second].owner_group);
+    ASSERT_EQ(model.fields[*self_first].owner_group, model.fields[*self_adjacent].owner_group);
+    ASSERT_EQ(model.fields[*acyclic_first].owner_group, model.fields[*acyclic_second].owner_group);
+    ASSERT_EQ(model.fields[*acyclic_first].owner_group, model.fields[*acyclic_adjacent].owner_group);
+
+    const auto recursive_same_slot = semantic_service->query_memory_alias(model, *self_first, *self_second);
+    ASSERT_TRUE(recursive_same_slot) << recursive_same_slot.error().message;
+    EXPECT_EQ(recursive_same_slot->kind, SemanticMemoryAliasKind::may_alias);
+    EXPECT_FALSE(recursive_same_slot->complete);
+    EXPECT_FALSE(recursive_same_slot->overlap_bits);
+    EXPECT_EQ(recursive_same_slot->reason, "recursive_stack_activation_identity_unknown");
+    const auto recursive_different_slots = semantic_service->query_memory_alias(model, *self_first, *self_adjacent);
+    ASSERT_TRUE(recursive_different_slots) << recursive_different_slots.error().message;
+    EXPECT_EQ(recursive_different_slots->kind, SemanticMemoryAliasKind::may_alias)
+        << "Different offsets in separate recursive activations can overlap when frame bases differ.";
+    EXPECT_FALSE(recursive_different_slots->complete);
+
+    const auto acyclic_same_slot = semantic_service->query_memory_alias(model, *acyclic_first, *acyclic_second);
+    ASSERT_TRUE(acyclic_same_slot) << acyclic_same_slot.error().message;
+    EXPECT_EQ(acyclic_same_slot->kind, SemanticMemoryAliasKind::must_alias);
+    EXPECT_TRUE(acyclic_same_slot->complete);
+    const auto acyclic_different_slots = semantic_service->query_memory_alias(model, *acyclic_first, *acyclic_adjacent);
+    ASSERT_TRUE(acyclic_different_slots) << acyclic_different_slots.error().message;
+    EXPECT_EQ(acyclic_different_slots->kind, SemanticMemoryAliasKind::no_alias);
+    EXPECT_TRUE(acyclic_different_slots->complete);
+
+    /// Finds the stack view scoped to one machine function and validates that the recursive SCC marker is durable.
+    /// @param fixture_index Index of the corresponding input in the model manifest.
+    /// @return Candidate stack-frame group, or no value when no stack origin was recovered.
+    const auto stack_view_for = [&](std::size_t fixture_index) -> const SemanticObjectGroup* {
+        const auto function = std::ranges::find(model.functions, inputs[fixture_index].function.key,
+                                                &SemanticFunctionManifest::function);
+        if (function == model.functions.end())
+            return nullptr;
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto view = std::ranges::find_if(model.object_groups, [&](const SemanticObjectGroup& group) {
+            return group.origin && group.origin->kind == SemanticObjectOriginKind::stack_frame &&
+                   group.origin->function_scope == function_index;
+        });
+        return view == model.object_groups.end() ? nullptr : &*view;
+    };
+    for (std::size_t recursive_index = 0U; recursive_index < 3U; ++recursive_index) {
+        const auto* view = stack_view_for(recursive_index);
+        ASSERT_NE(view, nullptr) << inputs[recursive_index].function.name;
+        EXPECT_TRUE(view->stack_activation_ambiguous) << inputs[recursive_index].function.name;
+        EXPECT_TRUE(view->incomplete) << inputs[recursive_index].function.name;
+    }
+    const auto* acyclic_view = stack_view_for(3U);
+    ASSERT_NE(acyclic_view, nullptr);
+    EXPECT_FALSE(acyclic_view->stack_activation_ambiguous);
+    const auto recursive_group_view = semantic_service->get_group(
+        model, model.fields[*self_first].owner_group);
+    ASSERT_TRUE(recursive_group_view) << recursive_group_view.error().message;
+    EXPECT_TRUE(recursive_group_view->stack_activation_ambiguous)
+        << "Public object-group queries must expose the same activation caveat as the durable model row.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "recursive_stack_activation_identity_unknown" &&
+               frontier.object_group == model.fields[*self_first].owner_group;
+    }));
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":38"), std::string::npos);
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_LT(model.fields[*self_first].owner_group, (*decoded)->object_groups.size());
+    EXPECT_TRUE((*decoded)->object_groups[model.fields[*self_first].owner_group].stack_activation_ambiguous);
+    const auto decoded_alias = semantic_service->query_memory_alias(
+        **decoded, *self_first, *self_second);
+    ASSERT_TRUE(decoded_alias) << decoded_alias.error().message;
+    EXPECT_EQ(decoded_alias->kind, SemanticMemoryAliasKind::may_alias);
+    EXPECT_EQ(decoded_alias->reason, "recursive_stack_activation_identity_unknown");
+
+    const auto recursive_span = std::ranges::find(
+        spans.spans(), "class_recovery.classify_recursive_stack_activations", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(recursive_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(recursive_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.recursive_call_component_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 2;
+    })) << "The iterative SCC pass must distinguish self recursion from one two-function component.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_memory_alias" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_alias_recursive_stack_activation" &&
+                          std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+               });
+    })) << "The public alias-query span must report when recursion prevented an exact answer.";
+
+    const auto graph = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(graph, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(graph->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.recursive_stack_view_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) >= 3;
+    }));
+
+    const auto alias_kind_name = [](SemanticMemoryAliasKind kind) -> std::string_view {
+        switch (kind) {
+            case SemanticMemoryAliasKind::no_alias: return "no_alias";
+            case SemanticMemoryAliasKind::must_alias: return "must_alias";
+            case SemanticMemoryAliasKind::must_overlap: return "must_overlap";
+            case SemanticMemoryAliasKind::may_alias: return "may_alias";
+            case SemanticMemoryAliasKind::unknown: return "unknown";
+        }
+        return "unknown";
+    };
+    const std::string alias_report = std::format(
+        "\n## Stack alias query outcomes\n\n"
+        "These results come from the public alias query over field rows in this persisted model. Recursive frame "
+        "coordinates remain useful layout evidence, but are not dynamic activation identities.\n\n"
+        "| Comparison | Result | Complete | Reason |\n|---|---|---|---|\n"
+        "| self-recursive: same slot before/after recursive call | {} | {} | `{}` |\n"
+        "| self-recursive: slot versus adjacent slot | {} | {} | `{}` |\n"
+        "| acyclic: same slot across reads | {} | {} | `{}` |\n"
+        "| acyclic: slot versus adjacent slot | {} | {} | `{}` |\n",
+        alias_kind_name(recursive_same_slot->kind), recursive_same_slot->complete ? "yes" : "no",
+        recursive_same_slot->reason, alias_kind_name(recursive_different_slots->kind),
+        recursive_different_slots->complete ? "yes" : "no", recursive_different_slots->reason,
+        alias_kind_name(acyclic_same_slot->kind), acyclic_same_slot->complete ? "yes" : "no",
+        acyclic_same_slot->reason, alias_kind_name(acyclic_different_slots->kind),
+        acyclic_different_slots->complete ? "yes" : "no", acyclic_different_slots->reason);
+    std::vector<SemanticReportFunction> report_functions;
+    const std::array<std::string, 4> sketches{
+        "struct Frame { unsigned long long slot; unsigned long long adjacent; };\n"
+        "void self_recursive_stack(void) { Frame local; observe(local.slot); self_recursive_stack(); "
+        "observe(local.slot); observe(local.adjacent); }",
+        "struct FrameA { unsigned long long slot; unsigned long long adjacent; };\n"
+        "void mutual_stack_A(void); void mutual_stack_B(void);\n"
+        "void mutual_stack_A(void) { FrameA local; observe(local.slot); mutual_stack_B(); "
+        "observe(local.slot); observe(local.adjacent); }",
+        "struct FrameB { unsigned long long slot; unsigned long long adjacent; };\n"
+        "void mutual_stack_A(void); void mutual_stack_B(void);\n"
+        "void mutual_stack_B(void) { FrameB local; observe(local.slot); mutual_stack_A(); "
+        "observe(local.slot); observe(local.adjacent); }",
+        "struct Frame { unsigned long long slot; unsigned long long adjacent; };\n"
+        "void acyclic_stack(void) { Frame local; observe(local.slot); observe(local.slot); "
+        "observe(local.adjacent); }",
+    };
+    for (std::size_t index = 0U; index < inputs.size(); ++index)
+        report_functions.push_back(SemanticReportFunction{inputs[index], (*graph_batch)[index], sketches[index]});
+    verify_semantic_reports(
+        *global_dfg, "RecursiveStackFramesKeepAliasCertaintyOpen",
+        "A self-recursive function and a mutually recursive pair each access function-relative stack slots. The same "
+        "static offset and distinct offsets across recursive activations cannot prove must-alias or no-alias because "
+        "the dynamic stack-frame bases are not identified. An acyclic control retains exact results.",
+        report_functions, model,
+        {"The call-graph SCC analysis marks self and mutual recursion without host-stack recursion.",
+         "Recursive stack views retain their field evidence and an explicit activation-identity frontier.",
+         "The acyclic frame still proves equal-slot alias and adjacent-slot disjointness."},
+        {"Recursive field-relative offsets remain queryable and can support layout analysis."},
+        {"Recursive activation-relative coordinates prove must_alias across invocations.",
+         "Different relative offsets in distinct recursive activations prove no_alias.",
+         "The ambiguity marker is applied to acyclic stack frames."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, false, alias_report);
 }
 
 } // namespace recode::services::class_recovery::lifetime_integration_tests

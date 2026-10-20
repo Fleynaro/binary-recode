@@ -1,0 +1,56 @@
+# Recursive Stack-Frame Alias Certainty
+
+## Task Statement
+
+Continue the user's authorized full implementation of the Program Semantic Model and Class Recovery service described in [`todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md), with the supplied [`RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md`](../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) as an acceptance basis. The full objective includes automatic whole-program analysis from Global DFG alone, compact durable semantic indexing, contextual class/type/tag evidence, bit-range and memory flow, interprocedural dispatch and alias reasoning, observability, and all required unit, integration, stress, snapshot, and scale validation.
+
+For this continuation, address one concrete P4/G07 soundness gap: recursive and mutually recursive functions currently share a function-scoped stack-frame abstraction, so equal relative offsets can be mistaken for must-alias even though different dynamic activations may occupy distinct stack frames. Detect statically proven recursive call-graph components without host recursion, persist an explicit activation-ambiguity marker on affected stack regions, and make memory-alias queries retain conservative MAY/unknown results instead of proving exact alias from a shared static frame. Add focused regression coverage and reviewed semantic/raw Markdown reports, preserve evidence and explicit uncertainty, add OpenTelemetry coverage where the service boundary changes, update module/design documentation, run the relevant Class Recovery validation, checkpoint the verified slice in Git, and continue the broader goal rather than treating this slice as completion.
+
+## Execution Timeline
+
+- 2026-10-20 08:53:04 UTC: Started this continuation after checkpoint `8f129854`; selected recursive stack-frame alias certainty as a concrete open P4/G07 boundary.
+- 2026-10-20, first implementation pass: Added iterative strongly connected component classification for known direct calls, marked recursive stack views, downgraded alias certainty, and added the self-recursive/mutually recursive/acyclic integration fixture with paired reports. Focused REWRITE and VERIFY runs passed; the generated Mermaid diagrams parsed.
+- 2026-10-20, full-suite follow-up: The first full Class Recovery VERIFY exposed 12 older-snapshot migration failures. Investigation isolated a stale byte offset in the schema-v38-to-v37 fixture migration: deleting object-group fields before replacing the root schema shifted the saved string position. Recomputed the marker after deletion and removed temporary diagnostics.
+- 2026-10-20 09:14 UTC: Full `class_recovery` VERIFY passed, including all 150 GoogleTests and Mermaid validation of 4,500 diagrams across 618 reports.
+- 2026-10-20 09:15 UTC: Updated the design continuation, reviewed the final diff, and prepared the verified recursive-stack slice for checkpoint commit. The parent Program Semantic Model goal remains active.
+
+## Implementation Details
+
+- Added `SemanticObjectGroup::stack_activation_ambiguous` and the corresponding public `SemanticObjectGroupView` property in [`core/contracts/class_recovery.cppm`](../core/contracts/class_recovery.cppm). It distinguishes useful function-relative layout evidence from a dynamic stack-frame identity guarantee.
+- Added an iterative Kosaraju pass in [`class_recovery_service.cppm`](../services/class-recovery/src/class_recovery_service.cppm) over known direct-call edges. Self-recursive functions and mutual-recursion components mark their local stack views, emit one explicit activation-identity frontier per view, and contribute bounded span attributes and a structured lifecycle log. Alias queries retain MAY/unknown results and clear candidate-relative overlap maps when exact stack coordinates could otherwise prove alias or disjointness. Public group queries expose the persisted marker.
+- Bumped the value-only snapshot codec to schema v38 in [`semantic_snapshot_codec.cppm`](../services/class-recovery/src/semantic_snapshot_codec.cppm). The marker round-trips and is validated as stack-frame-only metadata; schemas v2-v37 continue to decode with the marker defaulting to false.
+- Added `ClassRecoveryLifetimeIntegration.RecursiveStackFramesKeepAliasCertaintyOpen` and its fixture in [`class_recovery_lifetime_integration_tests.cppm`](../services/class-recovery/tests/class_recovery_lifetime_integration_tests.cppm). It covers self recursion, a two-function A-to-B-to-A SCC, repeated and adjacent RSP-relative reads, an acyclic control, alias answers, frontier and public-view behavior, snapshot round-trip, span attributes, and paired semantic/raw DFG reports.
+- Updated the snapshot migration fixture in [`class_recovery_tests.cppm`](../services/class-recovery/tests/class_recovery_tests.cppm). It now removes the v38 field and re-finds the shifted root schema marker before changing the version. The final diff also updates current-schema references and the affected report baseline.
+- Updated service/test navigation docs and the design continuation in [`RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md). The continuation explicitly states that indirect recursion, runtime activation tokens, and wider P4/G07 memory modeling remain unresolved.
+- Generated reports: [`semantic report`](../services/class-recovery/tests/reports/semantic_model/RecursiveStackFramesKeepAliasCertaintyOpen.md) and [`raw Global DFG report`](../services/class-recovery/tests/reports/global_dfg/control_flow/RecursiveStackFramesKeepAliasCertaintyOpen.md).
+
+## Problems and Resolutions
+
+- The first full VERIFY failed 12 existing snapshot-migration tests after schema v38 was introduced. The migration helper cached the root schema string offset, deleted fields that occur earlier in the JSON document, and then replaced at the stale offset. This left the document labeled v38 while the required v38 field had been removed. The helper now locates the schema marker again after deletion. The failure was in test-fixture migration, not in the runtime semantic analysis; all existing migrations pass after the fix.
+- A temporary diagnostic build initially failed to compile because the diagnostic tried to concatenate two string-literal pointers. It was corrected for diagnosis, then removed before final validation. No diagnostic behavior remains in the codec.
+- The implemented SCC classification covers statically known direct calls. Indirect recursive cycles and true runtime activation IDs are still unavailable, so those cases remain outside this bounded fix and are recorded as follow-up work.
+
+## Validation
+
+- Passed: `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryLifetimeIntegration.RecursiveStackFramesKeepAliasCertaintyOpen --snapshot-mode=rewrite` (focused test and report generation; paired reports created and Mermaid validation passed; approximately 120 seconds including module rebuild).
+- Passed: `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryLifetimeIntegration.RecursiveStackFramesKeepAliasCertaintyOpen --snapshot-mode=verify` (approximately 135 seconds including module rebuild).
+- Failed before the migration fix: `.\build.bat class_recovery --test --snapshot-mode=verify` (12 of 150 GoogleTests failed at old-schema decode/migration assertions; CTest duration approximately 25 seconds, excluding wrapper setup).
+- Failed diagnostics: one filtered build exposed a temporary diagnostic compile error (about 6 seconds); one filtered run displayed the missing v38 field (about 106 seconds including a broad module rebuild); two subsequent focused runs confirmed the JSON still advertised schema 38 before the root-offset fix (about 25 and 24 seconds). All temporary instrumentation was removed.
+- Passed final: `.\build.bat class_recovery --test --snapshot-mode=verify` (about 120 seconds total including rebuild; `class_recovery_tests` passed all 150 tests in 12.49 seconds; Mermaid validation parsed 4,500 diagrams across 618 Markdown reports in 15.30 seconds; 2/2 CTest entries passed).
+- Passed: `git diff --check` after documentation, migration, and test updates. It exited successfully; Git reported expected LF-to-CRLF notices and one generated Global DFG report's standard blank line at EOF (left intact so the checked-in baseline remains byte-identical to generator output).
+- No full-project test suite, formatter, or static-analysis tool was run; validation was scoped to the affected Class Recovery service and its report validator.
+
+## Performance and Process Reflection
+
+- Wall-clock elapsed time from the recorded task start to final review: approximately 22 minutes 35 seconds (08:53:04 to 09:15:39 UTC).
+- Estimated active investigation/design time: about 8 minutes, including review of stack-region alias logic, recursive call-edge construction, snapshot version gates, and migration helper flow. Estimated editing/docs/report time: about 5 minutes. Build/test waiting accounted for roughly 9 minutes 20 seconds across the focused REWRITE/VERIFY runs, the initial full-suite failure, diagnosis, and final full VERIFY; remaining time was diff/report review.
+- Validation command counts: recursive-stack focused REWRITE once and focused VERIFY once; full Class Recovery VERIFY twice (first failed with 12 migration failures, final passed); the related lifetime migration test was run directly once and through four filtered wrapper attempts while locating the migration defect; `git diff --check` once. The broad final run was necessary because schema v38 touches every snapshot migration path and the recursive alias rule changes query semantics.
+- Retry cost came from initially observing only the generic decoder diagnostic and then adding temporary detail to isolate the stale-position bug. The first temporary diagnostic edit had one compile failure (about 6 seconds); no parallel-agent or worktree conflicts occurred.
+- For similar schema changes, prefer a root-property-aware migration helper that locates its target after every text mutation, and preserve a focused old-schema migration test alongside the new schema round-trip test. This would expose position-shift errors before the full suite.
+
+## Final Outcome
+
+- Completed and verified this bounded P4/G07 slice: recursive call components no longer let static stack-relative coordinates prove must-alias or NoAlias across dynamic activations. The explicit uncertainty survives the public group query and schema-v38 snapshot, with semantic/raw reports and span/log coverage.
+- The schema migration fixture regression is fixed; the full Class Recovery VERIFY passed all 150 GoogleTests plus the Mermaid validator.
+- This does not complete the larger Program Semantic Model goal. Indirect recursion, runtime activation identity, caller-context substitution into callee facts, general memory epochs/lifetimes, alias-driven updates, and broader volatile/atomic/opaque-call effect coverage remain follow-up work.
+- Checkpoint commit: `d6840b9a` (`Keep recursive stack alias certainty conservative`). The overall Program Semantic Model goal remains active and work continues in the next slice.
