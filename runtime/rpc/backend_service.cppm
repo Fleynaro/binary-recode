@@ -561,8 +561,8 @@ private:
                 .validated_snapshot_trace = [this](std::string_view value) {
                     return validated_snapshot_trace(value);
                 },
-                .known_function_signature = [this](const core::FunctionSnapshot& function) {
-                    return source_rpc_.known_function_signature(function);
+                .recoverable_function_signature = [this](const core::FunctionSnapshot& function) {
+                    return source_rpc_.recoverable_function_signature(function);
                 },
                 .instruction_processor_context = [this] { return instruction_processor_context(); },
             }}
@@ -920,15 +920,29 @@ private:
 
     /// Converts one native function into fast metadata for source, listing, and prototype editing views.
     /// @param function Canonical function snapshot to describe.
-    /// @return JSON metadata whose parameter names include active process-local rename overlays and whose unknown ABI
-    /// is represented by an ephemeral zero-parameter void prototype.
+    /// @return JSON metadata whose parameter names include active process-local rename overlays and whose recoverable
+    /// native ABI is available for prototype editing.
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
         telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
         auto result = function_summary(function).object();
-        auto signature = source_rpc_.known_function_signature(function);
-        const bool signature_is_known = signature.has_value();
-        span.attribute("recode.function.signature_status", signature_is_known ? "known" : "default_void");
+        auto signature = function.signature;
+        bool recovery_failed = false;
+        if (!signature) {
+            try {
+                signature = source_rpc_.recoverable_function_signature(function);
+            } catch (const std::exception&) {
+                // Keep metadata usable when native decompilation fails without fabricating an editable ABI.
+                recovery_failed = true;
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Function metadata could not recover its native prototype",
+                               std::array{telemetry::Field{"recode.error.code",
+                                                           std::string{"function_prototype_recovery_failed"}}});
+            }
+        }
+        span.attribute("recode.function.signature_status",
+                       signature ? (function.signature ? "known" : "recovered")
+                                 : recovery_failed ? "recovery_failed" : "unknown");
         // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
@@ -939,9 +953,10 @@ private:
             }
         const std::string function_name = function.name.empty() ? function.key.entity.value() : function.name;
         result.emplace("signature", signature ? function_signature_text(function_name, *signature)
-                                              : "void " + function_name + "()");
+                                              : function.name);
         result.emplace("returnType",
-                       signature ? source_rpc_.type_name_for_id(signature->return_type.value()) : std::string{"void"});
+                       signature ? source_rpc_.type_name_for_id(signature->return_type.value())
+                                 : std::string{"unknown"});
         result.emplace("namespace", function.namespace_name);
         if (signature) {
             result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
@@ -967,19 +982,6 @@ private:
                             {"displayType", source_rpc_.type_name_for_id(parameter.type.value())}}));
             }
             result.emplace("prototype", function_prototype_value(*signature));
-        } else {
-            // Metadata display must stay nonblocking when analysis has no ABI; keep this placeholder out of project
-            // state so it cannot masquerade as an analyzed or user-assigned signature later.
-            result.emplace("prototype", object({{"returnTypeId", "type.void"},
-                                                 {"returnTypeName", "void"},
-                                                 {"parameters", JsonValue::Array{}},
-                                                 {"comment", ""},
-                                                 {"callingConvention", "unknown"},
-                                                 {"compilerSpecId", ""},
-                                                 {"varargs", false},
-                                                 {"noReturn", false},
-                                                 {"inline", false},
-                                                 {"thisCall", false}}));
         }
         result.emplace("parameters", std::move(parameters));
         JsonValue::Array locals;
@@ -991,7 +993,7 @@ private:
         result.emplace("locals", std::move(locals));
         span.attribute("recode.function.metadata.parameter_count",
                        static_cast<std::int64_t>(signature ? signature->parameters.size() : 0U));
-        span.result(signature_is_known ? "known_signature" : "default_void_signature");
+        span.result(signature ? "resolved_signature" : recovery_failed ? "recovery_failed" : "unknown_signature");
         return JsonValue{std::move(result)};
     }
 
@@ -1389,9 +1391,12 @@ private:
             query_state_.instruction_index_by_address.try_emplace(query_state_.instructions[index].key.address, index);
         if (!preserve_source_artifacts) {
             source_state_.repository.clear_artifacts();
+            source_state_.recovered_function_signatures.clear();
             source_state_.materialized_function_ids.clear();
         }
-        source_state_.repository.clear_generated_global_symbols();
+        // Scoped source edits retain the global inventory; full model replacement clears derived state with artifacts.
+        if (!preserve_source_artifacts)
+            source_state_.repository.clear_generated_global_symbols();
         std::size_t next_function = 0;
         for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
              ++instruction_index) {
@@ -1451,6 +1456,7 @@ private:
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
         source_state_.repository.invalidate_function(function_id);
+        source_state_.recovered_function_signatures.erase(std::string{function_id});
         source_state_.materialized_function_ids.erase(std::string{function_id});
     }
 
@@ -1614,6 +1620,7 @@ private:
         listing_state_.breakpoints.clear();
         listing_state_.marker_sequence = 0;
         source_state_.repository.clear_artifacts();
+        source_state_.recovered_function_signatures.clear();
         source_state_.materialized_function_ids.clear();
         source_state_.function_renames.clear();
         source_state_.variable_renames.clear();
@@ -2039,6 +2046,10 @@ private:
             .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
+            .materialize_function_source = [this](std::string_view function_id) {
+                // Interactive signature edits must republish their own source without starting project-wide work.
+                return source_rpc_.refresh_source_entity(object({{"entityId", std::string{function_id}}}));
+            },
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return source_rpc_.type_mutation_result(std::move(id), revision, std::move(affected_type_id));

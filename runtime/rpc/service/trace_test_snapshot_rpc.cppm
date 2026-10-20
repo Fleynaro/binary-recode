@@ -57,8 +57,8 @@ struct TraceTestSnapshotRpcContext final {
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Backend path validator that rejects traces outside the active project's finalized trace catalog.
     std::function<std::filesystem::path(std::string_view)> validated_snapshot_trace;
-    /// Backend ABI helper that returns only known signatures and never decompiles to fill an unknown one.
-    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&)> known_function_signature;
+    /// Backend ABI helper that returns a stored or cached native-decompiler-recovered signature when available.
+    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&)> recoverable_function_signature;
     /// Backend decoder context that selects the processor mode for stale instruction-byte recovery.
     std::function<core::ProcessorContext()> instruction_processor_context;
 };
@@ -167,10 +167,10 @@ private:
         target_query = query->pinned_snapshot();
         if (!target_query)
             throw RpcError{-32001, "The project query could not pin a stable revision for trace snapshot preparation."};
-        const auto resolved_signature = context_.known_function_signature(function);
+        const auto resolved_signature = context_.recoverable_function_signature(function);
         if (!resolved_signature)
             throw RpcError{-32602,
-                           "The function has no analyzed prototype. Refresh its signature before creating tests."};
+                           "The function has no recoverable prototype. Refresh its signature before creating tests."};
         auto signature = *resolved_signature;
         // The decompiler may retain a prototype while leaving its calling convention explicitly unknown. For this
         // Windows PE backend, that missing ABI fact has the same verified x64 default as an absent signature and must
@@ -490,7 +490,8 @@ private:
             if (included_callees.contains(callee_rva))
                 continue;
             // A direct callee can have a rendered/recovered C prototype without an analyzer-persisted signature.
-            auto callee_signature = context_.known_function_signature(*callee).value_or(core::FunctionSignature{});
+            auto callee_signature =
+                context_.recoverable_function_signature(*callee).value_or(core::FunctionSignature{});
             std::vector<snapshot_facts::SnapshotAbiTypeFacts> callee_parameter_types;
             const auto* pdb_member_target = callee_signature.source == "pdb" && callee_signature.this_call
                                                 ? pdb_snapshot_target_for(callee_rva)

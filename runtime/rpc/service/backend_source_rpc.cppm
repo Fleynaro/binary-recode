@@ -1072,6 +1072,17 @@ public:
                 }
             }
         }
+        // Process-local edits apply to retained symbols too, including when their source artifacts have been evicted.
+        for (auto& [symbol_id, symbol] : symbols) {
+            if (const auto rename = context_.source_state.global_renames.find(symbol_id);
+                rename != context_.source_state.global_renames.end())
+                symbol.name = rename->second.second;
+            if (const auto type = context_.source_state.global_type_overrides.find(symbol_id);
+                type != context_.source_state.global_type_overrides.end())
+                symbol.type_id = type->second;
+            else if (symbol.type_id.empty())
+                symbol.type_id = primitive_global_type_id(symbol.size);
+        }
         return symbols;
     }
 
@@ -1703,12 +1714,33 @@ public:
         return signature;
     }
 
-    /// Returns an already stored ABI without making a metadata lookup wait for native decompilation.
-    /// @param function Canonical function snapshot whose known signature is requested.
-    /// @return An analyzed or user-assigned signature, or no value when the function ABI is unknown.
+    /// Resolves a missing canonical ABI through the generated-artifact cache and retains the lightweight parsed result.
+    /// @param function Canonical function snapshot whose editable prototype is requested.
+    /// @return Stored or recovered signature, or no value when native source has no complete prototype.
+    /// @throws RpcError when native source generation cannot be queued or completed.
+    /// @post A completed recovery, including an unparseable or absent prototype, is cached until function invalidation
+    /// or source revision change; thrown failures remain retryable. The generated artifact is available to the next
+    /// source request without repeating its native decompilation while the bounded artifact entry remains resident.
     [[nodiscard]] std::optional<core::FunctionSignature>
-    known_function_signature(const core::FunctionSnapshot& function) const {
-        return function.signature;
+    recoverable_function_signature(const core::FunctionSnapshot& function) const {
+        if (function.signature)
+            return function.signature;
+        const auto function_id = function.key.entity.value();
+        const auto current_source_version = source_version();
+        if (const auto cached = context_.source_state.recovered_function_signatures.find(function_id);
+            cached != context_.source_state.recovered_function_signatures.end() &&
+            cached->second.source_version == current_source_version)
+            return cached->second.signature;
+        // The artifact builder owns source-generation decompilation and stores its output in the bounded LRU. Metadata
+        // can then reuse that same source immediately, while this smaller map retains the ABI after artifact eviction.
+        const auto artifact = generated_function_artifact(function);
+        std::optional<core::FunctionSignature> signature;
+        if (artifact)
+            signature = artifact->signature ? artifact->signature
+                                            : function_signature_for_source(function, artifact->source);
+        context_.source_state.recovered_function_signatures.insert_or_assign(
+            function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+        return signature;
     }
 
     /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
@@ -1946,6 +1978,7 @@ public:
             params, operation,
             source::SourceMutationContext{
                 .facade = context_.project_state.facade,
+                .project_root = context_.project_state.descriptor.rootPath,
                 .project_id = context_.project_state.descriptor.id,
                 .functions = context_.query_state.functions,
                 .variable_renames = context_.source_state.variable_renames,
@@ -1960,6 +1993,7 @@ public:
                 .local_type_signature_overrides = context_.source_state.local_type_signature_overrides,
                 .source_revision = context_.source_state.source_revision,
                 .repository = context_.source_state.repository,
+                .materialized_function_ids = context_.source_state.materialized_function_ids,
                 .refresh_model = [this](bool preserve_source_artifacts) { invoke_refresh_model(preserve_source_artifacts); },
                 .invalidate_function_source_artifacts =
                     [this](std::string_view function_id) { context_.invalidate_function_source_artifacts(function_id); },

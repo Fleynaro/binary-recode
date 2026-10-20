@@ -110,6 +110,14 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
     /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
     struct BackendSourceState final {
+        /// Holds one recovered ABI together with the source revision whose native output supplied it.
+        struct CachedFunctionSignature final {
+            /// Project/source revision to which the recovered ABI belongs.
+            std::uint64_t source_version{};
+            /// Parsed prototype, with an empty value retained when decompiled source has no usable declaration.
+            std::optional<core::FunctionSignature> signature;
+        };
+
         /// Generated-source repository that owns artifact caching and lookup.
         GeneratedSourceRepository repository;
         /// User-selected function names indexed by function identity.
@@ -126,6 +134,8 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
         std::map<std::string, core::VariableDescription> local_variable_type_bindings;
         /// Function ABI inferred before local type locks, reused to keep native casts and declarations stable.
         std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
+        /// Native prototypes recovered for function metadata, keyed by stable function ID and source revision.
+        std::map<std::string, CachedFunctionSignature> recovered_function_signatures;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.

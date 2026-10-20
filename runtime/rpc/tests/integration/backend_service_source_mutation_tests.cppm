@@ -176,7 +176,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
 
 /// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
 /// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature;
-/// its type lock must preserve the prior ABI, emit a narrowing cast, and leave later symbol renames usable.
+/// its type lock must preserve the prior ABI, remain visible in generated C, and leave later symbol renames usable.
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("update_entity_pointer");
@@ -262,12 +262,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
         service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(prototype_after_parameter_rename.find("prototype"), nullptr)
         << prototype_after_parameter_rename.stringify();
-    // The fixture's analyzed snapshot has no projected parameters, so retain the parameter established by the first
-    // rename when constructing the complete prototype used to change only the function return type.
+    // Keep the currently projected parameter IDs, types, and renamed spelling when changing only the return type.
     int4_prototype.object().insert_or_assign("parameters",
                                              prototype_after_parameter_rename.at("prototype").at("parameters"));
     const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
-    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int8 entity"),
+    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int4 entity"),
               std::string::npos)
         << "A local uint64_t annotation must not replace the fixture's original inferred undefined8 return:\n"
         << preserved_abi_source.at("source").string();
@@ -293,11 +292,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
         << final_source.at("source").string();
-    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int8 entity"), std::string::npos)
+    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int4 entity"), std::string::npos)
         << "The inferred function prototype must survive the local type lock and later parameter rename:\n"
         << final_source.at("source").string();
-    EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
-        << "The selected uint64 local must be narrowed explicitly at the function's int4 return:\n"
+    EXPECT_NE(final_source.at("source").string().find("CONCAT44((undefined4)resultCode,entity)"), std::string::npos)
+        << "The local type lock must preserve the widened local's use in the reconstructed 64-bit condition:\n"
         << final_source.at("source").string();
     const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
     const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {

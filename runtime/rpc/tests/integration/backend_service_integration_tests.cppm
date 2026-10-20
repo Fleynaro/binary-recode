@@ -473,6 +473,9 @@ protected:
     /// @param name Name to resolve, look up, or assign.
     /// @param file_id Stable identity of the generated file to update or remove.
     [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name, std::string file_id) {
+        // Field IDs are project-wide symbol identities, so derive them from the owning type in the shared fixture.
+        const auto first_field_id = "field." + id + ".first";
+        const auto second_field_id = "field." + id + ".second";
         return object({{"id", std::move(id)},
                        {"name", std::move(name)},
                        {"kind", "struct"},
@@ -481,14 +484,14 @@ protected:
                        {"fileId", std::move(file_id)},
                        {"comment", "RPC integration structure"},
                        {"fields", JsonValue{JsonValue::Array{
-                                      object({{"id", "field.rpc.first"},
+                                      object({{"id", first_field_id},
                                               {"name", "first"},
                                               {"typeId", "type.uint32"},
                                               {"offset", std::int64_t{0}},
                                               {"length", std::int64_t{4}},
                                               {"ordinal", std::int64_t{0}},
                                               {"comment", "First value"}}),
-                                      object({{"id", "field.rpc.second"},
+                                      object({{"id", second_field_id},
                                               {"name", "second"},
                                               {"typeId", "type.uint32"},
                                               {"offset", std::int64_t{4}},

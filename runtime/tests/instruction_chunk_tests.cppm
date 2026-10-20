@@ -268,7 +268,8 @@ TEST(InstructionChunkTest, RejectsUnsupportedVersionsAndMalformedOffsets) {
     ASSERT_TRUE(serialized);
 
     auto unsupported_version = *serialized;
-    unsupported_version[8U] = std::byte{2U};
+    // Version two is current; version three ensures the test actually exercises future-version rejection.
+    unsupported_version[8U] = std::byte{3U};
     resign_chunk(unsupported_version);
     const auto unsupported = listing::InstructionChunk::deserialize(unsupported_version);
     ASSERT_FALSE(unsupported);
