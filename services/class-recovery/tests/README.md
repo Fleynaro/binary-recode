@@ -89,6 +89,13 @@ documentation-only oracles and are never passed to the analyzer.
   preserves the two-hop invocation route, and round-trips exact source-to-memory mappings through schema v40. Paired
   reports are [here for the semantic model](reports/semantic_model/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md)
   and [here for raw Global DFG](reports/global_dfg/control_flow/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md).
+  `ClassRecoveryMemoryStateIntegration.KeepsInterproceduralBranchWriteAlternativesSeparate` seeds a caller dword,
+  then calls a callee whose two CFG branches overwrite different individual bytes. It checks that both complete
+  guarded values combine exactly one branch-local STORE with the untouched caller bytes, preserve disjoint 32-bit
+  source mappings and a complete invocation route, and report the resolved alternatives in OTel. Backward and
+  forward slices start at the caller LOAD and callee discriminator condition; the semantic report adds a Mermaid
+  byte-composition graph for both results. See [the semantic report](reports/semantic_model/InterproceduralBranchingPartialWritesRetainAlternatives.md)
+  and [the raw Global DFG report](reports/global_dfg/control_flow/InterproceduralBranchingPartialWritesRetainAlternatives.md).
   `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
   absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
   unrelated incoming pointer roots remain unresolved instead of being declared disjoint. The query emits a bounded

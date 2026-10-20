@@ -17,6 +17,10 @@ Markdown golden snapshot comparison.
 - [Residual shared-callee target report](semantic_model/KnownAndResidualSharedCalleeMemoryRoutesRemainOpen.md) keeps
   the known writer STORE on both guarded routes while showing the relay's residual target as a frontier; the paired
   raw Global DFG report is under `global_dfg/memory/`.
+- [Branch-specific interprocedural memory report](semantic_model/InterproceduralBranchingPartialWritesRetainAlternatives.md)
+  shows two guarded caller/callee byte compositions and their distinct reconstructed dword values. A Mermaid diagram
+  visualizes which byte ranges come from the caller seed and which come from each mutually exclusive callee STORE;
+  the paired raw graph report includes caller and callee CFGs plus data traversals.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.

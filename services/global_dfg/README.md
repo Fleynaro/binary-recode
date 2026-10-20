@@ -163,12 +163,14 @@ constant-address STOREs whose checked half-open byte ranges are disjoint from th
 exact range. Overlapping stores, symbolic or overflowing addresses, volatile/atomic accesses, unresolved targets,
 non-returning functions, incomplete CFGs, and opaque effects remain clobbers or incomplete frontiers, so the ordinary
 memory resolver stays conservative. When a nested call summary carries both sparse caller-entry byte fragments and
-the resolver's matching "uncovered memory bytes enter from caller state" marker, composition treats those as two
-representations of the same uncovered boundary. It drops that paired marker before merging fragments, allowing an
-exact caller/relay/leaf byte cover to close the query without hiding unrelated Unknown alternatives such as an open
-target or an independent call clobber. Class Recovery's
+the resolver's matching uncovered-entry marker, composition treats those as two representations of the same missing
+bytes. Path-aware CFG alternatives are paired by normalized guard, including
+`uncovered memory bytes enter from caller state on this CFG path`; the legacy generic guard is accepted only with the
+explicit partial-byte-coverage reason. This lets exact caller/relay/leaf fragments close the query without hiding
+unrelated Unknown alternatives such as an open target or an independent call clobber. Class Recovery's
 `ComposesCallerRelayAndLeafFragmentsAcrossNestedRoute` fixture covers this cross-service contract and retains paired
-raw-DFG and semantic-model reports.
+raw-DFG and semantic-model reports. A second fixture exercises two mutually exclusive partial-write branches inside
+one callee and verifies their separate composed values, source ranges, and complete caller routes.
 For register returns, an exact direct-call chain whose callee bodies each contain one unconditional `CALL`, one
 `RETURN`, and optionally unguarded full-width `COPY` reads into unique temporaries is summarized iteratively. Those
 copies cannot overlap the requested return register or feed the RETURN target; the aggregate span and log report how

@@ -1633,10 +1633,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << escape_markdown_table_cell(semantic_occurrence_label(
                       model, functions, fact.access_operation_occurrence))
                << "` | ";
-        if (fact.complete && fact.strength == SemanticEvidenceStrength::must &&
-            !fact.alternatives.empty() && fact.alternatives.front().constant_value) {
+        const bool has_one_common_constant = !fact.alternatives.empty() &&
+            fact.alternatives.front().constant_value &&
+            std::ranges::all_of(fact.alternatives, [&](const SemanticMemoryStateAlternative& alternative) {
+                return alternative.constant_value == fact.alternatives.front().constant_value;
+            });
+        if (fact.complete && fact.strength == SemanticEvidenceStrength::must && has_one_common_constant) {
             output << "must value `0x" << std::format("{:x}", *fact.alternatives.front().constant_value) << "`";
         } else {
+            // A complete must fact can still have distinct guarded values; its alternatives below carry the exact
+            // values, so the summary must not silently select the first branch as the joined result.
             output << (fact.complete ? "complete alternatives" : "partial alternatives");
         }
         output << " | ";

@@ -1,6 +1,6 @@
-// Module purpose: This integration module isolates shared-callee memory-route regressions from the main Class Recovery
-// suite. It verifies that identical STORE/value/context facts remain distinct when separate guarded callsites reach
-// one joined access, and writes paired semantic and raw Global DFG reports for the exact invocation routes.
+// Module purpose: This integration module isolates current-memory route regressions from the main Class Recovery
+// suite. It verifies that guarded calls and callee CFG branches preserve separate STORE/value/context facts at joined
+// accesses, and writes paired semantic and raw Global DFG reports for exact memory and invocation routes.
 module;
 
 #include <gtest/gtest.h>
@@ -67,6 +67,97 @@ namespace telemetry = recode::runtime::telemetry;
         return std::nullopt;
     return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
 }
+
+/// Builds a caller-seeded dword and a callee whose two CFG arms overwrite different single bytes.
+/// @param caller_entry Stable code address for the caller-side seed, direct call, and final LOAD.
+/// @param callee_entry Stable code address for the two-branch partial writer.
+/// @param profile Established ABI profile used to bind the caller's object pointer to the callee formal.
+/// @return Caller and callee Low P-code bodies with one joined memory access after the call.
+/// @pre The direct call target is installed before resolving the caller's post-call memory state.
+/// @post The two feasible callee paths each preserve three caller bytes and one distinct callee-written byte.
+[[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
+interprocedural_branching_partial_write_fixture(
+    std::uint64_t caller_entry, std::uint64_t callee_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::branch_flow;
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string caller_name{"branching_partial_memory_reader"};
+    const std::string callee_name{"branching_partial_memory_writer"};
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto object = storage("unique", caller_entry + 0x120U, 8U);
+    const auto seed_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto read_address = storage("unique", caller_entry + 0x108U, 8U);
+    const auto read_value = storage("unique", caller_entry + 0x110U, 4U);
+    const auto condition = storage("unique", callee_entry + 0x100U, 1U);
+    const auto first_address = storage("unique", callee_entry + 0x108U, 8U);
+    const auto second_address = storage("unique", callee_entry + 0x110U, 8U);
+
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        instruction(caller_name, recode::core::Address{AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::int_add, object, {rsp, storage("const", 0x100U, 8U)}),
+            operation(PcodeOpcode::int_add, seed_address, {rsp, storage("const", 0x104U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), seed_address, storage("const", 0x11223344U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::copy, rcx, {object}),
+        }),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", callee_entry, 8U), rcx, rdx}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{AddressSpaceId{"ram"}, callee_entry},
+                                   std::nullopt, true, false}),
+        instruction(caller_name, recode::core::Address{AddressSpaceId{"ram"}, caller_entry + 2U}, {
+            operation(PcodeOpcode::int_add, read_address, {rsp, storage("const", 0x104U, 8U)}),
+            operation(PcodeOpcode::load, read_value,
+                      {storage("const", 1U, 8U), read_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {read_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    auto callee = function_input(callee_name, "ram", callee_entry, {
+        instruction(callee_name, recode::core::Address{AddressSpaceId{"ram"}, callee_entry}, {
+            operation(PcodeOpcode::int_not_equal, condition,
+                      {rdx, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", callee_entry + 3U, 8U), condition}),
+        }, conditional_flow("ram", callee_entry + 3U)),
+        instruction(callee_name, recode::core::Address{AddressSpaceId{"ram"}, callee_entry + 1U}, {
+            operation(PcodeOpcode::int_add, first_address, {rcx, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), first_address, storage("const", 0x88U, 1U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", callee_entry + 5U, 8U)}),
+        }, branch_flow("ram", callee_entry + 5U)),
+        instruction(callee_name, recode::core::Address{AddressSpaceId{"ram"}, callee_entry + 3U}, {
+            operation(PcodeOpcode::int_add, second_address, {rcx, storage("const", 6U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), second_address, storage("const", 0x99U, 1U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", callee_entry + 5U, 8U)}),
+        }, branch_flow("ram", callee_entry + 5U)),
+        one_operation_instruction(callee_name, "ram", callee_entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    caller.calling_convention_profile = profile;
+    callee.calling_convention_profile = profile;
+    caller.memory_big_endian = false;
+    callee.memory_big_endian = false;
+    return {std::move(caller), std::move(callee)};
+}
+
 /// Builds a caller with two mutually exclusive sites that invoke one relay and one discriminator writer.
 /// @param caller_entry Stable caller code address used to scope local SSA and operation identities.
 /// @param relay_entry Direct relay address embedded in both caller CALL operations.
@@ -1159,6 +1250,264 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesCallerRelayAndLeafFragmentsAcr
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) == 3;
     })) << "The build span counts each source fragment on the composed memory path.";
+}
+
+/// Verifies two mutually exclusive partial callee writes each compose with the caller's own memory epoch.
+/// Backward traversal and the paired report must preserve both guarded routes without combining their bytes.
+TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlternativesSeparate) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t caller_entry = 0x82b000U;
+    constexpr std::uint64_t callee_entry = 0x82b800U;
+    auto [caller, callee] = interprocedural_branching_partial_write_fixture(
+        caller_entry, callee_entry, **profile_result);
+
+    const auto callee_graph_result = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& callee_graph = *callee_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_FALSE(callee_graph->cfg_incomplete);
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto call = caller_graph->call_boundaries.front();
+    ASSERT_TRUE(global_dfg->update_call_targets(call.id, {callee.function.key}, false));
+
+    const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x104 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(caller_load, caller_graph->memory_accesses.end());
+    const auto caller_seed_store = find_graph_operation(*caller_graph, PcodeOpcode::store);
+    ASSERT_NE(caller_seed_store, nullptr);
+    std::map<std::int64_t, GlobalDfgId> callee_store_by_offset;
+    for (const auto& access : callee_graph->memory_accesses) {
+        if (access.is_write && access.size_bytes == 1U && access.normalized_offset)
+            callee_store_by_offset.emplace(*access.normalized_offset, access.operation);
+    }
+    ASSERT_EQ(callee_store_by_offset.size(), 2U);
+
+    GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, caller_load->size_bytes},
+                                   true, caller_load->memory_space};
+    memory_query.memory_base = caller_load->normalized_base;
+    memory_query.memory_offset = caller_load->normalized_offset;
+    const auto raw_memory = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{caller_load->operation, GlobalDfgPointPosition::before,
+                              caller_graph->graph_version},
+        memory_query);
+    ASSERT_TRUE(raw_memory) << raw_memory.error().message;
+    std::string raw_memory_diagnostics = std::format(
+        "reason={} unresolved={} alternatives={}; ", raw_memory->incomplete_reason,
+        raw_memory->has_unresolved_remainder, raw_memory->alternatives.size());
+    for (const auto& alternative : raw_memory->alternatives)
+        raw_memory_diagnostics += std::format(
+            "kind={} detail={} guard={} certainty={} reaches_entry={} components={} call_hops={}; ",
+            static_cast<unsigned>(alternative.value.kind), alternative.value.detail, alternative.guard,
+            static_cast<unsigned>(alternative.certainty), alternative.value.memory_reaches_entry,
+            alternative.value.memory_components.size(), alternative.call_context_guards.size());
+    ASSERT_FALSE(raw_memory->has_unresolved_remainder) << raw_memory_diagnostics;
+    ASSERT_EQ(raw_memory->alternatives.size(), 2U);
+    std::set<std::string> raw_guards;
+    std::set<GlobalDfgId> raw_branch_sources;
+    for (const auto& alternative : raw_memory->alternatives) {
+        raw_guards.insert(alternative.guard);
+        ASSERT_EQ(alternative.call_context_guards.size(), 1U);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+        std::set<GlobalDfgId> source_stores;
+        for (const auto& component : alternative.value.memory_components) {
+            ASSERT_TRUE(component.source_store);
+            source_stores.insert(component.source_store->id);
+            ranges.emplace_back(component.destination_byte_offset,
+                                 component.destination_byte_offset + component.size_bytes);
+        }
+        ASSERT_TRUE(source_stores.contains(caller_seed_store->id));
+        std::vector<GlobalDfgId> branch_sources;
+        for (const auto& [offset, store_id] : callee_store_by_offset) {
+            static_cast<void>(offset);
+            if (source_stores.contains(store_id))
+                branch_sources.push_back(store_id);
+        }
+        ASSERT_EQ(branch_sources.size(), 1U)
+            << "One path may include exactly one callee STORE, in addition to the caller's remaining bytes.";
+        raw_branch_sources.insert(branch_sources.front());
+        std::ranges::sort(ranges);
+        std::uint32_t next_byte{};
+        for (const auto& [begin, end] : ranges) {
+            EXPECT_EQ(begin, next_byte) << "Fragments on one path must be contiguous without overlaps.";
+            next_byte = end;
+        }
+        EXPECT_EQ(next_byte, 4U) << "Each branch must inherit all non-overwritten bytes from the caller seed.";
+    }
+    EXPECT_EQ(raw_guards.size(), 2U) << "Mutually exclusive callee CFG routes must retain distinct guards.";
+    EXPECT_EQ(raw_branch_sources.size(), 2U) << "Each branch must retain its own reaching STORE identity.";
+    const auto memory_query_span = std::ranges::find_if(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_value_at" &&
+               std::ranges::any_of(span.attributes, [&](const telemetry::Field& attribute) {
+                   return attribute.key == "recode.global_dfg.query.operation_id" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) ==
+                              static_cast<std::int64_t>(caller_load->operation);
+               });
+    });
+    ASSERT_NE(memory_query_span, spans.spans().end());
+    EXPECT_EQ(memory_query_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(memory_query_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "recode.global_dfg.alternative_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 2;
+    })) << "The query span must expose both complete guarded alternatives.";
+    EXPECT_TRUE(std::ranges::any_of(memory_query_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "recode.global_dfg.unresolved" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    })) << "The query span must distinguish a complete branch join from an unresolved memory remainder.";
+
+    const auto load_operation = std::ranges::find(caller_graph->operations, caller_load->operation,
+                                                   &GlobalDfgOperation::id);
+    ASSERT_NE(load_operation, caller_graph->operations.end());
+    ASSERT_TRUE(load_operation->output);
+    const GlobalDfgSliceOrigin traversal_origin{
+        caller.function.key, *load_operation->output, false, caller_graph->graph_version};
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{traversal_origin};
+    const auto backward = global_dfg->backward_slice(traversal_origin);
+    const auto forward = global_dfg->forward_slice(traversal_origin);
+    ASSERT_FALSE(backward.nodes.empty());
+    ASSERT_FALSE(forward.nodes.empty());
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependency.function == caller.function.key && edge.dependency.id == caller_seed_store->id;
+    })) << "Backward traversal must retain the local caller STORE that supplies untouched bytes.";
+    const auto branch_condition_operation = std::ranges::find_if(callee_graph->operations,
+        [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.opcode == PcodeOpcode::int_not_equal && operation.output.has_value();
+        });
+    ASSERT_NE(branch_condition_operation, callee_graph->operations.end());
+    const GlobalDfgSliceOrigin branch_condition_origin{
+        callee.function.key, *branch_condition_operation->output, false, callee_graph->graph_version};
+    const auto conditional_branch_operation = std::ranges::find_if(callee_graph->operations,
+        [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.opcode == PcodeOpcode::cbranch;
+        });
+    ASSERT_NE(conditional_branch_operation, callee_graph->operations.end());
+    const auto branch_condition_forward = global_dfg->forward_slice(branch_condition_origin);
+    EXPECT_TRUE(std::ranges::any_of(branch_condition_forward.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependent.function == callee.function.key && edge.dependent.is_operation &&
+               edge.dependent.id == conditional_branch_operation->id;
+    })) << "The callee condition must remain traversable to the CBRANCH that selects the memory alternatives.";
+    traversal_origins.push_back(branch_condition_origin);
+
+    const auto model_result = service->build(*global_dfg, "interprocedural-branch-memory-epochs-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto caller_seed_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, caller_seed_store->id);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(caller_seed_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    ASSERT_TRUE(state_fact->complete);
+    ASSERT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(state_fact->alternatives.size(), 2U);
+    std::set<std::uint64_t> recovered_values;
+    std::set<std::string> semantic_guards;
+    std::set<std::uint32_t> semantic_branch_sources;
+    for (const auto& alternative : state_fact->alternatives) {
+        ASSERT_TRUE(alternative.constant_value);
+        recovered_values.insert(*alternative.constant_value);
+        semantic_guards.insert(alternative.guard);
+        ASSERT_TRUE(alternative.invocation_routes_complete);
+        ASSERT_EQ(alternative.invocation_routes.size(), 1U);
+        EXPECT_TRUE(alternative.invocation_routes.front().binding_complete);
+        std::set<std::uint32_t> source_occurrences;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> memory_bit_ranges;
+        for (const auto& source : alternative.sources) {
+            ASSERT_FALSE(source.source_bit_mappings.empty());
+            source_occurrences.insert(source.source_operation_occurrence);
+            for (const auto& mapping : source.source_bit_mappings)
+                memory_bit_ranges.emplace_back(mapping.memory_bits.begin_bit, mapping.memory_bits.end_bit);
+        }
+        std::ranges::sort(memory_bit_ranges);
+        std::uint32_t next_memory_bit{};
+        for (const auto& [begin, end] : memory_bit_ranges) {
+            EXPECT_EQ(begin, next_memory_bit)
+                << "Source mappings from the branch STORE and caller seed must partition the LOAD range.";
+            next_memory_bit = end;
+        }
+        EXPECT_EQ(next_memory_bit, 32U);
+        EXPECT_TRUE(source_occurrences.contains(*caller_seed_occurrence));
+        std::vector<std::uint32_t> writer_sources;
+        for (const auto& [offset, store_id] : callee_store_by_offset) {
+            static_cast<void>(offset);
+            const auto source_occurrence = find_model_occurrence(
+                model, callee.function.key, SemanticNodeKind::operation, store_id);
+            ASSERT_TRUE(source_occurrence);
+            if (source_occurrences.contains(*source_occurrence))
+                writer_sources.push_back(*source_occurrence);
+        }
+        ASSERT_EQ(writer_sources.size(), 1U);
+        semantic_branch_sources.insert(writer_sources.front());
+    }
+    EXPECT_EQ(recovered_values, (std::set<std::uint64_t>{0x11223388U, 0x11993344U}));
+    EXPECT_EQ(semantic_guards.size(), 2U);
+    EXPECT_EQ(semantic_branch_sources.size(), 2U);
+
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralBranchingPartialWritesRetainAlternatives",
+        "The caller stores `0x11223344`, then invokes a callee that writes `0x88` to byte 0 or `0x99` to byte 2. "
+        "The post-call dword has two guarded values; every untouched byte comes from the caller's prior STORE.",
+        {{caller, caller_graph,
+          "unsigned int read_after_branching_write(void) {\n"
+          "    Record local;\n"
+          "    Record *p = &local;\n"
+          "    *(unsigned int *)((unsigned char *)p + 4) = 0x11223344;\n"
+          "    branching_partial_write(p, selector);\n"
+          "    return *(unsigned int *)((unsigned char *)p + 4);\n"
+          "}"},
+         {callee, callee_graph,
+          "void branching_partial_write(Record *p, unsigned long long selector) {\n"
+          "    if (selector != 0) {\n"
+          "        *((unsigned char *)p + 6) = 0x99;\n"
+          "    } else {\n"
+          "        *((unsigned char *)p + 4) = 0x88;\n"
+          "    }\n"
+          "}"}},
+        model,
+        {"The memory fact is complete at the join and has two guarded alternatives.",
+         "The alternatives reconstruct `0x11223388` and `0x11993344` from one callee byte and the caller's seed.",
+         "The caller LOAD and callee branch condition have forward/backward DFG traversals beside the explicit "
+         "interprocedural memory-route visualization."},
+        {"Each alternative preserves one callee STORE plus exactly the caller bytes not overwritten on that path."},
+        {"The mutually exclusive byte writes are combined into one value or reported as two unrelated call routes.",
+         "The branch-local guard is erased or cross-combined with the other STORE."},
+        {}, traversal_origins, {}, std::numeric_limits<std::size_t>::max(), {}, true,
+        "\n## Branch-specific memory composition\n\n"
+        "The graph below shows the exact byte sources for each complete post-call value. Caller bytes outside the "
+        "callee's one-byte STORE remain from the original dword.\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "  Seed[\"Caller STORE<br/>+0x104 / 4 bytes<br/>0x11223344\"]\n"
+        "  Selector{\"selector != 0?\"}\n"
+        "  WriteHigh[\"Callee STORE<br/>+0x106 / 1 byte<br/>0x99\"]\n"
+        "  WriteLow[\"Callee STORE<br/>+0x104 / 1 byte<br/>0x88\"]\n"
+        "  HighValue[\"Guard: true<br/>bytes 0,1,3 from caller; byte 2 from callee<br/>LOAD = 0x11993344\"]\n"
+        "  LowValue[\"Guard: false<br/>bytes 1,2,3 from caller; byte 0 from callee<br/>LOAD = 0x11223388\"]\n"
+        "  Load[\"Caller LOAD<br/>+0x104 / 4 bytes\"]\n"
+        "  Selector -->|true| WriteHigh\n"
+        "  Selector -->|false| WriteLow\n"
+        "  Seed -->|bytes 0,1,3| HighValue\n"
+        "  WriteHigh -->|byte 2| HighValue\n"
+        "  Seed -->|bytes 1,2,3| LowValue\n"
+        "  WriteLow -->|byte 0| LowValue\n"
+        "  HighValue -->|guarded memory alternative| Load\n"
+        "  LowValue -->|guarded memory alternative| Load\n"
+        "```\n");
 }
 
 /// Verifies ordinary whole-byte field reads retain exact STORE provenance from an installed direct callee.

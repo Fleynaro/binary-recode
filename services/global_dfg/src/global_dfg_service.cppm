@@ -12313,18 +12313,20 @@ private:
                     accumulate_nested_cost(exit_state->visited_states);
                     result.summary_cache_hits += exit_state->summary_cache_hits;
                     const auto target_guard = "target(" + target_key + ")";
-                    const bool has_entry_fragments = std::ranges::any_of(
-                        exit_state->alternatives, [](const auto& alternative) {
-                            return alternative.value.kind == GlobalDfgValueKind::memory_result &&
-                                   alternative.value.memory_reaches_entry &&
-                                   !alternative.value.memory_components.empty();
-                        });
+                    std::set<std::string> entry_fragment_guards;
+                    for (const auto& alternative : exit_state->alternatives)
+                        if (alternative.value.kind == GlobalDfgValueKind::memory_result &&
+                            alternative.value.memory_reaches_entry &&
+                            !alternative.value.memory_components.empty())
+                            entry_fragment_guards.insert(conjoin_guard_expressions(alternative.guard));
+                    const bool has_entry_fragments = !entry_fragment_guards.empty();
                     const bool has_non_entry_unknown = std::ranges::any_of(
                         exit_state->alternatives, [](const auto& alternative) {
                             if (alternative.value.kind != GlobalDfgValueKind::unknown)
                                 return false;
                             const auto& detail = alternative.value.detail;
                             return detail != "uncovered memory bytes enter the function from caller state" &&
+                                   detail != "uncovered memory bytes enter from caller state on this CFG path" &&
                                    detail != "memory state enters the function without a local store";
                         });
                     // A sparse entry map is intentionally incomplete until an outer caller supplies the missing
@@ -12334,9 +12336,17 @@ private:
                         (exit_state->has_unresolved_remainder && has_non_entry_unknown);
                     bool composition_incomplete = false;
                     for (const auto& alternative : exit_state->alternatives) {
-                        if (has_entry_fragments && alternative.value.kind == GlobalDfgValueKind::unknown &&
-                            alternative.value.detail ==
-                                "uncovered memory bytes enter the function from caller state")
+                        const bool is_entry_remainder = alternative.value.kind == GlobalDfgValueKind::unknown &&
+                            (alternative.value.detail ==
+                                 "uncovered memory bytes enter the function from caller state" ||
+                             alternative.value.detail ==
+                                 "uncovered memory bytes enter from caller state on this CFG path");
+                        const bool matches_entry_fragment =
+                            entry_fragment_guards.contains(conjoin_guard_expressions(alternative.guard)) ||
+                            (alternative.guard == "unknown" &&
+                             exit_state->incomplete_reason == "partial_memory_byte_coverage" &&
+                             has_entry_fragments);
+                        if (has_entry_fragments && is_entry_remainder && matches_entry_fragment)
                             continue;
                         if (alternative.value.kind == GlobalDfgValueKind::memory_result &&
                             alternative.value.memory_reaches_entry &&
