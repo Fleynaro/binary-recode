@@ -305,7 +305,8 @@ public:
         }
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
-        constexpr std::size_t maximum_revision_retries{16U};
+        constexpr std::size_t maximum_revision_retries{64U};
+        constexpr auto revision_retry_delay = std::chrono::milliseconds{5};
         for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
             auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
             {
@@ -327,7 +328,7 @@ public:
                         std::shared_lock lock(mutex_);
                         if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
                             lock.unlock();
-                            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                            std::this_thread::sleep_for(revision_retry_delay);
                             continue;
                         }
                         copy_model_rows_into(*snapshot);
@@ -343,15 +344,15 @@ public:
                 const bool revision_mismatch = read_snapshot.error().message.find("different revisions") !=
                                                std::string::npos;
                 if (revision_mismatch && attempt + 1U < maximum_revision_retries) {
-                    // A committed SQLite batch precedes its in-memory reducer update; give that short handoff window
-                    // time to close before copying a replacement snapshot instead of spinning on the stale revision.
-                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    // SQLite commits before the reducer publishes its matching in-memory revision. Give the event
+                    // applier a bounded retry window of roughly 320 ms under concurrent analysis load.
+                    std::this_thread::sleep_for(revision_retry_delay);
                     continue;
                 }
                 std::shared_lock lock(mutex_);
                 if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
                     lock.unlock();
-                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    std::this_thread::sleep_for(revision_retry_delay);
                     continue;
                 }
                 copy_model_rows_into(*snapshot);
@@ -361,7 +362,7 @@ public:
                 std::shared_lock lock(mutex_);
                 if (revision_ != snapshot->revision_ && attempt + 1U < maximum_revision_retries) {
                     lock.unlock();
-                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    std::this_thread::sleep_for(revision_retry_delay);
                     continue;
                 }
                 copy_model_rows_into(*snapshot);

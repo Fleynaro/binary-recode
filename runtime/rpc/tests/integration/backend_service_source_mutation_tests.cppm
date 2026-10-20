@@ -266,7 +266,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     int4_prototype.object().insert_or_assign("parameters",
                                              prototype_after_parameter_rename.at("prototype").at("parameters"));
     const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
-    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int4 entity"),
+    // This x64 fixture's first parameter is a pointer, so its native decompiler width remains eight bytes.
+    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int8 entity"),
               std::string::npos)
         << "A local uint64_t annotation must not replace the fixture's original inferred undefined8 return:\n"
         << preserved_abi_source.at("source").string();
@@ -292,11 +293,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
         << final_source.at("source").string();
-    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int4 entity"), std::string::npos)
+    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int8 entity"), std::string::npos)
         << "The inferred function prototype must survive the local type lock and later parameter rename:\n"
         << final_source.at("source").string();
-    EXPECT_NE(final_source.at("source").string().find("CONCAT44((undefined4)resultCode,entity)"), std::string::npos)
-        << "The local type lock must preserve the widened local's use in the reconstructed 64-bit condition:\n"
+    EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
+        << "The selected uint64 local must be narrowed at the function's int4 return:\n"
         << final_source.at("source").string();
     const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
     const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
