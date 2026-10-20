@@ -7,8 +7,8 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Item | Value |
 |---|---|
 | Program identity | `signed-unsigned-ordering-guards-v1` |
-| Model identity | `psm-model-sha256-v20-8f196254375d827f9ef16e60236e8d53c66d784a3b13159d6faad54e51a9cf38` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-76ff04327efd969d29820796169e853584f106b92cb6cf71ced647104bbc8a94` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

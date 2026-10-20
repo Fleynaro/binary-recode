@@ -7,8 +7,8 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v20-0077f849b36b994667ae6f4b8cae7bb4ed011e60787cf4668b833cbeb0bd3bb5` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-1136cafb579d365c566bece98e58642b45634b4a61ab547912ed5933b274ba24` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

@@ -7,8 +7,8 @@ Two valid traces installed the same caller and target in different orders, tempo
 | Item | Value |
 |---|---|
 | Program identity | `mutation-order-replay-v1` |
-| Model identity | `psm-model-sha256-v20-7dd94ceb51c5ed5c850e1f3153bb3f7e335eebdf4d1a8ccfd90ed5ca0a29090d` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-3d574ce8e924336fcc35c71574eedd1b8ed3485e3182f899d7f56e339f1402b1` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

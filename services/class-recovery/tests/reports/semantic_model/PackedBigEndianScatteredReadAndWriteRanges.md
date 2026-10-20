@@ -7,8 +7,8 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-scatter-v1` |
-| Model identity | `psm-model-sha256-v20-227eb7ecc78a390f98fe80f6079a527e86388e4e28d2b740875c11b570573a2b` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-cd6c7cb589e2d185a895ae4e7ac18c130c40e6e63b8cec0686b793bceb1eb7c4` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

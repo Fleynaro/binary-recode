@@ -7,8 +7,8 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v20-41f6084fe975bb22fad0deed6989537d5193d1b00bc859845f30aa9fc43c9fe6` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-18ba359a9399d2b12245b0230c7a7ee61aa1f119f73ac55931067e4906c7cb6c` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

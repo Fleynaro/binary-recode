@@ -7,8 +7,8 @@ The target body was removed while the caller still names its entry. That address
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v20-83665b7be3ebd38617c478442b6043075c844a53fdf3c3b4d93a7c6c11059bc6` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-c8a4b1ab5956309aeb8dea457256fe1fb21f66d1eac82196824f5daec8da7fd6` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

@@ -3476,6 +3476,13 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         "\"rule_set_version\":\"program-semantic-model.rules.v25\""};
     constexpr std::string_view latest_rules_marker_v26{
         "\"rule_set_version\":\"program-semantic-model.rules.v26\""};
+    constexpr std::string_view latest_rules_marker_v27{
+        "\"rule_set_version\":\"program-semantic-model.rules.v27\""};
+    // Rule v27 changes caller-guard projection semantics while keeping the persisted schema at v39. Downgrade the
+    // vocabulary separately from the schema so this compatibility fixture still reaches its schema-v31 boundary.
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v27); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v27.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v26\"");
     if (const auto rules_marker = snapshot.find(latest_rules_marker_v26); rules_marker != std::string::npos)
         snapshot.replace(rules_marker, latest_rules_marker_v26.size(),
                          "\"rule_set_version\":\"program-semantic-model.rules.v25\"");
@@ -4528,10 +4535,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v26\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v27\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v26\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v27\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";

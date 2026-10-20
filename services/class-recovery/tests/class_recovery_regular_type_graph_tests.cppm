@@ -165,6 +165,63 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Builds a shared callee with one unconditional field read through its Microsoft x64 RCX object parameter.
+/// @param entry Function entry address used for the operation and temporary identities.
+/// @return A Low-P-code function that reads the dword at object offset +0x10 and returns it.
+/// @invariants The field has no local guard, so any contexts attached by node-view queries must come from callers.
+[[nodiscard]] GlobalDfgFunctionInput shared_guard_projection_callee_fixture(std::uint64_t entry) {
+    const std::string name{"shared_guard_projection_callee"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {field_value}), return_flow()),
+    });
+}
+
+/// Builds one caller that invokes a shared callee only under an exact receiver-tag comparison.
+/// @param name Stable function name used to distinguish caller-local SSA and guard identities.
+/// @param entry Caller entry address used for Low-P-code and unique-space identities.
+/// @param callee_entry Direct target address of the shared field-reading callee.
+/// @param tag_value Integer value required by the caller's branch before it invokes the callee.
+/// @return A Low-P-code caller that tests `p->tag == tag_value`, then calls the shared callee with p in RCX.
+/// @invariants The tested field and the call receiver use the same unadjusted RCX value, making object relevance exact.
+[[nodiscard]] GlobalDfgFunctionInput guarded_shared_callee_caller_fixture(
+    std::string name, std::uint64_t entry, std::uint64_t callee_entry, std::uint32_t tag_value) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto tag = storage("unique", entry + 0x108U, 4U);
+    const auto condition = storage("unique", entry + 0x110U, 1U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, tag_address,
+                      {receiver, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_equal, condition,
+                      {tag, storage("const", tag_value, 4U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 5U, 8U), condition}),
+            recode::services::global_dfg::tests::conditional_flow("ram", entry + 5U)),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Builds a callee that reads a fixed field through its first Microsoft x64 pointer argument.
 /// @param entry Function entry address used for code and unique-space identities.
 /// @return Low-P-code function whose four-byte payload read is at receiver offset +8.
@@ -1026,6 +1083,299 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
                           std::get<std::int64_t>(attribute.value) >= 2;
                });
     })) << "Aggregate projection telemetry reports guarded helper rows without logging per-field details.";
+}
+
+/// Verifies two caller-specific discriminator guards remain alternative routes into one shared callee field view.
+/// Each caller tests its own +0x08 field before passing the same RCX object to X, whose +0x10 read is locally
+/// unconditional. The assertions require the query to join guard provenance to the exact call argument without
+/// rewriting either caller predicate as a callee-local guard or merging the independent caller object groups.
+TEST(ClassRecoveryRegularTypeGraph, ImportsDistinctCallerGuardsIntoOneSharedCalleeView) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t callee_entry = 0x9d7000U;
+    constexpr std::uint64_t vehicle_caller_entry = 0x9d8000U;
+    constexpr std::uint64_t pedestrian_caller_entry = 0x9d9000U;
+    auto callee = shared_guard_projection_callee_fixture(callee_entry);
+    auto vehicle_caller = guarded_shared_callee_caller_fixture(
+        "guarded_vehicle_caller", vehicle_caller_entry, callee_entry, 1U);
+    auto pedestrian_caller = guarded_shared_callee_caller_fixture(
+        "guarded_pedestrian_caller", pedestrian_caller_entry, callee_entry, 2U);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    callee.calling_convention_profile = **profile_result;
+    vehicle_caller.calling_convention_profile = **profile_result;
+    pedestrian_caller.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto callee_graph_result = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
+    const auto vehicle_graph_result = global_dfg->build_function(vehicle_caller);
+    ASSERT_TRUE(vehicle_graph_result) << vehicle_graph_result.error().message;
+    const auto pedestrian_graph_result = global_dfg->build_function(pedestrian_caller);
+    ASSERT_TRUE(pedestrian_graph_result) << pedestrian_graph_result.error().message;
+    ASSERT_EQ((*vehicle_graph_result)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*pedestrian_graph_result)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*vehicle_graph_result)->call_boundaries.front().id, {callee.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*pedestrian_graph_result)->call_boundaries.front().id, {callee.function.key}, false));
+
+    const auto callee_field_access = std::ranges::find_if(
+        (*callee_graph_result)->memory_accesses, [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(callee_field_access, (*callee_graph_result)->memory_accesses.end());
+    const auto model_result = semantic_service->build(*global_dfg, "distinct-caller-guards-shared-callee-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto callee_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == callee.function.key;
+    });
+    ASSERT_NE(callee_function, model.functions.end());
+    const auto callee_function_index = static_cast<std::uint32_t>(callee_function - model.functions.begin());
+    const auto callee_access_occurrence_row = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == callee_function_index &&
+                   occurrence.kind == SemanticNodeKind::operation &&
+                   occurrence.local_id == callee_field_access->operation;
+        });
+    ASSERT_NE(callee_access_occurrence_row, model.occurrences.end());
+    const auto callee_access_occurrence = static_cast<std::uint32_t>(
+        callee_access_occurrence_row - model.occurrences.begin());
+    const auto stable_callee_access = stable_node_reference(model, callee_access_occurrence);
+    ASSERT_TRUE(stable_callee_access) << stable_callee_access.error().message;
+    const auto views_result = semantic_service->find_node_views(model, *stable_callee_access);
+    ASSERT_TRUE(views_result) << views_result.error().message;
+
+    const auto shared_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == callee_access_occurrence && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(shared_field, model.fields.end());
+    const auto shared_field_index = static_cast<std::uint32_t>(shared_field - model.fields.begin());
+    EXPECT_EQ(shared_field->guard, "true")
+        << "Caller-specific tag evidence must not overwrite X's unconditional local field observation.";
+    ASSERT_LT(shared_field->context_id, model.contexts.size());
+    const auto& shared_field_context = model.contexts[shared_field->context_id];
+    ASSERT_EQ(shared_field_context.function_index, callee_function_index);
+    EXPECT_EQ(shared_field_context.predicate, "true");
+    EXPECT_TRUE(std::ranges::all_of(shared_field_context.guard_alternatives,
+        [](const SemanticGuardAlternative& alternative) { return alternative.predicates.empty(); }))
+        << "X's local context is a true path; invocation guards belong to separate caller contexts.";
+
+    const auto vehicle_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == vehicle_caller.function.key;
+    });
+    const auto pedestrian_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == pedestrian_caller.function.key;
+    });
+    ASSERT_NE(vehicle_function, model.functions.end());
+    ASSERT_NE(pedestrian_function, model.functions.end());
+    const auto vehicle_function_index = static_cast<std::uint32_t>(vehicle_function - model.functions.begin());
+    const auto pedestrian_function_index = static_cast<std::uint32_t>(pedestrian_function - model.functions.begin());
+    const auto expected_guard_value = [&](std::uint32_t function_index) -> std::optional<std::uint32_t> {
+        if (function_index == vehicle_function_index)
+            return 1U;
+        if (function_index == pedestrian_function_index)
+            return 2U;
+        return std::nullopt;
+    };
+    const auto caller_graph_for = [&](std::uint32_t function_index) -> const GlobalDfgLocalGraph* {
+        if (function_index == vehicle_function_index)
+            return &**vehicle_graph_result;
+        if (function_index == pedestrian_function_index)
+            return &**pedestrian_graph_result;
+        return nullptr;
+    };
+
+    std::set<std::uint32_t> route_contexts;
+    std::set<std::uint32_t> route_call_sites;
+    std::set<std::uint32_t> caller_object_roots;
+    std::set<std::uint32_t> caller_object_groups;
+    std::map<std::uint32_t, std::uint32_t> route_context_by_guard_value;
+    std::string route_rows;
+    std::size_t exact_route_view_count{};
+    for (const auto& view : *views_result) {
+        if (!view.invocation_route)
+            continue;
+        const auto& route = *view.invocation_route;
+        if (!route.exact_complete || route.call_binding_relation_indexes.size() != 1U ||
+            route.context_ids.size() != 1U)
+            continue;
+        ++exact_route_view_count;
+        const auto relation_index = route.call_binding_relation_indexes.front();
+        ASSERT_LT(relation_index, model.relations.size());
+        const auto& binding = model.relations[relation_index];
+        ASSERT_EQ(binding.kind, SemanticRelationKind::call_argument);
+        ASSERT_TRUE(binding.boundary_occurrence);
+        ASSERT_LT(*binding.boundary_occurrence, model.occurrences.size());
+        ASSERT_LT(binding.source_occurrence, model.occurrences.size());
+        ASSERT_LT(binding.destination_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[binding.destination_occurrence].function_index, callee_function_index);
+        EXPECT_TRUE(binding.source_bits);
+        EXPECT_TRUE(binding.destination_bits);
+        if (binding.source_bits && binding.destination_bits)
+            EXPECT_EQ(*binding.source_bits, *binding.destination_bits)
+                << "The imported caller context must follow the complete receiver value into X's formal.";
+
+        const auto context_id = route.context_ids.front();
+        ASSERT_LT(context_id, model.contexts.size());
+        route_contexts.insert(context_id);
+        route_call_sites.insert(*binding.boundary_occurrence);
+        EXPECT_TRUE(std::ranges::contains(view.field_indexes, shared_field_index))
+            << "Both invocation alternatives must expose the same static +0x10 field observation in X.";
+        EXPECT_TRUE(std::ranges::contains(view.contexts, context_id));
+
+        const auto& caller_context = model.contexts[context_id];
+        const auto caller_function_index = model.occurrences[*binding.boundary_occurrence].function_index;
+        ASSERT_EQ(caller_context.function_index, caller_function_index);
+        ASSERT_NE(caller_function_index, callee_function_index)
+            << "The typed caller predicate must retain its caller function scope.";
+        const auto expected_value = expected_guard_value(caller_function_index);
+        ASSERT_TRUE(expected_value) << "Every view must resolve to one of the two fixture callers.";
+        std::ostringstream caller_guard_diagnostic;
+        for (std::size_t alternative_index = 0U;
+             alternative_index < caller_context.guard_alternatives.size(); ++alternative_index) {
+            const auto& alternative = caller_context.guard_alternatives[alternative_index];
+            caller_guard_diagnostic << " alternative[" << alternative_index << "] complete="
+                                    << alternative.complete << " predicates=" << alternative.predicates.size();
+            for (const auto& predicate : alternative.predicates)
+                caller_guard_diagnostic << " {left=" << predicate.left_occurrence << ",right="
+                                        << predicate.right_occurrence.value_or(
+                                               std::numeric_limits<std::uint32_t>::max())
+                                        << ",operator=" << std::to_underlying(predicate.predicate) << '}';
+        }
+        ASSERT_EQ(caller_context.guard_alternatives.size(), 1U) << caller_guard_diagnostic.str();
+        const auto& guard_alternative = caller_context.guard_alternatives.front();
+        EXPECT_TRUE(guard_alternative.complete);
+        ASSERT_EQ(guard_alternative.predicates.size(), 1U);
+        const auto& guard_predicate = guard_alternative.predicates.front();
+        EXPECT_EQ(guard_predicate.predicate, GlobalDfgPredicateOperator::equal);
+        ASSERT_TRUE(guard_predicate.right_occurrence);
+        ASSERT_LT(*guard_predicate.right_occurrence, model.occurrences.size());
+
+        const auto caller_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U &&
+                   field.content_occurrence == guard_predicate.left_occurrence &&
+                   field.operation_occurrence < model.occurrences.size() &&
+                   model.occurrences[field.operation_occurrence].function_index == caller_function_index;
+        });
+        ASSERT_NE(caller_field, model.fields.end())
+            << "The caller predicate's left operand must resolve to that caller's +0x08 LOAD.";
+        ASSERT_LT(caller_field->owner_group, model.object_groups.size());
+        EXPECT_TRUE(std::ranges::contains(model.object_groups[caller_field->owner_group].root_occurrences,
+                                          binding.source_occurrence))
+            << "The exact value passed to X must be a root of the object whose +0x08 field was guarded.";
+        const auto caller_field_view = std::ranges::find_if(
+            model.fields, [&](const SemanticFieldObservation& field) {
+                return field.owner_group == caller_field->owner_group && field.byte_offset == 0x10 &&
+                       field.projection_source_field == shared_field_index &&
+                       field.projection_call_occurrence == *binding.boundary_occurrence;
+            });
+        ASSERT_NE(caller_field_view, model.fields.end())
+            << "Each caller needs its own projected +0x10 field view from X's shared observation.";
+        EXPECT_NE(caller_field_view->guard.find(std::format("const:{}:4", *expected_value)), std::string::npos)
+            << "The caller-relative field view must retain this callsite's own discriminator value.";
+        ASSERT_LT(caller_field_view->context_id, model.contexts.size());
+        EXPECT_EQ(model.contexts[caller_field_view->context_id].function_index, caller_function_index)
+            << "Invocation guards belong to the caller context, never X's local operation context.";
+        caller_object_roots.insert(binding.source_occurrence);
+        caller_object_groups.insert(caller_field->owner_group);
+
+        const auto* caller_graph = caller_graph_for(caller_function_index);
+        ASSERT_NE(caller_graph, nullptr);
+        const auto& constant_occurrence = model.occurrences[*guard_predicate.right_occurrence];
+        const auto constant = std::ranges::find(caller_graph->values, constant_occurrence.local_id,
+                                                &GlobalDfgValue::id);
+        ASSERT_NE(constant, caller_graph->values.end());
+        ASSERT_TRUE(constant->constant_value);
+        ASSERT_EQ(*constant->constant_value, *expected_value);
+        route_context_by_guard_value.emplace(*expected_value, context_id);
+        route_rows += std::format(
+            "| `{}` | `p->type == {}` in caller context `C{}` | argument relation `R{}` maps the exact object root "
+            "into X | one shared X `+0x10` field observation |\n",
+            model.functions[caller_function_index].function.entity.value(), *expected_value, context_id,
+            relation_index);
+    }
+    EXPECT_EQ(exact_route_view_count, 2U)
+        << "The shared callee should yield one exact node view per independently guarded caller callsite.";
+    EXPECT_EQ(route_contexts.size(), 2U)
+        << "Caller guards remain alternative invocation contexts instead of becoming one conjunction.";
+    EXPECT_EQ(route_call_sites.size(), 2U);
+    EXPECT_EQ(caller_object_roots.size(), 2U);
+    EXPECT_EQ(caller_object_groups.size(), 2U)
+        << "Independent caller objects must remain different groups even though both enter X's shared formal.";
+    ASSERT_TRUE(route_context_by_guard_value.contains(1U));
+    ASSERT_TRUE(route_context_by_guard_value.contains(2U));
+
+    // The diagram visualizes the exact call-binding alternatives and leaves X's local field unguarded.
+    std::string invocation_report{
+        "## Caller guard alternatives at the shared callee\n\n"
+        "`find_node_views` returns separate exact routes from the two caller objects into X's RCX formal. Each edge "
+        "carries a typed caller-local predicate and the exact call-argument binding. X has one static, locally "
+        "unconditional `+0x10` field observation; its source row and function scope are not rewritten by either "
+        "caller guard.\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "  vehicle[\"Y: p.type equals 1\"] -->|call context C"};
+    invocation_report += std::to_string(route_context_by_guard_value.at(1U));
+    invocation_report += "| formal[\"X: RCX object parameter\"]\n  pedestrian[\"Z: p.type equals 2\"] -->|call context C";
+    invocation_report += std::to_string(route_context_by_guard_value.at(2U));
+    invocation_report += "| formal\n  formal --> field[\"X: one LOAD at +0x10\"]\n```\n\n";
+    invocation_report += "| Caller | Typed guard kept in caller scope | Exact binding into X | Shared field view |\n"
+                         "|---|---|---|---|\n" + route_rows;
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {callee, *callee_graph_result,
+         "unsigned int shared_guard_projection_callee(Record *p) { return p->payload; }"},
+        {vehicle_caller, *vehicle_graph_result,
+        "void guarded_vehicle_caller(Record *p) {\n"
+         "    if (p->type == 1) (void)shared_guard_projection_callee(p);\n"
+         "}"},
+        {pedestrian_caller, *pedestrian_graph_result,
+         "void guarded_pedestrian_caller(Record *p) {\n"
+         "    if (p->type == 2) (void)shared_guard_projection_callee(p);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralCallerGuardsRemainAlternativeAtSharedCallee",
+        "Two functions call one shared callee with the same object argument under distinct type-field guards. "
+        "The caller guards must remain separate route contexts attached to the callee's shared +0x10 field view.",
+        report_functions, model,
+        {"The vehicle and pedestrian callers reach the same static callee field through separate exact call routes.",
+         "Each route's typed guard predicate points to the caller's +0x08 field and the exact object argument root.",
+         "The shared callee field remains locally unconditional; caller predicates retain their original scopes."},
+        {"The two caller objects remain separate object groups despite entering one shared callee body."},
+        {"Do not conjoin `p->type == 1` with `p->type == 2` or assign either caller predicate to X's local CFG."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, invocation_report);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.find_node_views" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.invocation_route_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 2;
+               });
+    })) << "The query span must report both bounded caller invocation routes.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.field_projection" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.contextual_guarded_load_preservation_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) >= 2;
+               });
+    })) << "The projection span must count caller guards retained outside shared local field rows.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Kept caller discriminator guards on invocation-specific field views" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "contextual_guarded_load_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) >= 2;
+               });
+    })) << "The lifecycle log reports route preservation as one bounded aggregate.";
 }
 
 /// Projects one field through A -> B -> C -> A and verifies both the two-hop caller view and recursive termination.

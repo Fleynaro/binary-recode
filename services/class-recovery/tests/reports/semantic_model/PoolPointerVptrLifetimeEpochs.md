@@ -7,8 +7,8 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-cd0328eb684dcc7eac08f3f8e1eaa5b7f0afac738abddea1d6d7913a722ea483` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-5e1aa32e78b36be34388aeffc4dba72d01713f0b01a4b35bb1f85ac9c217859a` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

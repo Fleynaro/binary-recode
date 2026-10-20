@@ -7,8 +7,8 @@ A reader calls a forwarding helper, which calls a leaf writer. The reader then l
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-transitive-call-field-v1` |
-| Model identity | `psm-model-sha256-v20-2bddd3b15154657b96c0092accd328ce49fa0b38605466827a6db7480e09fa6b` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-81f4746c1384c193c65f6aa90188dd5c0e96fb197d175ff63e9fa350cc73c697` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

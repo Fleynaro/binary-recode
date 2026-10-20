@@ -7,8 +7,8 @@ A separate CALLIND caller uses an unconstrained incoming target after the same c
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-open-target-state-v1` |
-| Model identity | `psm-model-sha256-v20-bde8a07ebda07872d4773f755d7d858a704745d292cdfc09a40cb4cb2b7cd9fe` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-83fdc8ffdf7846267a21140954187901a583704f6b20cb239b438f2be7eaa82c` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

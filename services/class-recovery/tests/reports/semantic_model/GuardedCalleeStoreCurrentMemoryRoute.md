@@ -7,8 +7,8 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-123b2f96d970e3ec6132bf9d4c6978bcc2e507aeed627d2a66e003d927fe78fa` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-2f5f579f5123c5329fe36ba92709824603ae13774ca5001d314f7491d0a4ce84` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

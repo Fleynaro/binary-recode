@@ -7,8 +7,8 @@ S3.1 stage T4_ActionBAndCClosed: T4 closes the same {action_B, action_C} set; bo
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-ff4652e1f20909c595e61f2864d3052a7ba491fd5b0e4762fdc28daff2adb1bf` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-e268593d036386aab570532d79261c4f2bacdab8e0ac2562b9727b36b192b5b0` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

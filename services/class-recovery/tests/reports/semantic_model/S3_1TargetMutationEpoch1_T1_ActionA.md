@@ -7,8 +7,8 @@ S3.1 stage T1_ActionA: T1 adds action_A; only its +0x10 field is projected throu
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-544f084aa757b41e8be156c2c6c04b56a5c46de0bf5f9081b75e151848f054cc` |
-| Rule set | `program-semantic-model.rules.v26` |
+| Model identity | `psm-model-sha256-v20-3cdc1c73173abb04122a45ca20253ea6bbebc0e110e8d0ef1f553e3e5a5454bc` |
+| Rule set | `program-semantic-model.rules.v27` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

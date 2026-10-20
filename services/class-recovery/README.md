@@ -43,7 +43,10 @@ call components. A normalized affine actual such as `base + index * stride` can 
 retaining the index occurrence and stride on the caller view. This formula is coordinate evidence only: computed
 addresses are never promoted to exact-bit or same-object identity. Opaque, incomplete, or ambiguous receiver routes
 remain unprojected with an explicit frontier. Caller invocation context stays separate from the source field's local
-guard context, so regular type-graph queries attach guarded type-use facts only to a matching helper-local route.
+guard context. Contextual caller comparisons therefore refine only their caller-relative field views: two callers that
+reach one shared callee under different tag guards retain separate alternatives, while the callee's local field row
+keeps its own CFG guard. Regular type-graph queries attach guarded type-use facts only to a matching helper-local
+route.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is
@@ -80,6 +83,10 @@ C++ inheritance.
   origins through one untyped helper at separate callsites and through a PHI-selected pointer. It checks that owner
   groups stay separate while their measured layout shape is shared, and that layout compatibility never becomes
   nominal type or object identity. Paired reports retain the matched call routes and source provenance.
+  The shared-callee guard fixture calls one field reader from separate Vehicle- and Ped-like callers; it checks that
+  the two projected field views keep their own discriminator values while the reader's local field remains
+  unconditional. Its semantic and raw Global DFG reports are categorized under `tests/reports/semantic_model` and
+  `tests/reports/global_dfg/control_flow`.
   The S2.1 virtual-family fixture separately defines a canonical Entity/Vehicle/Ped object and three-slot table image,
   resolves update calls from relocations, and keeps source class names confined to report-only oracle sketches.
   The vptr lifecycle case also dispatches once while the Entity construction table is current and again after the
@@ -210,7 +217,7 @@ read-pointee and write-pointee requirements, while earlier schemas leave those c
 persists exact packed value-to-memory bit mappings, v33 typed STORE guard contexts, v34 interprocedural current-memory
 routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller guard-context handles for each memory route hop, and v39 caller guard-field proof links scoped to exact memory-base storage roots, with materialized ABI rows retained only as optional corroboration. Rule set v23 admits complete ordinary byte facts backed by an
 exhaustive set of exact source-to-memory routes, including disjunctive branch values; v24 extends those exact routes to
-installed callee STOREs while keeping unresolved target alternatives open; v25 maps a complete LOAD from a byte slice of a wider callee STORE and preserves the slice's source bits and byte order; v26 retains only exact full-width memory-base argument rows and links caller guard operands to fields whose owner root has the routed caller memory-base storage. An ABI argument row is optional corroboration, and the caller predicate stays in caller scope rather than being copied into the callee's local context. Older rule-set snapshots retain their recorded semantics. The analyzer
+installed callee STOREs while keeping unresolved target alternatives open; v25 maps a complete LOAD from a byte slice of a wider callee STORE and preserves the slice's source bits and byte order; v26 retains only exact full-width memory-base argument rows and links caller guard operands to fields whose owner root has the routed caller memory-base storage. Rule set v27 keeps caller-contextual discriminator comparisons on caller-relative projected field views and preserves the shared callee observation's own local CFG guard; rule set v26 snapshots remain readable with their recorded identity semantics. An ABI argument row is optional corroboration, and the caller predicate stays in caller scope rather than being copied into the callee's local context. Older rule-set snapshots retain their recorded semantics. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain

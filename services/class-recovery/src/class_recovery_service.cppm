@@ -2083,7 +2083,10 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
     const bool has_interprocedural_guard_projection_contract =
+        model.rule_set_version == "program-semantic-model.rules.v27" ||
         model.rule_set_version == "program-semantic-model.rules.v26";
+    const bool uses_latest_interprocedural_guard_projection_rules =
+        model.rule_set_version == "program-semantic-model.rules.v27";
     const bool has_scattered_bit_mapping_contract = has_interprocedural_guard_projection_contract ||
                                                     model.rule_set_version == "program-semantic-model.rules.v25" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v24" ||
@@ -2108,8 +2111,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_interprocedural_guard_projection_contract
-                           ? "recode.program_semantic_model.identity.v21"
+    identity.component(uses_latest_interprocedural_guard_projection_rules
+                           ? "recode.program_semantic_model.identity.v22"
+                       : has_interprocedural_guard_projection_contract ? "recode.program_semantic_model.identity.v21"
                        : has_scattered_bit_mapping_contract ? "recode.program_semantic_model.identity.v20"
                        : has_pointer_capability_contract ? "recode.program_semantic_model.identity.v19"
                        : has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
@@ -11203,6 +11207,7 @@ public:
             context_ids.erase(std::unique(context_ids.begin(), context_ids.end()), context_ids.end());
         }
 
+        std::uint64_t contextual_guarded_load_preservation_count{};
         for (std::size_t parent_group = 0; parent_group < model->object_groups.size(); ++parent_group) {
             const auto roots = model->object_groups[parent_group].root_occurrences;
             for (const auto root_occurrence : roots) {
@@ -11256,6 +11261,15 @@ public:
                     if (!item_evidence.same_object_proven || item_evidence.guard.empty() ||
                         item_evidence.guard.starts_with("unknown") || item_evidence.guard == "unreachable")
                         continue;
+                    if (item_evidence.contextual &&
+                        item_evidence.kind == GlobalDfgDiscriminatorEvidenceKind::guarded_load_comparison) {
+                        // A caller comparison describes one invocation route, not the callee operation's local CFG.
+                        // The field-projection pass below retains that caller guard on each caller-relative view;
+                        // writing it onto the shared machine observation would let the last caller overwrite all
+                        // other routes and falsely make the callee field itself conditional.
+                        ++contextual_guarded_load_preservation_count;
+                        continue;
+                    }
                     const auto access_function = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
                         return candidate.graph->function == item_evidence.function;
                     });
@@ -12680,11 +12694,23 @@ public:
                                   static_cast<std::int64_t>(maximum_projection_hops));
         projection_span.attribute("class_recovery.recursive_projection_route_count",
                                   static_cast<std::int64_t>(recursive_projection_route_count));
+        projection_span.attribute("class_recovery.contextual_guarded_load_preservation_count",
+                                  static_cast<std::int64_t>(contextual_guarded_load_preservation_count));
         const bool projection_has_unresolved_affine_routes =
             unresolved_affine_receiver_expression_count != 0U || unresolved_affine_projection_count != 0U;
         projection_span.result(projection_budget_exhausted || projection_has_unresolved_affine_routes
                                    ? "partial"
                                    : "complete");
+        if (contextual_guarded_load_preservation_count != 0U) {
+            // Emit one aggregate event so operators can distinguish retained caller routes from local field guards.
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery",
+                "Kept caller discriminator guards on invocation-specific field views",
+                std::array{telemetry::Field{"contextual_guarded_load_count",
+                                            static_cast<std::int64_t>(contextual_guarded_load_preservation_count)},
+                           telemetry::Field{"projected_field_count",
+                                            static_cast<std::int64_t>(interprocedural_field_projection_count)}});
+        }
 
         if (policy.is_cancelled && policy.is_cancelled()) {
             const auto error = Error::make(DiagnosticCode::cancelled,

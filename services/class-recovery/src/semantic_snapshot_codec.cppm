@@ -1910,7 +1910,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v26") {
+                    if (model.rule_set_version == "program-semantic-model.rules.v27" ||
+                        model.rule_set_version == "program-semantic-model.rules.v26") {
                         const auto full_width = route.caller_memory_base &&
                             route.caller_memory_base->size <= std::numeric_limits<std::uint64_t>::max() / 8U
                                 ? std::optional<std::uint64_t>{route.caller_memory_base->size * 8U}
