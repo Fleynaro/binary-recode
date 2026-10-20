@@ -21,6 +21,10 @@ documentation-only oracles and are never passed to the analyzer.
   volatile/atomic, and packed current-memory fixtures from the broad stress module. It emits paired semantic/raw-DFG
   snapshots for unaligned tag writes, externally mutable state frontiers, and a branch-joined three-bit read-modify-write
   whose current byte alternatives retain separate guards and exact STORE-value-to-container bit maps.
+- [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
+  route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
+  relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
+  durable invocation routes survive model construction and snapshot round-trip.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written

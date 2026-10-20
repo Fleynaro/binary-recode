@@ -11106,6 +11106,9 @@ public:
                                         item_evidence.state_alternative_certainty == GlobalDfgProofState::must
                                             ? SemanticEvidenceStrength::must
                                             : SemanticEvidenceStrength::may};
+                                    // One static STORE can reach the same access through sibling callsites. Keep those
+                                    // invocation bindings distinct even when their local value, guard, and type context
+                                    // match; otherwise later clients could mistake one route for exhaustive coverage.
                                     alternative.invocation_routes = invocation_routes;
                                     const auto existing_alternative = std::ranges::find_if(
                                         state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
@@ -11114,7 +11117,9 @@ public:
                                                    current.value_occurrence == alternative.value_occurrence &&
                                                    current.constant_value == alternative.constant_value &&
                                                    current.guard == alternative.guard &&
-                                                   current.context_id == alternative.context_id;
+                                                   current.context_id == alternative.context_id &&
+                                                   current.strength == alternative.strength &&
+                                                   current.invocation_routes == alternative.invocation_routes;
                                         });
                                     if (existing_alternative == state_fact->alternatives.end())
                                         state_fact->alternatives.push_back(alternative);

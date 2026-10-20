@@ -9,6 +9,9 @@ in [the validator README](../mermaid_validation/README.md). This checks the actu
 Markdown golden snapshot comparison.
 
 - [Test harness](../class_recovery_tests.cppm) owns fixture construction and full-text golden verification.
+- [Shared-callee route report](semantic_model/GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md) shows two guarded
+  caller branches reaching one writer STORE through a common relay while preserving separate route guards at the
+  joined payload access; the paired raw Global DFG report is under `global_dfg/memory/`.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.

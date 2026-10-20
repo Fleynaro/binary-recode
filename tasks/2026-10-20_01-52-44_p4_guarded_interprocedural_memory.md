@@ -1,0 +1,59 @@
+# P4 Guarded Interprocedural Memory Routes
+
+## Task Statement
+
+Continue the active Program Semantic Model implementation after checkpoint `7f7e3b50`. Advance the incomplete P4/G07 gate by examining guarded memory flow across shared call targets. Preserve caller predicates and invocation identity when exact callsite address rebasing and partial byte-fragment composition carry callee STORE effects back to caller queries. Keep mutually exclusive callers and residual targets separate, preserve STORE and bit/byte-range provenance, and retain explicit uncertainty when a binding, path, alias, or memory effect is not proven. Add the most focused machine-only Global DFG and Class Recovery regressions the current architecture requires, generate reviewed reports in the established report categories, document the bounded capability and remaining limits, and validate affected consumers. Commit this slice and continue the broader Program Semantic Model goal.
+
+## Execution Timeline
+
+- 2026-10-20 01:52:44 UTC: Started after checkpoint `7f7e3b50`; the design identifies guarded interprocedural memory state, memory epochs, and call-effect coverage as open P4/G07 work.
+- 2026-10-20 01:53 to 01:58 UTC (approx.): Traced semantic memory-state alternative aggregation and confirmed its deduplication key omitted invocation routes. Added route-aware identity and drafted a two-branch caller fixture that converges on one static writer STORE.
+- 2026-10-20 01:58 to 02:01 UTC (approx.): An initial attempt to place the fixture in the already large `class_recovery_tests.cppm` exceeded MSVC's object section limit (`C1128`). Moved it into `class_recovery_memory_state_route_tests.cppm` and registered that module separately.
+- 2026-10-20 02:01 UTC (approx.): A duplicate focused build overlapped a still-running build in the same worktree and failed to write several `.obj` files with `Permission denied`. Waited for the earlier Ninja process to finish before retrying.
+- 2026-10-20 02:02 UTC (approx.): A first filtered CTest run exited successfully but the GoogleTest filter omitted the test's `Distinct` suffix, so it ran zero cases. Confirmed the mismatch by invoking the test executable directly and checking `--gtest_list_tests`.
+- 2026-10-20 02:03 UTC (approx.): Ran the correctly filtered case. It exposed a fixture assertion comparing `discriminator_access` (a memory-access identity) with a Low P-code operation identity. Changed the test to resolve the writer STORE's `GlobalDfgMemoryAccess::id`.
+- 2026-10-20 02:04 UTC (approx.): The focused regression and both `ClassRecoveryMemoryStateIntegration` cases passed with snapshot verification and Mermaid validation. Reviewing the staged report then revealed an extra terminal blank line in the raw Global DFG snapshot.
+- 2026-10-20 02:06 to 02:12 UTC (approx.): Enabled the report helper's existing per-report terminal-blank-line trim option, refreshed only this fixture's snapshots in REWRITE mode, then rebuilt and reran both scenarios in VERIFY mode. The semantic and raw reports now end with one newline and pass Mermaid validation.
+- 2026-10-20 02:13 UTC: Rechecked the staged diff after the snapshot refresh; `git diff --cached --check` passed.
+
+## Implementation Details
+
+- Updated [`services/class-recovery/src/class_recovery_service.cppm`](../services/class-recovery/src/class_recovery_service.cppm) so memory-state alternative deduplication includes proof strength and the complete invocation route. A single static STORE can therefore produce distinct durable alternatives when separate guarded callsites reach the same access.
+- Added [`services/class-recovery/tests/class_recovery_memory_state_route_tests.cppm`](../services/class-recovery/tests/class_recovery_memory_state_route_tests.cppm), an isolated integration module. The fixture has mutually exclusive `type == 1` / `type != 1` branches, both calling one relay and writer before converging on a payload read. It checks Global DFG call contexts, semantic route order and substitutions, two distinct alternatives, snapshot round-trip, report content, and aggregate span attributes.
+- Registered and documented the test module in [`services/class-recovery/tests/CMakeLists.txt`](../services/class-recovery/tests/CMakeLists.txt) and [`services/class-recovery/tests/README.md`](../services/class-recovery/tests/README.md). Added report navigation in [`services/class-recovery/tests/reports/README.md`](../services/class-recovery/tests/reports/README.md).
+- Added paired reviewed snapshots: [`GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md`](../services/class-recovery/tests/reports/semantic_model/GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md) and its raw Global DFG report at [`GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md`](../services/class-recovery/tests/reports/global_dfg/memory/GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md). The semantic report shows the same STORE under both complementary callsite guards and lists each caller-to-relay-to-writer hop with exact address substitutions.
+- Enabled the existing `trim_global_report_terminal_blank_line` option for this report pair. The raw renderer otherwise emitted two final newlines, which caused `git diff --check` to flag the new baseline; trimming this fixture's final empty line keeps the snapshot clean without changing other reports.
+
+## Problems and Resolutions
+
+- **MSVC C1128 in the monolithic test module:** Adding the integration fixture to `class_recovery_tests.cppm` exceeded the object-file section limit. Moved the scenario into its own `.cppm` module and registered that file in CMake; the focused target then compiled.
+- **Concurrent Ninja writes:** A previous `class_recovery` build remained active while a second one started, producing object-file permission errors. Process inspection identified the active build; after it exited, a single serialized retry succeeded. No source workaround was needed.
+- **GoogleTest filter typo:** The first CTest run used `KeepsSiblingCallRoutesToSharedStore`, while the registered test is `KeepsSiblingCallRoutesToSharedStoreDistinct`; the binary correctly ran zero tests. Checked the registered name and reran with the exact case name.
+- **Fixture identity mismatch:** The first real test run found no matching raw discriminator STORE because the test compared `GlobalDfgDiscriminatorEvidence::discriminator_access` to `GlobalDfgOperation::id`. That field identifies a memory-access record. The assertion now compares it with the matching writer STORE memory-access ID; the test passes and the service evidence was correct.
+- **Generated report trailing blank line:** The new raw report initially ended with two line breaks, so a staged diff check reported a blank line at EOF. Used the report helper's existing per-report trim parameter, regenerated the two snapshots, and verified the raw report now has one final line break.
+
+## Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct --snapshot-mode=verify` - passed; the new regression ran, snapshot verification passed, and `class_recovery_mermaid_validation` passed. Build/test command duration: 27.29 s; GoogleTest CTest item: 0.08 s; Mermaid validator: 19.11 s.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryMemoryStateIntegration.* --snapshot-mode=verify` - passed both guarded memory-state integration cases and Mermaid validation. Command duration: 25.40 s; test item: 0.07 s; Mermaid validator: 23.21 s.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct --snapshot-mode=rewrite` - passed the focused case and Mermaid validation while updating only the new report pair. Duration: approximately 122.8 s, including the build triggered by the snapshot-mode compile-definition change; test and Mermaid validation took 23.07 s total.
+- After restoring VERIFY mode, `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryMemoryStateIntegration.* --snapshot-mode=verify` - passed both memory-state cases, snapshot comparison, and Mermaid validation. Duration: approximately 153.5 s, including CMake reconfiguration and recompilation; CTest took 27.35 s and Mermaid validation took 26.81 s.
+- The initial exact-case attempt used a filter missing `Distinct` and ran zero tests; a direct executable check confirmed the filter mismatch. This run is not counted as successful coverage.
+- The first correctly filtered run failed at the raw evidence assertion described above (22.76 s including the Mermaid validator); after correcting the memory-access identity, the focused case passed.
+- An overlapping build attempt failed with MSVC `Permission denied` on shared build outputs after 27.96 s. Waiting for the pre-existing same-target build to exit and retrying resolved the tooling conflict.
+- The first staged `git diff --cached --check` found the raw-report blank line described above. After trimming, the working-tree and staged diff checks passed with no whitespace errors. Reviewed the generated semantic and raw Global DFG snapshots; Mermaid validation parsed the reports successfully.
+- The complete project suite was intentionally not run; this slice changes Class Recovery aggregation and adds a focused paired-report regression, so the Class Recovery target and its report parser were the relevant validation scope.
+
+## Performance and Process Reflection
+
+- Wall-clock duration: approximately 20 minutes 52 seconds from 01:52:44 UTC to the final review checkpoint at 02:13:36 UTC.
+- Estimated effort: about 5 minutes investigating route identity and fixture shape, 3 minutes editing/extracting the test module and report documentation, 2 minutes reviewing report semantics, and roughly 6 minutes running builds/tests. The remainder was spent diagnosing an overlapping build, the test-name/identity mismatches, and the terminal blank line.
+- Build/test validation was run seven times in this slice: one object-permission failure (27.96 s), one successful CTest invocation with a nonmatching filter (21.60 s, zero test cases), one real assertion failure (22.76 s), one focused passing run (27.29 s), one two-case passing run (25.40 s), one focused snapshot REWRITE run (approximately 122.8 s), and one two-case VERIFY run (approximately 153.5 s). An additional direct GTest invocation and test-list inspection took under one second each.
+- One short wait for the already-running Ninja build took about 18 seconds total across two bounded waits. Switching between REWRITE and VERIFY caused two extra CMake reconfigurations and full recompilation of roughly 35 test modules; this took about 4.6 minutes combined. The initial C1128 attempt was resolved by isolating the module; its exact elapsed time is not available in the retained command output.
+- No parallel agents or additional worktrees were used. The only overlap was two local builds writing to the same configured build tree; inspecting process IDs prevented another conflicting retry.
+- For a similar task, check the registered GoogleTest name before starting CTest and avoid editing the monolithic module. Also confirm no build process is already using the shared build directory before launching another focused build.
+
+## Final Outcome
+
+- The P4/G07 shared-callee route regression is implemented, reported, and validated. Distinct guarded routes to one static STORE remain separate through model construction and snapshot reload; both paired reports parse successfully.
+- The implementation, focused tests, and paired reports are ready for the requested local checkpoint commit. This completes only the current bounded slice; the broader Program Semantic Model design still has open P4/G07 requirements and remains active.

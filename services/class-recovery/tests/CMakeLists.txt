@@ -22,6 +22,7 @@ target_sources(class_recovery_tests
             class_recovery_shared_handler_integration_tests.cppm
             class_recovery_opaque_callback_integration_tests.cppm
             class_recovery_memory_epoch_tests.cppm
+            class_recovery_memory_state_route_tests.cppm
             class_recovery_stress_tests.cppm
             class_recovery_type_capability_tests.cppm
             class_recovery_regular_type_graph_tests.cppm
