@@ -7,16 +7,16 @@ S3.1 stage T3_ActionBAndCOpen: T3 removes action_A and adds action_C; its call b
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-6d1746a78a5fb73fbbc6e0c7aea9b486e806a0010cf24b808a053fbb17855723` |
+| Model identity | `psm-model-sha256-v20-e2a242fd66496654a4488ab93d5adae441e1e601e12c619bd5aeee37b48f7a70` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
 | Memory accesses / transparent queries | 7 / 2 |
-| Current memory-state facts | 0 |
+| Current memory-state facts | 1 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 74 / 10 / 93 / 4 |
+| Relations / fields / type uses / frontiers | 74 / 10 / 93 / 5 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -312,7 +312,16 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| - | No exact current-state fact was established | - | - | - | - | - |
+| G3 | +0x8 / 4 bytes | `O32 (fx_dynamic_action_dispatch / op10)` | partial alternatives | `O25 (fx_dynamic_action_dispatch / op3)` = `O44 (fx_dynamic_action_dispatch / V11)` (`0x3`) / may / guard `((true && value:v4[unique:slot1:4] == const:3:4) && (target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))`<br>`O10 (fx_action_C / op2)` = `O20 (fx_action_C / V7)` (`0x3`) / may / guard `((true && value:v4[unique:slot1:4] == const:3:4) && (target(fx_action_C@ram:14881536) && value:v4[unique:slot1:4] == const:3:4))` | C17 / `(true && value:v4[unique:slot1:4] == const:3:4)` | no |
+
+## Interprocedural current-memory routes
+
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+
+| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | no exact call-argument binding | no | no |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -422,8 +431,8 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 |---|---|---|---|
 | field #1 / local observation / fx_action_C / G1 +0x8 / 4 bytes / operation fx_action_C O2 / constant address / original guard C1 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x8 / 4 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_C O4 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 | field #2 / local observation / fx_action_C / G1 +0x10 / 8 bytes / operation fx_action_C O4 / constant address / original guard C1 `true` | field #8 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_C O4 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
-| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))` |
-| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C7 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_C@ram:14881536) && value:v4[unique:slot1:4] == const:3:4))` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C17 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C17 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C7 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_C@ram:14881536) && value:v4[unique:slot1:4] == const:3:4))` |
 | field #6 / local observation / fx_action_B / G4 +0x18 / 8 bytes / operation fx_action_B O2 / constant address / original guard C4 `true` | field #9 / fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 
 ## Typed guard atoms
@@ -440,6 +449,7 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C13 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C14 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C15 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
+| C17 | 0 | yes | F2 | O34 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 
 ## Context-qualified relation graph
 
@@ -650,4 +660,5 @@ flowchart LR
 - **static_dispatch_symbolic_input** at `fx_dynamic_action_dispatch/O8`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
-- **stale_local_discriminator_evidence** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
+- **memory_state_invocation_binding_incomplete** at `fx_dynamic_action_dispatch/O8` / G3: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

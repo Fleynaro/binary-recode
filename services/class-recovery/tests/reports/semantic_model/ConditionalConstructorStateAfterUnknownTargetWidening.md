@@ -7,7 +7,7 @@ A separate CALLIND caller uses an unconstrained incoming target after the same c
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-open-target-state-v1` |
-| Model identity | `psm-model-sha256-v20-34d847344eb151b570a14bf0c582d76a292a73c02a673395d1dca2223ca6dd77` |
+| Model identity | `psm-model-sha256-v20-e878ba3c73589500695931c31844c648498c59086316c5e16f6ea37f07470b40` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -396,7 +396,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
 
 | Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|
@@ -1461,6 +1461,6 @@ flowchart LR
 - **residual_unknown_call_target** at `conditional_constructor_unknown_caller/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **call_target_unresolved** at `conditional_constructor_unknown_caller/O22`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `conditional_constructor_unknown_caller/V2`: Callee return binding includes an unresolved target, clobber, or execution path.
-- **stale_local_discriminator_evidence** at `conditional_constructor_unknown_caller/V1` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `conditional_constructor_unknown_caller/V2` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `conditional_constructor_unknown_caller/V35` / G4: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V1` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V2` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `conditional_constructor_unknown_caller/V35` / G4: Same-object discriminator and caller-context analysis returned an open frontier.

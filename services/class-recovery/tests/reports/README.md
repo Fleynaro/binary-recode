@@ -12,6 +12,9 @@ Markdown golden snapshot comparison.
 - [Shared-callee route report](semantic_model/GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md) shows two guarded
   caller branches reaching one writer STORE through a common relay while preserving separate route guards at the
   joined payload access; the paired raw Global DFG report is under `global_dfg/memory/`.
+- [Residual shared-callee target report](semantic_model/KnownAndResidualSharedCalleeMemoryRoutesRemainOpen.md) keeps
+  the known writer STORE on both guarded routes while showing the relay's residual target as a frontier; the paired
+  raw Global DFG report is under `global_dfg/memory/`.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.

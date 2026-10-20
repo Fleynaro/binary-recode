@@ -2119,3 +2119,21 @@ the observed byte map and its two-hop DFG traversal. This supports only exact, k
 offsets; a residual-target follow-up retains Unknown beside the known fragment route. Ambiguous aliases, dynamic
 pointers, path-dependent stores, and runtime frame identity remain unresolved. P4/G07 and interprocedural memory-state
 modeling remain open.
+
+2026-10-20 continuation: `analyze_discriminator` now preserves an exact known STORE route when its call target set
+contains that listed callee plus a residual unknown target. Previously, the current-state walk required the entire
+memory result and every call-target set to be complete before emitting any STORE evidence, discarding the known route
+with the unknown remainder. The resolver now validates the listed target independently, retains its STORE provenance
+as MAY evidence, and reports the joined state as incomplete with the residual frontier intact. Class Recovery now
+persists those known partial state facts instead of dropping them when `state_alternatives_complete` is false.
+`KeepsResidualTargetUnknownBesideKnownStoreRoutes` checks both guarded callsites, the shared writer STORE, MAY and
+incomplete certainty, the explicit frontier, snapshot round-trip, and aggregate telemetry. Paired semantic and raw
+Global DFG reports show the dotted residual edge beside both exact caller-to-relay-to-writer routes and pass Mermaid
+validation. This closes only the known-plus-residual route retention boundary; P4/G07 still needs general byte/bit
+epochs, alias-driven updates, activation-qualified stack regions, and broader call-effect/lifetime coverage.
+
+The same memory-state evidence path now carries the resolver's specific open-state cause into discriminator results
+and semantic frontiers. Partial-byte coverage, volatile and atomic barriers, may-alias writes, and unknown call or
+memory history remain distinguishable instead of being flattened to one stale-state label. Tests and snapshots check
+those causes and verify that known partial alternatives remain MAY and incomplete where available. This is diagnostic
+and provenance precision; it does not make any of those open memory paths complete.

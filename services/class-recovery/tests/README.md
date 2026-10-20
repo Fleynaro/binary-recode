@@ -24,7 +24,8 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
-  durable invocation routes survive model construction and snapshot round-trip.
+  durable invocation routes survive model construction and snapshot round-trip. A companion case leaves a residual
+  target on the relay and verifies that known routes remain queryable as MAY evidence beside an explicit frontier.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
@@ -467,8 +468,9 @@ documentation-only oracles and are never passed to the analyzer.
   semantic-model/raw Global DFG reports under the control-flow report categories.
 - `ClassRecoveryStress.ConditionalAliasRetainsCompetingTagStoreAlternatives` adds the S3.9 conditional `q = p`
   path. The Global DFG memory resolver keeps the prior tag value as a may alternative and attaches the possible `q`
-  STORE to the unresolved alias route's provenance; class recovery keeps the payload field and exposes the stale
-  current-tag frontier. Its paired report makes the two pointer routes and incomplete memory state inspectable.
+  STORE to the unresolved alias route's provenance; class recovery keeps the known value as a partial MAY memory-state
+  fact, preserves the payload field, and exposes the `may_alias_write` frontier. Its paired report makes the two
+  pointer routes and incomplete memory state inspectable.
 - `ClassRecoveryStress.PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen` compares unaligned one-, two-, and
   four-byte STOREs beginning at tag byte +1. All three retain their actual width, invalidate a unique current tag,
   and preserve the historical branch and both payload reads in a paired semantic/raw-DFG report.

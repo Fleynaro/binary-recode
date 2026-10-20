@@ -7,16 +7,16 @@ S3.1 stage T1_ActionA: T1 adds action_A; only its +0x10 field is projected throu
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-f4a932cd5475be2ac3f7071f3052e90bcdc868a17cf4cd3a57d74b9aa987190d` |
+| Model identity | `psm-model-sha256-v20-6b8c96485ab16b2b1b990896db250bfe71e53045267eb97f6ab1996732b60cd9` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
 | Memory accesses / transparent queries | 7 / 2 |
-| Current memory-state facts | 0 |
+| Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 61 / 8 / 73 / 4 |
+| Relations / fields / type uses / frontiers | 61 / 8 / 73 / 5 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -308,7 +308,15 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| - | No exact current-state fact was established | - | - | - | - | - |
+| G3 | +0x8 / 4 bytes | `O32 (fx_dynamic_action_dispatch / op10)` | partial alternatives | `O25 (fx_dynamic_action_dispatch / op3)` = `O44 (fx_dynamic_action_dispatch / V11)` (`0x3`) / may / guard `((true && value:v4[unique:slot1:4] == const:3:4) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` | C15 / `(true && value:v4[unique:slot1:4] == const:3:4)` | no |
+
+## Interprocedural current-memory routes
+
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+
+| Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | no exact call-argument binding | no | no |
 
 ## Type-use evidence
 
@@ -397,7 +405,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
 | field #0 / local observation / fx_action_A / G0 +0x10 / 8 bytes / operation fx_action_A O2 / constant address / original guard C0 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
-| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C15 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4))` |
 
 ## Typed guard atoms
 
@@ -411,6 +419,7 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C11 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C12 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 | C13 | 0 | yes | F2 | - | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
+| C15 | 0 | yes | F2 | O34 | B1 | e2 | `==` | O37 (32) | O44 (32) | O27 | may |
 
 ## Context-qualified relation graph
 
@@ -595,4 +604,5 @@ flowchart LR
 - **static_dispatch_symbolic_input** at `fx_dynamic_action_dispatch/O8`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
-- **stale_local_discriminator_evidence** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
+- **memory_state_invocation_binding_incomplete** at `fx_dynamic_action_dispatch/O8` / G3: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

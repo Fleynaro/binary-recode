@@ -7,7 +7,7 @@ An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a 
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-store-v1` |
-| Model identity | `psm-model-sha256-v20-fb744cf23c508d0a630054cf8d0572ec299a46ba0ede1b468854abd14687495b` |
+| Model identity | `psm-model-sha256-v20-1f559f91429802ef0c5b00f14e5c749493fe8737bc8f40e21c889535c222b8a2` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -408,4 +408,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **no_caller_for_implicit_entry** at `memory_epoch_guard/O7`: Backward transparent value flow could not reach a complete source for the stored value.
-- **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
+- **partial_memory_byte_coverage** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.

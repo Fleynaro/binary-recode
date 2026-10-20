@@ -11012,11 +11012,11 @@ public:
                                                           std::move(guard_alternatives));
                     if (item_evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
                         item_evidence.discriminator_access && item_evidence.discriminator_value &&
-                        item_evidence.discriminator_offset &&
-                        item_evidence.state_alternatives_complete) {
-                        // Current state may have been written by a selected callee. The occurrence index is global
-                        // to the model, so resolve the STORE in its declared owner instead of assuming that the
-                        // caller's field graph also owns the discriminator operation ID.
+                        item_evidence.discriminator_offset) {
+                        // A partial resolver result may still contain exact known STORE alternatives beside an
+                        // explicit unknown frontier. Retain those rows with their MAY certainty; the completeness
+                        // bit keeps clients from treating the known subset as the full current state. The occurrence
+                        // index is global, so resolve each STORE in its declared owner graph.
                         const auto discriminator_owner = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
                             return candidate.graph->function == item_evidence.discriminator_function.value_or(
                                 access_function->graph->function);

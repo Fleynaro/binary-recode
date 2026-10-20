@@ -7,7 +7,7 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v20-39a8c2ef31313b3725960eab7552dbdef9e542cab8b0160b3b7992fae9bf0a22` |
+| Model identity | `psm-model-sha256-v20-23b22ced7431610130674a904bb1595c7b267dd2b3f150d8ffd1e6e4cd880f55` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -622,5 +622,5 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **stale_local_discriminator_evidence** at `atomic_tag_store/V10` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `volatile_tag_store/V10` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
+- **atomic_memory_access** at `atomic_tag_store/V10` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
+- **volatile_memory_access** at `volatile_tag_store/V10` / G1: Same-object discriminator and caller-context analysis returned an open frontier.

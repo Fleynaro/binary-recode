@@ -5008,11 +5008,11 @@ public:
                     // one closed set of exact stores establishes the discriminator's value at this field access.
                     // Reassigned bases and opaque calls remain frontiers because a normalized register slice alone
                     // cannot prove that the old and new pointers designate the same object.
-                    bool current_store_state_proven = tag_access->normalized_base.has_value() &&
-                                                      tag_access->normalized_offset.has_value() &&
-                                                      tag_access->memory_space.has_value() &&
-                                                      tag_access->size_bytes > 0U &&
-                                                      tag_access->size_bytes <= sizeof(std::uint64_t) &&
+                    bool current_store_state_available = tag_access->normalized_base.has_value() &&
+                                                         tag_access->normalized_offset.has_value() &&
+                                                         tag_access->memory_space.has_value() &&
+                                                         tag_access->size_bytes > 0U &&
+                                                         tag_access->size_bytes <= sizeof(std::uint64_t) &&
                         !std::ranges::any_of(graph.operations, [&](const GlobalDfgOperation& intervening) {
                             return intervening.id > tag_access->operation &&
                                    intervening.id < field_access.operation && intervening.low_pcode.output &&
@@ -5037,14 +5037,16 @@ public:
                                     return storage_overlaps(volatile_slice, *tag_access->normalized_base);
                                 });
                         });
+                    bool current_store_state_complete = current_store_state_available;
                     // Keep the caller guards beside each concrete STORE route. The combined display guard alone
                     // cannot identify which exact invocation edge contributed a cross-function memory write.
                     std::vector<std::tuple<GlobalDfgNodeRef, std::string, GlobalDfgProofState, std::uint64_t,
                                            std::vector<GlobalDfgInvocationGuard>>> reaching_store_alternatives;
-                    if (current_store_state_proven) {
+                    if (current_store_state_available) {
                         const auto point = operation_position(graph, field_access.operation);
                         if (!point) {
-                            current_store_state_proven = false;
+                            current_store_state_available = false;
+                            current_store_state_complete = false;
                         } else {
                             GlobalDfgLocation state_location{
                                 StorageLocation{"unique", 0U, tag_access->size_bytes}, true,
@@ -5054,20 +5056,29 @@ public:
                             std::set<std::string> active_calls;
                             const auto state = resolve_memory_locked(graph, *point, state_location, policy, false,
                                                                      active_calls, 0U, 0U);
-                            current_store_state_proven = state && !state->has_unresolved_remainder &&
-                                                         !state->alternatives.empty();
-                            if (current_store_state_proven) {
+                            current_store_state_available = state && !state->alternatives.empty();
+                            current_store_state_complete = current_store_state_available &&
+                                                           !state->has_unresolved_remainder;
+                            if (state && state->has_unresolved_remainder) {
+                                // An unresolved path does not erase concrete alternatives that were independently
+                                // traced to exact STOREs. Preserve those routes, but keep the aggregate state open.
+                                result.incomplete = true;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = state->incomplete_reason;
+                            }
+                            if (current_store_state_available) {
                                 const auto width_bits = tag_access->size_bytes * 8U;
                                 const auto width_mask = width_bits >= 64U
                                                             ? std::numeric_limits<std::uint64_t>::max()
                                                             : (std::uint64_t{1U} << width_bits) - 1U;
                                 for (const auto& alternative : state->alternatives) {
                                     if (!alternative.value.constant_value) {
-                                        current_store_state_proven = false;
-                                        break;
+                                        current_store_state_complete = false;
+                                        continue;
                                     }
                                     const auto path_value = *alternative.value.constant_value & width_mask;
                                     std::optional<GlobalDfgNodeRef> reaching_store;
+                                    bool route_target_sets_complete = true;
                                     for (const auto& reference : alternative.provenance) {
                                         if (!reference.is_operation)
                                             continue;
@@ -5130,10 +5141,14 @@ public:
                                                 const auto [targets, residual, revision] = target_keys_locked(
                                                     call.boundary->id, *call.boundary, &policy);
                                                 static_cast<void>(revision);
-                                                if (residual || std::ranges::find(targets, expected_callee) == targets.end()) {
+                                                if (std::ranges::find(targets, expected_callee) == targets.end()) {
                                                     exact_invocation_route = false;
                                                     break;
                                                 }
+                                                // A listed target remains a valid exact route even when the set is
+                                                // open. The residual candidate weakens certainty; it must not erase
+                                                // the provenance of the listed target or imply exhaustive coverage.
+                                                route_target_sets_complete = route_target_sets_complete && !residual;
                                                 expected_caller = std::move(expected_callee);
                                             }
                                             if (!exact_invocation_route ||
@@ -5158,14 +5173,18 @@ public:
                                         break;
                                     }
                                     if (!reaching_store) {
-                                        current_store_state_proven = false;
-                                        break;
+                                        current_store_state_complete = false;
+                                        continue;
                                     }
+                                    const auto route_certainty = route_target_sets_complete
+                                        ? alternative.certainty : GlobalDfgProofState::may;
+                                    current_store_state_complete = current_store_state_complete &&
+                                                                  route_target_sets_complete;
                                     // A complete path set may carry different exact tags. Preserve each
-                                    // store/value route independently; only unknown or untraced alternatives
-                                    // invalidate the state proof.
+                                    // store/value route independently; unresolved alternatives weaken completeness
+                                    // without discarding known STORE provenance.
                                     const auto route = std::tuple{*reaching_store, alternative.guard,
-                                                                  alternative.certainty, path_value,
+                                                                  route_certainty, path_value,
                                                                   alternative.call_context_guards};
                                     if (std::ranges::find(reaching_store_alternatives, route) ==
                                         reaching_store_alternatives.end())
@@ -5174,7 +5193,7 @@ public:
                             }
                         }
                     }
-                    if (current_store_state_proven && !reaching_store_alternatives.empty()) {
+                    if (current_store_state_available && !reaching_store_alternatives.empty()) {
                         for (const auto& [store_reference, state_guard, state_certainty, state_value,
                                           state_call_context_guards] :
                              reaching_store_alternatives) {
@@ -5202,15 +5221,26 @@ public:
                             evidence.same_object_proven = true;
                             evidence.contextual = !state_call_context_guards.empty();
                             evidence.kind = GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store;
-                            evidence.state_certainty = GlobalDfgProofState::must;
-                            evidence.state_alternative_certainty = state_certainty;
+                            evidence.state_certainty = current_store_state_complete
+                                                           ? GlobalDfgProofState::must
+                                                           : GlobalDfgProofState::may;
+                            evidence.state_alternative_certainty = current_store_state_complete
+                                                                      ? state_certainty
+                                                                      : GlobalDfgProofState::may;
                             evidence.state_guard = state_guard;
                             evidence.state_call_context_guards = state_call_context_guards;
-                            evidence.state_alternatives_complete = true;
+                            evidence.state_alternatives_complete = current_store_state_complete;
                             evidence.provenance.push_back(store_reference);
                             evidence.provenance.push_back(GlobalDfgNodeRef{
                                 graph.function, graph.graph_version, field_access.operation, true});
                             result.evidence.push_back(std::move(evidence));
+                        }
+                        if (!current_store_state_complete) {
+                            // Keep a bounded frontier alongside the retained known alternatives so consumers cannot
+                            // treat the exact subset as a complete current-memory state.
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "stale_local_discriminator_evidence";
                         }
                         local_discriminator_evidence_added = true;
                         continue;

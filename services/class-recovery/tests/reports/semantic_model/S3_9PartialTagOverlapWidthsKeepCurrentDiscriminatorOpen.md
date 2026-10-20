@@ -7,7 +7,7 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v20-03f9314a50087fc56b655c1ca7cb678b803ace6ffeb12c31e85914d82e419d64` |
+| Model identity | `psm-model-sha256-v20-b7abd97a818676600f92f5484882dcc0f632d85c45746e3bce7d1dc3d8a91b40` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -996,6 +996,6 @@ flowchart LR
 - **no_caller_for_implicit_entry** at `partial_tag_overlap_2_bytes/O7`: Backward transparent value flow could not reach a complete source for the stored value.
 - **no_caller_for_implicit_entry** at `partial_tag_overlap_1_byte/O7`: Backward transparent value flow could not reach a complete source for the stored value.
 - **no_caller_for_implicit_entry** at `partial_tag_overlap_4_bytes/O7`: Backward transparent value flow could not reach a complete source for the stored value.
-- **stale_local_discriminator_evidence** at `partial_tag_overlap_2_bytes/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `partial_tag_overlap_1_byte/V11` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
-- **stale_local_discriminator_evidence** at `partial_tag_overlap_4_bytes/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_2_bytes/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_1_byte/V11` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
+- **partial_memory_byte_coverage** at `partial_tag_overlap_4_bytes/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.

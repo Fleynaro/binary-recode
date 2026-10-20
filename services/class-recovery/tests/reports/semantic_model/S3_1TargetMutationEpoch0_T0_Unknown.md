@@ -7,7 +7,7 @@ S3.1 stage T0_Unknown: T0 begins with no known candidate and an open remainder. 
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-36f7bc028268068aa0dec63e2c47c806bec3b60a4c5acaa2f433a9285c63d6f1` |
+| Model identity | `psm-model-sha256-v20-baf3dad8ada8e74674deb235e01d8e2958b999e8d98206e4eb3cb7e71fd0b910` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -538,4 +538,4 @@ flowchart LR
 - **static_dispatch_symbolic_input** at `fx_dynamic_action_dispatch/O8`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_unresolved** at `fx_dynamic_action_dispatch/O8`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `fx_dynamic_action_dispatch/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
-- **stale_local_discriminator_evidence** at `fx_dynamic_action_dispatch/V1` / G3: Same-object discriminator and caller-context analysis returned an open frontier.
+- **unknown_call_or_memory_history** at `fx_dynamic_action_dispatch/V1` / G3: Same-object discriminator and caller-context analysis returned an open frontier.

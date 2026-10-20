@@ -494,7 +494,7 @@ TEST(ClassRecoveryStress, PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen) {
         const auto discriminator = global_dfg->analyze_discriminator(
             GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
         EXPECT_TRUE(discriminator.incomplete) << overlap_case.name;
-        EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence") << overlap_case.name;
+        EXPECT_EQ(discriminator.incomplete_reason, "partial_memory_byte_coverage") << overlap_case.name;
         EXPECT_FALSE(std::ranges::any_of(discriminator.evidence, [](const auto& evidence) {
             return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
                    evidence.state_certainty == GlobalDfgProofState::must;
@@ -627,7 +627,7 @@ TEST(ClassRecoveryStress, VolatileAndAtomicTagStoresKeepCurrentStateOpen) {
         const auto discriminator = global_dfg->analyze_discriminator(
             GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
         EXPECT_TRUE(discriminator.incomplete);
-        EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+        EXPECT_EQ(discriminator.incomplete_reason, access_case.reason);
         EXPECT_FALSE(std::ranges::any_of(discriminator.evidence, [](const auto& evidence) {
             return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
                    evidence.state_certainty == GlobalDfgProofState::must;
@@ -653,7 +653,10 @@ TEST(ClassRecoveryStress, VolatileAndAtomicTagStoresKeepCurrentStateOpen) {
     const auto& model = **model_result;
     EXPECT_FALSE(model.complete);
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
-        return frontier.reason == "stale_local_discriminator_evidence";
+        return frontier.reason == "volatile_memory_access";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "atomic_memory_access";
     }));
     for (const auto& key : function_keys) {
         const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);

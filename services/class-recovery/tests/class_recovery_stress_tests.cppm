@@ -5256,7 +5256,7 @@ TEST(ClassRecoveryStress, PartialTagStoreKeepsCurrentDiscriminatorUncertain) {
     const auto discriminator = global_dfg->analyze_discriminator(
         GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
     EXPECT_TRUE(discriminator.incomplete);
-    EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+    EXPECT_EQ(discriminator.incomplete_reason, "partial_memory_byte_coverage");
     EXPECT_FALSE(std::ranges::any_of(discriminator.evidence, [](const auto& evidence) {
         return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store;
     })) << "A one-byte STORE cannot establish the full four-byte tag value by itself.";
@@ -5266,7 +5266,7 @@ TEST(ClassRecoveryStress, PartialTagStoreKeepsCurrentDiscriminatorUncertain) {
     const auto& model = **model_result;
     EXPECT_FALSE(model.complete);
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
-        return frontier.reason == "stale_local_discriminator_evidence";
+        return frontier.reason == "partial_memory_byte_coverage";
     })) << "The semantic index must keep the affected current-state gap queryable.";
     EXPECT_TRUE(model.memory_state_facts.empty())
         << "No complete point-state row is warranted when only one byte of the tag has a known reaching write.";
@@ -5731,7 +5731,8 @@ TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknown
     const auto& widened_model = **widened_model_result;
     EXPECT_FALSE(widened_model.complete);
     EXPECT_TRUE(std::ranges::any_of(widened_model.frontiers, [](const SemanticFrontier& frontier) {
-        return frontier.reason == "stale_local_discriminator_evidence" ||
+        return frontier.reason == "unknown_call_or_memory_history" ||
+               frontier.reason == "stale_local_discriminator_evidence" ||
                frontier.reason == "call_return_incomplete" || frontier.reason == "residual_unknown_call_target";
     })) << "The report must explain why an unknown may-alias target opens the current tag state.";
     EXPECT_FALSE(std::ranges::any_of(widened_model.memory_state_facts, [&](const SemanticMemoryStateFact& state) {
@@ -5836,7 +5837,7 @@ TEST(ClassRecoveryStress, ConditionalAliasRetainsCompetingTagStoreAlternatives) 
     const auto discriminator = global_dfg->analyze_discriminator(
         GlobalDfgObjectFamilyCandidate{input.function.key, object, 8, 0x18, graph->graph_version});
     EXPECT_TRUE(discriminator.incomplete);
-    EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+    EXPECT_EQ(discriminator.incomplete_reason, "may_alias_write");
     EXPECT_TRUE(std::ranges::none_of(discriminator.evidence, [](const auto& evidence) {
         return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
                evidence.state_certainty == GlobalDfgProofState::must;
@@ -5849,8 +5850,17 @@ TEST(ClassRecoveryStress, ConditionalAliasRetainsCompetingTagStoreAlternatives) 
         return field.byte_offset == 0x08 && field.access_width_bytes == 8U;
     })) << "An unresolved tag alias cannot erase the independently observed payload field.";
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
-        return frontier.reason == "stale_local_discriminator_evidence";
-    }));
+        return frontier.reason == "may_alias_write";
+    })) << "The model should expose that q's conditional STORE may alias p.";
+    // A possible value remains useful evidence, but the unresolved alias route prevents a complete state claim.
+    EXPECT_TRUE(std::ranges::any_of(model.memory_state_facts, [](const SemanticMemoryStateFact& fact) {
+        return fact.byte_offset == 0 && fact.access_width_bytes == 4U && !fact.complete &&
+               fact.strength == SemanticEvidenceStrength::may &&
+               std::ranges::any_of(fact.alternatives, [](const SemanticMemoryStateAlternative& alternative) {
+                   return alternative.constant_value == std::optional<std::uint64_t>{1U} &&
+                          alternative.strength == SemanticEvidenceStrength::may;
+               });
+    })) << "The known pre-alias value should remain indexed beside the may-alias frontier.";
 
     const auto graph_handle = global_dfg->get_local_graph(input.function.key);
     ASSERT_TRUE(graph_handle) << graph_handle.error().message;

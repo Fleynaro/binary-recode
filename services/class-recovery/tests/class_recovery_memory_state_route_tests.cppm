@@ -321,5 +321,144 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     })) << "The aggregate span counts both call hops on each retained route.";
 }
 
+/// Verifies a residual target stays open beside exact writer routes that share one joined memory access.
+/// The known writer must remain useful evidence for both guarded paths, while the unknown candidate must prevent
+/// the joined current-state fact from claiming complete or MUST coverage.
+TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownStoreRoutes) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    constexpr std::uint64_t caller_entry = 0x820000U;
+    constexpr std::uint64_t relay_entry = 0x820800U;
+    constexpr std::uint64_t writer_entry = 0x821000U;
+    auto [caller, relay, writer] = guarded_shared_callee_memory_state_fixture(
+        caller_entry, relay_entry, writer_entry, **profile_result);
+
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto relay_graph_result = global_dfg->build_function(relay);
+    ASSERT_TRUE(relay_graph_result) << relay_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& writer_graph = *writer_graph_result;
+    const auto& relay_graph = *relay_graph_result;
+    const auto& caller_graph = *caller_graph_result;
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 2U);
+    ASSERT_EQ(relay_graph->call_boundaries.size(), 1U);
+    const auto relay_call = relay_graph->call_boundaries.front();
+    ASSERT_TRUE(global_dfg->update_call_targets(relay_call.id, {writer.function.key}, true));
+    for (const auto& call : caller_graph->call_boundaries)
+        ASSERT_TRUE(global_dfg->update_call_targets(call.id, {relay.function.key}, false));
+
+    const auto payload_access = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10;
+        });
+    ASSERT_NE(payload_access, caller_graph->memory_accesses.end());
+    const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+    ASSERT_NE(writer_store, nullptr);
+    const auto discriminator_result = global_dfg->analyze_discriminator(GlobalDfgObjectFamilyCandidate{
+        caller.function.key, recode::services::global_dfg::tests::storage("register", 0x38U, 8U),
+        0x10, 0x14, caller_graph->graph_version});
+    ASSERT_TRUE(discriminator_result.incomplete)
+        << "The unresolved target must keep the Global DFG discriminator query incomplete.";
+    const auto known_raw_evidence = std::ranges::find_if(discriminator_result.evidence,
+        [&](const GlobalDfgDiscriminatorEvidence& evidence) {
+            return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
+                   evidence.discriminator_function == writer.function.key &&
+                   evidence.state_call_context_guards.size() == 2U;
+        });
+    ASSERT_NE(known_raw_evidence, discriminator_result.evidence.end())
+        << "The resolver must keep its exact known writer route even when the callsite has a residual target.";
+    EXPECT_FALSE(known_raw_evidence->state_alternatives_complete);
+    EXPECT_EQ(known_raw_evidence->state_certainty, GlobalDfgProofState::may);
+    EXPECT_EQ(known_raw_evidence->state_alternative_certainty, GlobalDfgProofState::may);
+
+    const auto model_result = service->build(*global_dfg, "guarded-residual-shared-writer-routes-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto payload_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, payload_access->operation);
+    ASSERT_TRUE(payload_occurrence);
+    const auto writer_store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
+    ASSERT_TRUE(writer_store_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *payload_occurrence;
+        });
+    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    EXPECT_FALSE(model.complete);
+    EXPECT_FALSE(state_fact->complete)
+        << "One residual target leaves the joined field-state query open even with exact known STORE routes.";
+    EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::may);
+
+    std::set<std::uint32_t> known_call_sites;
+    std::set<std::string> known_guards;
+    std::size_t known_route_count{};
+    for (const auto& alternative : state_fact->alternatives) {
+        if (alternative.source_operation_occurrence != *writer_store_occurrence)
+            continue;
+        ++known_route_count;
+        ASSERT_EQ(alternative.strength, SemanticEvidenceStrength::may);
+        ASSERT_TRUE(alternative.invocation_routes_complete);
+        ASSERT_EQ(alternative.invocation_routes.size(), 2U);
+        ASSERT_TRUE(alternative.invocation_routes.front().call_occurrence);
+        known_call_sites.insert(*alternative.invocation_routes.front().call_occurrence);
+        known_guards.insert(alternative.invocation_routes.front().guard);
+    }
+    EXPECT_EQ(known_route_count, 2U);
+    EXPECT_EQ(known_call_sites.size(), 2U);
+    EXPECT_EQ(known_guards.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.object_group == state_fact->owner_group || frontier.occurrence == *payload_occurrence;
+    })) << "The residual alternative must remain visible as an explicit semantic frontier.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.frontier_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) > 0;
+            });
+    })) << "The aggregate build span must expose bounded incompleteness without dropping the known routes.";
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *payload_occurrence;
+        });
+    ASSERT_NE(decoded_fact, (*decoded)->memory_state_facts.end());
+    EXPECT_FALSE(decoded_fact->complete);
+    EXPECT_EQ(std::ranges::count_if(decoded_fact->alternatives, [&](const auto& alternative) {
+        return alternative.source_operation_occurrence == *writer_store_occurrence &&
+               alternative.strength == SemanticEvidenceStrength::may &&
+               alternative.invocation_routes.size() == 2U;
+    }), 2U) << "Snapshot reconstruction must retain known routes and their incomplete certainty.";
+
+    verify_semantic_reports(
+        *global_dfg, "KnownAndResidualSharedCalleeMemoryRoutesRemainOpen",
+        "Two guarded caller branches reach a known writer through one relay, but the relay also has an unresolved "
+        "target. The exact writer STORE remains visible on both routes while the current state stays incomplete.",
+        {{caller, caller_graph,
+          "struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; };\n"
+          "unsigned int read_after_unknown_target(GuardedRecord *p) {\n"
+          "    if (p->type == 1) relay_update(p); else relay_update(p);\n"
+          "    return p->payload;\n"
+          "}"},
+         {relay, relay_graph, "void relay_update(GuardedRecord *p) { update_type(p); /* one target unresolved */ }"},
+         {writer, writer_graph, "void update_type(GuardedRecord *p) { p->type = 2; }"}},
+        model,
+        {"Both known caller callsites preserve a separate exact route to the shared writer STORE.",
+         "Known route guards and full-width object substitutions survive beside an unresolved target."},
+        {"The joined current-state fact remains MAY and incomplete because the relay has a residual target."},
+        {"A known candidate suppresses the residual unknown alternative or makes the STORE unconditional."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
 
 } // namespace recode::services::class_recovery::memory_state_route_tests

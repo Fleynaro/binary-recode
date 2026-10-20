@@ -7,7 +7,7 @@ S3.1 stage T4_ActionBAndCClosed: T4 closes the same {action_B, action_C} set; bo
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-b9e8c3a33f6e47cd349ce2891ceba36e4f00b5450fd7b06d67d3ca7d9f1d254b` |
+| Model identity | `psm-model-sha256-v20-d9980c280a65a3ca8d79ce8ad5fd0473f115c33434f58f96ebd93cacedb8559c` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -314,12 +314,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops; an incomplete row is a retained frontier, not an unconditional binding.
 
 | Access | Reaching STORE | Call hop | Invocation guard | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|
 | `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | no exact call-argument binding | no | no |
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | memory base `register:0x38:8` &rarr; `register:0x8:8` (exact identity)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
 
 ## Type-use evidence
 

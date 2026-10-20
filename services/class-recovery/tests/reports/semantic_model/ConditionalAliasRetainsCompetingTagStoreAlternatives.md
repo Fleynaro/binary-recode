@@ -7,14 +7,14 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v20-c0d98f7bd420c491f99e0e23dfb699d278f9a76d97c1d1a71040f82232d38c22` |
+| Model identity | `psm-model-sha256-v20-05df30200f17bb89549db6c240bd541850528d892a1dc57b2f3f74c0ff53db9e` |
 | Rule set | `program-semantic-model.rules.v22` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 15 / 20 |
 | Memory accesses / transparent queries | 4 / 2 |
-| Current memory-state facts | 0 |
+| Current memory-state facts | 1 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 27 / 4 / 35 / 1 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
@@ -162,7 +162,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| - | No exact current-state fact was established | - | - | - | - | - |
+| G2 | +0x0 / 4 bytes | `O13 (conditional_alias_tag / op14)` | partial alternatives | `O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` (`0x1`) / may / guard `(register:72:1 != 0 && value:v2[unique:slot1:4] == const:1:4)`<br>`O1 (conditional_alias_tag / op2)` = `O25 (conditional_alias_tag / V11)` (`0x1`) / may / guard `(register:72:1 == 0 && value:v2[unique:slot1:4] == const:1:4)` | C11 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | no |
 
 ## Type-use evidence
 
@@ -244,6 +244,10 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C10 | 2 | yes | F0 | - | B3 | e5 | `== 0` | O28 (8) | - | - | may |
 | C10 | 3 | yes | F0 | - | B1 | e2 | `==` | O16 (32) | O25 (32) | O3 | may |
 | C10 | 3 | yes | F0 | - | B3 | e4 | `!= 0` | O28 (8) | - | - | may |
+| C11 | 0 | yes | F0 | O33 | B1 | e2 | `==` | O16 (32) | O25 (32) | O3 | may |
+| C11 | 0 | yes | F0 | O33 | B3 | e5 | `== 0` | O28 (8) | - | - | may |
+| C11 | 1 | yes | F0 | O33 | B1 | e2 | `==` | O16 (32) | O25 (32) | O3 | may |
+| C11 | 1 | yes | F0 | O33 | B3 | e4 | `!= 0` | O28 (8) | - | - | may |
 
 ## Context-qualified relation graph
 
@@ -343,4 +347,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **stale_local_discriminator_evidence** at `conditional_alias_tag/V19` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
+- **may_alias_write** at `conditional_alias_tag/V19` / G2: Same-object discriminator and caller-context analysis returned an open frontier.
