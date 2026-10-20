@@ -2097,3 +2097,13 @@ local graphs, and traversals; the Class Recovery paired report checks the persis
 This is a static root-relative address translation only: dynamic arithmetic, PHIs, ambiguous roots, incomplete target
 sets, nested/open mappings, and recursive activation ambiguity remain unresolved. It provides no runtime stack-frame
 identity, so it advances one exact P4/G07 boundary without closing the gate or the stack-region export/lifetime work.
+
+2026-10-19 continuation: `CallsiteNestedStackAddressTranslationComposesRelayAdjustments` extends exact memory query
+rebasing through a transit-only relay with a pointer adjustment. The route maps caller `RSP+0x104` to relay `RCX+4`,
+then to writer `RDX-0x0c`; both call hops, exact stored value, argument queries, traversal, and rebase span counts are
+asserted in a three-function report. This exposed a false ambiguity in leaf writers: adding every ABI pointer slot
+alongside a concrete normalized STORE base let an unused aliased register compete at another displacement. The Global
+DFG resolver now uses concrete access bases for leaf bodies and falls back to ABI ports for transit calls or when no
+normalized access base exists. Focused Global DFG REWRITE passed. The nested route remains static and root-relative;
+general points-to/alias alternatives, recursive activation identity, dynamic pointers, and memory lifetimes remain
+open, so P4/G07 is still incomplete.

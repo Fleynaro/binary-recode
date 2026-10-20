@@ -8943,4 +8943,214 @@ TEST(GlobalDfgLowPcodeReports, CallsiteStackAddressTranslationKeepsCallsiteOffse
         false, {}, call_input_observations, traversals);
 }
 
+/// Verifies exact stack-address rebasing composes through a transit-only relay that adjusts the passed pointer.
+/// The outer hop maps caller RSP+0x104 to relay RCX+4; the inner hop maps that range to writer RDX-0xc, where the
+/// writer's STORE lands on the original caller byte range. This catches offset loss or incorrect hop ordering.
+TEST(GlobalDfgLowPcodeReports, CallsiteNestedStackAddressTranslationComposesRelayAdjustments) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x4b00U;
+    constexpr std::uint64_t relay_entry = 0x4b20U;
+    constexpr std::uint64_t writer_entry = 0x4b40U;
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto caller_object = storage("unique", 0x7c0U, 8U);
+    const auto caller_read_address = storage("unique", 0x7c8U, 8U);
+    const auto caller_read = storage("unique", 0x7d0U, 4U);
+    const auto relay_adjusted_pointer = storage("unique", 0x7d8U, 8U);
+    const auto writer_store_address = storage("unique", 0x7e0U, 8U);
+
+    const std::string writer_name{"nested_stack_writer"};
+    const auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_sub, writer_store_address,
+                      {rdx, storage("const", 0x0cU, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_store_address, storage("const", 0x42U, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string relay_name{"nested_stack_relay"};
+    const auto relay_call_address = relay_entry + 2U;
+    const auto relay = function_input(relay_name, "ram", relay_entry, {
+        one_operation_instruction(relay_name, "ram", relay_entry,
+            operation(PcodeOpcode::int_add, relay_adjusted_pointer,
+                      {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(relay_name, "ram", relay_entry + 1U,
+            operation(PcodeOpcode::copy, rdx, {relay_adjusted_pointer})),
+        one_operation_instruction(relay_name, "ram", relay_call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U), rdx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry}, std::nullopt, true, false}),
+        one_operation_instruction(relay_name, "ram", relay_entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const std::string caller_name{"nested_stack_caller"};
+    const auto caller_call_address = caller_entry + 2U;
+    const auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::int_add, caller_object, {rsp, storage("const", 0x100U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, rcx, {caller_object})),
+        one_operation_instruction(caller_name, "ram", caller_call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U), rcx}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, relay_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::int_add, caller_read_address, {rsp, storage("const", 0x104U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::load, caller_read,
+                      {storage("const", 1U, 8U), caller_read_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+
+    const auto abi_profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_profile) << abi_profile.error().message;
+    ASSERT_TRUE(*abi_profile);
+    GlobalDfgServiceOptions options;
+    options.default_calling_convention_profile = **abi_profile;
+    GlobalDataFlowService service{std::move(options)};
+    const auto writer_graph = service.build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto relay_graph = service.build_function(relay);
+    ASSERT_TRUE(relay_graph) << relay_graph.error().message;
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 1U);
+    const auto caller_call = (*caller_graph)->call_boundaries.front();
+    ASSERT_TRUE(service.update_call_targets(caller_call.id, {relay.function.key}, false));
+    ASSERT_EQ((*relay_graph)->call_boundaries.size(), 1U);
+    const auto relay_call = (*relay_graph)->call_boundaries.front();
+    ASSERT_TRUE(service.update_call_targets(relay_call.id, {writer.function.key}, false));
+
+    const auto caller_access = std::ranges::find_if((*caller_graph)->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x104;
+        });
+    ASSERT_NE(caller_access, (*caller_graph)->memory_accesses.end());
+    const auto writer_store_access = std::ranges::find_if((*writer_graph)->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
+    ASSERT_NE(writer_store_access, (*writer_graph)->memory_accesses.end());
+    EXPECT_EQ(writer_store_access->normalized_base, std::optional<StorageLocation>{rdx});
+    EXPECT_EQ(writer_store_access->normalized_offset, std::optional<std::int64_t>{-0x0c});
+
+    // Isolate the inner mapping first: relay RCX+4 must reach writer RDX-0x0c before the outer stack mapping is tested.
+    GlobalDfgLocation relay_query{caller_read, true, memory_space("ram")};
+    relay_query.memory_base = rcx;
+    relay_query.memory_offset = 4;
+    GlobalDfgQueryPolicy relay_policy;
+    relay_policy.expected_graph_version = (*relay_graph)->graph_version;
+    const auto relay_output = service.resolve_call_output(relay_call.id, relay_query, relay_policy);
+    ASSERT_TRUE(relay_output) << (relay_output ? std::string{} : relay_output.error().message);
+    std::string relay_diagnostic;
+    for (const auto& candidate : relay_output->alternatives) {
+        relay_diagnostic += std::format(" kind={} detail={} guard={} routes={}",
+            static_cast<int>(candidate.value.kind), candidate.value.detail, candidate.guard,
+            candidate.call_context_guards.size());
+        for (const auto& route : candidate.call_context_guards)
+            relay_diagnostic += std::format(" [call={} caller={}+{} callee={}+{}]", route.call_site,
+                route.caller_memory_base ? route.caller_memory_base->space.name() : "none",
+                route.caller_memory_offset.value_or(0),
+                route.callee_memory_base ? route.callee_memory_base->space.name() : "none",
+                route.callee_memory_offset.value_or(0));
+    }
+    ASSERT_FALSE(relay_output->has_unresolved_remainder)
+        << relay_output->incomplete_reason << relay_diagnostic;
+    ASSERT_EQ(relay_output->alternatives.size(), 1U);
+    EXPECT_EQ(relay_output->alternatives.front().value.storage,
+              std::optional<StorageLocation>{storage("const", 0x42U, 4U)});
+
+    GlobalDfgLocation query{caller_read, true, memory_space("ram")};
+    query.memory_base = caller_access->normalized_base;
+    query.memory_offset = caller_access->normalized_offset;
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*caller_graph)->graph_version;
+    const auto output = service.resolve_call_output(caller_call.id, query, policy);
+    ASSERT_TRUE(output) << (output ? std::string{} : output.error().message);
+    ASSERT_FALSE(output->has_unresolved_remainder) << output->incomplete_reason;
+    ASSERT_EQ(output->alternatives.size(), 1U);
+    const auto& alternative = output->alternatives.front();
+    EXPECT_EQ(alternative.value.storage, std::optional<StorageLocation>{storage("const", 0x42U, 4U)});
+    ASSERT_EQ(alternative.call_context_guards.size(), 2U);
+
+    // The resolver unwinds nested calls from the STORE outward; inspect each exact address substitution explicitly.
+    const auto& inner_route = alternative.call_context_guards[0];
+    EXPECT_EQ(inner_route.call_site, relay_call.id);
+    EXPECT_EQ(inner_route.caller_memory_base, std::optional<StorageLocation>{rcx});
+    EXPECT_EQ(inner_route.caller_memory_offset, std::optional<std::int64_t>{4});
+    EXPECT_EQ(inner_route.callee_memory_base, std::optional<StorageLocation>{rdx});
+    EXPECT_EQ(inner_route.callee_memory_offset, std::optional<std::int64_t>{-0x0c});
+    const auto& outer_route = alternative.call_context_guards[1];
+    EXPECT_EQ(outer_route.call_site, caller_call.id);
+    EXPECT_EQ(outer_route.caller_memory_base, std::optional<StorageLocation>{rsp});
+    EXPECT_EQ(outer_route.caller_memory_offset, std::optional<std::int64_t>{0x104});
+    EXPECT_EQ(outer_route.callee_memory_base, std::optional<StorageLocation>{rcx});
+    EXPECT_EQ(outer_route.callee_memory_offset, std::optional<std::int64_t>{4});
+    const auto exact_rebase_span_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "recode.global_dfg.memory_rebase.exact_route_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    });
+    EXPECT_GE(exact_rebase_span_count, 2)
+        << "The independent inner and outer call-output queries must each record an exact rebase span.";
+
+    /// Finds the stable SSA value generated for one pointer-construction operation.
+    /// @param owner Immutable function graph containing the pointer definition.
+    /// @param output_storage Exact unique-space storage assigned by the defining operation.
+    /// @return Matching graph value or the graph's end iterator when the fixture did not emit it.
+    const auto pointer_value = [](const auto& owner, const StorageLocation& output_storage) {
+        return std::ranges::find_if(owner->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output && value.storage == output_storage;
+        });
+    };
+    const auto origin = pointer_value(*caller_graph, caller_object);
+    ASSERT_NE(origin, (*caller_graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversals{
+        {caller.function.key, origin->id, false, (*caller_graph)->graph_version}};
+    std::vector<report::GlobalDfgCallInputReportObservation> call_inputs;
+    for (const auto& [call, target_name, argument_storage] : {
+             std::tuple{caller_call, relay_name, rcx}, std::tuple{relay_call, writer_name, rdx}}) {
+        const auto resolved = service.resolve_call_input(call.id, GlobalDfgLocation{argument_storage, false, {}});
+        ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+        ASSERT_FALSE(resolved->has_unresolved_remainder) << resolved->incomplete_reason;
+        ASSERT_EQ(resolved->alternatives.size(), 1U);
+        call_inputs.push_back(report::GlobalDfgCallInputReportObservation{
+            call.id, target_name, GlobalDfgLocation{argument_storage, false, {}}, *resolved, std::nullopt});
+    }
+
+    report::verify_function_report(
+        service, "CallsiteNestedStackAddressTranslationComposesRelayAdjustments",
+        "A caller passes RSP+0x100 through a relay that adds 0x10 before calling a writer. The writer subtracts 0x0c "
+        "and stores at the original RSP+0x104 field; the query must compose both exact rebases and retain both hops.",
+        {{caller, *caller_graph,
+          {{"register:0x20:8", "RSP"}, {"register:0x8:8", "RCX"},
+           {"unique:0x7c0:8", "caller object"}, {"unique:0x7d0:4", "caller field read"}},
+          R"c(void nested_stack_caller(void) {
+    uint8_t frame[0x200];
+    uint8_t *object = &frame[0x100];
+    nested_stack_relay(object);
+    uint32_t value = *(uint32_t *)&frame[0x104];
+})c"},
+         {relay, *relay_graph, {{"register:0x8:8", "RCX"}, {"register:0x10:8", "RDX"}},
+          R"c(void nested_stack_relay(uint8_t *object) {
+    nested_stack_writer(NULL, object + 0x10);
+})c"},
+         {writer, *writer_graph, {{"register:0x10:8", "RDX"}},
+          R"c(void nested_stack_writer(void *unused, uint8_t *adjusted) {
+    *(uint32_t *)(adjusted - 0x0c) = 0x42;
+})c"}},
+        {"The outer invocation maps RSP+0x104 to relay RCX+4.",
+         "The inner invocation maps relay RCX+4 to writer RDX-0x0c after the relay adds 0x10.",
+         "The writer's exact STORE value resolves with a complete two-hop call route.",
+         "Backward and forward traversal from the caller object pointer passes through the relay and writer."},
+        false, {}, call_inputs, traversals, true);
+}
+
 } // namespace recode::services::global_dfg::tests

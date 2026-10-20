@@ -56,7 +56,10 @@ The source modules implement a Low P-code-only function graph builder and a read
 context queries carry object bindings and typed tag predicates across caller edges without cloning local graphs.
 Exact current-state memory alternatives also retain full-width caller/callee memory-base substitutions per resolved
 target, allowing downstream clients to follow a forwarded object through a transit-only ABI entry with no local SSA
-node. Ambiguous target or pointer-port mappings stay absent and leave the route incomplete.
+node. A leaf body with exact normalized memory-access bases uses those concrete bases first; broad ABI pointer-port
+fallback is reserved for transit calls or bodies without a normalized memory base. This avoids treating an unused
+argument that aliases the queried root at another displacement as a second writer location. Ambiguous target or
+pointer-port mappings stay absent and leave the route incomplete.
   They preserve CFG path alternatives and distinguish complete route coverage from untyped compound predicates, so
   known necessary tag atoms can filter a contradiction without parsing guard display strings. The batch slice APIs
   seed several roots into one call-context-aware worklist and deduplicate shared states without merging distinct

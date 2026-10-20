@@ -104,6 +104,13 @@ producer. These derived rows merge conservatively with external target overlays,
 atomically, and can be retracted without modifying canonical local graphs. They are intentionally omitted from
 portable snapshots; their producer recomputes them from the restored image and graph inventory.
 
+Call-output memory queries can rebase exact root-relative byte ranges onto the pointer used by a target. For transit
+functions, the resolver considers ABI pointer ports so a query can continue to a nested callee; for a leaf with
+normalized memory accesses, it anchors matching on those concrete access bases and avoids false ambiguity from unused
+ABI slots that carry the same root at another offset. Only full-width COPY and checked constant ADD/SUB chains support
+this static address proof. Dynamic arithmetic, ambiguous target sets, and runtime stack-activation identity remain
+open and produce conservative uncertainty.
+
 Queries can instead carry an immutable `GlobalDfgQueryAnalysisTargetOverlay` through `GlobalDfgQueryPolicy`. Its
 session identity and positive local epoch isolate one analysis view, while its source target revision pins it to the
 service snapshot from which it was built. Every target, resolver, input-summary, slice, context, discriminator, and

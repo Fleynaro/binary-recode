@@ -26,6 +26,11 @@ shows two calls passing distinct `RSP`-relative objects to one callee. Exact que
 `+0x104` and `+0x204` onto callee `RCX+0x4`, with separate callsite routes and traversal diagrams. These static
 coordinates do not establish runtime frame activation identity.
 
+The [nested stack-address report](interprocedural/CallsiteNestedStackAddressTranslationComposesRelayAdjustments.md)
+shows `RSP+0x104 -> relay RCX+4 -> writer RDX-0xc` across two call boundaries. The relay deliberately keeps the
+original pointer in RCX and passes its adjusted pointer in RDX. The report and test distinguish the actual STORE base
+from other ABI pointer slots that happen to hold the same root at a different displacement.
+
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
 Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a
 separate report set under [`../simple_class_recovery/reports/class_recovery/`](../simple_class_recovery/reports/class_recovery/).

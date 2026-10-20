@@ -11932,7 +11932,13 @@ private:
                                     candidate_memory_bases.end())
                                     candidate_memory_bases.push_back(*access.normalized_base);
                             }
-                            if (target->second->calling_convention_profile) {
+                            // A leaf body with normalized memory accesses already names the pointer roots that can
+                            // affect this query. Adding every ABI pointer slot there can invent ambiguity when an
+                            // unused argument aliases the used base at a different displacement. Transit functions
+                            // still need their ABI ports because their memory effects can be entirely in callees.
+                            const bool needs_abi_forwarding_ports = !target->second->call_boundaries.empty() ||
+                                                                   candidate_memory_bases.empty();
+                            if (needs_abi_forwarding_ports && target->second->calling_convention_profile) {
                                 for (const auto& slot :
                                      target->second->calling_convention_profile->argument_register_slots) {
                                     if (slot.value_class != recode::core::AbiValueClass::integer_or_pointer ||

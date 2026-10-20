@@ -244,6 +244,13 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   [interprocedural report](reports/interprocedural/CallsiteStackAddressTranslationKeepsCallsiteOffsetsSeparate.md)
   renders both local CFG/DFGs, call-input evidence, and forward/backward traversals from each pointer. This is a
   static address translation proof; it does not identify a runtime stack activation.
+- `GlobalDfgLowPcodeReports.CallsiteNestedStackAddressTranslationComposesRelayAdjustments` extends that proof over a
+  transit-only relay. The caller's `RSP+0x104` query maps to relay `RCX+4`; the relay passes `RCX+0x10` in RDX, so the
+  writer's STORE at `RDX-0x0c` maps back to the same bytes. The test checks both hop records, exact writer value,
+  `resolve_call_input` results, and exact-rebase span attributes. Its
+  [interprocedural report](reports/interprocedural/CallsiteNestedStackAddressTranslationComposesRelayAdjustments.md)
+  shows all three local graphs and the traversal through the relay. This also guards against false ambiguity from
+  unused ABI pointer slots when a leaf function already has an exact normalized memory-access base.
 - [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
   ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
 - [simple_class_recovery/](simple_class_recovery/) is a test-only applied analysis example. It owns the illustrative
