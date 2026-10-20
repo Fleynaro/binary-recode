@@ -1235,6 +1235,26 @@ struct SemanticMemoryAliasResult final {
     friend bool operator==(const SemanticMemoryAliasResult&, const SemanticMemoryAliasResult&) = default;
 };
 
+/// Links one caller-side guard operand to the exact caller object base used by a callee memory-state route.
+struct SemanticMemoryGuardFieldBinding final {
+    /// Index of the disjunctive guard route containing the selected predicate.
+    std::uint32_t guard_alternative_index{};
+    /// Index of the typed predicate within that guard route.
+    std::uint32_t predicate_index{};
+    /// True when the memory field supplies the predicate's left operand; false selects its right operand.
+    bool is_left_operand{};
+    /// Caller-local field observation whose loaded value is compared by the selected predicate operand.
+    std::uint32_t field_observation_index{};
+    /// Caller-local object root whose exact storage equals this route's caller memory base.
+    std::uint32_t object_base_root_occurrence{};
+    /// Exact call_argument relation corroborating the base projection when Global DFG materialized one.
+    std::optional<std::uint32_t> object_argument_relation_index;
+
+    /// Compares the guard predicate, caller object root, field observation, and optional ABI proof as one projection.
+    friend bool operator==(const SemanticMemoryGuardFieldBinding&,
+                           const SemanticMemoryGuardFieldBinding&) = default;
+};
+
 /// Describes one caller-to-callee hop used to reach a STORE that contributes to later current memory.
 /// The row keeps memory-address substitution, typed caller guard context, and argument relations separate so clients
 /// can inspect each scope without treating textual guards as proof or equating caller and callee values.
@@ -1254,8 +1274,12 @@ struct SemanticMemoryInvocationRoute final {
     std::optional<recode::core::StorageLocation> callee_memory_base;
     /// Callee-relative byte displacement translated to the same queried memory address.
     std::optional<std::int64_t> callee_memory_offset;
-    /// Exact call-argument relation rows that bind this hop to the next function in the memory route.
+    /// Exact full-width call-argument rows that bind the memory base across this hop; unrelated scalar/vector
+    /// parameters are excluded even when they share the same call operation.
     std::vector<std::uint32_t> argument_relation_indexes;
+    /// Caller-local field operands in this call's typed guard that are proven to belong to the passed memory object.
+    /// These links preserve caller and callee scopes separately rather than rewriting caller SSA identities.
+    std::vector<SemanticMemoryGuardFieldBinding> caller_guard_field_bindings;
     /// True when an exact full-width base-and-offset substitution exists, or when a direct leaf callee is proven to
     /// perform no writes.
     bool binding_complete{};
@@ -1852,7 +1876,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v25"};
+    std::string rule_set_version{"program-semantic-model.rules.v26"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.

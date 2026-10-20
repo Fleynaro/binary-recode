@@ -7,8 +7,8 @@ A direct callee stores a 32-bit field at object offset +0x10. After return, the 
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-source-v1` |
-| Model identity | `psm-model-sha256-v20-ca2125f9d574ebed00d4b741a89e3491b392061cc9a3aef860d0230f2201e69f` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-d3ff59edc99e3a6c9d1b4379b020bf99cba80acd1bd5a88324d285150f8fb5c0` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -183,11 +183,11 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. A guard-field proof links a typed predicate operand to a caller field only when the field owner's caller-side root has storage equal to the route's exact caller memory base. A materialized full-width ABI argument row is optional corroboration, because transit-only routes can retain the exact base substitution without such a row. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|---|
-| `O12 (ordinary_memory_route_caller / op4)` | `O1 (ordinary_memory_route_writer / op2)` | `O10 (ordinary_memory_route_caller / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-c25d6bd55b704fd80d6b94e7cc173309065529fb0fa3dbdaa04738be7813c77c,op=2) && (true)` | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R10: `O16 (ordinary_memory_route_caller / V2)` &rarr; `O4 (ordinary_memory_route_writer / V2)` / may | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|---|
+| `O12 (ordinary_memory_route_caller / op4)` | `O1 (ordinary_memory_route_writer / op2)` | `O10 (ordinary_memory_route_caller / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-c25d6bd55b704fd80d6b94e7cc173309065529fb0fa3dbdaa04738be7813c77c,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R10: `O16 (ordinary_memory_route_caller / V2)` &rarr; `O4 (ordinary_memory_route_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 

@@ -7,8 +7,8 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v20-79bfe954eda9395ab7770161d9b0a4c48dab6ccf3298201977cbe46b1c190ad7` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-c829711fa1b50b4d8fcb9fab715f8f23f09fbd9c148086696d225e41d38c7451` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

@@ -7,8 +7,8 @@ A self-recursive function and a mutually recursive pair each access function-rel
 | Item | Value |
 |---|---|
 | Program identity | `recursive-stack-alias-certainty-v1` |
-| Model identity | `psm-model-sha256-v20-c389f2a3e10c87b93daa277b7c7eb68dd50ec4c81405ba070418010244d273c6` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-866fbc347a4898c4021adf40a37bcb4d54eded112f453283a228661b464b1b19` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

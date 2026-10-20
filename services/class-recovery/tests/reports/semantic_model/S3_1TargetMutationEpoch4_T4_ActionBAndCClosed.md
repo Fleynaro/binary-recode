@@ -7,8 +7,8 @@ S3.1 stage T4_ActionBAndCClosed: T4 closes the same {action_B, action_C} set; bo
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-56aab1eb62bfc2475f12ee243743374f2b78e2dee67ec61d667a80efed508e8a` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-ff4652e1f20909c595e61f2864d3052a7ba491fd5b0e4762fdc28daff2adb1bf` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -314,12 +314,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. A guard-field proof links a typed predicate operand to a caller field only when the field owner's caller-side root has storage equal to the route's exact caller memory base. A materialized full-width ABI argument row is optional corroboration, because transit-only routes can retain the exact base substitution without such a row. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|---|
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | no exact call-argument binding | no | no |
-| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|---|
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O25 (fx_dynamic_action_dispatch / op3)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | no exact call-argument binding | no | no |
+| `O32 (fx_dynamic_action_dispatch / op10)` | `O10 (fx_action_C / op2)` | `O30 (fx_dynamic_action_dispatch / op8)` | `(true && value:v4[unique:slot1:4] == const:3:4)` | C18 / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (true)` | - | memory base `register:0x38:8` + +0x8 &rarr; `register:0x8:8` + +0x8 (same exact address)<br>R34: `O41 (fx_dynamic_action_dispatch / V8)` &rarr; `O17 (fx_action_C / V4)` / may | yes | yes |
 
 ## Type-use evidence
 

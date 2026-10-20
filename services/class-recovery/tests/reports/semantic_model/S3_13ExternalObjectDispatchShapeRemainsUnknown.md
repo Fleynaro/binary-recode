@@ -7,8 +7,8 @@ An externally supplied object is read at +0x00, the resulting pointer is derefer
 | Item | Value |
 |---|---|
 | Program identity | `s3-13-external-object-unknown-table-v1` |
-| Model identity | `psm-model-sha256-v20-520aa7bef16abd4e4da96adf6bcc9b96363335dc07a7381e42ecbb1704dee88c` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-67e8e40633461cfecd66e090f1f939fe05204c483368f13a34cdcf94b9d0b54c` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

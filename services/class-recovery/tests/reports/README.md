@@ -11,7 +11,9 @@ Markdown golden snapshot comparison.
 - [Test harness](../class_recovery_tests.cppm) owns fixture construction and full-text golden verification.
 - [Shared-callee route report](semantic_model/GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct.md) shows two guarded
   caller branches reaching one writer STORE through a common relay while preserving separate route guards at the
-  joined payload access; the paired raw Global DFG report is under `global_dfg/memory/`.
+  joined payload access. The current report also links each caller predicate operand to the guarded field only when
+  its owner root has storage equal to the exact routed memory base; a materialized ABI row is optional corroboration.
+  The paired raw Global DFG report is under `global_dfg/memory/`.
 - [Residual shared-callee target report](semantic_model/KnownAndResidualSharedCalleeMemoryRoutesRemainOpen.md) keeps
   the known writer STORE on both guarded routes while showing the relay's residual target as a frontier; the paired
   raw Global DFG report is under `global_dfg/memory/`.

@@ -7,8 +7,8 @@ A conditional branch has taken and fallthrough edges to the same join. The SSA v
 | Item | Value |
 |---|---|
 | Program identity | `stress-parallel-phi-edges-v1` |
-| Model identity | `psm-model-sha256-v20-004dbafd56f6ea5dd39042142885f46b32ce4470fbbc1902d5a601e5e8cd29d7` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-fb2f2604ac4ae2a3c0fe37b7189db4ce5bf7f705b0a2f27699c9576a70eb462c` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

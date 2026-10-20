@@ -7,8 +7,8 @@ The callee writes a qword at object+0x10. The caller reads the upper dword at ob
 | Item | Value |
 |---|---|
 | Program identity | `packed-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v20-95ebcc424274512916dc4d5d8f1b46035683872d92b40a252d1e50c8c46fd372` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-f9ecfa28c211a48510e00601be2ce4fb0d71e5ac4749eec1d40499d9de6a4485` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -197,12 +197,12 @@ Each row intersects the selected field bits with exact STORE-value-to-memory-con
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. A guard-field proof links a typed predicate operand to a caller field only when the field owner's caller-side root has storage equal to the route's exact caller memory base. A materialized full-width ABI argument row is optional corroboration, because transit-only routes can retain the exact base substitution without such a row. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|---|
-| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
-| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|---|
+| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
+| `O3 (packed_interprocedural_memory_reader / op4)` | `O26 (packed_interprocedural_memory_writer / op2)` | `O1 (packed_interprocedural_memory_reader / op2)` | `true` | C5 / `callsite(psm-function-sha256-v1-64aa31811ac5d257591e275b05a01ae8cb7aa8987092cf6352dd945f3122b9d9,op=2) && (true)` | - | memory base `register:0x38:8` + +0x14 &rarr; `register:0x8:8` + +0x14 (same exact address)<br>R20: `O10 (packed_interprocedural_memory_reader / V2)` &rarr; `O29 (packed_interprocedural_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 

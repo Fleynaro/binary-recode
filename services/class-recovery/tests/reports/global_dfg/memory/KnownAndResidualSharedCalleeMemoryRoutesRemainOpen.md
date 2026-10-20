@@ -27,7 +27,7 @@ class CALL_UNKNOWN_F1_C0 unresolvedTarget;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-fc9bed07062b9c2c5a8bd73968ac854e99530d31e78834e94a6ba22c4192b801` (epoch 1) pinned to Global DFG target revision 6. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-92bab7b17bea8cdb5932838c6452e05aeffae72e345d0b557edf52e49df7e06c` (epoch 1) pinned to Global DFG target revision 6. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -59,7 +59,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 |---|---|---:|---:|---:|---:|---:|---|
 | guarded_shared_writer_caller | ram:0x820000 | 6 | 13 | 19 | 2 | 2 | yes |
 | guarded_shared_writer_relay | ram:0x820800 | 2 | 2 | 2 | 1 | 0 | yes |
-| guarded_shared_writer_leaf | ram:0x821000 | 1 | 3 | 6 | 0 | 1 | yes |
+| guarded_shared_writer_leaf | ram:0x821000 | 1 | 5 | 9 | 0 | 2 | yes |
 
 ## Query observations
 
@@ -71,6 +71,7 @@ These rows show demand-driven `resolve_call_input` results for ABI-selected regi
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
 | guarded_shared_writer_relay@ram:8521728/g:2/call:8521728:0 | guarded_shared_writer_leaf | `RCX` | No direct callee LOAD supplied | local entry (`register:0x8:8`): ImplicitEntryRef; no persistent local node | No exact caller STORE in query provenance | complete |
+| guarded_shared_writer_relay@ram:8521728/g:2/call:8521728:0 | guarded_shared_writer_leaf | `register:0x10:4` | No direct callee LOAD supplied | local entry (`register:0x10:4`): ImplicitEntryRef; no persistent local node | No exact caller STORE in query provenance | complete |
 
 ## Function guarded_shared_writer_caller
 
@@ -419,14 +420,16 @@ void update_type(GuardedRecord *p) { p->type = 2; }
 |---|---:|---|---|---|
 | ram:0x821000 | 0 | INT_ADD | u_821100:8 | RCX, 0x4:8 |
 | ram:0x821000 | 1 | STORE | — | 0x1:8, u_821100:8, 0x2:4 |
-| ram:0x821000 | 2 | RETURN | — | 0x0:8 |
+| ram:0x821000 | 2 | INT_ADD | u_821108:8 | RCX, 0x18:8 |
+| ram:0x821000 | 3 | STORE | — | 0x1:8, u_821108:8, register:0x10:4 |
+| ram:0x821000 | 4 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
 ```mermaid
 flowchart TD
 F2_ENTRY([function entry])
-F2_B1["B1\nram:0x821000 … ram:0x821000\nops=3"]
+F2_B1["B1\nram:0x821000 … ram:0x821000\nops=5"]
 F2_ENTRY -->|entry e1| F2_B1
 class F2_ENTRY entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -444,26 +447,38 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 
 ```mermaid
 flowchart LR
-F2_V2["V2 local entry\nRCX"]
-class F2_V2 entryPoint;
-F2_V3["V3 constant\n0x4:8\n0x4"]
-class F2_V3 constantValue;
-F2_V4["V4 constant\n0x1:8\n0x1"]
+F2_V3["V3 local entry\nRCX"]
+class F2_V3 entryPoint;
+F2_V4["V4 constant\n0x4:8\n0x4"]
 class F2_V4 constantValue;
-F2_V5["V5 constant\n0x2:4\n0x2"]
+F2_V5["V5 constant\n0x1:8\n0x1"]
 class F2_V5 constantValue;
-F2_V6["V6 constant\n0x0:8\n0x0"]
+F2_V6["V6 constant\n0x2:4\n0x2"]
 class F2_V6 constantValue;
+F2_V7["V7 constant\n0x18:8\n0x18"]
+class F2_V7 constantValue;
+F2_V8["V8 local entry\nregister:0x10:4"]
+class F2_V8 entryPoint;
+F2_V9["V9 constant\n0x0:8\n0x0"]
+class F2_V9 constantValue;
 F2_O1["O1 INT_ADD\nB1"]
 F2_O2["O2 STORE\nB1"]
 class F2_O2 loadStoreOperation;
-F2_O3["O3 RETURN\nB1"]
-F2_V2 -->|input 0| F2_O1
-F2_V3 -->|input 1| F2_O1
-F2_V4 -->|input 0| F2_O2
+F2_O3["O3 INT_ADD\nB1"]
+F2_O4["O4 STORE\nB1"]
+class F2_O4 loadStoreOperation;
+F2_O5["O5 RETURN\nB1"]
+F2_V3 -->|input 0| F2_O1
+F2_V4 -->|input 1| F2_O1
+F2_V5 -->|input 0| F2_O2
 F2_O1 -->|writes u_821100:8 / input 1| F2_O2
-F2_V5 -->|input 2| F2_O2
-F2_V6 -->|input 0| F2_O3
+F2_V6 -->|input 2| F2_O2
+F2_V3 -->|input 0| F2_O3
+F2_V7 -->|input 1| F2_O3
+F2_V5 -->|input 0| F2_O4
+F2_O3 -->|writes u_821108:8 / input 1| F2_O4
+F2_V8 -->|input 2| F2_O4
+F2_V9 -->|input 0| F2_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -474,9 +489,11 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0x821000 + 0 | INT_ADD | V2, V3 | V1 | true | exact under CFG |
-| O2 | B1 | ram:0x821000 + 1 | STORE | V4, V1, V5 | — | true | exact under CFG |
-| O3 | B1 | ram:0x821000 + 2 | RETURN | V6 | — | true | exact under CFG |
+| O1 | B1 | ram:0x821000 + 0 | INT_ADD | V3, V4 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x821000 + 1 | STORE | V5, V1, V6 | — | true | exact under CFG |
+| O3 | B1 | ram:0x821000 + 2 | INT_ADD | V3, V7 | V2 | true | exact under CFG |
+| O4 | B1 | ram:0x821000 + 3 | STORE | V5, V2, V8 | — | true | exact under CFG |
+| O5 | B1 | ram:0x821000 + 4 | RETURN | V9 | — | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -487,11 +504,14 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | u_821100:8 | O1 | — |  | yes |
-| V2 | local entry | RCX | — | — |  | yes |
-| V3 | constant | 0x4:8 | — | 0x4 |  | yes |
-| V4 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V5 | constant | 0x2:4 | — | 0x2 |  | yes |
-| V6 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V2 | SSA output | u_821108:8 | O3 | — |  | yes |
+| V3 | local entry | RCX | — | — |  | yes |
+| V4 | constant | 0x4:8 | — | 0x4 |  | yes |
+| V5 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V6 | constant | 0x2:4 | — | 0x2 |  | yes |
+| V7 | constant | 0x18:8 | — | 0x18 |  | yes |
+| V8 | local entry | register:0x10:4 | — | — |  | yes |
+| V9 | constant | 0x0:8 | — | 0x0 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -502,8 +522,11 @@ Each row traces original function-entry bytes to a real Low P-code operand use a
 
 | Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
 |---|---|---:|---|
-| RCX (register offset 0x8, 8 bytes) | O1 INT_ADD input[0] | V2 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O1 INT_ADD input[0] | V3 | RCX (register offset 0x8, 8 bytes) |
 | RCX (register offset 0x8, 8 bytes) | O2 STORE input[1] | V1 | u_821100:8 |
+| RCX (register offset 0x8, 8 bytes) | O3 INT_ADD input[0] | V3 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O4 STORE input[1] | V2 | u_821108:8 |
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | O4 STORE input[2] | V8 | RDX slice at byte +0 (register offset 0x10, 4 bytes) |
 
 Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
 
@@ -512,6 +535,7 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Entry storage range | Local entry-read certainty | Evidence granularity |
 |---|---|---|
 | RCX (register offset 0x8, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| RDX slice at byte +0 (register offset 0x10, 4 bytes) | must read | Exact range and 4 byte facts agree |
 
 ### Call boundaries
 
@@ -522,7 +546,8 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
-| M1 | O2 | STORE | V1 | V5 | 4 | none observed | no |
+| M1 | O2 | STORE | V1 | V6 | 4 | none observed | no |
+| M2 | O4 | STORE | V2 | V8 | 4 | M1 | no |
 
 
 ## DFG traversal

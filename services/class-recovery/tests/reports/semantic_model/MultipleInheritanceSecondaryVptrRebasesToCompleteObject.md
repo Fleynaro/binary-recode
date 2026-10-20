@@ -7,8 +7,8 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-07bee2ffc0c7125aceb9a521982130a6957a27306b047ebb10ed5388b444556d` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-bea5681cb063e10925a32423dd4440d092048ec6b86d64d3f34b73d215b97e17` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

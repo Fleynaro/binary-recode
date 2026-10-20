@@ -356,6 +356,57 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 [[nodiscard]] std::size_t bind_memory_state_invocation_routes(
     ProgramSemanticModel& model, std::span<const FunctionWork> work,
     const std::map<std::uint32_t, std::uint32_t>& callsite_contexts) {
+    std::vector<std::unordered_set<GlobalDfgId>> storage_needed_by_function(model.functions.size());
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::call_argument)
+            continue;
+        for (const auto occurrence_index : {relation.source_occurrence, relation.destination_occurrence}) {
+            if (occurrence_index >= model.occurrences.size())
+                continue;
+            const auto& occurrence = model.occurrences[occurrence_index];
+            if (occurrence.kind == SemanticNodeKind::value && occurrence.function_index < model.functions.size())
+                storage_needed_by_function[occurrence.function_index].insert(occurrence.local_id);
+        }
+    }
+    // Caller object roots are also needed to compare typed guard fields with the resolver's exact address base.
+    for (const auto& group : model.object_groups)
+        for (const auto occurrence_index : group.root_occurrences)
+            if (occurrence_index < model.occurrences.size()) {
+                const auto& occurrence = model.occurrences[occurrence_index];
+                if (occurrence.kind == SemanticNodeKind::value && occurrence.function_index < model.functions.size())
+                    storage_needed_by_function[occurrence.function_index].insert(occurrence.local_id);
+            }
+    std::vector<std::unordered_map<GlobalDfgId, recode::core::StorageLocation>>
+        storage_by_function(model.functions.size());
+    for (const auto& item : work) {
+        if (item.function_index >= storage_by_function.size() ||
+            storage_needed_by_function[item.function_index].empty())
+            continue;
+        for (const auto& value : item.graph->values)
+            if (value.storage && storage_needed_by_function[item.function_index].contains(value.id))
+                storage_by_function[item.function_index].emplace(value.id, *value.storage);
+    }
+    /// Resolves a semantic value occurrence to its exact function-local storage slice.
+    /// @param occurrence_index Dense value occurrence whose function and local ID select the source graph value.
+    /// @return Exact storage when the occurrence is a known value; no value for operations or missing graph nodes.
+    const auto occurrence_storage = [&](std::uint32_t occurrence_index)
+        -> std::optional<recode::core::StorageLocation> {
+        if (occurrence_index >= model.occurrences.size())
+            return std::nullopt;
+        const auto& occurrence = model.occurrences[occurrence_index];
+        if (occurrence.kind != SemanticNodeKind::value || occurrence.function_index >= storage_by_function.size())
+            return std::nullopt;
+        const auto storage = storage_by_function[occurrence.function_index].find(occurrence.local_id);
+        return storage == storage_by_function[occurrence.function_index].end()
+                   ? std::nullopt
+                   : std::optional<recode::core::StorageLocation>{storage->second};
+    };
+    std::map<std::uint32_t, std::vector<std::uint32_t>> fields_by_content_occurrence;
+    for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
+        const auto& field = model.fields[field_index];
+        if (!field.is_write && field.content_occurrence)
+            fields_by_content_occurrence[*field.content_occurrence].push_back(field_index);
+    }
     std::size_t incomplete_alternative_count{};
     for (auto& fact : model.memory_state_facts) {
         if (fact.access_operation_occurrence >= model.occurrences.size())
@@ -378,6 +429,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                  route_index < alternative.invocation_routes.size(); ++route_index) {
                 auto& route = alternative.invocation_routes[route_index];
                 route.argument_relation_indexes.clear();
+                route.caller_guard_field_bindings.clear();
                 route.binding_complete = false;
                 if (!route.call_occurrence || *route.call_occurrence >= model.occurrences.size()) {
                     route_complete = false;
@@ -425,7 +477,20 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                         model.occurrences[relation.destination_occurrence].function_index !=
                             expected_callee_function)
                         continue;
-                    route.argument_relation_indexes.push_back(relation_index);
+                    const auto source_storage = occurrence_storage(relation.source_occurrence);
+                    const auto destination_storage = occurrence_storage(relation.destination_occurrence);
+                    const auto has_exact_memory_argument = exact_memory_range_binding && source_storage &&
+                        destination_storage && *destination_storage == *route.callee_memory_base && relation.source_bits &&
+                        relation.destination_bits && relation.source_bits->begin_bit == 0U &&
+                        relation.destination_bits->begin_bit == 0U &&
+                        route.caller_memory_base->size <= std::numeric_limits<std::uint64_t>::max() / 8U &&
+                        relation.source_bits->end_bit == route.caller_memory_base->size * 8U &&
+                        relation.destination_bits->end_bit == route.callee_memory_base->size * 8U &&
+                        relation.transformation == SemanticTransformationKind::call_argument &&
+                        (relation.strength == SemanticEvidenceStrength::must ||
+                         relation.strength == SemanticEvidenceStrength::may);
+                    if (has_exact_memory_argument)
+                        route.argument_relation_indexes.push_back(relation_index);
                 }
                 // The call operation itself has one local CFG path context, independent of how many ABI inputs
                 // resolve through distinct value alternatives. Bind by exact operation identity, never by text.
@@ -433,6 +498,70 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                     context != callsite_contexts.end() && context->second < model.contexts.size() &&
                     model.contexts[context->second].function_index == caller_function)
                     route.caller_context_id = context->second;
+                if (route.caller_context_id && exact_memory_range_binding) {
+                    const auto& caller_context = model.contexts[*route.caller_context_id];
+                    // Preserve guard provenance as a scoped proof link: the exact caller root-to-memory-base match
+                    // ties the field owner to this route, while a materialized ABI row adds corroborating provenance.
+                    for (std::uint32_t alternative_index = 0U;
+                         alternative_index < caller_context.guard_alternatives.size(); ++alternative_index) {
+                        const auto& guard_alternative = caller_context.guard_alternatives[alternative_index];
+                        for (std::uint32_t predicate_index = 0U;
+                             predicate_index < guard_alternative.predicates.size(); ++predicate_index) {
+                            const auto& predicate = guard_alternative.predicates[predicate_index];
+                            const auto bind_operand = [&](std::uint32_t operand_occurrence, bool is_left_operand) {
+                                const auto fields = fields_by_content_occurrence.find(operand_occurrence);
+                                if (fields == fields_by_content_occurrence.end())
+                                    return;
+                                for (const auto field_index : fields->second) {
+                                    if (field_index >= model.fields.size())
+                                        continue;
+                                    const auto& field = model.fields[field_index];
+                                    if (field.operation_occurrence >= model.occurrences.size() ||
+                                        model.occurrences[field.operation_occurrence].function_index != caller_function ||
+                                        field.owner_group >= model.object_groups.size())
+                                        continue;
+                                    const auto& roots = model.object_groups[field.owner_group].root_occurrences;
+                                    const auto base_root = std::ranges::find_if(roots, [&](std::uint32_t root) {
+                                        const auto root_storage = occurrence_storage(root);
+                                        return root_storage && *root_storage == *route.caller_memory_base;
+                                    });
+                                    if (base_root == roots.end())
+                                        continue;
+                                    const auto corroborating_relation = std::ranges::find_if(
+                                        route.argument_relation_indexes, [&](std::uint32_t relation_index) {
+                                            return relation_index < model.relations.size() &&
+                                                model.relations[relation_index].source_occurrence == *base_root;
+                                        });
+                                    const SemanticMemoryGuardFieldBinding binding{
+                                        alternative_index, predicate_index, is_left_operand, field_index, *base_root,
+                                        corroborating_relation == route.argument_relation_indexes.end()
+                                            ? std::nullopt
+                                            : std::optional<std::uint32_t>{*corroborating_relation}};
+                                    if (std::ranges::find(route.caller_guard_field_bindings, binding) ==
+                                        route.caller_guard_field_bindings.end())
+                                        route.caller_guard_field_bindings.push_back(binding);
+                                }
+                            };
+                            bind_operand(predicate.left_occurrence, true);
+                            if (predicate.right_occurrence)
+                                bind_operand(*predicate.right_occurrence, false);
+                        }
+                    }
+                    std::ranges::sort(route.caller_guard_field_bindings, [](const auto& left, const auto& right) {
+                        return std::tuple{left.guard_alternative_index, left.predicate_index,
+                                          left.is_left_operand, left.field_observation_index,
+                                          left.object_base_root_occurrence,
+                                          left.object_argument_relation_index} <
+                               std::tuple{right.guard_alternative_index, right.predicate_index,
+                                          right.is_left_operand, right.field_observation_index,
+                                          right.object_base_root_occurrence,
+                                          right.object_argument_relation_index};
+                    });
+                    route.caller_guard_field_bindings.erase(
+                        std::unique(route.caller_guard_field_bindings.begin(),
+                                    route.caller_guard_field_bindings.end()),
+                        route.caller_guard_field_bindings.end());
+                }
                 if (!route.caller_context_id && route.guard != "true" && route.guard != "unknown") {
                     // The resolver guard remains useful text, but a missing caller CFG handle must stay explicit.
                     model.complete = false;
@@ -1953,7 +2082,10 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_scattered_bit_mapping_contract = model.rule_set_version == "program-semantic-model.rules.v25" ||
+    const bool has_interprocedural_guard_projection_contract =
+        model.rule_set_version == "program-semantic-model.rules.v26";
+    const bool has_scattered_bit_mapping_contract = has_interprocedural_guard_projection_contract ||
+                                                    model.rule_set_version == "program-semantic-model.rules.v25" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v24" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v23" ||
                                                     model.rule_set_version == "program-semantic-model.rules.v22";
@@ -1976,7 +2108,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_scattered_bit_mapping_contract ? "recode.program_semantic_model.identity.v20"
+    identity.component(has_interprocedural_guard_projection_contract
+                           ? "recode.program_semantic_model.identity.v21"
+                       : has_scattered_bit_mapping_contract ? "recode.program_semantic_model.identity.v20"
                        : has_pointer_capability_contract ? "recode.program_semantic_model.identity.v19"
                        : has_directional_type_contract ? "recode.program_semantic_model.identity.v18"
                        : has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
@@ -2530,6 +2664,20 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                     identity.integer(route.argument_relation_indexes.size());
                     for (const auto relation_index : route.argument_relation_indexes)
                         identity.integer(relation_index);
+                    if (has_interprocedural_guard_projection_contract) {
+                        identity.component("memory-invocation-guard-field-binding.v1");
+                        identity.integer(route.caller_guard_field_bindings.size());
+                        for (const auto& binding : route.caller_guard_field_bindings) {
+                            identity.integer(binding.guard_alternative_index);
+                            identity.integer(binding.predicate_index);
+                            identity.integer(binding.is_left_operand ? 1U : 0U);
+                            identity.integer(binding.field_observation_index);
+                            identity.integer(binding.object_base_root_occurrence);
+                            identity.integer(binding.object_argument_relation_index.has_value() ? 1U : 0U);
+                            if (binding.object_argument_relation_index)
+                                identity.integer(*binding.object_argument_relation_index);
+                        }
+                    }
                 }
             }
         }
@@ -12736,6 +12884,7 @@ public:
         std::size_t memory_state_invocation_route_count{};
         std::size_t memory_state_invocation_exact_address_route_count{};
         std::size_t memory_state_invocation_binding_count{};
+        std::size_t memory_state_invocation_guard_field_binding_count{};
         std::size_t memory_state_invocation_typed_context_count{};
         std::size_t memory_state_invocation_untyped_guard_context_count{};
         for (const auto& fact : model->memory_state_facts)
@@ -12754,6 +12903,8 @@ public:
                                 route.caller_memory_offset && route.callee_memory_offset
                             ? 1U : 0U;
                     memory_state_invocation_binding_count += route.argument_relation_indexes.size();
+                    memory_state_invocation_guard_field_binding_count +=
+                        route.caller_guard_field_bindings.size();
                 }
             }
         span.attribute("class_recovery.memory_state_source_context_alternative_count",
@@ -12764,6 +12915,8 @@ public:
                        static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count));
         span.attribute("class_recovery.memory_state_invocation_binding_count",
                        static_cast<std::int64_t>(memory_state_invocation_binding_count));
+        span.attribute("class_recovery.memory_state_invocation_guard_field_binding_count",
+                       static_cast<std::int64_t>(memory_state_invocation_guard_field_binding_count));
         span.attribute("class_recovery.memory_state_invocation_typed_context_count",
                        static_cast<std::int64_t>(memory_state_invocation_typed_context_count));
         span.attribute("class_recovery.memory_state_invocation_untyped_guard_context_count",
@@ -12841,7 +12994,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 59>{
+            std::array<telemetry::Field, 60>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -12879,6 +13032,8 @@ public:
                                  static_cast<std::int64_t>(memory_state_invocation_exact_address_route_count)},
                 telemetry::Field{"memory_state_invocation_binding_count",
                                  static_cast<std::int64_t>(memory_state_invocation_binding_count)},
+                telemetry::Field{"memory_state_invocation_guard_field_binding_count",
+                                 static_cast<std::int64_t>(memory_state_invocation_guard_field_binding_count)},
                 telemetry::Field{"memory_state_invocation_typed_context_count",
                                  static_cast<std::int64_t>(memory_state_invocation_typed_context_count)},
                 telemetry::Field{"memory_state_invocation_untyped_guard_context_count",

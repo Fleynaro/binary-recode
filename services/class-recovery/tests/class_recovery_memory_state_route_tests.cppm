@@ -94,6 +94,7 @@ guarded_shared_callee_memory_state_fixture(
     const std::string writer_name{"guarded_shared_writer_leaf"};
     const auto object = storage("register", 0x38U, 8U);
     const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 4U);
     const auto discriminator_address = storage("unique", caller_entry + 0x100U, 8U);
     const auto discriminator = storage("unique", caller_entry + 0x108U, 4U);
     const auto condition = storage("unique", caller_entry + 0x10cU, 1U);
@@ -155,12 +156,18 @@ guarded_shared_callee_memory_state_fixture(
                       {storage("const", 0U, 8U)}), return_flow()),
     });
     const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    const auto unrelated_argument_address = storage("unique", writer_entry + 0x108U, 8U);
     auto writer = function_input(writer_name, "ram", writer_entry, {
         instruction(writer_name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, writer_entry}, {
             operation(recode::core::PcodeOpcode::int_add, writer_address,
                       {rcx, storage("const", 4U, 8U)}),
             operation(recode::core::PcodeOpcode::store, std::nullopt,
                       {storage("const", 1U, 8U), writer_address, storage("const", 2U, 4U)},
+                      memory_space("ram")),
+            operation(recode::core::PcodeOpcode::int_add, unrelated_argument_address,
+                      {rcx, storage("const", 0x18U, 8U)}),
+            operation(recode::core::PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), unrelated_argument_address, rdx},
                       memory_space("ram")),
             operation(recode::core::PcodeOpcode::return_op, std::nullopt,
                       {storage("const", 0U, 8U)}),
@@ -421,6 +428,7 @@ packed_field_store_across_direct_call_fixture(
 /// route distinguishes their memory evidence after local STORE/value/context fields have been compared.
 TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDistinct) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -524,6 +532,58 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         EXPECT_EQ(alternative.invocation_routes.back().call_occurrence,
                   find_model_occurrence(model, relay.function.key, SemanticNodeKind::operation,
                                         relay_call.operation));
+        const auto& outer_route = alternative.invocation_routes.front();
+        ASSERT_TRUE(outer_route.caller_memory_base);
+        ASSERT_TRUE(outer_route.callee_memory_base);
+        EXPECT_TRUE(std::ranges::all_of(outer_route.argument_relation_indexes, [&](std::uint32_t relation_index) {
+            if (relation_index >= model.relations.size())
+                return false;
+            const auto& relation = model.relations[relation_index];
+            if (relation.destination_occurrence >= model.occurrences.size())
+                return false;
+            const auto& destination = model.occurrences[relation.destination_occurrence];
+            const auto value = std::ranges::find(relay_graph->values, destination.local_id, &GlobalDfgValue::id);
+            return value != relay_graph->values.end() && value->storage &&
+                   *value->storage == *outer_route.callee_memory_base && relation.source_bits &&
+                   relation.destination_bits && relation.source_bits->begin_bit == 0U &&
+                   relation.destination_bits->begin_bit == 0U && relation.source_bits->end_bit == 64U &&
+                   relation.destination_bits->end_bit == 64U;
+        })) << "Only exact full-width arguments for the callee memory base can be attached to this route.";
+        ASSERT_EQ(outer_route.caller_guard_field_bindings.size(), 1U)
+            << "The typed caller predicate must point to the field read on the object passed at this callsite.";
+        const auto& guard_binding = outer_route.caller_guard_field_bindings.front();
+        ASSERT_LT(guard_binding.field_observation_index, model.fields.size());
+        ASSERT_LT(guard_binding.object_base_root_occurrence, model.occurrences.size());
+        ASSERT_LT(model.fields[guard_binding.field_observation_index].owner_group, model.object_groups.size());
+        ASSERT_LT(guard_binding.guard_alternative_index, caller_context.guard_alternatives.size());
+        ASSERT_LT(guard_binding.predicate_index,
+                  caller_context.guard_alternatives[guard_binding.guard_alternative_index].predicates.size());
+        EXPECT_TRUE(std::ranges::contains(model.object_groups[
+                                              model.fields[guard_binding.field_observation_index].owner_group]
+                                              .root_occurrences,
+                                          guard_binding.object_base_root_occurrence));
+        const auto& base_root = model.occurrences[guard_binding.object_base_root_occurrence];
+        ASSERT_EQ(base_root.function_index, caller_context.function_index);
+        const auto root_value = std::ranges::find(caller_graph->values, base_root.local_id, &GlobalDfgValue::id);
+        ASSERT_NE(root_value, caller_graph->values.end());
+        ASSERT_TRUE(root_value->storage);
+        EXPECT_EQ(*root_value->storage, *outer_route.caller_memory_base)
+            << "A typed guard field may be projected only when its owner root is the exact caller-side memory base.";
+        if (guard_binding.object_argument_relation_index)
+            EXPECT_TRUE(std::ranges::contains(outer_route.argument_relation_indexes,
+                                              *guard_binding.object_argument_relation_index));
+        const auto& guard_predicate = caller_context.guard_alternatives[
+            guard_binding.guard_alternative_index].predicates[guard_binding.predicate_index];
+        const auto& guarded_field = model.fields[guard_binding.field_observation_index];
+        EXPECT_EQ(guarded_field.content_occurrence,
+                  guard_binding.is_left_operand
+                      ? std::optional<std::uint32_t>{guard_predicate.left_occurrence}
+                      : guard_predicate.right_occurrence);
+        ASSERT_TRUE(outer_route.binding_complete);
+        ASSERT_TRUE(alternative.invocation_routes.back().argument_relation_indexes.size() <= 1U)
+            << "The writer's unrelated RDX argument cannot certify its RCX-based memory effect.";
+        EXPECT_TRUE(alternative.invocation_routes.back().caller_guard_field_bindings.empty())
+            << "An unconditional relay-to-writer hop must not inherit the outer caller's guard field.";
     }
     EXPECT_EQ(matching_alternative_count, 2U)
         << "Equal STORE/value/context facts with different invocation bindings must remain separate alternatives.";
@@ -557,6 +617,9 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         EXPECT_EQ(decoded_alternative->invocation_routes.front().caller_context_id,
                   alternative.invocation_routes.front().caller_context_id)
             << "The durable caller-context handle must survive snapshot round-trip unchanged.";
+        EXPECT_EQ(decoded_alternative->invocation_routes.front().caller_guard_field_bindings,
+                  alternative.invocation_routes.front().caller_guard_field_bindings)
+            << "The predicate operand, field, and object-root proof must survive snapshot round-trip.";
     }
     EXPECT_EQ(std::ranges::count_if(decoded_fact->alternatives, [&](const auto& alternative) {
         return alternative.source_operation_occurrence == *writer_store_occurrence &&
@@ -573,21 +636,35 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     invalid_context_snapshot.replace(context_value_begin, context_value_end - context_value_begin, "4294967295");
     EXPECT_FALSE(service->decode_snapshot(invalid_context_snapshot));
 
+    // A malformed base-root proof must not let a caller guard attach to a value outside the durable occurrence table.
+    auto invalid_guard_root_snapshot = *encoded;
+    const auto root_property = invalid_guard_root_snapshot.find("\"base_root\":");
+    ASSERT_NE(root_property, std::string::npos);
+    const auto root_value_begin = root_property + std::string_view{"\"base_root\":"}.size();
+    const auto root_value_end = invalid_guard_root_snapshot.find_first_of(",}", root_value_begin);
+    ASSERT_NE(root_value_end, std::string::npos);
+    invalid_guard_root_snapshot.replace(root_value_begin, root_value_end - root_value_begin, "4294967295");
+    EXPECT_FALSE(service->decode_snapshot(invalid_guard_root_snapshot));
+
     verify_semantic_reports(
         *global_dfg, "GuardedSharedCalleeCallsiteMemoryRoutesRemainDistinct",
         "Mutually exclusive caller branches invoke the same relay and writer, which stores the same discriminator "
         "value on both routes. After the join, one payload LOAD must keep both exact caller guards and callsites.",
         {{caller, caller_graph,
-          "struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; };\n"
-          "unsigned int read_after_either(GuardedRecord *p) {\n"
-          "    if (p->type == 1) relay_update(p); else relay_update(p);\n"
+          "struct GuardedRecord { unsigned int type; unsigned int padding; unsigned int payload; "
+          "unsigned int auxiliary; };\n"
+          "unsigned int read_after_either(GuardedRecord *p, unsigned int salt) {\n"
+          "    if (p->type == 1) relay_update(p, salt); else relay_update(p, salt);\n"
           "    return p->payload;\n"
           "}"},
-         {relay, relay_graph, "void relay_update(GuardedRecord *p) { update_type(p); }"},
-         {writer, writer_graph, "void update_type(GuardedRecord *p) { p->type = 2; }"}},
+         {relay, relay_graph, "void relay_update(GuardedRecord *p, unsigned int salt) { update_type(p, salt); }"},
+         {writer, writer_graph,
+          "void update_type(GuardedRecord *p, unsigned int salt) { p->type = 2; p->auxiliary = salt; }"}},
         model,
         {"Both callsite routes point to one static writer STORE and remain separately queryable after the join.",
-         "The two invocation guards retain their distinct caller branch conditions and address substitutions."},
+         "The two invocation guards retain their distinct caller branch conditions and address substitutions.",
+         "Each route links the typed type-field predicate through the object argument and omits the unrelated scalar "
+         "argument from memory-base evidence."},
         {},
         {"Equal source STORE identity does not collapse different invocation routes.",
          "The shared writer is not reported as one unconditional caller-memory fact."},
@@ -608,6 +685,24 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                        std::get<std::int64_t>(attribute.value) >= 4;
             });
     })) << "Aggregate telemetry counts typed caller contexts without recording high-cardinality IDs.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.memory_state_invocation_guard_field_binding_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) == 2;
+            });
+    })) << "Aggregate telemetry counts exact caller guard-to-object proof links without exporting IDs.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               (log.message == "Program Semantic Model build completed" ||
+                log.message == "Program Semantic Model build has frontiers") &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "memory_state_invocation_guard_field_binding_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 2;
+               });
+    })) << "Structured build logs expose the bounded count of exact guard-field-to-object links.";
 }
 
 /// Verifies ordinary whole-byte field reads retain exact STORE provenance from an installed direct callee.

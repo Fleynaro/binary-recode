@@ -7,8 +7,8 @@ A reader calls a forwarding helper, which calls a leaf writer. The reader then l
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-transitive-call-field-v1` |
-| Model identity | `psm-model-sha256-v20-5674373e9b925721d18afe91810fe0815be232712c39c2340b80d8f89845600f` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-2bddd3b15154657b96c0092accd328ce49fa0b38605466827a6db7480e09fa6b` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -222,12 +222,12 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 ## Interprocedural current-memory routes
 
-Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
+Each route starts at the field access and follows exact call-argument/address substitutions toward the STORE that established the current bytes. Caller guards remain attached to their own call hops. The caller-context column exposes the local CFG predicates and edge evidence for that call operation; follow its C# in the Typed guard atoms table below. A guard-field proof links a typed predicate operand to a caller field only when the field owner's caller-side root has storage equal to the route's exact caller memory base. A materialized full-width ABI argument row is optional corroboration, because transit-only routes can retain the exact base substitution without such a row. Resolver value history remains in the adjacent guard cell. It stays distinct from the callee STORE and later access contexts. An incomplete row is a retained frontier, not an unconditional binding.
 
-| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Memory binding evidence | Hop complete | Route complete |
-|---|---|---|---|---|---|---|---|
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C4 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C5 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | memory base `register:0x8:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
+| Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
+|---|---|---|---|---|---|---|---|---|
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C4 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C5 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | - | memory base `register:0x8:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
 
 ## Type-use evidence
 

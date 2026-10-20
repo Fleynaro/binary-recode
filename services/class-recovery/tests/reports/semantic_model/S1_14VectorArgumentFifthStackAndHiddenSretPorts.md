@@ -7,8 +7,8 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v20-33d0be214e1d2e3f97982c3a8b68197e50947b3433cb838a4e08186b8a860874` |
-| Rule set | `program-semantic-model.rules.v25` |
+| Model identity | `psm-model-sha256-v20-972de67002382b66e94f50c0b926892f9f1247c66ccc33fd42b6e77f50f626d5` |
+| Rule set | `program-semantic-model.rules.v26` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

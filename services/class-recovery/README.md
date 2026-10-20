@@ -185,8 +185,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v38 while
-retaining read compatibility with schemas v2-v38. Schema v38 persists recursive stack-frame activation ambiguity so
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v39 while
+retaining read compatibility with schemas v2-v39. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
@@ -208,12 +208,9 @@ rows; schema v29 persists signed region-relative byte coordinates while older v2
 unknown. Schema v30 persists directional lower alternatives and upper type requirements; schema v31 persists
 read-pointee and write-pointee requirements, while earlier schemas leave those capabilities unspecified. Schema v32
 persists exact packed value-to-memory bit mappings, v33 typed STORE guard contexts, v34 interprocedural current-memory
-routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller
-guard-context handles for each memory route hop. Rule set v23 admits complete ordinary byte facts backed by an
+routes, v35 selected packed current-memory ranges, v36 exact caller/callee memory displacements, and v37 typed caller guard-context handles for each memory route hop, and v39 caller guard-field proof links scoped to exact memory-base storage roots, with materialized ABI rows retained only as optional corroboration. Rule set v23 admits complete ordinary byte facts backed by an
 exhaustive set of exact source-to-memory routes, including disjunctive branch values; v24 extends those exact routes to
-installed callee STOREs while keeping unresolved target alternatives open; v25 maps a complete LOAD from a byte slice
-of a wider callee STORE and preserves the slice's source bits and byte order. Older rule-set snapshots retain their
-recorded semantics. The analyzer
+installed callee STOREs while keeping unresolved target alternatives open; v25 maps a complete LOAD from a byte slice of a wider callee STORE and preserves the slice's source bits and byte order; v26 retains only exact full-width memory-base argument rows and links caller guard operands to fields whose owner root has the routed caller memory-base storage. An ABI argument row is optional corroboration, and the caller predicate stays in caller scope rather than being copied into the callee's local context. Older rule-set snapshots retain their recorded semantics. The analyzer
 first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain
