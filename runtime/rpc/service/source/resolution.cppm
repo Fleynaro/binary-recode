@@ -134,14 +134,15 @@ public:
                 return JsonValue{std::move(result)};
             }
         }
-        if (context_.query) {
-            for (const auto& file : context_.query->data_type_files()) {
-                std::string normalized_relative_path = file.relative_path;
-                std::ranges::replace(normalized_relative_path, '\\', '/');
-                const auto absolute_file_path =
-                    (std::filesystem::path(context_.project_root) / "recode" / file.relative_path).generic_string();
-                if (normalized_path != normalized_relative_path && normalized_path != absolute_file_path)
-                    continue;
+        const auto type_relative_path = GeneratedSourceRepository::type_header_relative_path(
+            normalized_path, context_.project_root);
+        if (context_.query && type_relative_path) {
+            // Cursor resolution is frequent; query only the requested header instead of hydrating every type-file row.
+            const auto file_lookup = context_.query->data_type_file_by_path(*type_relative_path);
+            if (!file_lookup)
+                throw RpcError{-32000, file_lookup.error().message};
+            if (file_lookup->has_value()) {
+                const auto& file = file_lookup->value();
                 known_document = true;
                 const auto source = context_.render_type_file(
                     [&] {
@@ -382,7 +383,12 @@ public:
                 }
             }
         }
-        for (const auto& function : context_.functions) {
+        // Type and global headers never need the project function inventory scanned for a path match.
+        const auto functions_to_match = GeneratedSourceRepository::is_function_document_path_shape(
+                                            normalized_path, context_.project_root)
+                                            ? std::span<const core::FunctionSnapshot>{context_.functions}
+                                            : std::span<const core::FunctionSnapshot>{};
+        for (const auto& function : functions_to_match) {
             if (!GeneratedSourceRepository::is_function_document_path(path, function, ".cpp") &&
                 !GeneratedSourceRepository::is_function_document_path(path, function, ".h"))
                 continue;

@@ -145,7 +145,7 @@ protected:
             test_name.starts_with("GeneratedLocalArray") ||
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
             test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
-            test_name.starts_with("ListingMaterializesDenseInstructions");
+            test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup");
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
@@ -353,10 +353,16 @@ protected:
     /// @return `build/tests` beneath the function's generated source directory.
     /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
     /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
-    /// @throws std::exception If function lookup fails or its entry address is missing or malformed.
+    /// @throws std::invalid_argument If the ID does not use the project's stable numeric function identity format.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
-        const auto function = service().handle("function/get", object({{"functionId", std::string{function_id}}}));
-        const auto entry = std::stoull(function.at("entry").string(), nullptr, 0);
+        constexpr std::string_view identity_prefix{"function-"};
+        if (!function_id.starts_with(identity_prefix))
+            throw std::invalid_argument("Snapshot test directory requires a stable function identity");
+        const auto ordinal = function_id.substr(identity_prefix.size());
+        std::uint64_t entry{};
+        const auto [parsed_end, parse_error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), entry);
+        if (parse_error != std::errc{} || parsed_end != ordinal.data() + ordinal.size())
+            throw std::invalid_argument("Snapshot test function identity has a malformed address suffix");
         return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
     }
 

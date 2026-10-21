@@ -489,7 +489,7 @@ public:
         return static_cast<std::uint64_t>(*released);
     }
 
-    /// Claims the next eligible task while enforcing the configured queue concurrency inside one write transaction.
+    /// Promotes due retries and claims the next eligible task while enforcing lane concurrency in one transaction.
     /// @param queue_name Queue whose priority-ordered task should be claimed.
     /// @param lease_owner Unique process/worker token recorded for recovery and completion checks.
     /// @param lease_duration Duration before an abandoned claim can be retried.
@@ -513,6 +513,11 @@ public:
                 return std::unexpected(committed.error());
             return std::optional<TaskRecord>{};
         }
+        // Keep retry promotion and task selection in one serialized operation so worker slots do not contend for two
+        // separate queue locks before any slot can claim newly eligible work.
+        const auto promoted = promote_due_retries_locked(queue_name);
+        if (!promoted)
+            return std::unexpected(promoted.error());
         const auto running = connection_->scalar_u64(
             "SELECT count(*) FROM runtime_tasks WHERE queue_name=? AND status='running';", queue_values);
         const auto concurrency = task_queue_detail::parse_u64(limits->front()[0], "queue concurrency");
@@ -631,14 +636,15 @@ public:
     /// @return Number of retry rows made eligible, or the SQLite update error.
     [[nodiscard]] core::Result<std::uint64_t> promote_due_retries() {
         std::scoped_lock lock{mutex_};
-        const auto now = std::to_string(task_queue_detail::now_milliseconds());
-        const auto promoted = connection_->execute_cached(
-            "UPDATE runtime_tasks SET status='pending', retry_at_ms=NULL, updated_at_ms=? "
-            "WHERE status='retry_wait' AND retry_at_ms<=?;",
-            std::array<std::string, 2>{now, now});
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto promoted = promote_due_retries_locked(std::nullopt);
         if (!promoted)
             return std::unexpected(promoted.error());
-        return static_cast<std::uint64_t>(*promoted);
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return *promoted;
     }
 
     /// Returns expired running tasks to pending after their previous process lease has elapsed.
@@ -732,11 +738,16 @@ public:
     /// @param queue_name Queue to inspect.
     /// @param after_task_id Exclusive descending cursor from the previous page; zero starts at the newest task.
     /// @param limit Maximum row count, bounded to prevent unbounded RPC materialization.
+    /// @param status Optional exact lifecycle state applied before paging.
+    /// @param function_identity Optional literal function-identity prefix applied before paging.
+    /// @param search_text Optional literal metadata substring matched through the durable trigram index.
     /// @return Ordered task page or a validation/storage diagnostic.
     [[nodiscard]] core::Result<std::vector<TaskRecord>> list(std::string_view queue_name, std::int64_t after_task_id,
                                                              std::uint32_t limit,
                                                              std::optional<std::string_view> status = std::nullopt,
                                                              std::optional<std::string_view> function_identity =
+                                                                 std::nullopt,
+                                                             std::optional<std::string_view> search_text =
                                                                  std::nullopt) const {
         if (queue_name.empty() || after_task_id < 0 || limit == 0U || limit > 500U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -750,6 +761,9 @@ public:
         if (function_identity && function_identity->empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Task page function filter cannot be empty"));
+        if (search_text && search_text->size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Task history search cannot exceed 256 UTF-8 bytes"));
         std::scoped_lock lock{mutex_};
         const std::string cursor_text = after_task_id == 0 ? std::string{} : std::to_string(after_task_id);
         const std::string status_text = status ? std::string(*status) : std::string{};
@@ -764,13 +778,35 @@ public:
             }
             function_text.push_back('%');
         }
-        const auto rows = connection_->query_text_rows(
-            "SELECT task_id FROM runtime_tasks WHERE queue_name=? AND (?='' OR task_id<?) AND (?='' OR status=?) "
-            "AND (?='' OR function_identity LIKE ? ESCAPE '\\') "
-            "ORDER BY task_id DESC LIMIT ?;",
-            std::array<std::string, 8>{std::string(queue_name), cursor_text,
-                                       std::to_string(after_task_id), status_text, status_text, function_text,
-                                       function_text, std::to_string(limit)});
+        std::vector<std::string> ordered_parameters{std::string(queue_name), cursor_text,
+                                                    std::to_string(after_task_id), status_text, status_text,
+                                                    function_text, function_text};
+        std::string sql{"SELECT t.task_id FROM runtime_tasks t"};
+        if (search_text && !search_text->empty()) {
+            // FTS5 trigram postings narrow long-history searches before SQLite applies filters and keyset paging.
+            sql += " JOIN runtime_task_search_fts search ON search.rowid=t.task_id";
+            std::string candidate_pattern{"%"};
+            candidate_pattern.append(*search_text);
+            candidate_pattern.push_back('%');
+            std::string exact_pattern{"%"};
+            exact_pattern.reserve(search_text->size() + 2U);
+            for (const char value : *search_text) {
+                if (value == '%' || value == '_' || value == '\\')
+                    exact_pattern.push_back('\\');
+                exact_pattern.push_back(value);
+            }
+            exact_pattern.push_back('%');
+            ordered_parameters.push_back(std::move(candidate_pattern));
+            ordered_parameters.push_back(std::move(exact_pattern));
+        }
+        sql += " WHERE t.queue_name=?";
+        sql += " AND (?='' OR t.task_id<?) AND (?='' OR t.status=?) "
+               "AND (?='' OR t.function_identity LIKE ? ESCAPE '\\')";
+        if (search_text && !search_text->empty())
+            sql += " AND search.search_text LIKE ? AND search.search_text LIKE ? ESCAPE '\\'";
+        sql += " ORDER BY t.task_id DESC LIMIT ?;";
+        ordered_parameters.push_back(std::to_string(limit));
+        const auto rows = connection_->query_text_rows(sql, ordered_parameters);
         if (!rows)
             return std::unexpected(rows.error());
         std::vector<TaskRecord> records;
@@ -807,6 +843,63 @@ private:
     explicit SqliteTaskQueue(std::shared_ptr<storage::SqliteConnection> connection)
         : connection_(std::move(connection)) {}
 
+    /// Settles due retries under the caller's queue lock and transaction, superseding stale retries with newer work.
+    /// @param queue_name Optional queue lane to promote; an empty value recovers due retries across all lanes.
+    /// @return Number of retry rows made eligible; stale retries are marked superseded and excluded from this count.
+    [[nodiscard]] core::Result<std::uint64_t>
+    promote_due_retries_locked(std::optional<std::string_view> queue_name) {
+        const auto now = std::to_string(task_queue_detail::now_milliseconds());
+        // A request arriving while an older handler is running is stored as a pending successor. If that handler
+        // later fails, its retry must not collide with the successor's partial unique index or run stale inputs.
+        if (queue_name) {
+            const std::array<std::string, 4> supersede_values{now, now, std::string(*queue_name), now};
+            const auto superseded = connection_->execute_cached(
+                "UPDATE runtime_tasks AS retry SET status='superseded', retry_at_ms=NULL, completed_at_ms=?, "
+                "updated_at_ms=?, result_key='superseded' WHERE retry.queue_name=? AND retry.status='retry_wait' "
+                "AND retry.retry_at_ms<=? AND EXISTS(SELECT 1 FROM runtime_tasks AS successor "
+                "WHERE successor.queue_name=retry.queue_name AND successor.task_kind=retry.task_kind "
+                "AND successor.deduplication_key=retry.deduplication_key AND successor.status='pending' "
+                "AND successor.task_id>retry.task_id);",
+                supersede_values);
+            if (!superseded)
+                return std::unexpected(superseded.error());
+            const std::array<std::string, 3> values{now, std::string(*queue_name), now};
+            const auto promoted = connection_->execute_cached(
+                "UPDATE runtime_tasks SET status='pending', retry_at_ms=NULL, updated_at_ms=? "
+                "WHERE queue_name=? AND status='retry_wait' AND retry_at_ms<=? AND NOT EXISTS("
+                "SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=runtime_tasks.queue_name "
+                "AND successor.task_kind=runtime_tasks.task_kind "
+                "AND successor.deduplication_key=runtime_tasks.deduplication_key AND successor.status='pending' "
+                "AND successor.task_id>runtime_tasks.task_id);",
+                values);
+            if (!promoted)
+                return std::unexpected(promoted.error());
+            return static_cast<std::uint64_t>(*promoted);
+        }
+        const std::array<std::string, 2> supersede_values{now, now};
+        const auto superseded = connection_->execute_cached(
+            "UPDATE runtime_tasks AS retry SET status='superseded', retry_at_ms=NULL, completed_at_ms=?, "
+            "updated_at_ms=?, result_key='superseded' WHERE retry.status='retry_wait' AND retry.retry_at_ms<=? "
+            "AND EXISTS(SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=retry.queue_name "
+            "AND successor.task_kind=retry.task_kind AND successor.deduplication_key=retry.deduplication_key "
+            "AND successor.status='pending' AND successor.task_id>retry.task_id);",
+            std::array<std::string, 3>{now, now, now});
+        if (!superseded)
+            return std::unexpected(superseded.error());
+        const std::array<std::string, 2> values{now, now};
+        const auto promoted = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status='pending', retry_at_ms=NULL, updated_at_ms=? "
+            "WHERE status='retry_wait' AND retry_at_ms<=? AND NOT EXISTS("
+            "SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=runtime_tasks.queue_name "
+            "AND successor.task_kind=runtime_tasks.task_kind "
+            "AND successor.deduplication_key=runtime_tasks.deduplication_key AND successor.status='pending' "
+            "AND successor.task_id>runtime_tasks.task_id);",
+            values);
+        if (!promoted)
+            return std::unexpected(promoted.error());
+        return static_cast<std::uint64_t>(*promoted);
+    }
+
     /// Creates the queue schema and records an independent component version in the shared runtime sidecar.
     /// @return Success or a schema, migration, or SQLite diagnostic.
     [[nodiscard]] core::Result<void> initialize_schema() {
@@ -837,9 +930,24 @@ private:
                 "ON runtime_tasks(queue_name, task_kind, deduplication_key) WHERE status='pending';"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_dispatch "
                 "ON runtime_tasks(queue_name, status, priority, task_id);"
+                "CREATE INDEX IF NOT EXISTS runtime_tasks_retry "
+                "ON runtime_tasks(queue_name, status, retry_at_ms, task_id);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_lease ON runtime_tasks(status, lease_expires_at_ms);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_function_history "
-                "ON runtime_tasks(queue_name,function_identity,task_id);");
+                "ON runtime_tasks(queue_name,function_identity,task_id);"
+                "CREATE VIRTUAL TABLE IF NOT EXISTS runtime_task_search_fts USING "
+                "fts5(search_text,tokenize='trigram',detail=none);"
+                "CREATE TRIGGER IF NOT EXISTS runtime_task_search_insert AFTER INSERT ON runtime_tasks BEGIN "
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) VALUES(NEW.task_id,"
+                "CAST(NEW.task_id AS TEXT)||' '||NEW.queue_name||' '||NEW.task_kind||' '||NEW.deduplication_key||' '||"
+                "NEW.function_identity||' '||NEW.status||' '||NEW.result_key||' '||NEW.last_error); END;"
+                "CREATE TRIGGER IF NOT EXISTS runtime_task_search_update AFTER UPDATE ON runtime_tasks BEGIN "
+                "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id;"
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) VALUES(NEW.task_id,"
+                "CAST(NEW.task_id AS TEXT)||' '||NEW.queue_name||' '||NEW.task_kind||' '||NEW.deduplication_key||' '||"
+                "NEW.function_identity||' '||NEW.status||' '||NEW.result_key||' '||NEW.last_error); END;"
+                "CREATE TRIGGER IF NOT EXISTS runtime_task_search_delete AFTER DELETE ON runtime_tasks BEGIN "
+                "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id; END;");
             !schema)
             return std::unexpected(schema.error());
         const auto queue_columns = connection_->query_text_rows("PRAGMA table_info(runtime_queues);");
@@ -868,28 +976,47 @@ private:
             "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
         if (!version)
             return std::unexpected(version.error());
-        if (!version->empty()) {
+        std::uint64_t stored_version{};
+        if (version->empty()) {
+            if (const auto recorded = connection_->execute_cached(
+                    "INSERT INTO runtime_schema_versions(component, version) VALUES('task_queue', '2');");
+                !recorded)
+                return std::unexpected(recorded.error());
+            stored_version = 2U;
+        } else {
             const auto stored = task_queue_detail::parse_u64(version->front().front(), "task queue schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored == 1U) {
-                if (const auto upgraded = connection_->execute_cached(
-                        "UPDATE runtime_schema_versions SET version='2' WHERE component='task_queue';");
-                    !upgraded)
-                    return std::unexpected(upgraded.error());
-                return {};
+            stored_version = *stored;
+        }
+        if (stored_version == 1U) {
+            if (const auto upgraded = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='2' WHERE component='task_queue';");
+                !upgraded)
+                return std::unexpected(upgraded.error());
+            stored_version = 2U;
+        }
+        if (stored_version == 2U) {
+            // Publish the rebuild and schema marker atomically so another process never observes a partial search index.
+            const auto migrated = connection_->execute(
+                "BEGIN IMMEDIATE;"
+                "DELETE FROM runtime_task_search_fts;"
+                "INSERT INTO runtime_task_search_fts(rowid,search_text) "
+                "SELECT task_id,CAST(task_id AS TEXT)||' '||queue_name||' '||task_kind||' '||deduplication_key||' '||"
+                "function_identity||' '||status||' '||result_key||' '||last_error FROM runtime_tasks;"
+                "UPDATE runtime_schema_versions SET version='3' WHERE component='task_queue';"
+                "COMMIT;");
+            if (!migrated) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                return std::unexpected(migrated.error());
             }
-            if (*stored != 2U)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "Runtime task queue database schema is not supported",
-                    "Back up the project and use a backend version that supports this queue schema."));
             return {};
         }
-        if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component, version) VALUES('task_queue', '2');");
-            !recorded)
-            return std::unexpected(recorded.error());
+        if (stored_version != 3U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Runtime task queue database schema is not supported",
+                "Back up the project and use a backend version that supports this queue schema."));
         return {};
     }
 

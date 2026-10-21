@@ -24,11 +24,14 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
+
 /// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.
 TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -201,6 +204,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     bool resolved_type_symbol = false;
     for (const auto& entry : type_map.at("entries").array()) {
         const auto& range = entry.at("range");
+        telemetry::SpanCaptureScope captured_type_resolution;
         const auto symbol =
             service().handle("source/resolveSymbol", object({{"documentPath", type_file->at("absolutePath")},
                                                              {"line", range.at("startLine")},
@@ -208,6 +212,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         if (!symbol.is_null()) {
             resolved_type_symbol = true;
             EXPECT_FALSE(symbol.at("entityId").string().empty());
+            const auto exact_file_lookup_count = std::ranges::count_if(
+                captured_type_resolution.spans(), [](const auto& span) {
+                    return span.name == "storage.sqlite_entity_query.type_file_by_path";
+                });
+            EXPECT_EQ(exact_file_lookup_count, 1U)
+                << "Type cursor resolution should resolve exactly one header through its indexed SQLite path";
             break;
         }
     }

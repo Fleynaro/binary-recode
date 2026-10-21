@@ -283,7 +283,20 @@ namespace queue = recode::runtime::task_queue;
 /// @return Same-length source where comments and literal contents are spaces except line breaks.
 [[nodiscard]] std::string mask_comments_and_literals(std::string_view source) {
     std::string masked{source};
-    enum class State : std::uint8_t { code, line_comment, block_comment, string_literal, character_literal };
+    enum class State : std::uint8_t {
+        /// Ordinary generated C code where access paths may begin.
+        code,
+        /// A line comment whose contents must not be interpreted as member access.
+        line_comment,
+        /// A block comment whose contents must not be interpreted as member access.
+        block_comment,
+        /// A double-quoted string whose contents must not be interpreted as member access.
+        string_literal,
+        /// A single-quoted C character literal whose contents must not be interpreted as member access.
+        character_literal,
+        /// A Ghidra backtick/apostrophe pseudo-symbol token, rather than a C literal.
+        quoted_identifier,
+    };
     State state{State::code};
     bool escaped{};
     for (std::size_t index = 0; index < masked.size(); ++index) {
@@ -304,6 +317,17 @@ namespace queue = recode::runtime::task_queue;
                 ++index;
                 state = State::code;
             }
+            continue;
+        }
+        if (state == State::quoted_identifier) {
+            // Ghidra terminates these pseudo-identifiers with an apostrophe; an unmatched line ending must not hide
+            // subsequent source statements even if a malformed token omitted that delimiter.
+            if (current == '\n')
+                state = State::code;
+            else
+                masked[index] = ' ';
+            if (current == '\'')
+                state = State::code;
             continue;
         }
         if (state == State::string_literal || state == State::character_literal) {
@@ -333,6 +357,16 @@ namespace queue = recode::runtime::task_queue;
         } else if (current == '"') {
             masked[index] = ' ';
             state = State::string_literal;
+        } else if (current == '`') {
+            const auto closing_quote = source.find('\'', index + 1U);
+            const auto line_break = source.find('\n', index + 1U);
+            // Ghidra's `symbol' spelling is a printer token, not a C character literal; masking just this token
+            // preserves later C statements such as field writes that occur on the next line.
+            if (closing_quote != std::string_view::npos &&
+                (line_break == std::string_view::npos || closing_quote < line_break)) {
+                masked[index] = ' ';
+                state = State::quoted_identifier;
+            }
         } else if (current == '\'') {
             masked[index] = ' ';
             state = State::character_literal;
@@ -481,8 +515,9 @@ public:
         for (const auto& variable : variables)
             if (!variable.source_name.empty() && !variable.type_identity.empty()) {
                 const auto [found, inserted] = variables_by_name.try_emplace(variable.source_name, &variable);
-                if (!inserted && (found->second->stable_identity != variable.stable_identity ||
-                                  found->second->type_identity != variable.type_identity))
+                // Decompiler snapshots may repeat one parameter as a canonical argument and a recovered local;
+                // retaining the first same-typed binding keeps its stable root without discarding valid field uses.
+                if (!inserted && found->second->type_identity != variable.type_identity)
                     ambiguous_variable_names.insert(variable.source_name);
             }
 
@@ -748,10 +783,25 @@ public:
         if (!field_facts)
             return std::unexpected(field_facts.error());
         extraction_complete = extraction_complete && field_facts->coverage == DependencyCoverage::complete;
+        /// Adds a source type and every canonical pointee/element/typedef target so selecting an aggregate in Global
+        /// Search finds consumers whose function signature refers to that aggregate through a derived type.
+        /// @param type_id Canonical source type identity recorded by the signature or local-variable model.
+        /// @param relation Stable edge relation that explains why this function uses the type chain.
         const auto add_type = [&](std::string_view type_id, std::string relation) {
-            if (!type_id.empty())
+            std::set<std::string, std::less<>> visited;
+            std::string current_type_id{type_id};
+            while (!current_type_id.empty() && visited.insert(current_type_id).second) {
                 dependencies.dependencies.push_back(FunctionDependency{
-                    {DependencyEntityKind::data_type, std::string(type_id), {}}, std::move(relation), std::nullopt});
+                    {DependencyEntityKind::data_type, current_type_id, {}}, relation, std::nullopt});
+                const auto current = std::ranges::find(types, current_type_id, &core::DataTypeDescriptor::id);
+                // Only derived wrappers expose another direct type identity; traversing a structure's fields here
+                // would turn a type-use query into a whole-graph dependency walk.
+                if (current == types.end() ||
+                    (current->kind != core::DataTypeKind::pointer && current->kind != core::DataTypeKind::array &&
+                     current->kind != core::DataTypeKind::typedef_type))
+                    break;
+                current_type_id = current->element_type;
+            }
         };
         const auto effective_signature = function.signature ? function.signature : decompilation.recovered_signature;
         if (effective_signature) {

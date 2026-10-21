@@ -187,6 +187,13 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndDepende
         EXPECT_EQ(task.find("payload"), nullptr) << task.stringify();
         EXPECT_EQ(task.find("artifact"), nullptr) << task.stringify();
     }
+    const auto searched_task_page = service().handle(
+        "taskQueue/list", object({{"query", "historical task text with no fixture match"},
+                                   {"limit", std::int64_t{2}}}));
+    EXPECT_TRUE(searched_task_page.at("tasks").array().empty());
+    expect_rpc_error([&] {
+        return service().handle("taskQueue/list", object({{"query", std::string(257U, 'x')}}));
+    }, -32602, "search filters");
 
     const auto dependents = service().handle(
         "function/dependents", object({{"entityKind", "globalSymbol"},

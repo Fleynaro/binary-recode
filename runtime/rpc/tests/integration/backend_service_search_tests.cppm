@@ -333,5 +333,131 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         [&] { return service().handle("search/delete", object({{"id", "type.player"}, {"kind", "types"}})); }, -32001,
         "cannot be deleted");
 }
+
+/// Verifies dependent-function RPC lookup connects PDB-derived engine aggregates and fields to fixture function IDs.
+/// The check targets public lookup behavior; generated source text is not part of this dependency-index contract.
+TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAndFields) {
+    // Import only the fixture functions needed for these lookups: broad analysis is unrelated to PDB type identity and
+    // would make this contract test pay for the entire expanded executable.
+    constexpr std::array pdb_targets{std::string_view{"engine::Entity::Entity"},
+                                    std::string_view{"engine::Player::select_weapon"},
+                                    std::string_view{"engine::TextureAsset::size"}};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+
+    /// Searches successive bounded reverse-index pages because commonly used base types can have high fan-out.
+    /// @param entity_kind Stable dependency entity category accepted by `function/dependents`.
+    /// @param entity_id Exact type or field identity resolved from the selected PDB type.
+    /// @param function_id Stable function identity expected in the indexed results.
+    /// @return Whether the function appeared in any page and the coverage reported by the matching or final page.
+    const auto includes_function = [&](std::string_view entity_kind, std::string_view entity_id,
+                                       std::string_view function_id) {
+        std::string cursor;
+        std::string coverage{"unknown"};
+        for (;;) {
+            const auto page = service().handle(
+                "function/dependents", object({{"entityKind", std::string{entity_kind}},
+                                               {"entityId", std::string{entity_id}},
+                                               {"afterFunctionId", cursor}, {"limit", std::int64_t{500}}}));
+            coverage = page.at("coverage").string();
+            if (std::ranges::any_of(page.at("functions").array(), [&](const auto& candidate) {
+                    return candidate.string() == function_id;
+                }))
+                return std::pair{true, coverage};
+            const auto& next_cursor = page.at("nextCursor");
+            if (next_cursor.is_null() || next_cursor.string().empty() || next_cursor.string() <= cursor)
+                return std::pair{false, coverage};
+            cursor = next_cursor.string();
+        }
+    };
+
+    /// Waits for the exact imported function's latest durable decompilation before reading its async dependency rows.
+    /// @param function_id Stable workspace identity returned by the fixture's PDB name resolver.
+    /// @return Whether the newest matching task completed, paired with the observed state or terminal diagnostic.
+    const auto wait_for_decompilation = [&](std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        std::string observed_state{"not_enqueued"};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto page = service().handle("taskQueue/list", object({{"limit", std::int64_t{100}},
+                                                                         {"status", "all"},
+                                                                         {"functionIdPrefix", std::string{function_id}}}));
+            const JsonValue* newest_task{};
+            for (const auto& candidate : page.at("tasks").array()) {
+                if (candidate.at("functionId").string() != function_id ||
+                    candidate.at("kind").string() != "decompile_function")
+                    continue;
+                if (newest_task == nullptr || candidate.at("taskId").integer() > newest_task->at("taskId").integer())
+                    newest_task = &candidate;
+            }
+            if (newest_task != nullptr) {
+                observed_state = newest_task->at("status").string();
+                if (observed_state == "completed")
+                    return std::pair{true, observed_state};
+                if (observed_state == "failed" || observed_state == "cancelled" || observed_state == "superseded") {
+                    const auto* error = newest_task->find("lastError");
+                    if (error != nullptr && error->is_string() && !error->string().empty())
+                        observed_state += ": " + error->string();
+                    return std::pair{false, observed_state};
+                }
+            }
+            // The analysis event and its task handoff are asynchronous; bounded polling keeps this test deterministic.
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        return std::pair{false, observed_state};
+    };
+
+    const std::array targets{
+        std::tuple{std::string_view{"Entity"}, std::string_view{"engine::Entity::Entity"},
+                   std::vector<std::string_view>{"id", "name"}},
+        std::tuple{std::string_view{"Player"}, std::string_view{"engine::Player::select_weapon"},
+                   std::vector<std::string_view>{"selected_weapon"}},
+        std::tuple{std::string_view{"TextureAsset"}, std::string_view{"engine::TextureAsset::size"},
+                   std::vector<std::string_view>{"height", "width"}},
+    };
+
+    for (const auto& [type_name, function_symbol, field_names] : targets) {
+        const auto function_id = function_id_for_pdb_name(function_symbol);
+        // This fixture's source RPC drives the same durable artifact publication that makes dependency rows visible.
+        const auto decompilation = service().handle("decompiler/get", object({{"functionId", function_id}}));
+        ASSERT_EQ(decompilation.at("functionId").string(), function_id) << function_symbol;
+        const auto [task_completed, task_state] = wait_for_decompilation(function_id);
+        ASSERT_TRUE(task_completed) << "Decompilation/index task did not complete for " << function_symbol
+                                   << "; last state=" << task_state;
+
+        const auto type_search = service().handle(
+            "search/global", object({{"query", std::string{type_name}}, {"filter", "types"},
+                                      {"requestId", "rpc-dependent-type-" + std::string{type_name}}}));
+        std::optional<JsonValue> selected_type;
+        for (const auto& result : type_search.at("results").array()) {
+            if (result.at("name").string() != type_name || result.at("category").string() != "struct")
+                continue;
+            const auto detail = service().handle("type/get", object({{"typeId", result.at("id").string()}}));
+            const auto* namespace_name = detail.find("namespaceName");
+            // Search names can collide across PDB archives; the namespace is the canonical discriminator here.
+            if (namespace_name != nullptr && namespace_name->string() == "engine") {
+                selected_type = detail;
+                break;
+            }
+        }
+        ASSERT_TRUE(selected_type.has_value()) << "PDB-derived engine type was not searchable: " << type_name;
+
+        const auto [type_contains_function, type_coverage] =
+            includes_function("dataType", selected_type->at("id").string(), function_id);
+        EXPECT_TRUE(type_contains_function) << "Type-level lookup omitted " << function_symbol << " for " << type_name
+                                            << "; coverage=" << type_coverage;
+
+        for (const auto field_name : field_names) {
+            const auto field = std::ranges::find_if(selected_type->at("fields").array(), [&](const auto& candidate) {
+                return candidate.at("name").string() == field_name;
+            });
+            ASSERT_NE(field, selected_type->at("fields").array().end())
+                << type_name << " is missing the fixture field " << field_name;
+            const auto [field_contains_function, field_coverage] =
+                includes_function("structureField", field->at("id").string(), function_id);
+            EXPECT_TRUE(field_contains_function)
+                << "Field lookup omitted " << function_symbol << " for " << type_name << "." << field_name
+                << "; coverage=" << field_coverage << "; selected field id=" << field->at("id").string();
+        }
+    }
+}
 } // namespace
 } // namespace recode::runtime::rpc::tests

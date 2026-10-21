@@ -588,15 +588,19 @@ public:
     /// Returns a bounded metadata page for queue inspection without exposing serialized handler inputs.
     /// @param after_task_id Exclusive descending durable task cursor; zero starts from the newest retained row.
     /// @param limit Maximum queue rows in the page, bounded by the store to 500.
+    /// @param status Optional exact task lifecycle state.
+    /// @param function_identity Optional literal function identity prefix.
+    /// @param search_text Optional literal substring searched by the durable SQLite task-history index.
     /// @return Task lifecycle rows ordered by durable task ID.
     [[nodiscard]] core::Result<std::vector<task_queue::TaskRecord>>
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
-                      std::optional<std::string_view> function_identity = std::nullopt) const {
+                      std::optional<std::string_view> function_identity = std::nullopt,
+                      std::optional<std::string_view> search_text = std::nullopt) const {
         if (!task_queue_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project runtime task queue is unavailable"));
-        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity);
+        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity, search_text);
     }
 
     /// Reads a durable source/CFG/DFG result only when it matches the current pinned function input identity.
@@ -718,23 +722,16 @@ public:
                 span.fail(error, task->status);
                 return std::unexpected(error);
             }
-            if (task->status == "completed") {
-                const auto error = core::Error::make(core::DiagnosticCode::conflict,
-                                                     "Durable decompilation completed without a current artifact",
-                                                     "A newer request may have superseded this generation; retry the read." );
-                span.fail(error, "artifact_missing_after_completion");
-                return std::unexpected(error);
-            }
-            if (task->status == "superseded") {
-                // A running generation can be superseded by a backfill or mutation that correctly enqueues a
-                // successor. Follow that pending generation so a cold RPC read joins the latest durable work.
+            if (task->status == "completed" || task->status == "superseded") {
+                // A newer request may arrive after this generation commits but before its waiter observes the
+                // artifact; the index then correctly hides the old result, so join or create the pending successor.
                 const auto successor = task_queue_->enqueue_page(std::span{&request, 1U});
                 if (!successor)
                     return std::unexpected(successor.error());
                 if (successor->empty())
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
-                        "Superseded decompilation did not produce a successor task identity"));
+                        "Decompilation without a current artifact did not produce a successor task identity"));
                 task_id = successor->front().task_id;
                 if (task_dispatcher_)
                     task_dispatcher_->wake();

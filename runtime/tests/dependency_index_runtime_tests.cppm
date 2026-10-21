@@ -344,7 +344,15 @@ TEST(RuntimeDependencyIndex, InvalidReplacementLeavesPriorGenerationAvailable) {
     ASSERT_TRUE((*index)->publish(std::move(original_artifact), std::move(original_dependencies)));
 
     auto [invalid_artifact, invalid_dependencies] = make_nested_generation(32U, "field:replacement");
-    auto& invalid_segment = invalid_dependencies.dependencies[1].access_site->path[1];
+    // Find the field edge explicitly because earlier dependency rows include entries without an access site.
+    const auto invalid_dependency = std::ranges::find_if(
+        invalid_dependencies.dependencies, [](const auto& dependency) {
+            return dependency.key.entity_kind == task_queue::DependencyEntityKind::structure_field;
+        });
+    ASSERT_NE(invalid_dependency, invalid_dependencies.dependencies.end());
+    ASSERT_TRUE(invalid_dependency->access_site.has_value());
+    ASSERT_GT(invalid_dependency->access_site->path.size(), 1U);
+    auto& invalid_segment = invalid_dependency->access_site->path[1];
     invalid_segment.field_identity.clear();
     const auto rejected = (*index)->publish(std::move(invalid_artifact), std::move(invalid_dependencies));
     ASSERT_FALSE(rejected);
@@ -393,6 +401,84 @@ TEST(RuntimeDependencyExtractor, NestedPointerFieldsAndArrayIndexesProduceStable
     EXPECT_EQ(extracted->dependencies[1].key.entity_id, "field.inner.field2");
     EXPECT_EQ(extracted->dependencies[2].key.entity_kind, task_queue::DependencyEntityKind::data_type);
     EXPECT_EQ(extracted->dependencies[2].key.entity_id, "type.leaf");
+    EXPECT_EQ(extracted->coverage, task_queue::DependencyCoverage::complete);
+}
+
+/// Verifies duplicate parameter/local bindings with one canonical type preserve field dependencies, while type
+/// conflicts remain incomplete instead of guessing which structure layout a same-spelled source variable denotes.
+TEST(RuntimeDependencyExtractor, EquivalentVariableBindingsKeepFieldReferencesResolvable) {
+    const std::vector<core::DataTypeDescriptor> types{
+        core::DataTypeDescriptor{.id = "type.entity-pointer", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.entity"},
+        core::DataTypeDescriptor{.id = "type.entity", .kind = core::DataTypeKind::structure,
+                                 .fields = {core::DataTypeField{.id = "field.entity.name", .name = "name",
+                                                               .type_id = "type.char-pointer"}}},
+        core::DataTypeDescriptor{.id = "type.char-pointer", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.char"},
+        core::DataTypeDescriptor{.id = "type.char", .kind = core::DataTypeKind::signed_integer, .size = 1U},
+        core::DataTypeDescriptor{.id = "type.other", .kind = core::DataTypeKind::structure},
+    };
+    const std::array equivalent_bindings{
+        task_queue::DependencyVariableType{"function:entity.parameter.this", "this", "type.entity-pointer"},
+        task_queue::DependencyVariableType{"function:entity.recovered.this", "this", "type.entity-pointer"},
+    };
+    const auto resolved = task_queue::DecompilationDependencyExtractor::extract_source_field_paths(
+        "function:entity", "Entity *Entity(Entity *this, char *name) { this->name = name; return this; }", types,
+        equivalent_bindings);
+
+    ASSERT_TRUE(resolved) << (resolved ? "" : resolved.error().message);
+    ASSERT_EQ(resolved->access_sites.size(), 1U);
+    EXPECT_EQ(resolved->access_sites.front().root_identity, "function:entity.parameter.this");
+    EXPECT_EQ(resolved->dependencies.front().key.entity_kind, task_queue::DependencyEntityKind::structure_field);
+    EXPECT_EQ(resolved->dependencies.front().key.entity_id, "field.entity.name");
+    EXPECT_EQ(resolved->coverage, task_queue::DependencyCoverage::complete);
+
+    auto conflicting_bindings = equivalent_bindings;
+    conflicting_bindings[1].type_identity = "type.other";
+    const auto unresolved = task_queue::DecompilationDependencyExtractor::extract_source_field_paths(
+        "function:entity", "Entity *Entity(Entity *this) { return this->name; }", types, conflicting_bindings);
+    ASSERT_TRUE(unresolved) << (unresolved ? "" : unresolved.error().message);
+    EXPECT_TRUE(unresolved->dependencies.empty());
+    EXPECT_EQ(unresolved->coverage, task_queue::DependencyCoverage::partial);
+}
+
+/// Verifies Ghidra's quoted vtable pseudo-symbol does not cause the scanner to hide later generated field accesses.
+TEST(RuntimeDependencyExtractor, QuotedVtableSymbolPreservesFollowingFieldReferences) {
+    const std::vector<core::DataTypeDescriptor> types{
+        core::DataTypeDescriptor{.id = "type.entity-pointer", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.entity"},
+        core::DataTypeDescriptor{.id = "type.entity", .kind = core::DataTypeKind::structure,
+                                 .fields = {core::DataTypeField{.id = "field.entity.id", .name = "id",
+                                                               .type_id = "type.int4"},
+                                            core::DataTypeField{.id = "field.entity.name", .name = "name",
+                                                               .type_id = "type.char-pointer"}}},
+        core::DataTypeDescriptor{.id = "type.char-pointer", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.char"},
+        core::DataTypeDescriptor{.id = "type.char", .kind = core::DataTypeKind::signed_integer, .size = 1U},
+        core::DataTypeDescriptor{.id = "type.int4", .kind = core::DataTypeKind::signed_integer, .size = 4U},
+    };
+    const std::array variables{
+        task_queue::DependencyVariableType{"function:entity.parameter.this", "this", "type.entity-pointer"},
+        task_queue::DependencyVariableType{"function:entity.parameter.id", "param_1", "type.int4"},
+        task_queue::DependencyVariableType{"function:entity.parameter.name", "param_2", "type.char-pointer"},
+    };
+    const auto source = R"(Entity *Entity(Entity *this, int param_1, char *param_2) {
+    this->id = param_1;
+    *(PdbFunctionType_4196* **)this = engine::Entity::`vftable';
+    this->name = param_2;
+    return this;
+})";
+
+    const auto extracted = task_queue::DecompilationDependencyExtractor::extract_source_field_paths(
+        "function:entity", source, types, variables);
+
+    ASSERT_TRUE(extracted) << (extracted ? "" : extracted.error().message);
+    ASSERT_EQ(extracted->access_sites.size(), 2U);
+    ASSERT_EQ(extracted->dependencies.size(), 4U);
+    EXPECT_EQ(extracted->dependencies[0].key.entity_id, "field.entity.id");
+    EXPECT_EQ(extracted->dependencies[1].key.entity_id, "type.int4");
+    EXPECT_EQ(extracted->dependencies[2].key.entity_id, "field.entity.name");
+    EXPECT_EQ(extracted->dependencies[3].key.entity_id, "type.char-pointer");
     EXPECT_EQ(extracted->coverage, task_queue::DependencyCoverage::complete);
 }
 

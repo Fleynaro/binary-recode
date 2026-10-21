@@ -232,8 +232,7 @@ TEST(WinTtdRecorder, ReportsOnlyNewChildTraceFiles) {
 TEST(WinTtdRecorder, ReportsUnsupportedPlatformWhenRecording) {
 #ifndef _WIN32
     recorder::WinTtdRecorder recorder_instance;
-    auto task = recorder_instance.record(launch_request(), {}, {});
-    const auto result = task.get();
+    const auto result = recorder_instance.record(launch_request(), {}, {});
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, recode::core::DiagnosticCode::unsupported);
 #else
@@ -267,7 +266,7 @@ TEST(WinTtdRecorder, RecordsProvidedProgram) {
     request.output_trace = output;
     request.trace_name = output.stem().string();
     const auto start = std::chrono::steady_clock::now();
-    auto result = (*recorder_service)->record(std::move(request), {}, {}).get();
+    auto result = (*recorder_service)->record(std::move(request), {}, {});
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     ASSERT_TRUE(result) << result.error().message;

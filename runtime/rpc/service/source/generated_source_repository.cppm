@@ -214,6 +214,49 @@ public:
         return path == expected || path.ends_with("/" + expected);
     }
 
+    /// Identifies function source/header paths before a caller scans the function inventory for an exact match.
+    /// @param path Absolute or root-relative frontend document path.
+    /// @param project_root Absolute root directory recorded for the open project.
+    /// @return True only for a generated `.cpp` or `.h` path below the function-source directory.
+    [[nodiscard]] static bool is_function_document_path_shape(std::string path, std::string_view project_root) {
+        std::ranges::replace(path, '\\', '/');
+        if (!path.ends_with(".cpp") && !path.ends_with(".h"))
+            return false;
+        const auto relative_prefix = std::string{"functions/"};
+        const auto recode_prefix = std::string{"recode/functions/"};
+        const auto absolute_prefix =
+            (std::filesystem::path(project_root) / "recode" / "functions").generic_string() + "/";
+        return path.starts_with(relative_prefix) || path.starts_with(recode_prefix) ||
+               path.starts_with(absolute_prefix);
+    }
+
+    /// Converts a recognized generated type-header path into the exact SQLite type-file key.
+    /// @param path Absolute, `recode`-prefixed, or project-relative generated type-header path.
+    /// @param project_root Absolute root directory recorded for the open project.
+    /// @return Canonical `types/...h` key when the path is within the generated type directory.
+    [[nodiscard]] static std::optional<std::string> type_header_relative_path(std::string path,
+                                                                              std::string_view project_root) {
+        std::ranges::replace(path, '\\', '/');
+        if (!path.ends_with(".h"))
+            return std::nullopt;
+        const auto absolute_prefix =
+            (std::filesystem::path(project_root) / "recode" / "types").generic_string() + "/";
+        std::string relative_path;
+        if (path.starts_with(absolute_prefix))
+            relative_path = "types/" + path.substr(absolute_prefix.size());
+        else if (path.starts_with("recode/types/"))
+            relative_path = path.substr(std::string_view{"recode/"}.size());
+        else if (path.starts_with("types/"))
+            relative_path = std::move(path);
+        else
+            return std::nullopt;
+
+        const auto normalized = std::filesystem::path(relative_path).lexically_normal().generic_string();
+        if (normalized != relative_path || !normalized.starts_with("types/") || normalized == "types/")
+            return std::nullopt;
+        return normalized;
+    }
+
     /// Returns the stable project-relative path of the generated global header.
     /// @return Relative path shared by source-tree publication and source-map requests.
     [[nodiscard]] static std::filesystem::path global_header_relative_path() {

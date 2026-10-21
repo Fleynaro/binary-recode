@@ -11,6 +11,7 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.state;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import recode.test_report_snapshots;
 import std;
 
@@ -689,7 +690,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
         return std::unexpected("Project query projection is missing required PE entities");
 
     const auto targets = sample_decompilation_functions(functions, limits);
-    std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
+    std::vector<workers::Task<core::Result<core::Decompilation>>> tasks;
     tasks.reserve(targets.size());
     for (const auto& function : targets) {
         auto task = (*facade)->decompile(function.key);
@@ -701,7 +702,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     decompilations.reserve(tasks.size());
     for (std::size_t index = 0; index < tasks.size(); ++index) {
         tasks[index].wait();
-        if (tasks[index].control()->status() != core::contracts::OperationStatus::completed)
+        if (tasks[index].control()->status() != workers::OperationStatus::completed)
             return std::unexpected("A decompilation task did not reach completed status");
         core::Result<core::Decompilation> result;
         try {

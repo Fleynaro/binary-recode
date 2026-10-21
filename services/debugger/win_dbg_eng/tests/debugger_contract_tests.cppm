@@ -1,3 +1,4 @@
+// Module purpose: Exercises the portable debugger contract against DbgEng, including blocking execution and interrupt races.
 module;
 
 #include <gtest/gtest.h>
@@ -38,6 +39,21 @@ namespace model = recode::core::debugger;
 #endif
 }
 
+/// Waits for the engine's cached state before a second thread issues a synchronous execution operation.
+/// @param session Session whose state is polled without entering the native debugger thread.
+/// @param expected State that must become visible before the bounded deadline.
+/// @return True when the expected state is observed within one second.
+[[nodiscard]] bool wait_for_session_state(const std::shared_ptr<api::IDebugSession>& session,
+                                          model::SessionState expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (session->state() == expected)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return session->state() == expected;
+}
+
 #if defined(_WIN32)
 #define DEBUGGER_SETUP_ERROR(message)                                                                                  \
     do {                                                                                                               \
@@ -65,7 +81,7 @@ protected:
         session_ = std::move(*created);
         model::LaunchRequest request;
         request.program = std::filesystem::path(DEBUGGER_FIXTURE_DIR) / "debugger_debuggee.exe";
-        auto launched = session_->launch(std::move(request), api::OperationContext{}).get();
+        auto launched = session_->launch(std::move(request), api::OperationContext{});
         if (!launched)
             DEBUGGER_SETUP_ERROR(launched.error().message);
         process_ = *launched;
@@ -75,7 +91,7 @@ protected:
         // and PDB are loaded, then install the exported entry breakpoint.
         std::optional<core::Address> entry;
         for (unsigned attempt = 0; attempt != 8U && !entry; ++attempt) {
-            const auto stop = session_->continue_execution(api::OperationContext{}).get();
+            const auto stop = session_->continue_execution(api::OperationContext{});
             if (!stop)
                 DEBUGGER_SETUP_ERROR(stop.error().message);
             static_cast<void>(session_->modules());
@@ -85,7 +101,7 @@ protected:
             else if (session_->state() == model::SessionState::exited)
                 DEBUGGER_SETUP_ERROR("Debuggee exited before debugger_test_entry symbols became available");
             else if (session_->state() != model::SessionState::exited) {
-                const auto retry_stop = session_->pause(api::OperationContext{}).get();
+                const auto retry_stop = session_->pause(api::OperationContext{});
                 if (!retry_stop)
                     DEBUGGER_SETUP_ERROR(retry_stop.error().message);
             }
@@ -96,7 +112,7 @@ protected:
         if (!breakpoint)
             DEBUGGER_SETUP_ERROR(breakpoint.error().message);
         entry_breakpoint_ = *breakpoint;
-        const auto worker_stop = session_->continue_execution(api::OperationContext{}).get();
+        const auto worker_stop = session_->continue_execution(api::OperationContext{});
         if (!worker_stop)
             DEBUGGER_SETUP_ERROR(worker_stop.error().message);
     }
@@ -198,7 +214,7 @@ TEST_F(DebuggerFixture, CodeBreakpointStopsExecution) {
     const auto breakpoint = session_->add_breakpoint(*address);
     ASSERT_TRUE(breakpoint) << breakpoint.error().message;
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    const auto stopped = session_->continue_execution(api::OperationContext{}).get();
+    const auto stopped = session_->continue_execution(api::OperationContext{});
     ASSERT_TRUE(stopped) << stopped.error().message;
     EXPECT_EQ(stopped->kind, model::StopReasonKind::breakpoint);
     ASSERT_TRUE(stopped->breakpoint.has_value());
@@ -240,7 +256,7 @@ TEST_F(DebuggerFixture, RejectsMemoryReadsBeyondNativeTransferLimit) {
 /// Verifies that a disabled entry breakpoint permits a generic step-into stop.
 TEST_F(DebuggerFixture, StepIntoCompletesAtNextStop) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    const auto stopped = session_->step_into(api::OperationContext{}).get();
+    const auto stopped = session_->step_into(api::OperationContext{});
     ASSERT_TRUE(stopped) << stopped.error().message;
     EXPECT_EQ(stopped->kind, model::StopReasonKind::step_complete);
 }
@@ -248,7 +264,7 @@ TEST_F(DebuggerFixture, StepIntoCompletesAtNextStop) {
 /// Verifies that a disabled entry breakpoint permits a generic step-over stop.
 TEST_F(DebuggerFixture, StepOverCompletesAtNextStop) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    const auto stopped = session_->step_over(api::OperationContext{}).get();
+    const auto stopped = session_->step_over(api::OperationContext{});
     ASSERT_TRUE(stopped) << stopped.error().message;
     EXPECT_EQ(stopped->kind, model::StopReasonKind::step_complete);
 }
@@ -265,7 +281,7 @@ TEST_F(DebuggerFixture, StepOverRunsPastCallWithoutEnteringCallee) {
     ASSERT_TRUE(caller_breakpoint) << caller_breakpoint.error().message;
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
 
-    const auto caller_stop = session_->continue_execution(api::OperationContext{}).get();
+    const auto caller_stop = session_->continue_execution(api::OperationContext{});
     ASSERT_TRUE(caller_stop) << caller_stop.error().message;
     ASSERT_EQ(caller_stop->kind, model::StopReasonKind::breakpoint);
     ASSERT_TRUE(caller_stop->breakpoint.has_value());
@@ -280,7 +296,7 @@ TEST_F(DebuggerFixture, StepOverRunsPastCallWithoutEnteringCallee) {
 
     bool callee_completed = false;
     for (unsigned attempt = 0; attempt != 64U && !callee_completed; ++attempt) {
-        const auto stopped = session_->step_over(api::OperationContext{}).get();
+        const auto stopped = session_->step_over(api::OperationContext{});
         ASSERT_TRUE(stopped) << stopped.error().message;
         ASSERT_EQ(stopped->kind, model::StopReasonKind::step_complete);
 
@@ -302,9 +318,9 @@ TEST_F(DebuggerFixture, StepOverRunsPastCallWithoutEnteringCallee) {
 /// Verifies generic step-out behavior, implemented by the backend's temporary return breakpoint.
 TEST_F(DebuggerFixture, StepOutCompletesAtCaller) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    const auto into = session_->step_into(api::OperationContext{}).get();
+    const auto into = session_->step_into(api::OperationContext{});
     ASSERT_TRUE(into) << into.error().message;
-    const auto out = session_->step_out(api::OperationContext{}).get();
+    const auto out = session_->step_out(api::OperationContext{});
     ASSERT_TRUE(out) << out.error().message;
     EXPECT_EQ(out->kind, model::StopReasonKind::step_complete);
 }
@@ -317,7 +333,7 @@ TEST_F(DebuggerFixture, WriteWatchpointStopsExecution) {
     const auto watchpoint = session_->add_watchpoint(*address, sizeof(std::uint64_t), model::WatchpointAccess::write);
     if (!watchpoint)
         GTEST_SKIP() << watchpoint.error().message;
-    const auto stopped = session_->continue_execution(api::OperationContext{}).get();
+    const auto stopped = session_->continue_execution(api::OperationContext{});
     ASSERT_TRUE(stopped) << stopped.error().message;
     ASSERT_EQ(stopped->kind, model::StopReasonKind::watchpoint);
     ASSERT_TRUE(stopped->watchpoint.has_value());
@@ -339,7 +355,7 @@ TEST_F(DebuggerFixture, ControlledExceptionProducesGenericException) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
     const std::array<core::Byte, sizeof(std::uint32_t)> trigger{1, 0, 0, 0};
     ASSERT_TRUE(session_->write_memory(*address, core::BytesView{trigger}));
-    const auto stopped = session_->continue_execution(api::OperationContext{}).get();
+    const auto stopped = session_->continue_execution(api::OperationContext{});
     ASSERT_TRUE(stopped) << stopped.error().message;
     ASSERT_EQ(stopped->kind, model::StopReasonKind::exception);
     ASSERT_TRUE(stopped->exception.has_value());
@@ -350,9 +366,11 @@ TEST_F(DebuggerFixture, ControlledExceptionProducesGenericException) {
 /// Verifies pause interrupts a live continue task and completes both waiters at one stop.
 TEST_F(DebuggerFixture, PauseInterruptsRunningExecution) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    auto running = session_->continue_execution(api::OperationContext{});
-    auto paused = session_->pause(api::OperationContext{});
-    const auto pause_stop = paused.get();
+    auto running = std::async(std::launch::async, [&] {
+        return session_->continue_execution(api::OperationContext{});
+    });
+    ASSERT_TRUE(wait_for_session_state(session_, model::SessionState::running));
+    const auto pause_stop = session_->pause(api::OperationContext{});
     ASSERT_TRUE(pause_stop) << pause_stop.error().message;
     EXPECT_EQ(pause_stop->kind, model::StopReasonKind::pause);
     const auto running_stop = running.get();
@@ -363,12 +381,14 @@ TEST_F(DebuggerFixture, PauseInterruptsRunningExecution) {
 /// Verifies a second execution waiter is rejected instead of orphaning the first task.
 TEST_F(DebuggerFixture, DuplicateExecutionOperationIsRejected) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    auto first = session_->continue_execution(api::OperationContext{});
-    auto second = session_->continue_execution(api::OperationContext{});
-    const auto second_result = second.get();
+    auto first = std::async(std::launch::async, [&] {
+        return session_->continue_execution(api::OperationContext{});
+    });
+    ASSERT_TRUE(wait_for_session_state(session_, model::SessionState::running));
+    const auto second_result = session_->continue_execution(api::OperationContext{});
     ASSERT_FALSE(second_result);
     EXPECT_EQ(second_result.error().code, core::DiagnosticCode::conflict);
-    const auto pause = session_->pause(api::OperationContext{}).get();
+    const auto pause = session_->pause(api::OperationContext{});
     ASSERT_TRUE(pause) << pause.error().message;
     const auto first_result = first.get();
     ASSERT_TRUE(first_result) << first_result.error().message;
@@ -378,7 +398,7 @@ TEST_F(DebuggerFixture, DuplicateExecutionOperationIsRejected) {
 /// Verifies a live target cannot leave a continue task blocked beyond the configured watchdog.
 TEST_F(DebuggerFixture, RunningOperationTimesOutDeterministically) {
     ASSERT_TRUE(session_->remove_breakpoint(entry_breakpoint_.id));
-    const auto result = session_->continue_execution(api::OperationContext{}).get();
+    const auto result = session_->continue_execution(api::OperationContext{});
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, core::DiagnosticCode::timeout);
 }
@@ -386,7 +406,10 @@ TEST_F(DebuggerFixture, RunningOperationTimesOutDeterministically) {
 /// Verifies destroying a session resolves a pending task and terminates the held debuggee.
 TEST_F(DebuggerFixture, SessionShutdownResolvesPendingTask) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
-    auto running = session_->continue_execution(api::OperationContext{});
+    auto running = std::async(std::launch::async, [&] {
+        return session_->continue_execution(api::OperationContext{});
+    });
+    ASSERT_TRUE(wait_for_session_state(session_, model::SessionState::running));
     auto owned_session = std::move(session_);
     owned_session.reset();
     const auto result = running.get();
@@ -426,7 +449,7 @@ TEST(DebuggerLaunchOptionsContractTests, LaunchSupportsWorkingDirectoryArguments
     request.working_directory = std::filesystem::temp_directory_path();
     request.arguments = {"argument with spaces", "unicode-\xE2\x9C\x93"};
     request.environment.emplace("RECODE_DEBUGGER_CONTRACT", "environment-override");
-    auto launched = session->launch(std::move(request), api::OperationContext{}).get();
+    auto launched = session->launch(std::move(request), api::OperationContext{});
     ASSERT_TRUE(launched) << launched.error().message;
     EXPECT_EQ(session->state(), model::SessionState::stopped);
     EXPECT_EQ(launched->state, model::ProcessState::stopped);

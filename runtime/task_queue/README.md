@@ -55,10 +55,12 @@ Running rows are deliberately excluded from that uniqueness constraint, so a new
 successor while older work finishes. Pre-append mutation batches remain unclaimable until the project
 event/projection boundary or recovery releases their gate.
 
-Queue schema version 2 adds a monotonic per-queue revision that advances on task-row inserts, updates, and deletes.
-The status RPC exposes that revision so visible clients can refresh task history only after durable state changes.
+Queue schema version 3 adds a monotonic per-queue revision and a durable FTS5 trigram index over bounded task metadata.
+The status RPC exposes the revision so visible clients can refresh task history only after durable state changes.
 History pages use descending task IDs: cursor zero returns the newest rows, and each subsequent cursor returns older
-rows. State and escaped function-identity-prefix filters are applied by SQLite before the page limit.
+rows. State, escaped function-identity-prefix, and literal substring filters are applied by SQLite before the page
+limit; the search index excludes serialized task payloads. Schema migration rebuilds the postings and advances the
+version marker in one transaction, preserving historical task rows.
 
 The shared `runtime.sqlite` file is tagged with application ID `0x52454344` (`RECD`). Project open checks the file's
 identity and runs SQLite integrity verification before queue recovery or schema migration. An incompatible or corrupt

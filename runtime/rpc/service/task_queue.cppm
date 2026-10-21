@@ -100,7 +100,7 @@ public:
     }
 
     /// Returns a bounded keyset page of queue metadata for the queue view.
-    /// @param params JSON-RPC object with optional afterTaskId, limit, status, and functionIdPrefix fields.
+    /// @param params JSON-RPC object with optional afterTaskId, limit, status, functionIdPrefix, and query fields.
     /// @return Task state rows and a next cursor when a full page was returned.
     /// @throws RpcError for invalid pagination, missing project state, or storage failures.
     [[nodiscard]] JsonValue list(const JsonValue& params) const {
@@ -109,8 +109,9 @@ public:
         const auto limit = bounded_limit(params, 100U);
         const auto state_text = optional_string(params, "status");
         const auto function_text = optional_string(params, "functionIdPrefix");
-        if (state_text.size() > 32U || function_text.size() > 256U)
-            throw RpcError{-32602, "Task status and function prefix filters must remain within their size limits"};
+        const auto search_text = optional_string(params, "query");
+        if (state_text.size() > 32U || function_text.size() > 256U || search_text.size() > 256U)
+            throw RpcError{-32602, "Task status, function prefix, and search filters must remain within their size limits"};
         if (!state_text.empty() && state_text != "all" &&
             !std::ranges::contains(std::array<std::string_view, 7>{"pending", "running", "retry_wait", "completed",
                                                                    "failed", "cancelled", "superseded"},
@@ -122,9 +123,13 @@ public:
         const std::optional<std::string_view> function_filter = function_text.empty()
                                                                     ? std::nullopt
                                                                     : std::optional<std::string_view>{function_text};
+        const std::optional<std::string_view> search_filter = search_text.empty()
+                                                                  ? std::nullopt
+                                                                  : std::optional<std::string_view>{search_text};
         telemetry::Span span{"rpc.task_queue.list", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
-        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter);
+        span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
+        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter);
         if (!records)
             throw RpcError{-32000, records.error().message};
         JsonValue::Array tasks;

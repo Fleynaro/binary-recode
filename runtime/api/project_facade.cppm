@@ -127,12 +127,16 @@ public:
     /// Reads one bounded metadata page from the durable decompilation task history.
     /// @param after_task_id Exclusive stable task cursor; zero starts at the oldest retained task.
     /// @param limit Maximum page size, bounded to 500 by the queue.
+    /// @param status Optional exact task lifecycle state.
+    /// @param function_identity Optional literal function identity prefix.
+    /// @param search_text Optional literal substring matched by the SQLite task-history index.
     /// @return Lifecycle metadata without task payload JSON, or a storage diagnostic.
     [[nodiscard]] core::Result<std::vector<task_queue::TaskRecord>>
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
-                      std::optional<std::string_view> function_identity = std::nullopt) const {
-        return session_->runtime_task_page(after_task_id, limit, status, function_identity);
+                      std::optional<std::string_view> function_identity = std::nullopt,
+                      std::optional<std::string_view> search_text = std::nullopt) const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text);
     }
 
     /// Reads a revision-matching durable decompilation artifact for one function identity.

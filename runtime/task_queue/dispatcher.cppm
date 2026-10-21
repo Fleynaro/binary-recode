@@ -104,6 +104,8 @@ public:
             std::scoped_lock lock{lifecycle_mutex_};
             dispatch_enabled_ = true;
         }
+        // The wait predicate observes this generation; notifying alone can leave paused workers asleep until polling.
+        wake_generation_.fetch_add(1U, std::memory_order_release);
         wake_condition_.notify_all();
         claim_condition_.notify_all();
     }
@@ -188,13 +190,6 @@ private:
             }
             if (!acquire_claim_slot(stop, worker_index))
                 continue;
-            const auto promoted = queue_->promote_due_retries();
-            if (!promoted) {
-                release_claim_slot(worker_index);
-                record_dispatch_error(promoted.error(), "promote_retries");
-                wait_for_wake(stop);
-                continue;
-            }
             const auto claimed = queue_->claim_next(queue_name_, lease_owner_, std::chrono::hours{1});
             if (!claimed) {
                 release_claim_slot(worker_index);
@@ -267,7 +262,7 @@ private:
     /// Waits for this idle slot's turn in the rotating worker order before it attempts a durable claim.
     /// @param stop Cooperative lifecycle signal that wakes the selector during shutdown.
     /// @param worker_index Slot requesting permission to perform one claim attempt.
-    /// @return True after the slot becomes next among currently idle workers; false after shutdown.
+    /// @return True after the slot becomes next among currently waiting workers; false after shutdown or selector timeout.
     [[nodiscard]] bool acquire_claim_slot(std::stop_token stop, std::size_t worker_index) {
         std::unique_lock lock{claim_mutex_};
         worker_available_[worker_index] = true;
@@ -286,20 +281,25 @@ private:
             worker_available_[worker_index] = false;
             return false;
         }
-        if (!selected)
+        if (!selected) {
+            // A timed-out slot is no longer waiting for the selector; keeping it marked available can make other
+            // workers wait for a claim turn owned by a thread that has already left this condition variable.
+            worker_available_[worker_index] = false;
+            claim_condition_.notify_all();
             return false;
+        }
         worker_available_[worker_index] = false;
         claim_cursor_ = (worker_index + 1U) % worker_count_;
         claim_condition_.notify_all();
         return true;
     }
 
-    /// Returns an unused slot to the rotating selector after a claim attempt finds no task or fails.
+    /// Removes an idle slot from the selector before it sleeps because its claim attempt found no task or failed.
     /// @param worker_index Slot whose claim attempt ended without starting a handler.
     void release_claim_slot(std::size_t worker_index) noexcept {
         {
             std::scoped_lock lock{claim_mutex_};
-            worker_available_[worker_index] = true;
+            worker_available_[worker_index] = false;
         }
         claim_condition_.notify_all();
     }
@@ -357,7 +357,7 @@ private:
     std::mutex claim_mutex_;
     /// Wakes idle slots after a claim turn changes, queue mutation, dispatch enable, or shutdown.
     std::condition_variable_any claim_condition_;
-    /// Idle worker slots eligible to receive the next round-robin claim attempt.
+    /// Worker slots currently waiting for their round-robin turn inside the claim selector.
     std::vector<bool> worker_available_;
     /// First slot considered by the next round-robin claim selection.
     std::size_t claim_cursor_{};
