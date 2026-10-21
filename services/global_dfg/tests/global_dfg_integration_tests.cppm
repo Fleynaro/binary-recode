@@ -1307,6 +1307,10 @@ TEST(GlobalDfgReturnRelaySummaries, PreservesGuardedBranchReturnsThroughTransitR
             << "The summarized result should remove the transit predicate only after proving both arms reconverge.";
         EXPECT_EQ(summary_guard.find("register:8:8==0"), std::string::npos)
             << "The summarized result should not leak the relay's irrelevant branch predicate.";
+        EXPECT_TRUE(std::ranges::any_of(actual->call_context_guards, [&](const auto& context) {
+            return context.call_site == relay_call->id &&
+                   context.expression.find("register:8:8") != std::string::npos;
+        })) << "The relay's local branch context remains available separately from the value guard.";
         const bool returns_zero = producer == &*zero_return;
         const bool has_matching_predicate = returns_zero
             ? actual->guard.find("register:8:8 == 0x0:8") != std::string::npos ||
@@ -3810,11 +3814,26 @@ TEST(GlobalDfgLowPcodeReports, ClosingTargetOverlayBuildsGroundedRecursiveReturn
     EXPECT_TRUE(std::ranges::any_of(reference->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
-    EXPECT_EQ(std::ranges::count_if(reference->alternatives, [](const auto& alternative) {
-                  return alternative.value.kind != GlobalDfgValueKind::unknown;
-              }),
-              summarized.alternatives.size())
-        << "The raw resolver and fixed point must enumerate the same finite concrete producers.";
+    // Raw depth-first expansion can encounter one static terminal producer at several recursive activations;
+    // compare producer identities rather than counting those activation-specific alternatives as distinct values.
+    std::vector<const GlobalDfgResolutionAlternative*> distinct_reference_producers;
+    for (const auto& alternative : reference->alternatives) {
+        if (alternative.value.kind == GlobalDfgValueKind::unknown)
+            continue;
+        const bool already_present = std::ranges::any_of(
+            distinct_reference_producers, [&](const auto* existing) {
+                return existing->value.kind == alternative.value.kind &&
+                       existing->value.function == alternative.value.function &&
+                       existing->value.graph_version == alternative.value.graph_version &&
+                       existing->value.value_id == alternative.value.value_id &&
+                       existing->value.storage == alternative.value.storage &&
+                       existing->value.constant_value == alternative.value.constant_value;
+            });
+        if (!already_present)
+            distinct_reference_producers.push_back(&alternative);
+    }
+    EXPECT_EQ(distinct_reference_producers.size(), summarized.alternatives.size())
+        << "The raw resolver and fixed point must expose the same distinct finite producer identities.";
     for (const auto& raw : reference->alternatives) {
         if (raw.value.kind == GlobalDfgValueKind::unknown)
             continue;
@@ -5356,6 +5375,9 @@ TEST(GlobalDfgLowPcodeReports, ImplicitRecursionAcrossThreeFunctionsWithParamete
     EXPECT_EQ(base_return_alternative->guard.find("register:8:8 !="), std::string::npos)
         << "A recursive nonzero caller path cannot be conjoined with the same activation's zero return edge: "
         << base_return_alternative->guard;
+    EXPECT_TRUE(std::ranges::any_of(base_return_alternative->call_context_guards, [&](const auto& context) {
+        return context.call_site == call_a_b->id && context.expression.find("register:8:8 !=") != std::string::npos;
+    })) << "The outer nonzero caller predicate remains available in its separate typed invocation context.";
     EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     })) << "The recursive arm must not be mistaken for the terminating base case.";
@@ -5652,6 +5674,9 @@ TEST(GlobalDfgLowPcodeReports, IndirectSelfRecursionKeepsGroundedReturnAndUpdate
         << "The grounded RAX value must retain the new activation's zero-parameter guard.";
     EXPECT_EQ(base_alternative->guard.find("register:8:8 !="), std::string::npos)
         << "The recursive caller's nonzero guard must not be conflated with the callee activation's base case.";
+    EXPECT_TRUE(std::ranges::any_of(base_alternative->call_context_guards, [&](const auto& context) {
+        return context.call_site == recursive_call->id && context.expression.find("register:8:8 !=") != std::string::npos;
+    })) << "The caller activation predicate remains available as a separate invocation guard.";
     EXPECT_TRUE(std::ranges::any_of(accelerated->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));

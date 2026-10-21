@@ -1947,6 +1947,18 @@ closed indirect edges for constant-base identity equations. Open/multiple target
 recursive MemorySSA outputs, deterministic widening, and general certification invalidation remain open; G06 and P8
 are not complete.
 
+2026-10-21 P8 continuation: recursive call-output guards now retain activation scope. For an exact same-function
+operation output, Global DFG uses a bounded, complete local-CFG reachability proof in both directions before
+separating a recursive return-arm guard from the caller's call-site guard; post-call RETURN-route disjunctions remain
+on the value. A proven relay may keep an irrelevant pre-call reconvergence predicate in its typed invocation context
+without making it a value predicate. Regression coverage checks implicit A -> B -> C -> A, direct self recursion,
+grounded recursive target overlays, post-call route guards, and invocation-context retention. The recursive raw oracle
+now compares unique terminal producer identities when one static producer is visited at multiple activation depths.
+Global DFG VERIFY passes 209 tests, and the directly dependent Class Recovery suite plus Mermaid validation passes.
+This fixes guard conflation and the finite-producer comparison only; shared recursive value/MemorySSA solving,
+computed return equations, deterministic widening, and general certification invalidation remain open, so G06 and P8
+are not complete.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

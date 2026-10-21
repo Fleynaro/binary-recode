@@ -9993,7 +9993,7 @@ private:
         std::uint64_t post_call_route_count{};
         /// Bounded CFG work items consumed while deriving the disjunctive post-call guard.
         std::uint64_t post_call_route_work_item_count{};
-        /// Exact disjunction of local edge predicates that reaches a RETURN after the nested call.
+        /// Disjunction of exact post-call route guards that select the modeled RETURN continuation.
         std::string post_call_guard{"true"};
     };
 
@@ -10001,8 +10001,8 @@ private:
     /// @param graph Immutable candidate callee whose post-call state may be returned unchanged.
     /// @param location Register slice requested by the caller; memory results are intentionally excluded.
     /// @return The call boundary and proof counters for a linear relay or an acyclic branch-only diamond.
-    /// @post Every reachable route executes the call exactly once and reaches a modeled RETURN; post-call path
-    ///       conditions are retained as a disjunction, while rejected effects, cycles, and uncertain guards fall back.
+    /// @post Every reachable route executes the call exactly once and reaches a modeled RETURN; a branch-only
+    ///       continuation that cannot change the requested return value is treated as value-transparent.
     [[nodiscard]] std::optional<ProvenReturnRelay> proven_return_relay_locked(
         const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location) const {
         // A bounded local-shape allowance keeps summary recognition from scanning an arbitrarily large function.
@@ -10338,6 +10338,9 @@ private:
         std::ranges::sort(return_route_guards);
         return_route_guards.erase(std::unique(return_route_guards.begin(), return_route_guards.end()),
                                   return_route_guards.end());
+        // Preserve post-call conditions because they select which modeled RETURN edge is taken. The caller-side
+        // operation guard is handled separately: the all-path proof can show that a pre-call reconvergence condition
+        // does not select a different value and belongs only in the typed invocation context.
         std::string post_call_guard{"true"};
         if (!std::ranges::contains(return_route_guards, "true")) {
             if (return_route_guards.size() == 1U) {
@@ -10354,9 +10357,6 @@ private:
                 post_call_guard += ")";
             }
         }
-
-        // The rendered operation guards can remain unknown after a syntactically complete branch diamond. The
-        // structural proof and exact post-call edge enumeration cover each return route without erasing guards.
         return ProvenReturnRelay{&boundary, transparent_unique_copy_count, branch_operation_count,
                                  static_cast<std::uint64_t>(proof_work_item_count),
                                  static_cast<std::uint64_t>(return_operation_ids.size()),
@@ -11606,6 +11606,88 @@ private:
                     expression = "true";
                 }
             }
+            constexpr std::size_t maximum_activation_guard_cfg_edges = 4096U;
+            const bool activation_guard_cfg_proof_available =
+                !call.graph->cfg_incomplete && !call.graph->has_unmodeled_control_flow &&
+                call.graph->cfg_edges.size() <= maximum_activation_guard_cfg_edges &&
+                call.graph->blocks.size() <= maximum_activation_guard_cfg_edges;
+            std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> caller_cfg_successors;
+            std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> caller_cfg_predecessors;
+            if (activation_guard_cfg_proof_available) {
+                for (const auto& edge : call.graph->cfg_edges) {
+                    if (edge.destination) {
+                        caller_cfg_successors[edge.source].push_back(*edge.destination);
+                        caller_cfg_predecessors[*edge.destination].push_back(edge.source);
+                    }
+                }
+            }
+
+            /// Computes block reachability once per call so alternatives share the same bounded local-CFG proof.
+            /// @param start First basic-block identity in the selected edge direction.
+            /// @param adjacency Successor or predecessor relation from the immutable function graph.
+            /// @return Set of blocks reachable from @p start, including the starting block itself.
+            const auto reachable_blocks = [](GlobalDfgId start,
+                                             const std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>>& adjacency) {
+                std::unordered_set<GlobalDfgId> reachable{start};
+                std::deque<GlobalDfgId> pending{start};
+                while (!pending.empty()) {
+                    const auto block = pending.front();
+                    pending.pop_front();
+                    if (const auto next = adjacency.find(block); next != adjacency.end())
+                        for (const auto neighbor : next->second)
+                            if (reachable.insert(neighbor).second)
+                                pending.push_back(neighbor);
+                }
+                return reachable;
+            };
+            const auto blocks_reachable_from_call = activation_guard_cfg_proof_available
+                ? reachable_blocks(call.boundary->block, caller_cfg_successors)
+                : std::unordered_set<GlobalDfgId>{};
+            const auto blocks_that_reach_call = activation_guard_cfg_proof_available
+                ? reachable_blocks(call.boundary->block, caller_cfg_predecessors)
+                : std::unordered_set<GlobalDfgId>{};
+            // A proven relay executes its child call on every entry-to-return route. A call-site guard that only
+            // distinguishes reconverging pre-call paths does not select a different returned value; preserve it in
+            // the typed invocation context while keeping post-call RETURN-route guards on the value itself.
+            const auto caller_relay = proven_return_relay_locked(*call.graph, location);
+            const bool caller_preserves_return_independent_of_local_guard =
+                caller_relay && caller_relay->boundary == call.boundary;
+
+            /// Determines whether a same-function SSA producer is confined to a recursive activation's distinct
+            /// return arm instead of a CFG region reachable from this call site in the current frame.
+            /// @param alternative Concrete result being decorated with the invocation's local path predicate.
+            /// @return True only when an exact local operation result is in a CFG region disconnected in both
+            ///         directions from this call site; missing or malformed evidence conservatively returns false.
+            const auto belongs_to_reentered_activation = [&](const GlobalDfgResolutionAlternative& alternative) {
+                if (call.boundary->kind == GlobalDfgCallKind::unknown || location.memory_contents ||
+                    location.storage.space.name() != "register" ||
+                    alternative.value.kind != GlobalDfgValueKind::operation_output ||
+                    alternative.value.function != std::optional<FunctionKey>{call.graph->function} ||
+                    alternative.value.graph_version != call.graph->graph_version || !alternative.value.value_id)
+                    return false;
+                const auto source_value = find_value(*call.graph, *alternative.value.value_id);
+                if (source_value == call.graph->values.end() || source_value->kind != GlobalDfgValueKind::operation_output ||
+                    source_value->storage != std::optional<StorageLocation>{location.storage} ||
+                    !source_value->defining_operation)
+                    return false;
+                const auto source_operation = std::ranges::find(
+                    call.graph->operations, *source_value->defining_operation, &GlobalDfgOperation::id);
+                const auto call_operation = std::ranges::find(
+                    call.graph->operations, call.boundary->operation, &GlobalDfgOperation::id);
+                if (!activation_guard_cfg_proof_available || source_operation == call.graph->operations.end() ||
+                    call_operation == call.graph->operations.end() ||
+                    source_operation->parent_block == 0U || call.boundary->block == 0U ||
+                    std::ranges::find(call.graph->blocks, source_operation->parent_block, &GlobalDfgBlock::id) ==
+                        call.graph->blocks.end() ||
+                    std::ranges::find(call.graph->blocks, call.boundary->block, &GlobalDfgBlock::id) ==
+                        call.graph->blocks.end())
+                    return false;
+                // A post-call producer can be downstream without looping back, while a pre-call producer can reach
+                // the call. Either relationship means the predicate may describe this activation and must remain.
+                // Only mutually disconnected return arms can safely represent a re-entered recursive frame.
+                return !blocks_reachable_from_call.contains(source_operation->parent_block) &&
+                       !blocks_that_reach_call.contains(source_operation->parent_block);
+            };
             for (auto& alternative : output.alternatives) {
                 GlobalDfgInvocationGuard context{call.boundary->id, expression};
                 // One static call can have several exact targets. Attribute the object-base substitution only to
@@ -11654,10 +11736,14 @@ private:
                 if (std::ranges::find(alternative.call_context_guards, context) ==
                     alternative.call_context_guards.end())
                     alternative.call_context_guards.push_back(context);
-                if (complete)
-                    alternative.guard = combine_call_guard(alternative.guard, expression);
-                else
+                if (!complete) {
                     alternative.guard = "unknown(call_context_guard)";
+                    continue;
+                }
+                // If either CFG direction connects this producer and call, retain the guard because both may belong
+                // to one activation. Suppress it only for a bounded proof of mutually disconnected recursive arms.
+                if (!belongs_to_reentered_activation(alternative) && !caller_preserves_return_independent_of_local_guard)
+                    alternative.guard = combine_call_guard(alternative.guard, expression);
             }
             if (!complete) {
                 // A missing path condition is not equivalent to an unconditional call. Replace the rendered route
