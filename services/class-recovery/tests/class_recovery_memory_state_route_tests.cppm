@@ -2517,8 +2517,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
 }
 
 
-/// Verifies a counted loop keeps its zero-iteration seed possible while repeated callee writes remain unresolved.
-/// The entry count can skip the body, and every body iteration calls the same writer before decrementing the count.
+/// Verifies a counted loop keeps its zero-iteration seed possible while rebinding the repeated callee receiver exactly.
+/// The entry count can skip the body, and repeated writes remain open even though RDI-to-RCX points at one exact field.
 TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen) {
     using recode::services::global_dfg::tests::branch_flow;
     using recode::services::global_dfg::tests::conditional_flow;
@@ -2661,6 +2661,10 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
             return access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
         });
     ASSERT_NE(writer_store, writer_graph->memory_accesses.end());
+    EXPECT_EQ(writer_store->normalized_base, std::optional<StorageLocation>{rcx})
+        << "The loop-binding fixture's writer STORE must expose its RCX pointer port as the symbolic memory base.";
+    EXPECT_EQ(writer_store->normalized_offset, std::optional<std::int64_t>{0x10})
+        << "The writer STORE must retain the field's exact +0x10 displacement.";
 
     GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, caller_load->size_bytes},
                                    true, caller_load->memory_space};
@@ -2672,8 +2676,37 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
                               caller_graph->graph_version},
         memory_query);
     ASSERT_TRUE(raw_state) << raw_state.error().message;
+    const auto direct_call_state = global_dfg->resolve_call_output(call.id, memory_query);
+    ASSERT_TRUE(direct_call_state) << direct_call_state.error().message;
+    const auto call_receiver_state = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{call.operation, GlobalDfgPointPosition::before, caller_graph->graph_version},
+        GlobalDfgLocation{rdi, false, {}});
+    ASSERT_TRUE(call_receiver_state) << call_receiver_state.error().message;
     ASSERT_LE(raw_state->visited_states, 512U)
         << "Loop-carried memory resolution must terminate under a finite state budget.";
+    ASSERT_FALSE(call_receiver_state->alternatives.empty());
+    EXPECT_TRUE(std::ranges::none_of(call_receiver_state->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The receiver's loop-carried register value is stable even though the call predicate is incomplete.";
+    EXPECT_TRUE(std::ranges::all_of(call_receiver_state->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == call_receiver_state->alternatives.front().value.kind &&
+               alternative.value.function == call_receiver_state->alternatives.front().value.function &&
+               alternative.value.graph_version == call_receiver_state->alternatives.front().value.graph_version &&
+               alternative.value.value_id == call_receiver_state->alternatives.front().value.value_id &&
+               alternative.value.storage == call_receiver_state->alternatives.front().value.storage;
+    })) << "Every concrete loop route must agree on the exact receiver SSA source before its guard can be ignored for aliasing.";
+    const auto has_exact_call_memory_binding = [&](const GlobalDfgResolutionResult& state) {
+        return std::ranges::any_of(state.alternatives, [&](const auto& alternative) {
+            return std::ranges::any_of(alternative.call_context_guards,
+                [&](const GlobalDfgInvocationGuard& context) {
+                    return context.call_site == call.id && context.caller_memory_base == rdi &&
+                           context.caller_memory_offset == std::optional<std::int64_t>{0x10} &&
+                           context.callee_memory_base == rcx &&
+                           context.callee_memory_offset == std::optional<std::int64_t>{0x10};
+                });
+        });
+    };
     EXPECT_TRUE(std::ranges::any_of(raw_state->alternatives, [](const auto& alternative) {
         return alternative.value.constant_value == std::optional<std::uint64_t>{0U};
     })) << "The raw memory query must keep the initializer as a feasible zero-iteration source.";
@@ -2708,6 +2741,10 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
     EXPECT_FALSE(state_fact->complete)
         << "The loop exit state cannot be represented as one exact write epoch.";
     EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(has_exact_call_memory_binding(*direct_call_state))
+        << "The direct call-output query must preserve its exact RDI-to-RCX receiver substitution.";
+    EXPECT_TRUE(has_exact_call_memory_binding(*raw_state))
+        << "A repeated call may stay guard-incomplete while its exact RDI-to-RCX memory-base substitution is retained.";
     EXPECT_TRUE(std::ranges::any_of(state_fact->alternatives, [&](const auto& alternative) {
         return alternative.constant_value == std::optional<std::uint64_t>{0U} &&
                alternative.strength == SemanticEvidenceStrength::may &&
@@ -2715,6 +2752,11 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
                    return source.source_operation_occurrence == *seed_store_occurrence;
                });
     })) << "The zero-iteration path must retain the exact caller STORE as a possible alternative.";
+    EXPECT_TRUE(std::ranges::any_of(state_fact->alternatives, [&](const auto& alternative) {
+        return std::ranges::any_of(alternative.sources, [&](const SemanticMemoryStateSourceFragment& source) {
+            return source.source_operation_occurrence == *writer_store_occurrence;
+        });
+    })) << "The exact receiver binding must let the callee STORE appear as a possible reaching source.";
     const auto writer_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
         return field.operation_occurrence == *writer_store_occurrence && field.byte_offset == 0x10 &&
                field.access_width_bytes == 4U;
@@ -2734,6 +2776,14 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) > 0;
     })) << "Aggregate memory telemetry must account for the unresolved loop-carried state.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        if (span.name != "global_dfg.call_memory_base_binding")
+            return false;
+        const auto status = std::ranges::find(span.attributes, "recode.global_dfg.memory_base.binding_status",
+                                              &telemetry::Field::key);
+        return status != span.attributes.end() && std::get_if<std::string>(&status->value) &&
+               *std::get_if<std::string>(&status->value) == "exact";
+    })) << "Call-memory rebinding telemetry must expose the exact-address proof stage.";
 
     ASSERT_TRUE(caller_load->content_value);
     const std::vector<SemanticReportFunction> report_functions{
@@ -2756,10 +2806,85 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         "constant", "operation_output", "local_entry", "phi", "call_effect", "register_composition",
         "memory_result", "unknown"};
     constexpr std::array<std::string_view, 4> certainty_names{"proven_no", "may", "must", "unknown"};
+    // Keep address substitution separate from value uncertainty so report readers can see which call hop failed to bind.
+    const auto memory_base_text = [](const std::optional<StorageLocation>& base,
+                                     const std::optional<std::int64_t>& offset) {
+        if (!base)
+            return std::string{"unbound"};
+        const auto displacement = offset ? std::format("{}", *offset) : std::string{"unknown"};
+        return std::format("{}:0x{:x}:{} + {}", base->space.name(), base->offset, base->size, displacement);
+    };
     std::vector<std::string> raw_query_observations{std::format(
         "Pre-LOAD memory query: visited {} states, returned {} listed alternatives, unresolved remainder: {}, reason: {}.",
         raw_state->visited_states, raw_state->alternatives.size(), raw_state->has_unresolved_remainder,
         raw_state->incomplete_reason.empty() ? "none" : raw_state->incomplete_reason)};
+    raw_query_observations.push_back(std::format(
+        "Caller LOAD memory base: {}; callee STORE memory base: {}.",
+        memory_base_text(caller_load->normalized_base, caller_load->normalized_offset),
+        memory_base_text(writer_store->normalized_base, writer_store->normalized_offset)));
+    raw_query_observations.push_back(std::format(
+        "Direct call-output memory query: returned {} alternatives, unresolved remainder: {}, reason: {}.",
+        direct_call_state->alternatives.size(), direct_call_state->has_unresolved_remainder,
+        direct_call_state->incomplete_reason.empty() ? "none" : direct_call_state->incomplete_reason));
+    const auto append_call_context_observations = [&](const GlobalDfgResolutionResult& state,
+                                                      std::string_view source) {
+        for (const auto& alternative : state.alternatives) {
+            for (const auto& invocation : alternative.call_context_guards) {
+                if (invocation.call_site != call.id)
+                    continue;
+                raw_query_observations.push_back(std::format(
+                    "{} call context {} guard {}; caller memory base {}; callee memory base {}.", source,
+                    invocation.call_site, invocation.expression,
+                    memory_base_text(invocation.caller_memory_base, invocation.caller_memory_offset),
+                    memory_base_text(invocation.callee_memory_base, invocation.callee_memory_offset)));
+            }
+        }
+    };
+    append_call_context_observations(*direct_call_state, "Direct call-output");
+    std::size_t memory_binding_span_count{};
+    std::size_t emitted_memory_binding_spans{};
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.call_memory_base_binding")
+            continue;
+        ++memory_binding_span_count;
+        if (emitted_memory_binding_spans >= 8U)
+            continue;
+        const auto attribute_text = [&](std::string_view key) {
+            const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+            if (attribute == span.attributes.end())
+                return std::string{"missing"};
+            return std::visit([](const auto& value) { return std::format("{}", value); }, attribute->value);
+        };
+        raw_query_observations.push_back(std::format(
+            "Memory-base binding span: status {}, caller alternatives {}, unresolved {}, reason {}, "
+            "pointer routes agree {}, callee candidates {}, exact input matches {}, ambiguous {}.",
+            attribute_text("recode.global_dfg.memory_base.binding_status"),
+            attribute_text("recode.global_dfg.memory_base.caller_alternative_count"),
+            attribute_text("recode.global_dfg.memory_base.caller_unresolved"),
+            attribute_text("recode.global_dfg.memory_base.caller_incomplete_reason"),
+            attribute_text("recode.global_dfg.memory_base.caller_pointer_routes_agree"),
+            attribute_text("recode.global_dfg.memory_base.callee_candidate_count"),
+            attribute_text("recode.global_dfg.memory_base.exact_candidate_input_count"),
+            attribute_text("recode.global_dfg.memory_base.ambiguous_callee_base")));
+        ++emitted_memory_binding_spans;
+    }
+    EXPECT_GT(memory_binding_span_count, 0U)
+        << "Every symbolic call-memory rebase attempt must expose a bounded diagnostic span.";
+    raw_query_observations.push_back(std::format(
+        "Caller RDI state before the loop call: visited {} states, returned {} alternatives, unresolved remainder: {}, reason: {}.",
+        call_receiver_state->visited_states, call_receiver_state->alternatives.size(),
+        call_receiver_state->has_unresolved_remainder,
+        call_receiver_state->incomplete_reason.empty() ? "none" : call_receiver_state->incomplete_reason));
+    for (const auto& alternative : call_receiver_state->alternatives) {
+        const auto kind_index = static_cast<std::size_t>(std::to_underlying(alternative.value.kind));
+        ASSERT_LT(kind_index, value_kind_names.size());
+        const auto source_id = alternative.value.value_id
+                                   ? std::format("V{}", *alternative.value.value_id)
+                                   : std::string{"no local SSA ID"};
+        raw_query_observations.push_back(std::format(
+            "Caller RDI alternative: {} value {}, guard {}.", value_kind_names[kind_index], source_id,
+            alternative.guard.empty() ? "true" : alternative.guard));
+    }
     for (const auto& alternative : raw_state->alternatives) {
         const auto kind_index = static_cast<std::size_t>(std::to_underlying(alternative.value.kind));
         const auto certainty_index = static_cast<std::size_t>(std::to_underlying(alternative.certainty));
@@ -2772,6 +2897,12 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
             "Raw alternative: {} value, constant {}, certainty {}, guard {}.",
             value_kind_names[kind_index], constant, certainty_names[certainty_index],
             alternative.guard.empty() ? "true" : alternative.guard));
+        for (const auto& invocation : alternative.call_context_guards)
+            raw_query_observations.push_back(std::format(
+                "Call context {} guard {}; caller memory base {}; callee memory base {}.",
+                invocation.call_site, invocation.expression,
+                memory_base_text(invocation.caller_memory_base, invocation.caller_memory_offset),
+                memory_base_text(invocation.callee_memory_base, invocation.callee_memory_offset)));
     }
     verify_semantic_reports(
         *global_dfg, "LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen",

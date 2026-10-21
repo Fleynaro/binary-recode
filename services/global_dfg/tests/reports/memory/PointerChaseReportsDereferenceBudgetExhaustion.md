@@ -260,8 +260,8 @@ F0_O2 -->|address / must| F0_V8
 F0_O2 -->|value / def-use / must| F0_V9
 F0_O4 -->|value / def-use / must| F0_V12
 F0_V1 -->|value / def-use / must| F0_O1
-F0_O5 -.->|memory contents / may| F0_O1
-F0_O5 -.->|memory contents / may| F0_O2
+F0_O5 -->|memory contents / must| F0_O1
+F0_O5 -->|memory contents / must| F0_O2
 F0_V2 -->|value / def-use / must| F0_O4
 F0_V3 -->|value / def-use / must| F0_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;

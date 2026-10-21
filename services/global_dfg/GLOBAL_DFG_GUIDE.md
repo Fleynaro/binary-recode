@@ -381,6 +381,12 @@ width, and memory space match. A query for a stack argument uses the same memory
 expresses the argument with STORE/LOAD. A pointer field can be queried as an offset from a symbolic base, but the
 service does not infer arbitrary object identity or all aliases.
 
+When recursive memory resolution crosses a loop that contains a known direct call, the resolver may carry an exact
+register value through that repeated call if the complete target set agrees that the entire queried slice is
+callee-preserved and is not a return slot. This lets an object receiver remain address-bindable across repeated calls
+without unrolling the loop. The proof is limited to that register value: the caller's incomplete loop guard and the
+call's repeated memory writes remain visible as uncertainty in the memory result.
+
 For call output, exact callee write fragments can be composed with caller pre-call bytes that remain untouched.
 Fragments are address ordered and preserve their source `GlobalDfgNodeRef`; they are not reinterpreted as an
 endianness-sensitive integer or float by the resolver. Composition is bounded to 4096 bytes. A residual target,

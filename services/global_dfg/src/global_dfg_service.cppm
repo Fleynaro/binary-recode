@@ -3787,7 +3787,38 @@ public:
             span.fail(error, "resolve_call_output");
             return std::unexpected(std::move(error));
         }
+        /// Checks whether local control flow can re-enter the queried call block after executing it once.
+        /// @return True for a known CFG cycle containing this static call site; interprocedural recursion is excluded.
+        const auto call_repeats_in_caller_cfg = [&] {
+            if (!caller_location.memory_contents)
+                return false;
+            std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> outgoing_blocks;
+            for (const auto& edge : call.graph->cfg_edges)
+                if (edge.destination)
+                    outgoing_blocks[edge.source].push_back(*edge.destination);
+
+            std::deque<GlobalDfgId> pending;
+            if (const auto first = outgoing_blocks.find(call.boundary->block); first != outgoing_blocks.end())
+                pending.insert(pending.end(), first->second.begin(), first->second.end());
+            std::unordered_set<GlobalDfgId> visited;
+            while (!pending.empty()) {
+                const auto block = pending.front();
+                pending.pop_front();
+                if (block == call.boundary->block)
+                    return true;
+                if (!visited.insert(block).second)
+                    continue;
+                if (const auto next = outgoing_blocks.find(block); next != outgoing_blocks.end())
+                    pending.insert(pending.end(), next->second.begin(), next->second.end());
+            }
+            return false;
+        }();
         std::set<std::string> active_calls;
+        // A memory query inside a caller CFG cycle treats its root call as the repeated boundary while resolving
+        // effects. Register returns and interprocedural-only recursion keep the ordinary root context.
+        if (call_repeats_in_caller_cfg)
+            active_calls.insert(call.boundary->id);
+        span.attribute("recode.global_dfg.call_site.repeats_in_caller_cfg", call_repeats_in_caller_cfg);
         auto result = resolve_call_output_locked(call, caller_location, policy, active_calls, 0U);
         apply_unknown_remainder_policy(result, policy);
         const auto invocation_guard = std::ranges::find_if(
@@ -7332,6 +7363,38 @@ private:
                 if (call != graph.call_boundaries.end()) {
                     if (current.call_depth >= recursive_call_depth_limit(policy) ||
                         active_calls.contains(call->id)) {
+                        // A loop may revisit the same direct call while the resolver is already expanding that
+                        // call's memory effects. Cross this recurrence only when every installed target has a
+                        // complete ABI contract proving that the requested register slice is preserved. This
+                        // closes identity-preserving register cycles without pretending that the call's memory
+                        // writes, volatile registers, or unknown targets have an exact summary.
+                        bool all_targets_preserve_register_slice =
+                            call->kind == GlobalDfgCallKind::direct && location.storage.space.name() == "register";
+                        if (all_targets_preserve_register_slice) {
+                            const auto [target_keys, residual_target, target_revision] =
+                                target_keys_locked(call->id, *call, &policy);
+                            static_cast<void>(target_revision);
+                            all_targets_preserve_register_slice = !target_keys.empty() && !residual_target;
+                            for (const auto& target_key : target_keys) {
+                                const auto target = functions_.find(target_key);
+                                if (target == functions_.end() || !target->second->calling_convention_profile) {
+                                    all_targets_preserve_register_slice = false;
+                                    break;
+                                }
+                                const auto [is_return_register, is_preserved_register] =
+                                    convention_register_effect(*target->second->calling_convention_profile,
+                                                               location.storage);
+                                if (is_return_register || !is_preserved_register) {
+                                    all_targets_preserve_register_slice = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (all_targets_preserve_register_slice)
+                            // The caller's earlier definition remains the reaching value across this proven
+                            // identity effect, so continue the reverse scan before the call boundary.
+                            continue;
+
                         result.has_unresolved_remainder = true;
                         result.incomplete_reason = "call_depth_or_cycle";
                         auto unresolved = unknown_alternative(
@@ -11549,6 +11612,7 @@ private:
                 // the target whose graph is present in this alternative's provenance; never union two target
                 // bindings into one invocation route.
                 std::optional<std::string> matching_target;
+                bool provenance_matches_multiple_targets{};
                 for (const auto& [target_key, bases] : exact_memory_base_by_target) {
                     const auto target_graph = functions_.find(target_key);
                     if (target_graph == functions_.end() ||
@@ -11559,6 +11623,7 @@ private:
                         continue;
                     if (matching_target) {
                         matching_target.reset();
+                        provenance_matches_multiple_targets = true;
                         context.caller_memory_base.reset();
                         context.callee_memory_base.reset();
                         break;
@@ -11568,6 +11633,23 @@ private:
                     context.caller_memory_offset = std::get<1>(bases);
                     context.callee_memory_base = std::get<2>(bases);
                     context.callee_memory_offset = std::get<3>(bases);
+                }
+                if (!matching_target && !provenance_matches_multiple_targets) {
+                    // A bounded or summarized memory alternative can retain the exact call context without a
+                    // callee-local provenance node. Only a complete singleton target set can identify the already
+                    // proven base substitution in that case; ambiguous target sets still require graph provenance.
+                    const auto [candidate_targets, has_residual_target, target_revision] =
+                        target_keys_locked(call.boundary->id, *call.boundary, &policy);
+                    static_cast<void>(target_revision);
+                    if (!has_residual_target && candidate_targets.size() == 1U) {
+                        const auto binding = exact_memory_base_by_target.find(candidate_targets.front());
+                        if (binding != exact_memory_base_by_target.end()) {
+                            context.caller_memory_base = std::get<0>(binding->second);
+                            context.caller_memory_offset = std::get<1>(binding->second);
+                            context.callee_memory_base = std::get<2>(binding->second);
+                            context.callee_memory_offset = std::get<3>(binding->second);
+                        }
+                    }
                 }
                 if (std::ranges::find(alternative.call_context_guards, context) ==
                     alternative.call_context_guards.end())
@@ -11858,6 +11940,16 @@ private:
                 bool target_stores_proven_disjoint = false;
                 if (location.memory_base && location.memory_offset &&
                     location.memory_base->space.name() != "const") {
+                    telemetry::Span memory_base_binding_span{
+                        "global_dfg.call_memory_base_binding", telemetry::current_operation_id(),
+                        telemetry::SpanKind::internal, "global_dfg"};
+                    memory_base_binding_span.attribute("recode.global_dfg.memory_base.binding_status",
+                                                       "unresolved");
+                    memory_base_binding_span.attribute(
+                        "recode.global_dfg.memory_base.call_kind",
+                        call.boundary->kind == GlobalDfgCallKind::direct ? "direct"
+                        : call.boundary->kind == GlobalDfgCallKind::indirect ? "indirect"
+                                                                             : "tail");
                     // A caller may preserve a frame-relative address while the callee uses the passed pointer as
                     // its base. Normalize only full-width COPY and constant ADD/SUB chains so an exact stack slot
                     // can be rebased without treating dynamic arithmetic or PHIs as proof of alias identity.
@@ -11867,8 +11959,21 @@ private:
                     const auto caller_base_state = resolve_local_locked(
                         *call.graph, caller_point,
                         GlobalDfgLocation{*location.memory_base, false, {}}, policy, caller_calls, call_depth);
-                    if (caller_base_state && !caller_base_state->has_unresolved_remainder &&
-                        caller_base_state->alternatives.size() == 1U) {
+                    memory_base_binding_span.attribute(
+                        "recode.global_dfg.memory_base.caller_alternative_count",
+                        static_cast<std::int64_t>(caller_base_state ? caller_base_state->alternatives.size() : 0U));
+                    memory_base_binding_span.attribute(
+                        "recode.global_dfg.memory_base.caller_unresolved",
+                        caller_base_state && caller_base_state->has_unresolved_remainder);
+                    memory_base_binding_span.attribute(
+                        "recode.global_dfg.memory_base.caller_incomplete_reason",
+                        caller_base_state ? caller_base_state->incomplete_reason : "caller_state_unavailable");
+                    const bool caller_value_routes_are_guard_only_incomplete = caller_base_state &&
+                        caller_base_state->has_unresolved_remainder &&
+                        caller_base_state->incomplete_reason == "caller_call_guard_incomplete";
+                    if (caller_base_state && !caller_base_state->alternatives.empty() &&
+                        (!caller_base_state->has_unresolved_remainder ||
+                         caller_value_routes_are_guard_only_incomplete)) {
                         // COPY normalization is deliberately narrower than general value-flow equivalence: computed
                         // pointer arithmetic or a PHI must not manufacture an exact same-object memory alias.
                         const auto canonical_caller_pointer = [&](const GlobalDfgSymbolicValue& symbolic)
@@ -11895,15 +12000,29 @@ private:
                                     return std::nullopt;
                                 if (value->kind == GlobalDfgValueKind::local_entry)
                                     return std::pair{"entry:" + storage_key(*value->storage), std::int64_t{0}};
+                                if (value->kind == GlobalDfgValueKind::phi) {
+                                    if (value->inputs.empty())
+                                        return std::nullopt;
+                                    std::optional<std::pair<std::string, std::int64_t>> common_pointer;
+                                    for (const auto input : value->inputs) {
+                                        // Each PHI arm gets an independent recursion path so a shared source on
+                                        // two edges is not mistaken for a self-referential pointer cycle.
+                                        auto incoming_visited = visited;
+                                        const auto incoming_pointer = self(self, input, incoming_visited);
+                                        if (!incoming_pointer ||
+                                            (common_pointer && *common_pointer != *incoming_pointer))
+                                            return std::nullopt;
+                                        common_pointer = incoming_pointer;
+                                    }
+                                    return common_pointer;
+                                }
                                 if (value->kind == GlobalDfgValueKind::call_effect && value->storage &&
                                     value->call_site) {
                                     const auto prior_call = std::ranges::find(
                                         call.graph->call_boundaries, *value->call_site,
                                         &GlobalDfgCallBoundary::id);
                                     if (prior_call == call.graph->call_boundaries.end() ||
-                                        prior_call->kind != GlobalDfgCallKind::direct ||
-                                        active_calls.contains(prior_call->id) ||
-                                        call_depth >= recursive_call_depth_limit(policy))
+                                        prior_call->kind != GlobalDfgCallKind::direct)
                                         return std::nullopt;
 
                                     // Only an installed, fully known set of callees can establish that this call
@@ -11917,6 +12036,9 @@ private:
                                         const auto prior_target = functions_.find(prior_target_key);
                                         if (prior_target == functions_.end() ||
                                             !prior_target->second->calling_convention_profile ||
+                                            convention_register_effect(
+                                                *prior_target->second->calling_convention_profile,
+                                                *value->storage).first ||
                                             !convention_register_effect(
                                                 *prior_target->second->calling_convention_profile,
                                                 *value->storage).second) {
@@ -11926,6 +12048,41 @@ private:
                                     }
                                     if (!all_targets_preserve_storage)
                                         return std::nullopt;
+
+                                    if (active_calls.contains(prior_call->id) ||
+                                        call_depth >= recursive_call_depth_limit(policy)) {
+                                        // When the loop backedge refers to this same call, use the already
+                                        // enumerated caller-before-call routes to prove that every PHI arm carries
+                                        // one pointer identity. The ABI proof closes the call-effect arm; guard
+                                        // uncertainty stays attached to the resulting memory alternative.
+                                        if (prior_call->id != call.boundary->id || !caller_base_state ||
+                                            caller_base_state->alternatives.empty() ||
+                                            (caller_base_state->has_unresolved_remainder &&
+                                             caller_base_state->incomplete_reason !=
+                                                 "caller_call_guard_incomplete"))
+                                            return std::nullopt;
+                                        std::optional<std::pair<std::string, std::int64_t>> common_pointer;
+                                        for (const auto& prior_alternative : caller_base_state->alternatives) {
+                                            if (prior_alternative.value.kind == GlobalDfgValueKind::unknown)
+                                                return std::nullopt;
+                                            std::optional<std::pair<std::string, std::int64_t>> prior_pointer;
+                                            if (prior_alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                                                prior_alternative.value.storage) {
+                                                prior_pointer = std::pair{
+                                                    "entry:" + storage_key(*prior_alternative.value.storage),
+                                                    std::int64_t{0}};
+                                            } else if (prior_alternative.value.value_id) {
+                                                auto prior_visited = visited;
+                                                prior_pointer = self(self, *prior_alternative.value.value_id,
+                                                                     prior_visited);
+                                            }
+                                            if (!prior_pointer ||
+                                                (common_pointer && *common_pointer != *prior_pointer))
+                                                return std::nullopt;
+                                            common_pointer = prior_pointer;
+                                        }
+                                        return common_pointer;
+                                    }
 
                                     const auto remaining_prior_states = policy.maximum_visited_states -
                                         std::min(result.visited_states, policy.maximum_visited_states);
@@ -12012,9 +12169,29 @@ private:
                             std::set<GlobalDfgId> visited_values;
                             return address_for_value(address_for_value, *value_id, visited_values);
                         };
-                        const auto caller_pointer = canonical_caller_pointer(
-                            caller_base_state->alternatives.front().value);
-                        if (caller_pointer) {
+                        // An unknown loop predicate can make route guards incomplete without making the pointer
+                        // value uncertain. Accept that narrow case only when every enumerated alternative reduces
+                        // to the same exact root and displacement; the invocation remains guarded/incomplete and
+                        // the surrounding memory query therefore stays MAY.
+                        std::optional<std::pair<std::string, std::int64_t>> caller_pointer;
+                        bool all_caller_alternatives_share_pointer = true;
+                        for (const auto& alternative : caller_base_state->alternatives) {
+                            if (alternative.value.kind == GlobalDfgValueKind::unknown) {
+                                all_caller_alternatives_share_pointer = false;
+                                break;
+                            }
+                            const auto candidate_pointer = canonical_caller_pointer(alternative.value);
+                            if (!candidate_pointer ||
+                                (caller_pointer && *caller_pointer != *candidate_pointer)) {
+                                all_caller_alternatives_share_pointer = false;
+                                break;
+                            }
+                            caller_pointer = candidate_pointer;
+                        }
+                        memory_base_binding_span.attribute(
+                            "recode.global_dfg.memory_base.caller_pointer_routes_agree",
+                            caller_pointer.has_value() && all_caller_alternatives_share_pointer);
+                        if (caller_pointer && all_caller_alternatives_share_pointer) {
                             const auto query_displacement = checked_stack_add(
                                 caller_pointer->second, *location.memory_offset);
                             if (!query_displacement)
@@ -12051,9 +12228,13 @@ private:
                                         candidate_memory_bases.push_back(slot.storage);
                                 }
                             }
+                            memory_base_binding_span.attribute(
+                                "recode.global_dfg.memory_base.callee_candidate_count",
+                                static_cast<std::int64_t>(candidate_memory_bases.size()));
                             std::optional<StorageLocation> matching_callee_base;
                             std::optional<std::int64_t> matching_callee_offset;
                             bool ambiguous_callee_base = false;
+                            std::size_t exact_candidate_input_count{};
                             for (const auto& candidate_base : candidate_memory_bases) {
                                 const auto remaining_candidate_states = policy.maximum_visited_states -
                                     std::min(result.visited_states, policy.maximum_visited_states);
@@ -12083,6 +12264,7 @@ private:
                                     mapped_base->alternatives.front().value);
                                 if (!callee_pointer || callee_pointer->first != caller_pointer->first)
                                     continue;
+                                ++exact_candidate_input_count;
                                 const auto translated_offset = checked_stack_subtract(
                                     *query_displacement, callee_pointer->second);
                                 if (!translated_offset)
@@ -12100,7 +12282,14 @@ private:
                                 exact_memory_base_by_target.insert_or_assign(target_key, ExactMemoryBaseBinding{
                                     *location.memory_base, *location.memory_offset, *matching_callee_base,
                                     *matching_callee_offset});
+                                memory_base_binding_span.attribute(
+                                    "recode.global_dfg.memory_base.binding_status", "exact");
                             }
+                            memory_base_binding_span.attribute(
+                                "recode.global_dfg.memory_base.exact_candidate_input_count",
+                                static_cast<std::int64_t>(exact_candidate_input_count));
+                            memory_base_binding_span.attribute(
+                                "recode.global_dfg.memory_base.ambiguous_callee_base", ambiguous_callee_base);
 
                             // A prior call that writes a different exact frame-relative interval must not block a
                             // later query to this object. Prove disjointness only when every reachable callee STORE

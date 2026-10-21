@@ -7,7 +7,7 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Item | Value |
 |---|---|
 | Program identity | `p4-loop-carried-callee-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-b90d26435b2bb3cee6420fce1b22b9b0af13fdcab94744ec37031d3399fc3ca0` |
+| Model identity | `psm-model-sha256-v20-402490efea7bb003edf50ad9964de166ad93f5b71955fddea75a6ffa0a7ce3c1` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 50 / 4 / 38 / 8 |
+| Relations / fields / type uses / frontiers | 50 / 4 / 38 / 7 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -223,7 +223,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G1 | +0x10 / 4 bytes | `O14 (counted_loop_memory_driver / op15)` | partial alternatives | `O3 (counted_loop_memory_driver / op4)` = `O33 (counted_loop_memory_driver / V17)` / contexts C0 / source bits [0,32) &rarr; memory bits [0,32) (`0x0`) / may / guard `(unknown(memory_path) && unknown(call_context_guard))`<br>`O3 (counted_loop_memory_driver / op4)` = `O33 (counted_loop_memory_driver / V17)` / contexts C0 / source bits [0,32) &rarr; memory bits [0,32) (`0x0`) / may / guard `value:v4[register:24:8] == const:0:8` | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | no |
+| G1 | +0x10 / 4 bytes | `O14 (counted_loop_memory_driver / op15)` | partial alternatives | `O43 (counted_loop_memory_increment / op4)` = `O47 (counted_loop_memory_increment / V3)` / contexts C2 / source bits [0,32) &rarr; memory bits [0,32) / may / guard `(unknown(memory_path) && unknown(call_context_guard))`<br>`O3 (counted_loop_memory_driver / op4)` = `O33 (counted_loop_memory_driver / V17)` / contexts C0 / source bits [0,32) &rarr; memory bits [0,32) (`0x0`) / may / guard `value:v4[register:24:8] == const:0:8` | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | no |
 
 ## Interprocedural current-memory routes
 
@@ -231,7 +231,7 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O14 (counted_loop_memory_driver / op15)` | `O3 (counted_loop_memory_driver / op4)` | `O8 (counted_loop_memory_driver / op9)` | `unknown(call_context_guard)` | C11 / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (true)` | - | no exact call-argument binding | no | no |
+| `O14 (counted_loop_memory_driver / op15)` | `O43 (counted_loop_memory_increment / op4)` | `O8 (counted_loop_memory_driver / op9)` | `unknown(call_context_guard)` | C11 / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
 
 ## Type-use evidence
 
@@ -466,10 +466,9 @@ flowchart LR
 ## Unresolved frontiers
 
 - **field_guard_unresolved** at `counted_loop_memory_driver/O15` / G1 / context C1: The memory access is below an unknown or widened CFG path predicate; its field location is grounded, but execution coverage is not.
-- **preserved_input_lookup_incomplete** at `counted_loop_memory_increment/O4` / context C2: Backward transparent value flow could not reach a complete source for the stored value.
+- **caller_call_guard_incomplete** at `counted_loop_memory_increment/O4` / context C2: Backward transparent value flow could not reach a complete source for the stored value.
 - **caller_call_guard_incomplete** at `counted_loop_memory_driver/V1` / context C8 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
-- **call_depth_or_cycle** at `counted_loop_memory_driver/V2` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **caller_call_guard_incomplete** at `counted_loop_memory_driver/V2` / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
 - **discriminator_context_incomplete** at `counted_loop_memory_increment/V4` / G2 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
 - **unknown_call_or_memory_history** at `counted_loop_memory_driver/O15` / G1 / context C1: Some memory paths or STORE-to-container mappings remain unresolved; retained routes are exact only for the listed source bit intervals.
 - **local_store_not_proven_reaching** at `counted_loop_memory_increment/O2` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
-- **memory_state_invocation_binding_incomplete** at `counted_loop_memory_driver/O9` / G1: A cross-function current-memory STORE route retained its call guard, but one or more exact caller-to-callee argument substitutions could not be rebound.

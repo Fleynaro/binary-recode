@@ -57,7 +57,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - The recursive-reference mode independently contains all three grounded producers and an explicit Unknown cycle frontier.
 - Backward traversal starts at the caller's RAX call effect and reaches the three component base producers; forward traversal reaches the caller's local RAX consumer.
 - Arithmetic after a component CALL, indirect/open component edges, multiple local calls, and ungrounded cycles remain on the conservative resolver path.
-- The component summary returned 3 alternatives from functions A, B, and C; the bounded reference result retained 4 alternatives and reason `call_depth_or_cycle`.
+- The component summary returned 3 alternatives from functions A, B, and C; the bounded reference result retained 5 alternatives and reason `call_depth_or_cycle`.
 
 ## Function grounded_mutual_return_A
 

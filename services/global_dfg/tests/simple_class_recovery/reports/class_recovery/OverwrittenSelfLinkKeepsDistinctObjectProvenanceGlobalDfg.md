@@ -618,7 +618,7 @@ F2_O9 -->|value / def-use / must| F2_V11
 F2_O6 -->|value / def-use / must| F2_V15
 F2_O8 -->|value / def-use / must| F2_V16
 F2_V4 -->|value / def-use / must| F2_O6
-F2_O9 -.->|memory contents / may| F2_O8
+F2_O9 -->|memory contents / must| F2_O8
 F2_V5 -->|value / def-use / must| F2_O9
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
@@ -710,7 +710,7 @@ F2_O6 -->|value / def-use / must| F2_V15
 F2_O8 -->|value / def-use / must| F2_V16
 F2_O10 -->|value / def-use / must| F2_V17
 F2_V4 -->|value / def-use / must| F2_O6
-F2_O9 -.->|memory contents / may| F2_O8
+F2_O9 -->|memory contents / must| F2_O8
 F2_V5 -->|value / def-use / must| F2_O9
 F2_O11 -.->|memory contents / unknown| F2_O9
 F2_V6 -->|value / def-use / must| F2_O10

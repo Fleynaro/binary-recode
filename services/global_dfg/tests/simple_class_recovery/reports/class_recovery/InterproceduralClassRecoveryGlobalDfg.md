@@ -5265,8 +5265,8 @@ F27_O2 -->|value / def-use / must| F27_V5
 F27_O3 -->|value / def-use / must| F27_V6
 F27_V1 -->|value / def-use / must| F27_O1
 F27_V2 -->|value / def-use / must| F27_O2
-F27_O4 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O3
-F12_O2 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
+F27_O4 -->|call input / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O3
+F12_O2 -->|call input / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
 F12_O2 -->|address / must| F12_V1
 F12_O3 -->|value / def-use / must| F12_V2
 F12_O4 -->|address / must| F12_V3
@@ -5347,8 +5347,8 @@ F12_O4["fifth_argument_method / O4 LOAD<br/>ram:0x40003<br/>writes u_40118:8<br/
 class F12_O4 loadStoreOperation;
 F12_O5["fifth_argument_method / O5 COPY<br/>ram:0x40004<br/>writes register:0xa0:8<br/>inputs u_40118:8"]
 F27_V1 -->|value / def-use / must| F27_O3
-F27_O3 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
-F27_O4 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O2
+F27_O3 -->|call input / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
+F27_O4 -->|call input / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O2
 F12_V2 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O3
 F12_V3 -->|address / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O4
 F12_V4 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O5

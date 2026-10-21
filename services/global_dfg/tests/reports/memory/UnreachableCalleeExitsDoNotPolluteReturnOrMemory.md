@@ -420,7 +420,7 @@ class F0_O3 loadStoreOperation;
 F0_O1 -->|value / def-use / must| F0_V5
 F0_O3 -->|value / def-use / must| F0_V6
 F0_O3 -->|address / must| F0_V7
-F0_O3 -.->|memory contents / may| F0_O1
+F0_O3 -->|memory contents / must| F0_O1
 F0_V3 -->|value / def-use / must| F0_O3
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;

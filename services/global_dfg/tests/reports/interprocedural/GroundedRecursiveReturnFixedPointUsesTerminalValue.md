@@ -48,7 +48,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - The recursive-reference query retains an explicit cycle Unknown but contains the same grounded producer.
 - Arithmetic after the recursive call, open targets, unsupported exits, and local loops are outside this proof shape.
 - `resolve_call_output` returned `RAX` producer V4 from the literal COPY at ram:0x2f1006, guard `target(grounded_recursive_return@ram:3084288)`, certainty `May`, and no unresolved returned-value remainder.
-- The raw recursive-reference result had 2 alternatives and remained incomplete with `call_depth_or_cycle`; it still contained the same V4 producer.
+- The raw recursive-reference result had 3 alternatives and remained incomplete with `call_depth_or_cycle`; it still contained the same V4 producer.
 
 ## Function grounded_recursive_return
 

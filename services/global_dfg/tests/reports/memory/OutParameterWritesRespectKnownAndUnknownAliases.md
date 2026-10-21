@@ -685,7 +685,7 @@ F1_O4 -->|value / def-use / must| F1_V5
 F1_O4 -->|address / must| F1_V6
 F1_O3 -->|value / def-use / must| F1_V9
 F1_O5 -->|value / def-use / must| F1_V10
-F1_O4 -.->|memory contents / may| F1_O3
+F1_O4 -->|memory contents / must| F1_O3
 F1_V2 -->|value / def-use / must| F1_O4
 F1_V3 -->|value / def-use / must| F1_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
@@ -747,8 +747,8 @@ F2_O4 -->|address / must| F2_V6
 F2_O1 -->|value / def-use / must| F2_V7
 F2_O3 -->|value / def-use / must| F2_V9
 F2_O5 -->|value / def-use / must| F2_V10
-F2_O4 -.->|memory contents / may| F2_O1
-F2_O4 -.->|memory contents / may| F2_O3
+F2_O4 -->|memory contents / must| F2_O1
+F2_O4 -->|memory contents / must| F2_O3
 F2_V2 -->|value / def-use / must| F2_O4
 F2_V3 -->|value / def-use / must| F2_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;

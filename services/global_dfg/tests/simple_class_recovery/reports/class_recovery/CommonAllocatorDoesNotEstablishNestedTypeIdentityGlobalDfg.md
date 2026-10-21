@@ -655,7 +655,7 @@ F1_O8 -->|value / def-use / must| F1_V17
 F1_V2 -->|value / def-use / must| F1_O1
 F1_V4 -->|value / def-use / must| F1_O4
 F1_V5 -->|value / def-use / must| F1_O5
-F1_O7 -.->|memory contents / may| F1_O6
+F1_O7 -->|memory contents / must| F1_O6
 F1_V6 -->|value / def-use / must| F1_O7
 F1_O9 -.->|memory contents / unknown| F1_O7
 F1_V7 -->|value / def-use / must| F1_O8
@@ -738,7 +738,7 @@ F2_O8 -->|value / def-use / must| F2_V17
 F2_V2 -->|value / def-use / must| F2_O1
 F2_V4 -->|value / def-use / must| F2_O4
 F2_V5 -->|value / def-use / must| F2_O5
-F2_O7 -.->|memory contents / may| F2_O6
+F2_O7 -->|memory contents / must| F2_O6
 F2_V6 -->|value / def-use / must| F2_O7
 F2_O9 -.->|memory contents / unknown| F2_O7
 F2_V7 -->|value / def-use / must| F2_O8

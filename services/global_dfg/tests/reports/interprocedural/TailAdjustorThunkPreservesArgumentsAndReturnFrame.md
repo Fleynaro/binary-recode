@@ -610,14 +610,14 @@ F0_O3 -->|value / def-use / must / target&#40;adjustor_tail_thunk@ram:131328&#41
 F0_O3 -->|value / def-use / must / target&#40;adjustor_tail_thunk@ram:131328&#41;| F0_V9
 F0_V2 -->|value / def-use / must| F0_O1
 F0_V3 -->|value / def-use / must / target&#40;adjustor_tail_thunk@ram:131328&#41;| F0_O2
-F0_O4 -.->|call input / may / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F0_O3
-F1_O2 -.->|call input / may / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F0_O4
+F0_O4 -->|call input / must / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F0_O3
+F1_O2 -->|call input / must / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F0_O4
 F2_V12 -.->|call input / may| F1_V1
 F1_O1 -->|value / def-use / must| F1_V2
 F1_O1 -->|value / def-use / must| F1_V3
 F1_V1 -->|value / def-use / must| F1_O1
 F2_V9 -.->|call input / may| F1_O2
-F2_O2 -.->|call input / may / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F1_O2
+F2_O2 -->|call input / must / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F1_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;

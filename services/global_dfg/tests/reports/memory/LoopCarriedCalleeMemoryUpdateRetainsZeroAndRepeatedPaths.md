@@ -404,7 +404,7 @@ F0_O7 -->|address / must| F0_V6
 F0_O1 -->|value / def-use / must| F0_V7
 F0_O5 -->|value / def-use / must| F0_V11
 F0_O7 -.->|memory contents / may| F0_O1
-F0_O7 -.->|memory contents / may| F0_O5
+F0_O7 -->|memory contents / must| F0_O5
 F0_V3 -->|value / def-use / must| F0_O7
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;

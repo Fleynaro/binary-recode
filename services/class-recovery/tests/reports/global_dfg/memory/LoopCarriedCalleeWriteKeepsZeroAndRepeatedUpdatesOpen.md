@@ -20,7 +20,7 @@ class CALL_F1 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v20-b90d26435b2bb3cee6420fce1b22b9b0af13fdcab94744ec37031d3399fc3ca0` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v20-402490efea7bb003edf50ad9964de166ad93f5b71955fddea75a6ffa0a7ce3c1` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -53,10 +53,18 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 ## Query observations
 
-- Pre-LOAD memory query: visited 51 states, returned 4 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
-- Raw alternative: unknown value, constant unknown, certainty may, guard (unknown(memory_path) && unknown(call_context_guard)).
-- Raw alternative: unknown value, constant unknown, certainty unknown, guard (unknown(memory_path) && unknown(call_context_guard)).
-- Raw alternative: memory_result value, constant unknown, certainty may, guard (unknown(memory_path) && unknown(call_context_guard)).
+- Pre-LOAD memory query: visited 34 states, returned 2 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
+- Caller LOAD memory base: register:0x38:8 + 16; callee STORE memory base: register:0x8:8 + 16.
+- Direct call-output memory query: returned 1 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
+- Direct call-output call context counted_loop_memory_driver@ram:8568832/g:1/call:8568840:0 guard unknown(call_context_guard); caller memory base register:0x38:8 + 16; callee memory base register:0x8:8 + 16.
+- Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
+- Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
+- Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
+- Caller RDI state before the loop call: visited 9 states, returned 2 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
+- Caller RDI alternative: operation_output value V3, guard unknown(widened:(true && value:v4[register:24:8] != const:0:8)).
+- Caller RDI alternative: operation_output value V3, guard unknown(widened:(true && value:v4[register:24:8] != const:0:8)).
+- Raw alternative: operation_output value, constant unknown, certainty must, guard (unknown(memory_path) && unknown(call_context_guard)).
+- Call context counted_loop_memory_driver@ram:8568832/g:1/call:8568840:0 guard unknown(call_context_guard); caller memory base register:0x38:8 + 16; callee memory base register:0x8:8 + 16.
 - Raw alternative: constant value, constant 0x0, certainty may, guard value:v4[register:24:8] == const:0:8.
 
 ### Interprocedural call input resolution
@@ -483,7 +491,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **52**; nodes: **20**; edges: **33**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **52**; nodes: **20**; edges: **32**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -544,8 +552,7 @@ F0_V3 -->|value / def-use / must / value:v4&#91;register:24:8&#93; != 0x0:8| F0_
 F0_V5 -->|value / def-use / must| F0_O3
 F0_O15 -.->|memory contents / may| F0_O4
 F0_V7 -->|value / def-use / must| F0_O8
-F0_O15 -.->|memory contents / may| F0_O9
-F0_O15 -.->|memory contents / unknown| F0_O9
+F0_O15 -->|memory contents / must| F0_O9
 F0_V10 -->|value / def-use / must| F0_O14
 F0_V11 -->|value / def-use / must| F0_O15
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;

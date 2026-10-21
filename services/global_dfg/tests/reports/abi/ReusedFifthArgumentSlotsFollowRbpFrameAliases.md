@@ -482,8 +482,8 @@ F1_O5["rbp_fifth_slot_reader / O5 LOAD<br/>ram:0x1f104<br/>writes u_60:4<br/>inp
 class F1_O5 loadStoreOperation;
 F1_O6["rbp_fifth_slot_reader / O6 COPY<br/>ram:0x1f105<br/>writes register:0x0:8<br/>inputs u_60:4"]
 F0_V6 -->|value / def-use / must| F0_O5
-F0_O5 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F0_O6
-F0_O6 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_O3
+F0_O5 -->|call input / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F0_O6
+F0_O6 -->|call input / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_O3
 F1_V3 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_O4
 F1_V4 -->|address / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_O5
 F1_V5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_O6
@@ -538,8 +538,8 @@ F1_O5["rbp_fifth_slot_reader / O5 LOAD<br/>ram:0x1f104<br/>writes u_60:4<br/>inp
 class F1_O5 loadStoreOperation;
 F1_O6["rbp_fifth_slot_reader / O6 COPY<br/>ram:0x1f105<br/>writes register:0x0:8<br/>inputs u_60:4"]
 F0_V9 -->|value / def-use / must| F0_O10
-F0_O10 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F0_O11
-F0_O11 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_O3
+F0_O10 -->|call input / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F0_O11
+F0_O11 -->|call input / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_O3
 F1_V3 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_O4
 F1_V4 -->|address / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_O5
 F1_V5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_O6
