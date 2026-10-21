@@ -269,9 +269,10 @@ public:
         // Join rows are staged on disk once; subsequent entity passes scan or look up one row at a time.
         const std::set<std::string> dependency_tables{
             "Program", "Metadata", "Memory Blocks", "Sub Memory Blocks", "File Bytes", "ADDRESS MAP",
-            "Symbols", "Function Data", "Built-in datatypes", "Typedefs", "Arrays", "Prototypes",
+            "Symbols", "Function Data", "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Prototypes",
             "Range Map - SCOPE ADDRESSES", "Composite Data Types", "Function Definitions",
-            "Enumeration Data Types"};
+            "Enumeration Data Types", "Component Data Types", "Enumeration Values", "Function Parameters",
+            "Calling Conventions", "Categories"};
         for (const auto& table : *catalog) {
             if (table.indexed_column != -1 || !dependency_tables.contains(table.name))
                 continue;
@@ -335,10 +336,14 @@ public:
             if (!counted)
                 return std::unexpected(counted.error());
         }
+        const auto saved_reference_count = count_saved_references(database_path, *catalog);
+        if (!saved_reference_count)
+            return std::unexpected(saved_reference_count.error());
         const auto initialized_memory_count = count_initialized_memory_entities(source_index);
         if (!initialized_memory_count)
             return std::unexpected(initialized_memory_count.error());
-        ProgressTracker progress{report, progress_totals(*catalog, *initialized_memory_count, string_record_count)};
+        ProgressTracker progress{report, progress_totals(
+            *catalog, *initialized_memory_count, string_record_count, *saved_reference_count)};
         const auto cached_file_bytes = stage_file_bytes(database_path, source_index);
         if (!cached_file_bytes)
             return std::unexpected(cached_file_bytes.error());
@@ -398,6 +403,34 @@ public:
                                                          record_payload.dump()}, accept, progress);
                 if (!result)
                     return std::unexpected(result.error());
+
+                // FROM REFS is the source-oriented authority; TO REFS mirrors those rows for reverse lookup and must
+                // not create duplicate relationships in ReCode's shared bidirectional reference projection.
+                if (table.name == "FROM REFS") {
+                    const auto source_key = parse_signed_key(row.key);
+                    if (!source_key)
+                        return std::unexpected(record_error(
+                            "A GZF source-reference list has a nonnumeric address key", table.name, row.key));
+                    const auto emitted = emit_inline_references(
+                        row, address_decoder->decode(static_cast<std::uint64_t>(*source_key)),
+                        *address_decoder, accept, progress);
+                    if (!emitted)
+                        return std::unexpected(emitted.error());
+                } else if (table.name.starts_with("FromBigRefList_")) {
+                    const auto suffix = std::string_view{table.name}.substr(
+                        std::string_view{"FromBigRefList_"}.size());
+                    std::uint64_t source_key{};
+                    const auto [end, error] = std::from_chars(
+                        suffix.data(), suffix.data() + suffix.size(), source_key, 16);
+                    if (error != std::errc{} || end != suffix.data() + suffix.size())
+                        return std::unexpected(record_error(
+                            "A GZF large source-reference table has an invalid address suffix", table.name, row.key));
+                    const auto emitted = emit_big_reference(
+                        row, address_decoder->decode(source_key), row.key,
+                        *address_decoder, accept, progress);
+                    if (!emitted)
+                        return std::unexpected(emitted.error());
+                }
 
                 const auto is_string = table.name == "Data"
                                            ? is_string_data(row, string_types)
@@ -524,6 +557,7 @@ private:
               function_range_insert_(std::exchange(other.function_range_insert_, nullptr)),
               source_scan_(std::exchange(other.source_scan_, nullptr)),
               source_lookup_(std::exchange(other.source_lookup_, nullptr)),
+              related_scan_(std::exchange(other.related_scan_, nullptr)),
               function_range_scan_(std::exchange(other.function_range_scan_, nullptr)),
               file_bytes_insert_(std::exchange(other.file_bytes_insert_, nullptr)),
               file_bytes_lookup_(std::exchange(other.file_bytes_lookup_, nullptr)),
@@ -551,13 +585,23 @@ private:
             if (!write_transaction_open_)
                 return std::unexpected(storage_error("The GZF source row index is no longer writable"));
             constexpr std::string_view sql{
-                "INSERT INTO source_rows(table_name,source_key,fields_json) VALUES(?,?,?);"};
+                "INSERT INTO source_rows(table_name,source_key,fields_json,parent_id) VALUES(?,?,?,?);"};
             if (!prepare_cached(source_row_insert_, sql))
                 return std::unexpected(storage_error("Unable to prepare a GZF source row write", database_));
             reset_statement(source_row_insert_);
+            const std::string_view parent_field = table_name == "Component Data Types" ? "Parent" :
+                                                  table_name == "Enumeration Values" ? "Enum ID" :
+                                                  table_name == "Function Parameters" ? "Parent ID" : "";
+            const auto parent_value = parent_field.empty() ? Json{} : field_value(row.fields_json, parent_field);
+            std::string parent_id;
+            if (parent_value.is_string())
+                parent_id = parent_value.get<std::string>();
+            else if (const auto numeric_parent = unsigned_value(parent_value); numeric_parent)
+                parent_id = std::to_string(*numeric_parent);
             const auto bound = bind_text(source_row_insert_, 1, table_name) &&
                                bind_text(source_row_insert_, 2, row.key) &&
-                               bind_text(source_row_insert_, 3, row.fields_json);
+                               bind_text(source_row_insert_, 3, row.fields_json) &&
+                               bind_text(source_row_insert_, 4, parent_id);
             const auto step = bound ? sqlite3_step(source_row_insert_) : SQLITE_TOOBIG;
             if (step != SQLITE_DONE) {
                 const auto error = storage_error("Unable to stage a GZF source row", database_);
@@ -857,6 +901,47 @@ private:
             return std::optional<GzfDatabaseRecord>{GzfDatabaseRecord{*key, *fields}};
         }
 
+        /// Visits child records using the parent-key index so a single composite never requires a table-sized RAM join.
+        /// @param table_name Persisted child table, such as components, enum members, or function parameters.
+        /// @param parent_id Decimal source ID of the owning type definition.
+        /// @param accept Synchronous receiver for one related row at a time.
+        /// @return Success after matching children are consumed, or the first index or receiver diagnostic.
+        [[nodiscard]] core::Result<void> for_each_related_record(
+            std::string_view table_name, std::string_view parent_id,
+            const std::function<core::Result<void>(const GzfDatabaseRecord&)>& accept) {
+            constexpr std::string_view sql{
+                "SELECT source_key,fields_json FROM source_rows WHERE table_name=? AND parent_id=? ORDER BY row_id;"};
+            if (!prepare_cached(related_scan_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF child-row scan", database_));
+            reset_statement(related_scan_);
+            if (!bind_text(related_scan_, 1, table_name) || !bind_text(related_scan_, 2, parent_id)) {
+                reset_statement(related_scan_);
+                return std::unexpected(storage_error("A GZF child-row lookup key exceeds SQLite's supported size"));
+            }
+            int step{};
+            while ((step = sqlite3_step(related_scan_)) == SQLITE_ROW) {
+                const auto key = column_text(related_scan_, 0);
+                const auto fields = column_text(related_scan_, 1);
+                if (!key || !fields) {
+                    reset_statement(related_scan_);
+                    return std::unexpected(storage_error("A staged GZF child row contains a null column"));
+                }
+                const GzfDatabaseRecord row{*key, *fields};
+                const auto accepted = accept(row);
+                if (!accepted) {
+                    reset_statement(related_scan_);
+                    return accepted;
+                }
+            }
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to read staged GZF child rows", database_);
+                reset_statement(related_scan_);
+                return std::unexpected(error);
+            }
+            reset_statement(related_scan_);
+            return {};
+        }
+
         /// Visits all body ranges owned by one function in their original source order.
         /// @param owner_id Decimal Symbol ID identifying the owning function namespace.
         /// @param accept Receiver for source start/end keys; string views remain valid only during the callback.
@@ -904,8 +989,9 @@ private:
                 "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048; "
                 "PRAGMA mmap_size=0; PRAGMA temp_store=FILE; "
                 "CREATE TABLE source_rows(row_id INTEGER PRIMARY KEY,table_name TEXT NOT NULL,source_key TEXT NOT NULL,"
-                "fields_json TEXT NOT NULL,UNIQUE(table_name,source_key)); "
+                "fields_json TEXT NOT NULL,parent_id TEXT NOT NULL DEFAULT '',UNIQUE(table_name,source_key)); "
                 "CREATE INDEX source_rows_by_table ON source_rows(table_name,row_id); "
+                "CREATE INDEX source_rows_by_parent ON source_rows(table_name,parent_id,row_id); "
                 "CREATE TABLE function_body_ranges(row_id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,"
                 "start_key TEXT NOT NULL,end_key TEXT NOT NULL); "
                 "CREATE INDEX function_body_ranges_by_owner ON function_body_ranges(owner_id,row_id); "
@@ -945,7 +1031,7 @@ private:
         /// Finalizes all prepared statements before the connection is closed.
         void finalize_statements() {
             for (auto* statement : {source_row_insert_, function_range_insert_, source_scan_, source_lookup_,
-                                     function_range_scan_, file_bytes_insert_, file_bytes_lookup_, file_bytes_slice_,
+                                     related_scan_, function_range_scan_, file_bytes_insert_, file_bytes_lookup_, file_bytes_slice_,
                                      memory_range_insert_, memory_range_lookup_}) {
                 if (statement != nullptr)
                     static_cast<void>(sqlite3_finalize(statement));
@@ -1065,6 +1151,8 @@ private:
         sqlite3_stmt* source_scan_{};
         /// Reused indexed source-table primary-key lookup for entity joins.
         sqlite3_stmt* source_lookup_{};
+        /// Reused indexed child scan for components, enum values, and function-type parameters.
+        sqlite3_stmt* related_scan_{};
         /// Reused ordered scan statement for one function's ranges.
         sqlite3_stmt* function_range_scan_{};
         /// Reused insert statement for reconstructed original/current FileBytes blobs.
@@ -1365,6 +1453,7 @@ private:
                 {"symbol", "Symbols"}, {"data_type", "Data types"},
                 {"data_type_component", "Data type components"}, {"data_type_category", "Data type categories"},
                 {"function_parameter", "Function type parameters"}, {"enum_value", "Enumeration values"},
+                {"reference", "References"},
                 {"instruction", "Instructions"}, {"instruction_prototype", "Instruction prototypes"},
                 {"defined_data", "Defined data"}, {"string", "String data"}, {"bookmark", "Bookmarks"},
                 {"comment", "Comments"}, {"comment_history", "Comment history"},
@@ -1446,6 +1535,8 @@ private:
             return "data_type";
         if (table_name == "FROM REFS" || table_name == "TO REFS")
             return "reference_storage";
+        if (table_name.starts_with("FromBigRefList_") || table_name.starts_with("BigRefList_"))
+            return "reference_storage";
         if (table_name == "SourceFiles")
             return "source_file";
         if (table_name == "SourceMap")
@@ -1459,11 +1550,13 @@ private:
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
+    /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
         std::uint64_t initialized_memory_count,
-        std::uint64_t string_record_count) {
+        std::uint64_t string_record_count,
+        std::uint64_t saved_reference_count) {
         std::map<std::string, std::uint64_t> totals{{"program", 1U}};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
@@ -1471,8 +1564,289 @@ private:
             totals[entity_kind(table.name)] += table.record_count;
         }
         totals["string"] = string_record_count;
+        totals["reference"] = saved_reference_count;
         totals["memory_bytes"] = initialized_memory_count;
         return totals;
+    }
+
+    /// Decodes one big-endian 64-bit address or optional field from Ghidra's RefListV0 packed record.
+    /// @param bytes Exact source span containing the field.
+    /// @return Unsigned bit pattern, with the caller responsible for checking the eight-byte bound.
+    [[nodiscard]] static std::uint64_t reference_long(std::span<const std::uint8_t> bytes) {
+        std::uint64_t value{};
+        for (const auto byte : bytes.first(8U))
+            value = (value << 8U) | byte;
+        return value;
+    }
+
+    /// Maps persisted Ghidra reference type IDs to the closest common semantic relationship.
+    /// @param type_id Byte value stored by RefType.getValue in the saved FROM REFS record.
+    /// @return Common reference kind retained by navigation and filtering APIs.
+    [[nodiscard]] static core::ReferenceKind reference_kind(std::uint8_t type_id) {
+        using Kind = core::ReferenceKind;
+        switch (type_id) {
+        case 0U: return Kind::fallthrough;
+        case 1U: return Kind::unconditional_jump;
+        case 2U: return Kind::conditional_jump;
+        case 3U: return Kind::unconditional_call;
+        case 4U: return Kind::conditional_call;
+        case 6U: return Kind::computed_jump;
+        case 8U: return Kind::computed_call;
+        case 9U: return Kind::indirection;
+        case 12U: return Kind::conditional_computed_jump;
+        case 13U: return Kind::conditional_computed_call;
+        case 16U: return Kind::call_override_unconditional;
+        case 17U: return Kind::jump_override_unconditional;
+        case 18U: return Kind::callother_override_call;
+        case 19U: return Kind::callother_override_jump;
+        case 101U: return Kind::read;
+        case 102U: return Kind::write;
+        case 103U: return Kind::read_write;
+        case 104U: return Kind::read_indirect;
+        case 105U: return Kind::write_indirect;
+        case 106U: return Kind::read_write_indirect;
+        case 107U: return Kind::parameter;
+        case 113U: return Kind::external_reference;
+        case 114U: return Kind::data_indirect;
+        case 5U:
+        case 7U:
+        case 10U:
+        case 11U:
+        case 14U:
+        case 15U:
+        case 100U:
+        case 110U:
+        case 111U:
+        case 127U:
+            // Terminal flow labels and legacy stack/dynamic data IDs still carry useful address navigation.
+            return type_id == 110U ? Kind::read : type_id == 111U ? Kind::write : Kind::data;
+        default:
+            return Kind::data;
+        }
+    }
+
+    /// Maps RefListFlagsV0 source bits to the common reference producer origin.
+    /// @param flags Packed source, primary, and optional-field bits from the GZF row.
+    /// @return Common origin while preserving Ghidra's special stored IDs for default and analysis.
+    [[nodiscard]] static core::ReferenceOrigin reference_origin(std::uint8_t flags) {
+        const auto source_id = static_cast<std::uint8_t>(((flags & 0x60U) >> 4U) | (flags & 0x01U));
+        switch (source_id) {
+        case 0U: return core::ReferenceOrigin::default_origin;
+        case 2U: return core::ReferenceOrigin::analysis;
+        case 3U: return core::ReferenceOrigin::imported;
+        case 4U: return core::ReferenceOrigin::ai;
+        case 1U: return core::ReferenceOrigin::user_defined;
+        default: return core::ReferenceOrigin::imported;
+        }
+    }
+
+    /// Emits one provider-neutral directed reference from its checked Ghidra row facts.
+    /// @param source_address Decoded source address owning the FROM REFS list.
+    /// @param target_key Raw AddressMapDB key stored as the opposite endpoint.
+    /// @param flags Source, primary, symbol, offset, and shift bits from the packed row.
+    /// @param type_id Ghidra RefType ID stored in the packed row.
+    /// @param operand_index Signed byte operand index; negative sentinels mean no specific operand.
+    /// @param ordinal Stable index within this endpoint's source list or side table.
+    /// @param symbol_id Optional Ghidra symbol identity retained by the relationship.
+    /// @param offset_or_shift Optional big-endian offset or shift payload when the corresponding flag is set.
+    /// @param address_decoder Source address map used for the saved target key.
+    /// @param accept Destination callback that writes one migration entity to the streaming snapshot.
+    /// @param progress Aggregate entity-family progress tracker.
+    /// @return Success after the reference is accepted, or the first address/sink error.
+    [[nodiscard]] static core::Result<void> emit_reference(
+        std::string_view source_address, std::uint64_t target_key, std::uint8_t flags,
+        std::uint8_t type_id, std::int8_t operand_index, std::uint64_t ordinal,
+        std::optional<std::uint64_t> symbol_id, std::optional<std::uint64_t> offset_or_shift,
+        const GzfProgramAddressDecoder& address_decoder, const MigrationEntityHandler& accept,
+        ProgressTracker& progress) {
+        if (((flags & 0x04U) != 0U) && ((flags & 0x10U) != 0U))
+            return std::unexpected(record_error(
+                "A GZF reference cannot carry both an offset and a shift", "FROM REFS", std::to_string(ordinal)));
+        const auto target_address = address_decoder.decode(target_key);
+        const auto kind = reference_kind(type_id);
+        const auto origin = reference_origin(flags);
+        const bool offset_reference = (flags & 0x04U) != 0U;
+        const bool shift_reference = (flags & 0x10U) != 0U;
+        const bool external = target_address.starts_with("ghidra-key:");
+        std::string location_kind = external ? "external" : offset_reference ? "offset_memory"
+                                                   : shift_reference ? "shifted_memory"
+                                                   : type_id == 110U || type_id == 111U ? "stack" : "memory";
+        Json payload{{"schema_version", 1},
+                     {"source_address", source_address},
+                     {"target_address", target_address},
+                     {"kind", core::reference_kind_name(kind)},
+                     {"origin", core::reference_origin_name(origin)},
+                     {"location_kind", location_kind},
+                     {"primary", (flags & 0x02U) != 0U},
+                     {"source_reference", false},
+                     {"external", external},
+                     {"entry_point", false},
+                     {"provenance", "ghidra_gzf"}};
+        if (operand_index >= 0)
+            payload["operand_index"] = static_cast<std::uint8_t>(operand_index);
+        if (symbol_id)
+            payload["target_entity"] = source_id("Symbols", std::to_string(*symbol_id));
+        if (offset_reference) {
+            if (!offset_or_shift)
+                return std::unexpected(record_error(
+                    "A GZF offset reference has no saved offset value", "FROM REFS", std::to_string(ordinal)));
+            payload["offset"] = std::bit_cast<std::int64_t>(*offset_or_shift);
+        }
+        if (shift_reference) {
+            if (!offset_or_shift || *offset_or_shift > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(record_error(
+                    "A GZF shifted reference has no valid shift value", "FROM REFS", std::to_string(ordinal)));
+            payload["shift"] = *offset_or_shift;
+        }
+        switch (kind) {
+        case core::ReferenceKind::read:
+        case core::ReferenceKind::read_indirect:
+            payload["access"] = "read";
+            break;
+        case core::ReferenceKind::write:
+        case core::ReferenceKind::write_indirect:
+            payload["access"] = "write";
+            break;
+        case core::ReferenceKind::read_write:
+        case core::ReferenceKind::read_write_indirect:
+            payload["access"] = "read_write";
+            break;
+        default:
+            payload["access"] = "unspecified";
+            break;
+        }
+        const auto id = "ghidra-reference:" + std::string{source_address} + ":" + target_address + ":" +
+                        std::to_string(ordinal);
+        const auto emitted = emit(MigrationEntity{"reference", id, payload.dump()}, accept, progress);
+        if (!emitted)
+            return emitted;
+        return {};
+    }
+
+    /// Emits every compact reference record in one Ghidra RefListV0 BinaryField.
+    /// @param row One primary FROM REFS record, including its count and encoded Ref Data.
+    /// @param source_address Decoded endpoint whose saved references are listed.
+    /// @param address_decoder Source address map used for each opposite endpoint.
+    /// @param source_index Disk-backed symbols used by source data managers; not retained after each row.
+    /// @param accept Destination callback that writes one migration entity to the streaming snapshot.
+    /// @param progress Aggregate entity-family progress tracker.
+    /// @return Success after all rows are emitted, or a malformed encoding/sink diagnostic.
+    [[nodiscard]] static core::Result<void> emit_inline_references(
+        const GzfDatabaseRecord& row, std::string_view source_address,
+        const GzfProgramAddressDecoder& address_decoder,
+        const MigrationEntityHandler& accept, ProgressTracker& progress) {
+        const auto count = unsigned_value(field_value(row.fields_json, "Number of Refs"));
+        const auto bytes = binary_field_bytes(field_value(row.fields_json, "Ref Data"));
+        if (!count)
+            return std::unexpected(record_error("A GZF reference list has no numeric count", "FROM REFS", row.key));
+        // Ghidra stores high fan-out endpoints in a separate BigRefList_<address-key> table with null Ref Data.
+        if (!bytes)
+            return {};
+        std::size_t cursor{};
+        for (std::uint64_t ordinal{}; ordinal < *count; ++ordinal) {
+            if (bytes->size() - cursor < 11U)
+                return std::unexpected(record_error("A GZF packed reference is truncated", "FROM REFS", row.key));
+            const auto target_key = reference_long(std::span{*bytes}.subspan(cursor, 8U));
+            cursor += 8U;
+            const auto flags = (*bytes)[cursor++];
+            const auto type_id = (*bytes)[cursor++];
+            const auto operand_index = std::bit_cast<std::int8_t>((*bytes)[cursor++]);
+            std::optional<std::uint64_t> symbol_id;
+            std::optional<std::uint64_t> offset_or_shift;
+            if ((flags & 0x08U) != 0U) {
+                if (bytes->size() - cursor < 8U)
+                    return std::unexpected(record_error(
+                        "A GZF packed reference symbol ID is truncated", "FROM REFS", row.key));
+                symbol_id = reference_long(std::span{*bytes}.subspan(cursor, 8U));
+                cursor += 8U;
+            }
+            if ((flags & 0x14U) != 0U) {
+                if (bytes->size() - cursor < 8U)
+                    return std::unexpected(record_error(
+                        "A GZF packed reference offset or shift is truncated", "FROM REFS", row.key));
+                offset_or_shift = reference_long(std::span{*bytes}.subspan(cursor, 8U));
+                cursor += 8U;
+            }
+            const auto emitted = emit_reference(source_address, target_key, flags, type_id, operand_index,
+                                                ordinal, symbol_id, offset_or_shift,
+                                                address_decoder, accept, progress);
+            if (!emitted)
+                return emitted;
+        }
+        if (cursor != bytes->size())
+            return std::unexpected(record_error("A GZF packed reference list has trailing bytes", "FROM REFS", row.key));
+        return {};
+    }
+
+    /// Emits one high-fan-out reference stored in Ghidra's per-endpoint BigRefList side table.
+    /// @param row One BigRefList record with address, flag, type, operand, and optional metadata fields.
+    /// @param source_address Decoded endpoint encoded in the side-table name.
+    /// @param ordinal Source reference row key used to give the relation a stable within-list order.
+    /// @param address_decoder Source address map used for the opposite endpoint.
+    /// @param source_index Disk-backed source rows retained during extraction.
+    /// @param accept Destination callback that writes one migration entity to the streaming snapshot.
+    /// @param progress Aggregate entity-family progress tracker.
+    /// @return Success after the relation is emitted, or a source-row/sink diagnostic.
+    [[nodiscard]] static core::Result<void> emit_big_reference(
+        const GzfDatabaseRecord& row, std::string_view source_address, std::string_view ordinal,
+        const GzfProgramAddressDecoder& address_decoder,
+        const MigrationEntityHandler& accept, ProgressTracker& progress) {
+        const auto target_key = unsigned_value(field_value(row.fields_json, "Address"));
+        const auto flags = unsigned_value(field_value(row.fields_json, "Flags"));
+        const auto type_id = unsigned_value(field_value(row.fields_json, "Type"));
+        const auto raw_operand = field_value(row.fields_json, "OpIndex");
+        const auto operand = raw_operand.is_number_integer()
+                                 ? std::optional<std::int64_t>{raw_operand.get<std::int64_t>()}
+                                 : std::nullopt;
+        const auto source_ordinal = parse_signed_key(ordinal);
+        if (!target_key || !flags || *flags > 0xffU || !type_id || *type_id > 0xffU || !operand ||
+            !source_ordinal || *source_ordinal < 0)
+            return std::unexpected(record_error("A GZF large-reference record is missing required fields",
+                                               "FromBigRefList", ordinal));
+        std::optional<std::uint64_t> symbol_id;
+        std::optional<std::uint64_t> offset_or_shift;
+        if ((*flags & 0x08U) != 0U) {
+            symbol_id = unsigned_value(field_value(row.fields_json, "SymbolID"));
+            if (!symbol_id)
+                return std::unexpected(record_error(
+                    "A GZF large reference has a missing symbol ID", "FromBigRefList", ordinal));
+        }
+        if ((*flags & 0x14U) != 0U) {
+            const auto value = field_value(row.fields_json, "Offset");
+            if (!value.is_number_integer())
+                return std::unexpected(record_error(
+                    "A GZF large reference has a missing offset or shift", "FromBigRefList", ordinal));
+            offset_or_shift = std::bit_cast<std::uint64_t>(value.get<std::int64_t>());
+        }
+        return emit_reference(source_address, *target_key, static_cast<std::uint8_t>(*flags),
+                              static_cast<std::uint8_t>(*type_id), static_cast<std::int8_t>(*operand),
+                              static_cast<std::uint64_t>(*source_ordinal), symbol_id, offset_or_shift,
+                              address_decoder, accept, progress);
+    }
+
+    /// Counts logical references from the source-oriented index so progress denominators include every imported edge.
+    /// @param database_path Validated LocalBufferFile consumed by the native streaming table reader.
+    /// @param catalog Primary table descriptors discovered in the saved Program database.
+    /// @return Exact declared reference total, or a read, malformed-row, or overflow diagnostic.
+    [[nodiscard]] static core::Result<std::uint64_t> count_saved_references(
+        const std::filesystem::path& database_path, const std::vector<GzfTableDescriptor>& catalog) {
+        std::uint64_t total{};
+        for (const auto& table : catalog) {
+            if (table.indexed_column != -1 || table.name != "FROM REFS")
+                continue;
+            const auto counted = GzfDatabaseReader::for_each_table_record(
+                database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                    const auto count = unsigned_value(field_value(row.fields_json, "Number of Refs"));
+                    if (!count || *count > std::numeric_limits<std::uint64_t>::max() - total)
+                        return std::unexpected(record_error(
+                            "A GZF source-reference list has an invalid or overflowing count", table.name, row.key));
+                    total += *count;
+                    return {};
+                });
+            if (!counted)
+                return std::unexpected(counted.error());
+        }
+        return total;
     }
 
     /// Reconstructs FileBytes one row at a time and writes each result to temporary disk-backed storage.
@@ -1837,6 +2211,310 @@ private:
         return MigrationEntity{"program", "program:" + source_name, payload.dump()};
     }
 
+    /// Resolves one persisted datatype ID to its stable cross-table migration identity.
+    /// @param source_index Disk-backed Ghidra datatype tables used for ID validation and builtin recognition.
+    /// @param type_id Unsigned ID stored in a Data, Symbol, function, or datatype relationship.
+    /// @return Stable shared identity, using ReCode's canonical void ID when the source type is void.
+    [[nodiscard]] static core::Result<std::string> canonical_type_identity(
+        SourceRecordIndex& source_index, std::uint64_t type_id) {
+        static constexpr std::array<std::string_view, 7U> type_tables{
+            "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
+            "Function Definitions", "Enumeration Data Types"};
+        for (const auto table_name : type_tables) {
+            auto row = source_index.find_record(table_name, std::to_string(type_id));
+            if (!row)
+                return std::unexpected(row.error());
+            if (!*row) {
+                const auto signed_id = std::bit_cast<std::int64_t>(type_id);
+                if (signed_id < 0) {
+                    row = source_index.find_record(table_name, std::to_string(signed_id));
+                    if (!row)
+                        return std::unexpected(row.error());
+                }
+            }
+            if (!*row)
+                continue;
+            if (table_name == "Built-in datatypes") {
+                const auto name = field_value((**row).fields_json, "Name");
+                const auto class_name = field_value((**row).fields_json, "Class Name");
+                if ((name.is_string() && name.get<std::string>() == "void") ||
+                    (class_name.is_string() && class_name.get<std::string>().find("VoidDataType") !=
+                                                     std::string::npos))
+                    return std::string{"type.void"};
+            }
+            return "ghidra.type." + std::to_string(type_id);
+        }
+        // Unknown references still receive a deterministic identity so incomplete source schemas remain inspectable.
+        return "ghidra.type." + std::to_string(type_id);
+    }
+
+    /// Resolves one category parent chain to ReCode's namespace spelling while bounding malformed cycles.
+    /// @param source_index Disk-backed Categories rows available during typed datatype normalization.
+    /// @param category_id Ghidra category ID from a datatype row, with zero naming the global category.
+    /// @return Category path joined by `::`, empty for the global category, or a corrupt parent-chain diagnostic.
+    [[nodiscard]] static core::Result<std::string> resolve_category_path(
+        SourceRecordIndex& source_index, std::uint64_t category_id) {
+        std::vector<std::string> components;
+        std::set<std::uint64_t> visited;
+        auto current = category_id;
+        while (current != 0U) {
+            if (visited.size() >= maximum_relationship_depth)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A GZF datatype category chain exceeds the supported depth",
+                    "Flatten unusually deep source datatype categories in Ghidra and retry the migration."));
+            if (!visited.insert(current).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A GZF datatype category chain contains a cycle"));
+            auto row = source_index.find_record("Categories", std::to_string(current));
+            if (!row)
+                return std::unexpected(row.error());
+            if (!*row)
+                return std::string{};
+            const auto name = field_value((**row).fields_json, "Name");
+            const auto parent = unsigned_value(field_value((**row).fields_json, "Parent ID"));
+            if (!name.is_string() || name.get<std::string>().empty() || !parent)
+                return std::string{};
+            components.push_back(name.get<std::string>());
+            current = *parent;
+        }
+        std::string path;
+        for (auto component = components.rbegin(); component != components.rend(); ++component) {
+            if (!path.empty())
+                path += "::";
+            path += *component;
+        }
+        return path;
+    }
+
+    /// Builds one common descriptor nested in a raw datatype migration record, including disk-indexed children.
+    /// @param table_name Ghidra primary datatype table that owns the current source row.
+    /// @param row Persisted source datatype record whose children are joined without retaining whole tables.
+    /// @param source_index Disk-backed datatype, category, component, enum, and parameter indexes.
+    /// @return JSON representation of `core::DataTypeDescriptor`, or the first malformed-relationship diagnostic.
+    [[nodiscard]] static core::Result<Json> build_data_type_model(
+        std::string_view table_name, const GzfDatabaseRecord& row, SourceRecordIndex& source_index) {
+        std::uint64_t source_type_id{};
+        const auto [key_end, key_error] = std::from_chars(
+            row.key.data(), row.key.data() + row.key.size(), source_type_id);
+        if (key_error != std::errc{} || key_end != row.key.data() + row.key.size()) {
+            const auto signed_key = parse_signed_key(row.key);
+            if (!signed_key)
+                return std::unexpected(record_error("A GZF datatype has a nonnumeric primary key", table_name, row.key));
+            source_type_id = static_cast<std::uint64_t>(*signed_key);
+        }
+        const auto name_value = field_value(row.fields_json, "Name");
+        const auto comment_value = field_value(row.fields_json, "Comment");
+        auto name = name_value.is_string() ? name_value.get<std::string>() : std::string{};
+        const auto category = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                  .value_or(unsigned_value(field_value(row.fields_json, "Cat ID")).value_or(0U));
+        const auto namespace_path = resolve_category_path(source_index, category);
+        if (!namespace_path)
+            return std::unexpected(namespace_path.error());
+        auto type_id = canonical_type_identity(source_index, source_type_id);
+        if (!type_id)
+            return std::unexpected(type_id.error());
+
+        std::string kind{"unknown"};
+        if (table_name == "Built-in datatypes") {
+            const auto class_name = field_value(row.fields_json, "Class Name");
+            const auto source_class = class_name.is_string() ? class_name.get<std::string>() : std::string{};
+            if (source_class.find("VoidDataType") != std::string::npos || name == "void") {
+                kind = "void";
+                name = "void_t";
+                type_id = std::string{"type.void"};
+            } else if (source_class.find("Boolean") != std::string::npos) {
+                kind = "boolean";
+            } else if (source_class.find("Float") != std::string::npos || source_class.find("Double") != std::string::npos) {
+                kind = "floating_point";
+            } else if (source_class.find("Unsigned") != std::string::npos || name == "byte" || name == "word" ||
+                       name == "dword" || name == "qword") {
+                kind = "unsigned_integer";
+            } else if (source_class.find("Integer") != std::string::npos ||
+                       source_class.find("CharDataType") != std::string::npos || name == "int" || name == "long" ||
+                       name == "short" || name == "char") {
+                kind = "signed_integer";
+            }
+        } else if (table_name == "Typedefs") {
+            kind = "typedef";
+        } else if (table_name == "Arrays") {
+            kind = "array";
+        } else if (table_name == "Pointers") {
+            kind = "pointer";
+        } else if (table_name == "Composite Data Types") {
+            kind = field_value(row.fields_json, "Is Union").is_boolean() &&
+                           field_value(row.fields_json, "Is Union").get<bool>()
+                       ? "union"
+                       : "structure";
+        } else if (table_name == "Enumeration Data Types") {
+            kind = "enumeration";
+        } else if (table_name == "Function Definitions") {
+            kind = "function_definition";
+        }
+        if (name.empty())
+            name = "ghidra_type_" + std::to_string(source_type_id);
+        const auto size = unsigned_value(field_value(row.fields_json, "Length"))
+                              .value_or(unsigned_value(field_value(row.fields_json, "Size")).value_or(0U));
+        const auto alignment = unsigned_value(field_value(row.fields_json, "Alignment")).value_or(0U);
+        const auto size_u32 = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, 0xffffffffU));
+        const auto alignment_u32 = static_cast<std::uint32_t>(std::min<std::uint64_t>(alignment, 0xffffffffU));
+        const auto referenced_type = [&](std::string_view field_name) -> core::Result<std::string> {
+            const auto referenced_id = unsigned_value(field_value(row.fields_json, field_name));
+            if (!referenced_id)
+                return std::string{};
+            return canonical_type_identity(source_index, *referenced_id);
+        };
+        Json model{
+            {"id", *type_id}, {"path", ""}, {"name", name}, {"namespace_name", *namespace_path},
+            {"kind", kind}, {"size", size_u32}, {"alignment", alignment_u32},
+            {"signed_value", kind == "signed_integer"}, {"element_type", ""}, {"element_count", 0U},
+            {"fields", Json::array()}, {"enum_values", Json::array()}, {"function_signature", nullptr},
+            {"declaration", ""}, {"comment", comment_value.is_string() ? comment_value.get<std::string>() : ""},
+            {"file_id", ""},
+        };
+
+        if (kind == "typedef" || kind == "pointer" || kind == "array") {
+            const auto element = referenced_type("Data Type ID");
+            if (!element)
+                return std::unexpected(element.error());
+            model["element_type"] = *element;
+            if (kind == "array") {
+                model["element_count"] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    unsigned_value(field_value(row.fields_json, "Dimension")).value_or(0U), 0xffffffffU));
+                const auto element_size = unsigned_value(field_value(row.fields_json, "Length"));
+                if (element_size && *element_size != 0U && model["element_count"].get<std::uint32_t>() != 0U)
+                    model["size"] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        *element_size * model["element_count"].get<std::uint32_t>(), 0xffffffffU));
+            }
+        } else if (kind == "structure" || kind == "union") {
+            const auto components = source_index.for_each_related_record(
+                "Component Data Types", std::to_string(source_type_id), [&](const GzfDatabaseRecord& component) {
+                    const auto field_type = unsigned_value(field_value(component.fields_json, "Data Type ID"));
+                    if (!field_type)
+                        return core::Result<void>{};
+                    const auto canonical = canonical_type_identity(source_index, *field_type);
+                    if (!canonical)
+                        return core::Result<void>{std::unexpected(canonical.error())};
+                    const auto ordinal = unsigned_value(field_value(component.fields_json, "Ordinal")).value_or(0U);
+                    const auto raw_name = field_value(component.fields_json, "Field Name");
+                    auto field_name = raw_name.is_string() ? raw_name.get<std::string>() : std::string{};
+                    if (field_name.empty())
+                        field_name = "field_" + std::to_string(ordinal);
+                    model["fields"].push_back(Json{
+                        {"id", "ghidra.field." + component.key}, {"name", field_name}, {"type_id", *canonical},
+                        {"offset", unsigned_value(field_value(component.fields_json, "Offset")).value_or(0U)},
+                        {"length", unsigned_value(field_value(component.fields_json, "Component Size")).value_or(0U)},
+                        {"bit_offset", 0U}, {"bit_size", 0U}, {"ordinal", ordinal},
+                        {"comment", field_value(component.fields_json, "Comment").is_string()
+                                        ? field_value(component.fields_json, "Comment").get<std::string>()
+                                        : ""},
+                    });
+                    return core::Result<void>{};
+                });
+            if (!components)
+                return std::unexpected(components.error());
+        } else if (kind == "enumeration") {
+            std::uint32_t ordinal{};
+            const auto values = source_index.for_each_related_record(
+                "Enumeration Values", std::to_string(source_type_id), [&](const GzfDatabaseRecord& value) {
+                    const auto value_name = field_value(value.fields_json, "Name");
+                    const auto numeric = field_value(value.fields_json, "Value");
+                    if (!value_name.is_string() || value_name.get<std::string>().empty() ||
+                        !numeric.is_number_integer())
+                        return core::Result<void>{};
+                    const auto encoded = unsigned_value(numeric).value_or(0U);
+                    const auto signed_value = numeric.is_number_unsigned() && encoded >
+                                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                                                  ? std::bit_cast<std::int64_t>(encoded)
+                                                  : numeric.get<std::int64_t>();
+                    const auto comment = field_value(value.fields_json, "Comment");
+                    model["enum_values"].push_back(Json{
+                        {"id", "ghidra.enum." + value.key}, {"name", value_name}, {"value", signed_value},
+                        {"ordinal", ordinal++}, {"comment", comment.is_string() ? comment.get<std::string>() : ""},
+                    });
+                    return core::Result<void>{};
+                });
+            if (!values)
+                return std::unexpected(values.error());
+        } else if (kind == "function_definition") {
+            const auto return_type = referenced_type("Return Type ID");
+            if (!return_type)
+                return std::unexpected(return_type.error());
+            auto flags = unsigned_value(field_value(row.fields_json, "Flags")).value_or(0U);
+            const auto convention_id = unsigned_value(field_value(row.fields_json, "Call Conv ID"));
+            std::string convention;
+            if (convention_id) {
+                const auto convention_row = source_index.find_record("Calling Conventions", std::to_string(*convention_id));
+                if (!convention_row)
+                    return std::unexpected(convention_row.error());
+                if (*convention_row) {
+                    const auto convention_name = field_value((**convention_row).fields_json, "Name");
+                    if (convention_name.is_string())
+                        convention = convention_name.get<std::string>();
+                }
+            }
+            Json signature{{"return_type", *return_type}, {"parameters", Json::array()},
+                           {"calling_convention", convention}, {"variadic", (flags & 1U) != 0U},
+                           {"no_return", (flags & 4U) != 0U}, {"inline_hint", (flags & 2U) != 0U},
+                           {"this_call", false}, {"return_storage", ""}};
+            const auto parameters = source_index.for_each_related_record(
+                "Function Parameters", std::to_string(source_type_id), [&](const GzfDatabaseRecord& parameter) {
+                    const auto parameter_type = unsigned_value(field_value(parameter.fields_json, "Data Type ID"));
+                    if (!parameter_type)
+                        return core::Result<void>{};
+                    const auto canonical = canonical_type_identity(source_index, *parameter_type);
+                    if (!canonical)
+                        return core::Result<void>{std::unexpected(canonical.error())};
+                    const auto raw_name = field_value(parameter.fields_json, "Name");
+                    const auto ordinal = unsigned_value(field_value(parameter.fields_json, "Ordinal")).value_or(0U);
+                    const auto comment = field_value(parameter.fields_json, "Comment");
+                    signature["parameters"].push_back(Json{
+                        {"id", "ghidra.parameter." + parameter.key},
+                        {"name", raw_name.is_string() && !raw_name.get<std::string>().empty()
+                                     ? raw_name.get<std::string>()
+                                     : "param_" + std::to_string(ordinal)},
+                        {"type_id", *canonical}, {"ordinal", ordinal}, {"storage", ""},
+                        {"comment", comment.is_string() ? comment.get<std::string>() : ""},
+                    });
+                    return core::Result<void>{};
+                });
+            if (!parameters)
+                return std::unexpected(parameters.error());
+            model["function_signature"] = std::move(signature);
+        }
+        return model;
+    }
+
+    /// Reads only a source datatype name for defined-data metadata without expanding its full descriptor graph.
+    /// @param source_index Disk-backed Ghidra datatype tables.
+    /// @param type_id Unsigned datatype ID carried by one saved Data row.
+    /// @return Saved display name, no name when the source ID is unresolved, or a disk-index diagnostic.
+    [[nodiscard]] static core::Result<std::optional<std::string>> source_type_name(
+        SourceRecordIndex& source_index, std::uint64_t type_id) {
+        static constexpr std::array<std::string_view, 7U> type_tables{
+            "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
+            "Function Definitions", "Enumeration Data Types"};
+        for (const auto table_name : type_tables) {
+            auto row = source_index.find_record(table_name, std::to_string(type_id));
+            if (!row)
+                return std::unexpected(row.error());
+            if (!*row) {
+                const auto signed_id = std::bit_cast<std::int64_t>(type_id);
+                if (signed_id < 0) {
+                    row = source_index.find_record(table_name, std::to_string(signed_id));
+                    if (!row)
+                        return std::unexpected(row.error());
+                }
+            }
+            if (!*row)
+                continue;
+            const auto name = field_value((**row).fields_json, "Name");
+            if (name.is_string() && !name.get<std::string>().empty())
+                return std::optional<std::string>{name.get<std::string>()};
+            return std::optional<std::string>{};
+        }
+        return std::optional<std::string>{};
+    }
+
     /// Builds one common function from one streamed Function Data row and bounded indexed lookups.
     /// @param function Saved Function Data row keyed by the primary function symbol ID.
     /// @param symbol Matched Symbols row that supplies the function's source name and entry address.
@@ -1898,6 +2576,24 @@ private:
             {"function_fields", *function_fields},
             {"symbol_fields", *symbol_fields},
         };
+        const auto return_type_id = unsigned_value(field_value(function.fields_json, "Return DataType ID"));
+        if (return_type_id) {
+            const auto canonical_return_type = canonical_type_identity(source_index, *return_type_id);
+            if (!canonical_return_type)
+                return std::unexpected(canonical_return_type.error());
+            payload["return_type_id"] = *canonical_return_type;
+        }
+        const auto calling_convention_id = unsigned_value(field_value(function.fields_json, "Calling Convention ID"));
+        if (calling_convention_id) {
+            auto convention = source_index.find_record("Calling Conventions", std::to_string(*calling_convention_id));
+            if (!convention)
+                return std::unexpected(convention.error());
+            if (*convention) {
+                const auto convention_name = field_value((**convention).fields_json, "Name");
+                if (convention_name.is_string())
+                    payload["calling_convention"] = convention_name;
+            }
+        }
         return MigrationEntity{"function", "function:" + entry + ":" + function.key, payload.dump()};
     }
 
@@ -1982,18 +2678,15 @@ private:
         if (table.name == "Data") {
             const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
             if (type_id) {
-                for (const auto type_table : {"Built-in datatypes", "Typedefs", "Composite Data Types",
-                                               "Function Definitions", "Enumeration Data Types"}) {
-                    const auto type_row = source_index.find_record(type_table, std::to_string(*type_id));
-                    if (!type_row)
-                        return std::unexpected(type_row.error());
-                    if (!*type_row)
-                        continue;
-                    const auto type_name = field_value((**type_row).fields_json, "Name");
-                    if (type_name.is_string())
-                        payload["data_type_name"] = type_name;
-                    break;
-                }
+                const auto canonical = canonical_type_identity(source_index, *type_id);
+                if (!canonical)
+                    return std::unexpected(canonical.error());
+                payload["data_type_id"] = *canonical;
+                const auto type_name = source_type_name(source_index, *type_id);
+                if (!type_name)
+                    return std::unexpected(type_name.error());
+                if (*type_name)
+                    payload["data_type_name"] = **type_name;
             }
         }
         if (table.name == "Symbols") {
@@ -2023,6 +2716,27 @@ private:
             payload["primary"] = !primary.is_null();
             payload["external"] = address != payload.end() && address->is_string() &&
                                    !address->get_ref<const std::string&>().starts_with("0x");
+            if (const auto address_id = unsigned_value(field_value(row.fields_json, "Address")); address_id) {
+                const auto signed_address = std::bit_cast<std::int64_t>(*address_id);
+                const auto defined_data = source_index.find_record("Data", std::to_string(signed_address));
+                if (!defined_data)
+                    return std::unexpected(defined_data.error());
+                if (*defined_data) {
+                    const auto data_type_id = unsigned_value(field_value((**defined_data).fields_json, "Data Type ID"));
+                    if (data_type_id) {
+                        const auto canonical = canonical_type_identity(source_index, *data_type_id);
+                        if (!canonical)
+                            return std::unexpected(canonical.error());
+                        payload["data_type_id"] = *canonical;
+                    }
+                }
+            }
+        }
+        if (entity_kind(table.name) == "data_type") {
+            const auto model = build_data_type_model(table.name, row, source_index);
+            if (!model)
+                return std::unexpected(model.error());
+            payload["model"] = *model;
         }
         if (table.name == "Instructions") {
             const auto prototype_id = field_value(row.fields_json, "Proto ID");

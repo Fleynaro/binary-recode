@@ -292,6 +292,34 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_FALSE(function.at("name").string().empty()) << function.stringify();
         EXPECT_FALSE(function.at("entry").string().empty()) << function.stringify();
     }
+    // Migrated type descriptors must enter the same typed RPC surface as analyzer-created types, including the C
+    // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
+    const auto imported_types = migration_service.handle("types/get", object({}));
+    EXPECT_EQ(imported_types.array().size(), 4'837U);
+    const auto imported_void_summary = std::ranges::find_if(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "type.void" && type.at("name").string() == "void_t";
+    });
+    ASSERT_NE(imported_void_summary, imported_types.array().end())
+        << "The canonical void type must be present in the same imported type catalog exposed to clients";
+    const auto imported_void = migration_service.handle("type/get", object({{"typeId", "type.void"}}));
+    EXPECT_EQ(imported_void.at("name").string(), "void_t");
+    EXPECT_EQ(imported_void.at("kind").string(), "primitive");
+
+    // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
+    // instruction sources and normalized target address intact after the compact snapshot has been projected.
+    const auto imported_xrefs = migration_service.handle(
+        "listing/xrefs", object({{"imageId", workspace.at("image").at("imageId")},
+                                 {"address", "0x140017ab4"}, {"offset", std::int64_t{0}},
+                                 {"limit", std::int64_t{64}}}));
+    ASSERT_GT(imported_xrefs.at("totalCount").integer(), 0);
+    const auto references_engine_state_from = [&](std::string_view source) {
+        return std::ranges::any_of(imported_xrefs.at("references").array(), [&](const auto& reference) {
+            return reference.at("sourceAddress").string() == source &&
+                   reference.at("targetAddress").string() == "0x140017AB4";
+        });
+    };
+    EXPECT_TRUE(references_engine_state_from("0x140001000")) << imported_xrefs.stringify();
+    EXPECT_TRUE(references_engine_state_from("0x140001009")) << imported_xrefs.stringify();
     // Tag new RPC calls with their stage so a native exception identifies whether search, first-use decompilation,
     // or durable reopen broke the migration workflow instead of surfacing only as an anonymous test-body exception.
     const auto checked_migration_rpc = [&](std::string_view stage, std::string_view method,
@@ -302,6 +330,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             throw std::runtime_error(std::string{stage} + ": " + error.what());
         }
     };
+    // Named Ghidra data labels must remain discoverable as address-backed globals even when their saved symbol row
+    // carries no datatype layout of its own.
+    const auto searched_global = checked_migration_rpc(
+        "named global search", "search/global",
+        object({{"query", "engine_state"}, {"filter", "globals"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-engine-state-search"}}));
+    EXPECT_GT(searched_global.at("totalCount").integer(), 0);
+    EXPECT_TRUE(std::ranges::any_of(searched_global.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "engine_state" &&
+               result.at("navigation").at("address").string() == "0x140017AB4";
+    })) << searched_global.stringify();
+
     // Compact imports have no one-event-per-function index rows, so the standard empty and ID queries must use their
     // already-materialized snapshot records while preserving the same paging and entity-name response contract.
     const auto searchable_functions = checked_migration_rpc("empty function search",
@@ -327,6 +367,23 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_FALSE(decompiled_function.at("source").string().empty());
     EXPECT_NE(decompiled_function.at("source").string().find(first_function_result.at("name").string()),
               std::string::npos);
+    const auto target_function_search = checked_migration_rpc(
+        "named function search", "search/global",
+        object({{"query", "filler_engine_a"}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-filler-function-search"}}));
+    const auto target_function = std::ranges::find_if(target_function_search.at("results").array(), [](const auto& item) {
+        return item.at("name").string() == "filler_engine_a";
+    });
+    ASSERT_NE(target_function, target_function_search.at("results").array().end())
+        << target_function_search.stringify();
+    const auto target_decompilation = checked_migration_rpc(
+        "named function decompilation", "decompiler/get",
+        object({{"functionId", target_function->at("id").string()}}));
+    const auto& target_source = target_decompilation.at("source").string();
+    EXPECT_NE(target_source.find("void_t __cdecl filler_engine_a(void)"), std::string::npos) << target_source;
+    EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos) << target_source;
+    EXPECT_EQ(target_source.find("type.void"), std::string::npos) << target_source;
+    EXPECT_EQ(target_source.find("DAT_140017ab4"), std::string::npos) << target_source;
     const auto committed_imports =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_imports WHERE project_id = ?", project_id);
     ASSERT_TRUE(committed_imports.has_value()) << (committed_imports ? "" : committed_imports.error().message);

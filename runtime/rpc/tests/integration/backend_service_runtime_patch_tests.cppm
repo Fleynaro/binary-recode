@@ -541,7 +541,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLaunchInjectsAnalyzerHookAndWr
         ASSERT_TRUE(continued.at("running").boolean());
     }
     const auto marker_path = output_directory.path() / "ReCodeRuntimePatch_filler_engine_a.txt";
-    if (!wait_for_runtime_patch_marker(marker_path, std::chrono::seconds{30})) {
+    constexpr std::string_view expected_marker_text{"hello world\r\n"};
+    if (!wait_for_runtime_patch_marker(marker_path, expected_marker_text.size(), std::chrono::seconds{30})) {
         // Preserve the final debugger state and queued native events so suite-only launch failures are diagnosable.
         const auto final_state = backend.handle("debug/session/state", object({{"sessionId", session_id}}));
         const auto final_events = backend.handle("debug/session/events", object({{"sessionId", session_id}}));
@@ -554,7 +555,7 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLaunchInjectsAnalyzerHookAndWr
     ASSERT_TRUE(marker_file) << "Unable to open the hook marker file: " << marker_path;
     std::ostringstream marker_text;
     marker_text << marker_file.rdbuf();
-    EXPECT_EQ(marker_text.str(), "hello world\r\n");
+    EXPECT_EQ(marker_text.str(), expected_marker_text);
 #endif
 }
 

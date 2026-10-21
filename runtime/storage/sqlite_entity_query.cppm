@@ -75,6 +75,63 @@ public:
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
 
+    /// Resolves one normalized migration model by its stable ID without scanning its entity family.
+    /// @param kind Normalized source family containing the model record, such as `data_type`.
+    /// @param model_id Stable common-model identity stored at `payload.model.id`.
+    /// @return One bounded common-format entity, no value when absent, or a query/storage-integrity error.
+    [[nodiscard]] core::Result<std::optional<contracts::MigrationEntity>>
+    migration_entity_by_model_id(std::string_view kind, std::string_view model_id) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entity_by_model_id",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        if (!connection_ || kind.empty() || kind.size() > 128U || model_id.empty() || model_id.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration model identity is outside its supported bounds");
+            span.fail(error, "validate_model_identity");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::vector<std::string>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 1U || imports->front().front().empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> values{project_.value(), imports->front().front(), std::string{kind},
+                                              std::string{model_id}};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
+            values);
+        if (!rows) {
+            span.fail(rows.error(), "select_migration_model");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("not_found");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0].empty() || rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration model identity is duplicated or has an invalid payload row");
+            span.fail(error, "validate_migration_model");
+            return std::unexpected(error);
+        }
+        span.result("found");
+        return std::optional<contracts::MigrationEntity>{contracts::MigrationEntity{
+            std::string{kind}, rows->front()[0], rows->front()[1]}};
+    }
     /// Reads a stable page of provider-neutral records from the latest committed migration snapshot.
     /// @param kind Normalized entity family selected by the caller.
     /// @param offset Zero-based row position in stable source-identity order.

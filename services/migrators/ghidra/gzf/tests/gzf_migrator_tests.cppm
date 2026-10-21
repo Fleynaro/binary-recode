@@ -237,6 +237,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
 
     std::map<std::string, std::size_t> counts;
     std::set<std::string> function_names;
+    bool named_global_symbol_found{};
+    std::string named_global_payload;
+    bool normalized_void_type_found{};
+    bool function_signature_link_found{};
+    bool incoming_reference_to_engine_state_found{};
+    std::set<std::string> engine_state_reference_sources;
     std::size_t named_function_count{};
     std::size_t decoded_instruction_count{};
     std::size_t decoded_string_count{};
@@ -260,6 +266,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             }
             named_function_count += !name.empty() ? 1U : 0U;
             function_names.insert(name);
+            if (name == "filler_engine_a")
+                function_signature_link_found = payload.value("return_type_id", std::string{}) == "type.void";
         } else if (entity.kind == "symbol") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             ASSERT_TRUE(payload.at("name").is_string()) << entity.source_id;
@@ -269,6 +277,28 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(payload.at("source").is_string()) << entity.source_id;
             EXPECT_TRUE(payload.at("name_status") == "source_name" ||
                         payload.at("name_status") == "source_name_missing") << entity.source_id;
+            if (payload.value("name", std::string{}) == "engine_state")
+                named_global_payload = payload.dump();
+            named_global_symbol_found |= payload.value("name", std::string{}) == "engine_state" &&
+                                         payload.value("address", std::string{}) == "0x140017ab4";
+        } else if (entity.kind == "data_type") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.contains("model")) << entity.source_id;
+            const auto& model = payload.at("model");
+            ASSERT_TRUE(model.is_object()) << entity.source_id;
+            ASSERT_TRUE(model.at("id").is_string()) << entity.source_id;
+            ASSERT_TRUE(model.at("name").is_string()) << entity.source_id;
+            ASSERT_TRUE(model.at("kind").is_string()) << entity.source_id;
+            normalized_void_type_found |= model.at("id") == "type.void" && model.at("name") == "void_t" &&
+                                          model.at("kind") == "void";
+        } else if (entity.kind == "reference") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.at("source_address").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("target_address").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("kind").is_string()) << entity.source_id;
+            incoming_reference_to_engine_state_found |= payload.at("target_address") == "0x140017ab4";
+            if (payload.at("target_address") == "0x140017ab4")
+                engine_state_reference_sources.insert(payload.at("source_address").get<std::string>());
         } else if (entity.kind == "program") {
             program_payload = entity.payload_json;
         } else if (entity.kind == "instruction") {
@@ -337,6 +367,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["memory_sub_block"], 11U);
     EXPECT_EQ(counts["memory_file_bytes"], 1U);
     EXPECT_GT(counts["memory_bytes"], 0U);
+    EXPECT_GT(counts["reference"], 0U);
+    EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
+    EXPECT_TRUE(normalized_void_type_found);
+    EXPECT_TRUE(function_signature_link_found);
+    EXPECT_TRUE(incoming_reference_to_engine_state_found);
+    EXPECT_TRUE(engine_state_reference_sources.contains("0x140001000"));
+    EXPECT_TRUE(engine_state_reference_sources.contains("0x140001009"));
     EXPECT_TRUE(image_header_bytes_found);
     EXPECT_TRUE(source_file_header_bytes_found);
     EXPECT_TRUE(function_names.contains("recursive_score"));

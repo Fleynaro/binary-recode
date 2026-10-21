@@ -1804,6 +1804,20 @@ private:
                 }
                 if (const auto* no_return = payload.find("no_return"); no_return != nullptr && no_return->is_boolean())
                     function.no_return = no_return->boolean();
+                if (const auto* return_type = payload.find("return_type_id");
+                    return_type != nullptr && return_type->is_string() && !return_type->string().empty()) {
+                    core::FunctionSignature signature;
+                    signature.return_type = core::DataTypeId{return_type->string()};
+                    signature.source = page->format_id;
+                    if (const auto* convention = payload.find("calling_convention");
+                        convention != nullptr && convention->is_string())
+                        signature.calling_convention.name = convention->string();
+                    if (const auto* no_return = payload.find("no_return");
+                        no_return != nullptr && no_return->is_boolean())
+                        signature.no_return = no_return->boolean();
+                    function.signature = std::move(signature);
+                    function.signature_state = core::FactState::present;
+                }
 
                 // Ghidra body ranges are inclusive, matching AddressRangeSet and the native function snapshot model.
                 for (const auto& range : body_ranges->array()) {
@@ -1983,6 +1997,9 @@ private:
                                                                : core::SymbolSource::analysis;
                 if (const auto* primary = payload.find("primary"); primary != nullptr && primary->is_boolean())
                     symbol.primary = primary->boolean();
+                if (const auto* data_type = payload.find("data_type_id");
+                    data_type != nullptr && data_type->is_string() && !data_type->string().empty())
+                    symbol.data_type = core::DataTypeId{data_type->string()};
                 if (const auto* external = payload.find("external"); external != nullptr && external->is_boolean())
                     symbol.kind = external->boolean() ? core::SymbolKind::external
                                       : symbol_type->string() == "FUNCTION" ? core::SymbolKind::function

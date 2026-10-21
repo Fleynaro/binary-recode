@@ -32,6 +32,171 @@ namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
 
+namespace migration_projection_detail {
+
+/// Parses normalized hexadecimal addresses into their saved project address space.
+/// @param value Address text emitted by a migration reader, including an optional named-space prefix.
+/// @return A typed address for valid hexadecimal keys, or no value for a non-addressable external key.
+[[nodiscard]] inline std::optional<core::Address> parse_migration_address(std::string_view value) {
+    const bool opaque_ghidra_key = value.starts_with("ghidra-key:");
+    const auto marker = opaque_ghidra_key
+                            ? value.find("0x", std::string_view{"ghidra-key:"}.size())
+                            : value.rfind("0x");
+    if (marker == std::string_view::npos)
+        return std::nullopt;
+    const auto digits = value.substr(marker + 2U);
+    std::uint64_t offset{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+    if (error != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    auto space = opaque_ghidra_key ? std::string{"ghidra"} : std::string{value.substr(0U, marker)};
+    if (space.empty())
+        space = "ram";
+    if (space.ends_with(':'))
+        space.pop_back();
+    if (space.empty())
+        space = "ram";
+    return core::Address{core::AddressSpaceId{std::move(space)}, offset};
+}
+
+/// Converts one common-format migration reference into the shared bidirectional reference projection.
+/// @param payload Provider-neutral fields for exactly one directed source-to-target relation.
+/// @param entity_id Stable migration identity retained for indexed reference lookups.
+/// @return A typed relation with its source semantics, or a corruption diagnostic for malformed fields.
+[[nodiscard]] inline core::Result<core::Reference> decode_migration_reference(
+    const nlohmann::json& payload, std::string_view entity_id) {
+    if (!payload.is_object() || entity_id.empty() || !payload.contains("source_address") ||
+        !payload["source_address"].is_string() || !payload.contains("target_address") ||
+        !payload["target_address"].is_string() || !payload.contains("kind") || !payload["kind"].is_string() ||
+        !payload.contains("origin") || !payload["origin"].is_string())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration reference is missing required fields"));
+    const auto source_text = payload["source_address"].get_ref<const std::string&>();
+    const auto target_text = payload["target_address"].get_ref<const std::string&>();
+    const auto source = parse_migration_address(source_text);
+    if (!source)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid source address"));
+    static const std::map<std::string_view, core::ReferenceKind> kinds{
+        {"fallthrough", core::ReferenceKind::fallthrough},
+        {"conditional_jump", core::ReferenceKind::conditional_jump},
+        {"unconditional_jump", core::ReferenceKind::unconditional_jump},
+        {"conditional_call", core::ReferenceKind::conditional_call},
+        {"unconditional_call", core::ReferenceKind::unconditional_call},
+        {"computed_jump", core::ReferenceKind::computed_jump}, {"computed_call", core::ReferenceKind::computed_call},
+        {"data", core::ReferenceKind::data}, {"scalar", core::ReferenceKind::scalar},
+        {"stack", core::ReferenceKind::stack}, {"external", core::ReferenceKind::external},
+        {"read", core::ReferenceKind::read}, {"write", core::ReferenceKind::write},
+        {"read_write", core::ReferenceKind::read_write}, {"read_indirect", core::ReferenceKind::read_indirect},
+        {"write_indirect", core::ReferenceKind::write_indirect},
+        {"read_write_indirect", core::ReferenceKind::read_write_indirect},
+        {"parameter", core::ReferenceKind::parameter}, {"indirection", core::ReferenceKind::indirection},
+        {"call_override_unconditional", core::ReferenceKind::call_override_unconditional},
+        {"jump_override_unconditional", core::ReferenceKind::jump_override_unconditional},
+        {"callother_override_call", core::ReferenceKind::callother_override_call},
+        {"callother_override_jump", core::ReferenceKind::callother_override_jump},
+        {"thunk", core::ReferenceKind::thunk}, {"external_reference", core::ReferenceKind::external_reference},
+        {"conditional_computed_jump", core::ReferenceKind::conditional_computed_jump},
+        {"conditional_computed_call", core::ReferenceKind::conditional_computed_call},
+        {"data_indirect", core::ReferenceKind::data_indirect}};
+    static const std::map<std::string_view, core::ReferenceOrigin> origins{
+        {"default", core::ReferenceOrigin::default_origin}, {"analysis", core::ReferenceOrigin::analysis},
+        {"imported", core::ReferenceOrigin::imported}, {"user_defined", core::ReferenceOrigin::user_defined},
+        {"ai", core::ReferenceOrigin::ai}};
+    static const std::map<std::string_view, core::ReferenceLocationKind> locations{
+        {"memory", core::ReferenceLocationKind::memory},
+        {"offset_memory", core::ReferenceLocationKind::offset_memory},
+        {"shifted_memory", core::ReferenceLocationKind::shifted_memory},
+        {"stack", core::ReferenceLocationKind::stack},
+        {"register", core::ReferenceLocationKind::register_location},
+        {"external", core::ReferenceLocationKind::external}};
+    const auto kind = kinds.find(payload["kind"].get_ref<const std::string&>());
+    const auto origin = origins.find(payload["origin"].get_ref<const std::string&>());
+    if (kind == kinds.end() || origin == origins.end())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration reference has an unknown relationship kind"));
+
+    core::Reference result;
+    result.id = core::EntityId{std::string{entity_id}};
+    result.source = *source;
+    result.kind = kind->second;
+    result.origin = origin->second;
+    if (const auto item = payload.find("location_kind"); item != payload.end() && item->is_string()) {
+        const auto decoded = locations.find(item->get_ref<const std::string&>());
+        if (decoded == locations.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an unknown location kind"));
+        result.location_kind = decoded->second;
+    }
+    if (const auto target = parse_migration_address(target_text)) {
+        result.target = *target;
+    } else if (target_text.starts_with("ghidra-key:")) {
+        result.location_name = target_text;
+        result.external = true;
+        result.location_kind = core::ReferenceLocationKind::external;
+    } else {
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid target address"));
+    }
+    if (const auto item = payload.find("target_entity"); item != payload.end()) {
+        if (!item->is_string())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid target entity"));
+        result.target_entity = core::EntityId{item->get<std::string>()};
+    }
+    if (const auto item = payload.find("operand_index"); item != payload.end()) {
+        if (!item->is_number_unsigned() || item->get<std::uint64_t>() > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid operand index"));
+        result.operand_index = item->get<std::uint32_t>();
+    }
+    if (const auto item = payload.find("offset"); item != payload.end()) {
+        if (!item->is_number_integer())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid offset"));
+        result.offset = item->get<std::int64_t>();
+    }
+    if (const auto item = payload.find("shift"); item != payload.end()) {
+        if (!item->is_number_unsigned() || item->get<std::uint64_t>() > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid shift"));
+        result.shift = item->get<std::uint32_t>();
+    }
+    if (const auto item = payload.find("access"); item != payload.end()) {
+        if (!item->is_string())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid access kind"));
+        const auto& access = item->get_ref<const std::string&>();
+        if (access == "read") result.access = core::ReferenceAccess::read;
+        else if (access == "write") result.access = core::ReferenceAccess::write;
+        else if (access == "read_write") result.access = core::ReferenceAccess::read_write;
+        else if (access != "unspecified")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid access kind"));
+    }
+    const auto read_boolean = [&](std::string_view name, bool& destination) -> bool {
+        const auto item = payload.find(std::string{name});
+        if (item == payload.end())
+            return true;
+        if (!item->is_boolean())
+            return false;
+        destination = item->get<bool>();
+        return true;
+    };
+    if (!read_boolean("primary", result.primary) || !read_boolean("source_reference", result.source_reference) ||
+        !read_boolean("external", result.external) || !read_boolean("entry_point", result.entry_point))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration reference has an invalid boolean field"));
+    if (const auto item = payload.find("provenance"); item != payload.end()) {
+        if (!item->is_string())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A normalized migration reference has invalid provenance"));
+        result.provenance = item->get<std::string>();
+    }
+    return result;
+}
+
+} // namespace migration_projection_detail
 /// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
     /// Current entity index reader that hydrates selected events from authoritative history.
@@ -263,6 +428,8 @@ public:
             "kind TEXT NOT NULL,source_id TEXT NOT NULL,payload_json TEXT NOT NULL,"
             "PRIMARY KEY(project_id,event_id,kind,source_id));"
             "CREATE INDEX IF NOT EXISTS migration_entities_by_kind ON migration_entities(project_id,kind,source_id);"
+            "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON migration_entities(project_id,event_id,kind,"
+            "json_extract(payload_json,'$.model.id'));"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address TEXT NOT NULL, start_key TEXT NOT NULL, end_address TEXT NOT NULL, end_key TEXT NOT NULL, "
             "type_state INTEGER NOT NULL, type TEXT NOT NULL, display TEXT NOT NULL, value_state INTEGER NOT NULL, "
@@ -1641,6 +1808,9 @@ private:
         if (!expected_counts.is_object() || !source_metadata.is_object())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Migration event metadata must contain JSON objects"));
+        if (const auto cleared = clear_migration_reference_projection(*connection_); !cleared)
+            return std::unexpected(cleared.error());
+
 
         constexpr std::uint64_t chunk_size = 1024U * 1024U;
         constexpr std::size_t maximum_record_bytes = 16U * 1024U * 1024U;
@@ -1695,6 +1865,14 @@ private:
                 entity_values);
             if (!inserted)
                 return std::unexpected(inserted.error());
+            if (kind == "reference") {
+                auto reference = migration_projection_detail::decode_migration_reference(record["payload"], source_id);
+                if (!reference)
+                    return std::unexpected(reference.error());
+                if (const auto projected = persist_migration_reference(*connection_, event, std::move(*reference));
+                    !projected)
+                    return std::unexpected(projected.error());
+            }
             ++observed_counts[kind];
             ++entity_count;
             return {};

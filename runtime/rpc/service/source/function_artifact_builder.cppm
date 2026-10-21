@@ -253,6 +253,9 @@ public:
                 const auto global_offset = data_symbol && data_symbol->address
                                                ? data_symbol->address->offset
                                                : varnode.offset;
+                const auto* named_global_symbol = global ? named_global_symbol_for(
+                                                               context.symbols, varnode.space, global_offset)
+                                                         : nullptr;
                 std::optional<std::size_t> parameter_ordinal;
                 if (!global && artifact.signature) {
                     for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
@@ -308,6 +311,10 @@ public:
                         symbol_name = rename->second.second;
                     else if (data_symbol != nullptr)
                         symbol_name = data_symbol->name;
+                    else if (named_global_symbol != nullptr) {
+                        symbol_name = named_global_symbol->name;
+                        remember_committed_name(varnode.high_variable_name, symbol_name);
+                    }
                 } else {
                     if (const auto rename = context.variable_renames.find(*symbol_id);
                         rename != context.variable_renames.end())
@@ -714,11 +721,15 @@ public:
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
+            const auto* named_global_symbol = named_global_symbol_for(
+                context.symbols, varnode->space, global_offset);
             const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
             const auto name = rename != context.global_renames.end()
                                   ? rename->second.second
-                                  : data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name;
+                                  : data_symbol != nullptr ? data_symbol->name
+                                  : named_global_symbol != nullptr ? named_global_symbol->name
+                                                                   : varnode->high_variable_name;
             std::string type_id;
             const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
@@ -1439,6 +1450,9 @@ public:
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
+            const auto* named_global_symbol = global ? named_global_symbol_for(
+                                                           context.symbols, varnode->space, global_offset)
+                                                     : nullptr;
             std::string symbol_id;
             if (global) {
                 symbol_id = global_symbol_id(varnode->space, global_offset);
@@ -1469,6 +1483,8 @@ public:
                     symbol_name = global_rename->second.second;
                 else if (data_symbol != nullptr)
                     symbol_name = data_symbol->name;
+                else if (named_global_symbol != nullptr)
+                    symbol_name = named_global_symbol->name;
             } else if (variable_rename != context.variable_renames.end()) {
                 // A live overlay wins during the current edit; otherwise keep the committed spelling over native text.
                 symbol_name = variable_rename->second.second;
@@ -1479,7 +1495,9 @@ public:
             }
             if (global)
                 context.global_symbol_names.try_emplace(
-                    symbol_id, data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name);
+                    symbol_id, data_symbol != nullptr ? data_symbol->name
+                              : named_global_symbol != nullptr ? named_global_symbol->name
+                                                               : varnode->high_variable_name);
             else if (parameter)
                 context.parameter_symbol_names[symbol_id] = symbol_name;
             else
@@ -1578,6 +1596,38 @@ private:
             return candidate.id == type_id;
         });
         return type == data_types.end() ? nullptr : &*type;
+    }
+
+    /// Resolves an exact address-backed name when a provider saved a label but no data-type layout.
+    /// @param symbols Project symbols captured at the same revision as the function and datatype snapshots.
+    /// @param space Address-space name of the native memory varnode.
+    /// @param offset Exact address whose saved global spelling may replace a generated DAT_ fallback.
+    /// @return Best named data/label symbol at the address, or null when no global spelling was saved.
+    [[nodiscard]] static const core::Symbol* named_global_symbol_for(
+        std::span<const core::Symbol> symbols, std::string_view space, std::uint64_t offset) {
+        const core::Symbol* selected{};
+        for (const auto& symbol : symbols) {
+            if (!symbol.address || symbol.address->space.name() != space || symbol.address->offset != offset ||
+                symbol.name.empty() || (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
+                continue;
+            // A typed data identity defines storage first; primary and stronger source metadata then disambiguate aliases.
+            const auto is_better = [&] {
+                if (selected == nullptr)
+                    return true;
+                const bool candidate_is_data = symbol.kind == core::SymbolKind::data;
+                const bool selected_is_data = selected->kind == core::SymbolKind::data;
+                if (candidate_is_data != selected_is_data)
+                    return candidate_is_data;
+                if (symbol.primary != selected->primary)
+                    return symbol.primary;
+                if (symbol.source_priority != selected->source_priority)
+                    return symbol.source_priority > selected->source_priority;
+                return std::tie(symbol.name, symbol.id) < std::tie(selected->name, selected->id);
+            };
+            if (is_better())
+                selected = &symbol;
+        }
+        return selected;
     }
 
     /// Resolves an interior global reference to the most specific imported data object that contains it.
