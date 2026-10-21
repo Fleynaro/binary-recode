@@ -195,16 +195,16 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v41 while
-retaining read compatibility with schemas v2-v41. Schema v41 persists value-only resumable pointer-dependency rows,
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v42 while
+retaining read compatibility with schemas v2-v42. Schema v41 introduced value-only resumable pointer-dependency rows,
 including source membership, relation and destination handles, demanded bits, use role, context, optional current-memory
-epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Older
-schemas migrate with an empty dependency queue. `resume_pending_dependencies` accepts a positive delta-work budget and
-returns a new immutable generation; the queued rows survive snapshot round-trips and do not retain graph pointers or
-process-local graph handles. The work budget bounds processed deltas; the compact pending descriptors for already
-scheduled relations remain in the snapshot so continuation cannot silently lose a fanout when processing stops.
-Because this generation currently retains every scheduled dependency descriptor, a high-fanout model can have more
-pending rows than its work budget; a separate storage budget with a resumable adjacency cursor remains a scale follow-up.
+epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Schema
+v42 adds a deterministic outgoing-transfer ordinal so each pending source membership retains one adjacency cursor
+instead of one row for every outgoing edge. Older snapshots migrate with an empty dependency queue, while non-empty
+schema-v41 queues retain their legacy edge-per-row identity and resume semantics. `resume_pending_dependencies` accepts
+a positive delta-work budget and returns a new immutable generation; cursor rows survive snapshot round-trips and do not
+retain graph pointers or process-local graph handles. The work budget bounds processed deltas, and high-fanout queue
+storage scales with pending source memberships rather than their outgoing relation count.
 Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional

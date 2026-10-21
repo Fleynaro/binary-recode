@@ -776,12 +776,12 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     // The composed object fixture includes interprocedural pointer transfers, so at least one delta must be scheduled.
     EXPECT_TRUE(std::ranges::any_of(dependency_span->attributes, [](const recode::runtime::telemetry::Field& field) {
         const auto value = std::get_if<std::int64_t>(&field.value);
-        return field.key == "class_recovery.dependency_worklist.scheduled_count" && value && *value > 0;
+        return field.key == "class_recovery.dependency_worklist.cursor_scheduled_count" && value && *value > 0;
     })) << "The composed pointer routes should schedule contextual delta work rather than stop at their seed facts.";
     // All dependencies in this ample-budget fixture should be drained before the immutable model is published.
     EXPECT_TRUE(std::ranges::any_of(dependency_span->attributes, [](const recode::runtime::telemetry::Field& field) {
         const auto value = std::get_if<std::int64_t>(&field.value);
-        return field.key == "class_recovery.dependency_worklist.pending_count" && value && *value == 0;
+        return field.key == "class_recovery.dependency_worklist.pending_cursor_count" && value && *value == 0;
     })) << "The composed integration graph should reach a fixed point without a pending-dependency frontier.";
     // Recheck semantic field rows against exact source-operation anchors so correct-looking report offsets cannot
     // conceal a misplaced field observation or an access attributed to a different caller graph.
@@ -1022,7 +1022,7 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     })) << "An identical observed shape is not a SameType proof.";
     const auto encoded_model = service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model);
-    EXPECT_NE(encoded_model->find("\"schema\":41"), std::string::npos);
+    EXPECT_NE(encoded_model->find("\"schema\":42"), std::string::npos);
     const auto decoded_model = service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model);
     EXPECT_EQ((*decoded_model)->model_id, model.model_id);

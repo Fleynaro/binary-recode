@@ -36,17 +36,35 @@ using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::storage;
 namespace telemetry = recode::runtime::telemetry;
 
-/// Builds a pointer-adjustment chain whose final value is dereferenced to seed one supported object view.
+/// Builds a pointer-adjustment chain plus optional copy fan-out, with every loaded value contributing to the return.
 /// @param entry Stable function address used for instruction and unique-space identities.
 /// @param adjustment_count Number of exact pointer adjustments; must exceed a small work budget.
-/// @return Machine-only Low P-code function with one dereference and no source-level type metadata.
-/// @invariants Each zero-displacement adjustment preserves the same address while exposing one resumable relation.
+/// @param fanout_copy_count Number of parallel pointer copies and dereferences that stress retained adjacency state.
+/// @return Machine-only Low P-code function with no source-level type metadata.
+/// @invariants Each zero-displacement adjustment preserves the same address, and parallel copies share one source.
 [[nodiscard]] GlobalDfgFunctionInput pointer_adjustment_chain_fixture(std::uint64_t entry,
-                                                                       std::size_t adjustment_count) {
+                                                                       std::size_t adjustment_count,
+                                                                       std::size_t fanout_copy_count = 0U) {
     const std::string name{"resumable_pointer_adjustment_chain"};
     std::vector<recode::core::PcodeOp> operations;
-    operations.reserve(adjustment_count + 2U);
+    operations.reserve(adjustment_count + fanout_copy_count * 3U + 4U);
     auto source = storage("register", 0x08U, 8U);
+    const auto root_pointer = source;
+    std::optional<StorageLocation> accumulated_value;
+    for (std::size_t index = 0U; index < fanout_copy_count; ++index) {
+        const auto branch = storage("unique", entry + 0x1000U + index * 0x10U, 8U);
+        const auto loaded = storage("unique", entry + 0x1008U + index * 0x10U, 4U);
+        operations.push_back(operation(PcodeOpcode::copy, branch, {root_pointer}));
+        operations.push_back(operation(PcodeOpcode::load, loaded,
+                                       {storage("const", 1U, 8U), branch}, memory_space("ram")));
+        if (!accumulated_value) {
+            accumulated_value = loaded;
+        } else {
+            const auto sum = storage("unique", entry + 0x8000U + index * 4U, 4U);
+            operations.push_back(operation(PcodeOpcode::int_add, sum, {*accumulated_value, loaded}));
+            accumulated_value = sum;
+        }
+    }
     for (std::size_t index = 0U; index < adjustment_count; ++index) {
         const auto destination = storage("unique", entry + 0x100U + index * 8U, 8U);
         operations.push_back(operation(PcodeOpcode::int_add, destination,
@@ -56,7 +74,14 @@ namespace telemetry = recode::runtime::telemetry;
     const auto loaded = storage("unique", entry + 0x100U + adjustment_count * 8U, 4U);
     operations.push_back(operation(PcodeOpcode::load, loaded,
                                    {storage("const", 1U, 8U), source}, memory_space("ram")));
-    operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {loaded}));
+    if (accumulated_value) {
+        const auto sum = storage("unique", entry + 0x9000U, 4U);
+        operations.push_back(operation(PcodeOpcode::int_add, sum, {*accumulated_value, loaded}));
+        accumulated_value = sum;
+    } else {
+        accumulated_value = loaded;
+    }
+    operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {*accumulated_value}));
     auto input = function_input(name, "ram", entry, {
         instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(operations), return_flow()),
     });
@@ -110,6 +135,22 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << "points_to=" << partial.points_to_facts.size() << ", relations=" << partial.relations.size()
         << ", type_evidence=" << partial.type_evidence.size() << ", frontiers=" << partial.frontiers.size();
     ASSERT_FALSE(partial.pending_dependency_session_identity.empty());
+    ASSERT_FALSE(partial.pending_dependencies.empty());
+    EXPECT_TRUE(std::ranges::all_of(partial.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+        return dependency.transfer_ordinal.has_value();
+    })) << "Newly built snapshots must store adjacency cursors, not one retained row per outgoing relation.";
+    EXPECT_LE(partial.pending_dependencies.size(), partial.points_to_facts.size())
+        << "A current-generation cursor worklist must retain at most one row for each source membership.";
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                        SemanticEvidenceStrength, bool, std::optional<std::int64_t>>> queued_source_memberships;
+    for (const auto& dependency : partial.pending_dependencies) {
+        EXPECT_TRUE(queued_source_memberships.emplace(
+            dependency.source_pointer_occurrence, dependency.source_region_id,
+            dependency.source_target_object_group, dependency.source_context_id,
+            dependency.source_strength, dependency.source_target_set_open,
+            dependency.source_byte_displacement).second)
+            << "High fan-out must advance a source membership with one cursor rather than duplicate rows.";
+    }
     EXPECT_FALSE(partial.complete);
     EXPECT_TRUE(std::ranges::any_of(partial.frontiers, [](const SemanticFrontier& frontier) {
         return frontier.reason == "points_to_propagation_budget";
@@ -119,7 +160,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":41"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":42"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->pending_dependencies, partial.pending_dependencies);
@@ -180,6 +221,99 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
                           std::get<std::int64_t>(attribute.value) > 0;
                });
     })) << "Every resumable delta pass must expose its bounded processed-work count.";
+}
+
+/// Verifies that one pointer with many exact-copy consumers retains only a resumable adjacency cursor.
+/// Large fan-out is important because edge-per-work-item snapshots grow with relation count even when the number of
+/// independently known pointer memberships stays small; every branch is still required to inherit the region.
+TEST(ProgramSemanticModelDependencyResume, HighFanoutUsesOneCursorPerSourceMembership) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x91B000U;
+    constexpr std::size_t adjustment_count = 8U;
+    constexpr std::size_t fanout_copy_count = 48U;
+    auto input = pointer_adjustment_chain_fixture(entry, adjustment_count, fanout_copy_count);
+    const auto profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    input.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_work_items = 60U;
+    policy.allow_partial_results = true;
+    const auto partial_result = semantic_service->build(*global_dfg, "pointer-high-fanout-resume-v1", policy);
+    ASSERT_TRUE(partial_result) << partial_result.error().message;
+    const auto& partial = **partial_result;
+    ASSERT_FALSE(partial.pending_dependencies.empty())
+        << "The bounded build budget should leave a resumable cursor in this high-fan-out fixture.";
+    ASSERT_TRUE(std::ranges::all_of(partial.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+        return dependency.transfer_ordinal.has_value();
+    }));
+    EXPECT_LE(partial.pending_dependencies.size(), partial.points_to_facts.size());
+
+    const auto function = std::ranges::find(partial.functions, input.function.key,
+                                            &SemanticFunctionManifest::function);
+    ASSERT_NE(function, partial.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(function - partial.functions.begin());
+    const auto& local_graph = **graph;
+    const auto root_value = std::ranges::find_if(local_graph.values, [](const GlobalDfgValue& candidate) {
+        return candidate.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+    });
+    ASSERT_NE(root_value, local_graph.values.end());
+    const auto root_occurrence = occurrence_for_value(partial, function_index, root_value->id);
+    ASSERT_TRUE(root_occurrence);
+    const auto root_copy_relations = std::ranges::count_if(
+        partial.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   (relation.source_occurrence == *root_occurrence ||
+                    relation.destination_occurrence == *root_occurrence);
+        });
+    EXPECT_GE(root_copy_relations, fanout_copy_count)
+        << "The fixture must retain one exact-bit relation for each parallel pointer copy.";
+    const auto pending_root_cursors = std::ranges::count_if(
+        partial.pending_dependencies, [&](const SemanticPendingDependency& dependency) {
+            return dependency.source_pointer_occurrence == *root_occurrence;
+        });
+    EXPECT_LE(pending_root_cursors, 1)
+        << "The source pointer must have at most one cursor regardless of its outgoing exact-copy fan-out.";
+
+    const auto encoded = semantic_service->encode_snapshot(partial);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->pending_dependencies, partial.pending_dependencies);
+
+    auto current = *decoded;
+    for (std::size_t pass = 0U; !current->pending_dependencies.empty() && pass < 256U; ++pass) {
+        const auto resumed = semantic_service->resume_pending_dependencies(*current, 32U);
+        ASSERT_TRUE(resumed) << resumed.error().message;
+        current = *resumed;
+        EXPECT_LE(current->pending_dependencies.size(), current->points_to_facts.size());
+    }
+    ASSERT_TRUE(current->pending_dependencies.empty())
+        << "Advancing compact cursors must eventually drain all exact-copy branches.";
+    for (std::size_t index = 0U; index < fanout_copy_count; ++index) {
+        const auto branch = std::ranges::find_if(local_graph.values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == std::optional<StorageLocation>{
+                storage("unique", entry + 0x1000U + index * 0x10U, 8U)};
+        });
+        ASSERT_NE(branch, local_graph.values.end());
+        const auto branch_occurrence = occurrence_for_value(*current, function_index, branch->id);
+        ASSERT_TRUE(branch_occurrence);
+        EXPECT_TRUE(std::ranges::any_of(current->points_to_facts, [&](const SemanticPointsToFact& fact) {
+            return fact.pointer_occurrence == *branch_occurrence;
+        })) << "Branch " << index << " must inherit the source's object region after cursor drainage.";
+    }
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.resume_pending_dependencies" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.resume.cursor_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value);
+               });
+    })) << "Resume telemetry must report the number of retained cursor rows.";
 }
 
 } // namespace recode::services::class_recovery::dependency_resume_tests

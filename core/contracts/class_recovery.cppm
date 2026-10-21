@@ -1072,6 +1072,9 @@ struct SemanticPendingDependency final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Memory-state fact that defines this transfer's event epoch, when a memory relation has one.
     std::optional<std::uint32_t> memory_epoch_fact_index;
+    /// Zero-based position in this source membership's deterministic outgoing-transfer list. A present ordinal marks
+    /// the compact cursor format; absence preserves legacy snapshots that stored one row per relation.
+    std::optional<std::uint64_t> transfer_ordinal;
 
     /// Compares the complete persisted dependency key used for identity and snapshot round-trips.
     friend bool operator==(const SemanticPendingDependency&, const SemanticPendingDependency&) = default;

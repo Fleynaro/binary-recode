@@ -1403,7 +1403,7 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianScatteredReadAndWriteRange
 
     const auto encoded = class_recovery->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":41"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":42"), std::string::npos);
     const auto decoded = class_recovery->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*decoded)->fields, [&](const SemanticFieldObservation& field) {

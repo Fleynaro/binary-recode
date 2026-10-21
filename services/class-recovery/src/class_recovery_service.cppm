@@ -1662,6 +1662,8 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         std::optional<std::uint32_t> memory_epoch_fact_index;
         /// Pinned query environment; the caller retains this string for the full worklist lifetime.
         std::string_view session_identity;
+        /// Next outgoing-transfer position for this source membership, avoiding one retained row per edge.
+        std::uint64_t transfer_ordinal{};
 
         /// Compares every scheduling axis so unrelated demand, context, epoch, or session cannot share work.
         bool operator==(const PointerTransferDependency&) const = default;
@@ -1726,21 +1728,25 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
                 PointerTransfer{relation.source_occurrence, relation_index});
     }
     std::deque<PointerTransferDependency> pending_pointer_dependencies;
-    std::uint64_t scheduled_dependency_count{};
+    std::uint64_t scheduled_cursor_count{};
     bool propagation_budget_exhausted{};
-    /// Schedules one newly inserted fact against the exact outgoing relations that can consume it.
-    /// @param source_fact_index Index of a semantic points-to row that has not yet supplied its transfer deltas.
-    /// @return No value; appends contextual dependency keys to the pending delta queue.
-    /// @sideeffects New points-to facts enqueue every outgoing relation in stable source/relation order. The work
-    ///             budget limits processing rather than scheduling so every deferred dependency stays resumable.
-    const auto schedule_source_fact = [&](std::size_t source_fact_index) {
+    /// Schedules the next context-compatible outgoing relation for one points-to membership.
+    /// @param source_fact_index Index of the membership whose relation cursor is being scheduled.
+    /// @param first_transfer_ordinal First deterministic adjacency position to consider, inclusive.
+    /// @return No value; appends at most one compact cursor row to the pending delta queue.
+    /// @sideeffects The queue stores O(points-to memberships) rows even when one pointer has high fan-out; each
+    ///             processed cursor advances to the next compatible relation while the work budget stays exact.
+    const auto schedule_next_source_transfer = [&](std::size_t source_fact_index,
+                                                   std::uint64_t first_transfer_ordinal) {
         if (source_fact_index >= model.points_to_facts.size())
             return;
         const auto& source_fact = model.points_to_facts[source_fact_index];
         const auto outgoing = transfers_by_source.find(source_fact.pointer_occurrence);
         if (outgoing == transfers_by_source.end())
             return;
-        for (const auto& transfer : outgoing->second) {
+        for (auto ordinal = first_transfer_ordinal;
+             ordinal < static_cast<std::uint64_t>(outgoing->second.size()); ++ordinal) {
+            const auto& transfer = outgoing->second[static_cast<std::size_t>(ordinal)];
             const auto& relation = model.relations[transfer.relation_index];
             // A known incompatible context cannot consume this source fact; keep it as a separate alternative.
             if (source_fact.context_id != no_context && relation.context_id != no_context &&
@@ -1764,16 +1770,17 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             PointerTransferDependency dependency{
                 source_fact_index, transfer.relation_index, transfer.destination, relation.source_bits,
                 role_for_transfer(relation), context, memory_event_occurrence, memory_epoch_fact_index,
-                session_identity};
+                session_identity, ordinal};
             pending_pointer_dependencies.push_back(std::move(dependency));
-            ++scheduled_dependency_count;
+            ++scheduled_cursor_count;
+            return;
         }
     };
 
     // Initial facts seed the same delta queue that later facts use; newly derived support is never handled by a
     // separate recursive traversal. Each fact row is visited once because add_points_to reports only new rows.
     for (std::size_t source_fact_index = 0U; source_fact_index < model.points_to_facts.size(); ++source_fact_index) {
-        schedule_source_fact(source_fact_index);
+        schedule_next_source_transfer(source_fact_index, 0U);
     }
     std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
                         SemanticEvidenceStrength, std::optional<std::int64_t>, bool>> visited_transfers;
@@ -1792,6 +1799,10 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         ++propagation_work;
         // Copy the row before add_points_to can grow the backing vector and invalidate references into it.
         const auto source_fact = model.points_to_facts[dependency.source_fact_index];
+        // Advance this membership's cursor before deriving a new fact, so a duplicate or overflowing edge cannot
+        // strand the remaining high-fan-out relations behind an early continue.
+        if (dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
+            schedule_next_source_transfer(dependency.source_fact_index, dependency.transfer_ordinal + 1U);
         const auto& relation = model.relations[dependency.relation_index];
         const auto context = dependency.context_id;
         const PointerTransfer transfer{dependency.destination_occurrence, dependency.relation_index};
@@ -1830,7 +1841,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             source_fact.target_set_open || relation.strength != SemanticEvidenceStrength::must,
             byte_displacement};
         if (add_points_to(propagated))
-            schedule_source_fact(model.points_to_facts.size() - 1U);
+            schedule_next_source_transfer(model.points_to_facts.size() - 1U, 0U);
     }
     const auto propagation_incomplete = propagation_budget_exhausted;
     const bool model_was_complete_before_pointer_budget = model.complete;
@@ -1848,7 +1859,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
                     source_fact.context_id, source_fact.strength, source_fact.target_set_open,
                     source_fact.byte_displacement, dependency.relation_index, dependency.destination_occurrence,
                     dependency.bit_demand, dependency.role, dependency.context_id,
-                    dependency.memory_epoch_fact_index});
+                    dependency.memory_epoch_fact_index, dependency.transfer_ordinal});
             }
             // A later drain may restore completeness only when this queue was the sole known blocker.
             model.pending_dependency_drain_restores_completeness = model_was_complete_before_pointer_budget &&
@@ -1858,13 +1869,14 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         }
         model.frontiers.push_back(SemanticFrontier{
             "points_to_propagation_budget", std::nullopt, std::nullopt,
-            "The bounded inclusion work budget stopped dependency scheduling or processing with " +
+            "The bounded inclusion work budget stopped processing with " +
                 std::to_string(pending_pointer_dependencies.size()) +
-                " contextual pointer dependencies queued; additional relations may remain unscheduled."});
+                " contextual pointer cursors queued; each cursor retains the next outgoing relation and any later "
+                "compatible relations remain reachable by resuming it."});
         telemetry::log_required(
             telemetry::Severity::warning, "class_recovery", "Pointer inclusion worklist reached its budget",
-            std::array{telemetry::Field{"processed_dependency_count", static_cast<std::int64_t>(propagation_work)},
-                       telemetry::Field{"pending_dependency_count",
+            std::array{telemetry::Field{"processed_cursor_count", static_cast<std::int64_t>(propagation_work)},
+                       telemetry::Field{"pending_cursor_count",
                                         static_cast<std::int64_t>(pending_pointer_dependencies.size())},
                        telemetry::Field{"analysis_session_present", !session_identity.empty()}});
     }
@@ -1975,13 +1987,13 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     });
     model.escape_facts.erase(std::unique(model.escape_facts.begin(), model.escape_facts.end()),
                              model.escape_facts.end());
-    span.attribute("class_recovery.dependency_worklist.scheduled_count",
+    span.attribute("class_recovery.dependency_worklist.cursor_scheduled_count",
                    static_cast<std::int64_t>(std::min<std::uint64_t>(
-                       scheduled_dependency_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-    span.attribute("class_recovery.dependency_worklist.processed_count",
+                       scheduled_cursor_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+    span.attribute("class_recovery.dependency_worklist.cursor_processed_count",
                    static_cast<std::int64_t>(std::min<std::uint64_t>(
                        propagation_work, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-    span.attribute("class_recovery.dependency_worklist.pending_count",
+    span.attribute("class_recovery.dependency_worklist.pending_cursor_count",
                    static_cast<std::int64_t>(std::min<std::size_t>(
                        pending_pointer_dependencies.size(),
                        static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
@@ -2146,6 +2158,10 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
     const bool has_resumable_dependencies = !model.pending_dependencies.empty();
+    const bool has_cursor_dependencies = std::ranges::any_of(
+        model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+            return dependency.transfer_ordinal.has_value();
+        });
     const bool uses_fragmented_memory_state_rules =
         model.rule_set_version == "program-semantic-model.rules.v28";
     const bool has_interprocedural_guard_projection_contract =
@@ -2177,7 +2193,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_resumable_dependencies
+    identity.component(has_cursor_dependencies
+                           ? "recode.program_semantic_model.identity.v25"
+                       : has_resumable_dependencies
                            ? "recode.program_semantic_model.identity.v24"
                        : uses_fragmented_memory_state_rules
                            ? "recode.program_semantic_model.identity.v23"
@@ -2591,7 +2609,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             }
         }
         if (has_resumable_dependencies) {
-            identity.component("pending-pointer-dependencies.v1");
+            identity.component(has_cursor_dependencies ? "pending-pointer-dependencies.v2"
+                                                       : "pending-pointer-dependencies.v1");
             identity.component(model.pending_dependency_session_identity);
             identity.integer(model.pending_dependency_drain_restores_completeness);
             identity.integer(model.pending_dependencies.size());
@@ -2617,6 +2636,11 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                 identity.integer(dependency.context_id);
                 identity.integer(dependency.memory_epoch_fact_index
                                      ? static_cast<std::uint64_t>(*dependency.memory_epoch_fact_index) + 1U : 0U);
+                if (has_cursor_dependencies) {
+                    identity.integer(dependency.transfer_ordinal.has_value());
+                    if (dependency.transfer_ordinal)
+                        identity.integer(*dependency.transfer_ordinal);
+                }
             }
         }
         identity.integer(model.escape_facts.size());
@@ -13376,6 +13400,16 @@ public:
         };
         span.attribute("class_recovery.resume.input_pending_count",
                        telemetry_count(static_cast<std::uint64_t>(partial_model.pending_dependencies.size())));
+        span.attribute("class_recovery.resume.input_cursor_count",
+                       telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
+                           partial_model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+                               return dependency.transfer_ordinal.has_value();
+                           }))));
+        span.attribute("class_recovery.resume.input_legacy_edge_count",
+                       telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
+                           partial_model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+                               return !dependency.transfer_ordinal.has_value();
+                           }))));
         span.attribute("class_recovery.resume.additional_work_items",
                        telemetry_count(additional_work_items));
         span.attribute("class_recovery.resume.session_identity_present",
@@ -13421,6 +13455,8 @@ public:
                 (dependency.context_id != no_context && dependency.context_id >= partial_model.contexts.size()) ||
                 (dependency.memory_epoch_fact_index &&
                  *dependency.memory_epoch_fact_index >= partial_model.memory_state_facts.size()) ||
+                (dependency.source_context_id != no_context && dependency.context_id != no_context &&
+                 dependency.source_context_id != dependency.context_id) ||
                 std::to_underlying(dependency.source_strength) >
                     std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 std::to_underlying(dependency.role) > std::to_underlying(SemanticUseRole::callback_event) ||
@@ -13584,6 +13620,39 @@ public:
                     PointerTransfer{relation.source_occurrence, relation_index});
         }
 
+        /// Ensures each compact cursor identifies exactly one edge and cannot be duplicated for the same membership.
+        /// @param dependency Persisted cursor row from this immutable generation.
+        /// @return True when the ordinal resolves to its stored relation and is the sole cursor for that membership.
+        std::set<PointsToKey> cursor_memberships;
+        const auto pending_cursor_is_valid = [&](const SemanticPendingDependency& dependency) {
+            if (!dependency.transfer_ordinal)
+                return true;
+            const auto outgoing = transfers_by_source.find(dependency.source_pointer_occurrence);
+            if (outgoing == transfers_by_source.end() ||
+                *dependency.transfer_ordinal >= static_cast<std::uint64_t>(outgoing->second.size()))
+                return false;
+            const auto& transfer = outgoing->second[static_cast<std::size_t>(*dependency.transfer_ordinal)];
+            if (transfer.relation_index != dependency.relation_index ||
+                transfer.destination != dependency.destination_occurrence)
+                return false;
+            return cursor_memberships.insert(membership_key(
+                dependency.source_pointer_occurrence, dependency.source_region_id,
+                dependency.source_target_object_group, dependency.source_context_id,
+                dependency.source_strength, dependency.source_target_set_open,
+                dependency.source_byte_displacement)).second;
+        };
+        if (std::ranges::any_of(resumed->pending_dependencies,
+                                [&](const SemanticPendingDependency& dependency) {
+                                    return !pending_cursor_is_valid(dependency);
+                                })) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Pending transfer cursor does not match its deterministic adjacency row");
+            span.fail(error, "validate_pending_cursor");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_pending_cursor", error);
+            return std::unexpected(error);
+        }
+
         /// Selects the most specific machine role represented by one relation category.
         /// @param relation Directed relation that will be placed on the worklist.
         /// @return Role preventing unlike interpretations of one value from sharing a dependency key.
@@ -13627,12 +13696,13 @@ public:
             return true;
         };
 
-        /// Creates a durable transfer row and binds a memory relation to its exact state event when available.
+        /// Creates a durable cursor row and binds a memory relation to its exact state event when available.
         /// @param source_fact Newly discovered pointer membership that can flow to another value.
         /// @param transfer Directed source-to-destination relation selected from the adjacency map.
+        /// @param ordinal Deterministic adjacency position that identifies the next edge to process.
         /// @return Context-, role-, range-, session-, and memory-epoch-qualified pending dependency.
         const auto make_dependency = [&](const SemanticPointsToFact& source_fact,
-                                         const PointerTransfer& transfer) {
+                                         const PointerTransfer& transfer, std::uint64_t ordinal) {
             const auto& relation = resumed->relations[transfer.relation_index];
             const auto context = source_fact.context_id == std::numeric_limits<std::uint32_t>::max()
                                     ? relation.context_id : source_fact.context_id;
@@ -13654,7 +13724,33 @@ public:
                 source_fact.pointer_occurrence, source_fact.region_id, source_fact.target_object_group,
                 source_fact.context_id, source_fact.strength, source_fact.target_set_open,
                 source_fact.byte_displacement, transfer.relation_index, transfer.destination,
-                relation.source_bits, role_for_transfer(relation), context, memory_epoch};
+                relation.source_bits, role_for_transfer(relation), context, memory_epoch, ordinal};
+        };
+
+        /// Enqueues one next compatible adjacency edge while retaining only a single cursor per membership.
+        /// @param source_fact_index Points-to fact row that owns this cursor.
+        /// @param first_ordinal First adjacency position to consider, inclusive.
+        /// @return No value; appends at most one transfer cursor.
+        /// @sideeffects Context-incompatible alternatives are skipped without producing a work item.
+        const auto schedule_next_source_transfer = [&](std::size_t source_fact_index,
+                                                       std::uint64_t first_ordinal) {
+            if (source_fact_index >= resumed->points_to_facts.size())
+                return;
+            const auto& source_fact = resumed->points_to_facts[source_fact_index];
+            const auto outgoing = transfers_by_source.find(source_fact.pointer_occurrence);
+            if (outgoing == transfers_by_source.end())
+                return;
+            constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+            for (auto ordinal = first_ordinal;
+                 ordinal < static_cast<std::uint64_t>(outgoing->second.size()); ++ordinal) {
+                const auto& transfer = outgoing->second[static_cast<std::size_t>(ordinal)];
+                const auto& relation = resumed->relations[transfer.relation_index];
+                if (source_fact.context_id != no_context && relation.context_id != no_context &&
+                    source_fact.context_id != relation.context_id)
+                    continue;
+                pending.push_back(make_dependency(source_fact, transfer, ordinal));
+                return;
+            }
         };
 
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
@@ -13680,6 +13776,10 @@ public:
                 return std::unexpected(error);
             }
             const auto source_fact = resumed->points_to_facts[source_index->second];
+            // Advance cursor work even when this edge derives a duplicate or hits the explicit coordinate frontier.
+            if (dependency.transfer_ordinal &&
+                *dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
+                schedule_next_source_transfer(source_index->second, *dependency.transfer_ordinal + 1U);
             const auto& relation = resumed->relations[dependency.relation_index];
             auto displacement = source_fact.byte_displacement;
             if (relation.kind == SemanticRelationKind::address_expression && displacement) {
@@ -13723,18 +13823,7 @@ public:
             const auto destination_index = points_to_indexes.at(membership_key(
                 dependency.destination_occurrence, source_fact.region_id, source_fact.target_object_group,
                 context, strength, target_set_open, displacement));
-            const auto outgoing = transfers_by_source.find(dependency.destination_occurrence);
-            if (outgoing == transfers_by_source.end())
-                continue;
-            const auto& propagated_fact = resumed->points_to_facts[destination_index];
-            for (const auto& transfer : outgoing->second) {
-                const auto& next_relation = resumed->relations[transfer.relation_index];
-                if (propagated_fact.context_id != std::numeric_limits<std::uint32_t>::max() &&
-                    next_relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
-                    propagated_fact.context_id != next_relation.context_id)
-                    continue;
-                pending.push_back(make_dependency(propagated_fact, transfer));
-            }
+            schedule_next_source_transfer(destination_index, 0U);
         }
 
         // New memberships may widen an existing escape sink, but never remove its earlier conservative alternative.
@@ -13800,6 +13889,11 @@ public:
         span.attribute("class_recovery.resume.processed_count", telemetry_count(processed_count));
         span.attribute("class_recovery.resume.pending_count",
                        telemetry_count(static_cast<std::uint64_t>(resumed->pending_dependencies.size())));
+        span.attribute("class_recovery.resume.cursor_count",
+                       telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
+                           resumed->pending_dependencies, [](const SemanticPendingDependency& dependency) {
+                               return dependency.transfer_ordinal.has_value();
+                           }))));
         span.attribute("class_recovery.resume.points_to_fact_count",
                        telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size())));
         span.attribute("class_recovery.resume.complete", resumed->complete);

@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 41U},
+    Json root{{"schema", 42U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -900,7 +900,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                             {"role", std::to_underlying(dependency.role)},
                                             {"context", dependency.context_id},
                                             {"memory_epoch_fact", dependency.memory_epoch_fact_index
-                                                 ? Json(*dependency.memory_epoch_fact_index) : Json(nullptr)}});
+                                                 ? Json(*dependency.memory_epoch_fact_index) : Json(nullptr)},
+                                            {"transfer_ordinal", dependency.transfer_ordinal
+                                                 ? Json(*dependency.transfer_ordinal) : Json(nullptr)}});
 
     auto& escape_facts = root["escape_facts"] = Json::array();
     for (const auto& fact : model.escape_facts)
@@ -2579,7 +2581,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
                                   root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
-                                  root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U))
+                                  root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
+                                  root.value("schema", 0U) != 42U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -3258,6 +3261,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     std::optional<std::int64_t> displacement;
                     if (!row.at("source_byte_displacement").is_null())
                         displacement = row.at("source_byte_displacement").get<std::int64_t>();
+                    std::optional<std::uint64_t> transfer_ordinal;
+                    if (schema >= 42U && !row.contains("transfer_ordinal"))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Schema-v42 pending dependency is missing its transfer cursor ordinal"));
+                    if (row.contains("transfer_ordinal") && !row.at("transfer_ordinal").is_null())
+                        transfer_ordinal = row.at("transfer_ordinal").get<std::uint64_t>();
                     model.pending_dependencies.push_back(SemanticPendingDependency{
                         row.at("source_pointer").get<std::uint32_t>(),
                         row.at("source_region").get<std::uint32_t>(), *target_group,
@@ -3267,7 +3277,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         row.at("relation").get<std::uint32_t>(),
                         row.at("destination").get<std::uint32_t>(), bit_demand,
                         static_cast<SemanticUseRole>(role), row.at("context").get<std::uint32_t>(),
-                        *memory_epoch});
+                        *memory_epoch, transfer_ordinal});
                 }
             }
             for (const auto& row : root.at("escape_facts")) {

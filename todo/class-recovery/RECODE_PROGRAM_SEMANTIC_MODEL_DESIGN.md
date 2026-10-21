@@ -1461,13 +1461,17 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.
 - [x] Persist canonical fact rows for exact range/whole-value relations, computed dependencies, and explicit machine-use roles.
 - [x] Expose stable paged node lookup for known, unknown, and interior value occurrences.
-- [ ] Add an explicit resumable pending-dependency worklist whose keys include bit demand, role, context, memory epoch,
-  and session; frontiers currently explain unresolved work but do not schedule a later delta pass.
+- [x] Add an explicit resumable pending-dependency worklist whose keys include bit demand, role, context, memory epoch,
+  and session; serialize source memberships and resume bounded deltas without graph-body leases.
+- [x] Bound retained pointer-inclusion work by keeping one deterministic outgoing-relation cursor per source membership,
+  while preserving one-edge-at-a-time work accounting and snapshot identity.
+- [ ] Extend resumable work beyond pointer inclusion to other dependency families that can be safely reconstructed.
+- [ ] Qualify mutable-memory continuation with an explicit whole-program memory-state epoch identity.
 
 **Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass. The
-role contract, same-width CAST exact-bit relation, and schema-v27 persistence passed focused Class Recovery tests and
-Mermaid report validation. The overall gate remains open until the pending-dependency worklist is implemented or the
-design is deliberately revised with equivalent tested behavior.
+role contract, same-width CAST exact-bit relation, schema-v27 persistence, and bounded resumable pointer worklist pass
+focused Class Recovery tests and Mermaid report validation. Overall P3 remains open for additional resumable
+dependency families and an explicit whole-program memory-state epoch contract.
 
 2026-10-18 continuation: Added `SemanticUseRole` and durable `SemanticUseObservation` rows for local operands,
 LOAD/STORE address and contents, call targets, control-flow operands, and relation-backed call arguments, returns,
@@ -1501,10 +1505,19 @@ identity. `resume_pending_dependencies` validates the immutable generation and e
 bounded delta, adds newly discovered outgoing dependencies, rebuilds query postings, and returns a new model generation.
 The v41 snapshot round-trip and a 24-step pointer-adjustment integration test cover repeated resumes, zero-budget and
 stale-digest rejection, completeness restoration, and resume-span counters. Snapshot and identity compatibility tests,
-all 161 Class Recovery GoogleTests, and Mermaid report validation pass in VERIFY mode. The processing budget currently
-does not cap queue storage: every scheduled compact descriptor is retained to avoid losing high-fanout work. P3 remains
-open for a bounded-retention adjacency cursor, resumable dependency families beyond pointer inclusion, and explicit
-whole-program memory-state epoch keys.
+all 161 Class Recovery GoogleTests, and Mermaid report validation pass in VERIFY mode. At that checkpoint the processing
+budget did not cap queue storage; schema v42 and the cursor continuation below address that scale gap.
+
+2026-10-21 continuation: Schema v42 persists an optional deterministic transfer ordinal in each pending dependency.
+New builds and resumed generations retain one cursor per source points-to membership; each bounded work item consumes
+one context-compatible relation and advances that cursor, so high fan-out no longer retains one pending row per edge.
+Non-empty schema-v41 queues decode as legacy edge rows and retain their v24 identity contract; new cursor queues use
+identity v25. Cursor ordinals are checked against the reconstructed deterministic adjacency before any relation is
+dereferenced. A 48-branch COPY/LOAD integration fixture checks high fan-out, unique cursor membership, snapshot
+round-trip, bounded fixed-point draining, and points-to propagation to every branch; the 24-step chain regression
+continues to check stale/zero-budget failures, completeness restoration, and telemetry. The focused two-test filter and
+Mermaid validation pass. P3 remains open only for resumable dependency families beyond pointer inclusion and an explicit
+whole-program memory-state epoch identity.
 ### P4 — Context and symbolic memory
 
 - [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.
