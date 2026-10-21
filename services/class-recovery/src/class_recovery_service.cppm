@@ -43,9 +43,9 @@ struct PreservedCallEffectInput final {
     SemanticEvidenceStrength certainty{SemanticEvidenceStrength::unknown};
 };
 
-/// Holds one graph body only for the duration of the current whole-program staging build.
+/// Holds the compact machine facts that cross Class Recovery analysis stages without pinning a Global DFG body.
 struct FunctionWork final {
-    /// Shared immutable graph leased from the authoritative Global DFG inventory.
+    /// Detached projection containing only graph facts consumed by later Class Recovery stages.
     std::shared_ptr<const GlobalDfgLocalGraph> graph;
     /// Dense position assigned after deterministic function ordering.
     std::uint32_t function_index{};
@@ -76,6 +76,36 @@ struct FunctionWork final {
     /// Pre-call candidates and their original certainty for ABI-preserved stack-pointer effects.
     std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
 };
+
+/// Copies the selected graph facts used by Class Recovery and omits Global DFG indexes and traversal accelerators.
+/// The returned projection is detached from the source body so a caller can release its move-only graph lease as soon
+/// as source identity and local evidence have been indexed. Canonical operations, values, memory facts, and CFG facts
+/// remain available to existing analysis stages; Global DFG-owned query indexes and dominance accelerators are
+/// intentionally not retained.
+/// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
+/// @return Shared immutable Class Recovery projection with no ownership edge back to the Global DFG body.
+[[nodiscard]] std::shared_ptr<const GlobalDfgLocalGraph> make_function_work_graph_projection(
+    const GlobalDfgLocalGraph& source) {
+    auto projection = std::make_shared<GlobalDfgLocalGraph>();
+    projection->function = source.function;
+    projection->graph_version = source.graph_version;
+    projection->schema_version = source.schema_version;
+    projection->source_body_manifest = source.source_body_manifest;
+    projection->blocks = source.blocks;
+    projection->cfg_edges = source.cfg_edges;
+    projection->operations = source.operations;
+    projection->values = source.values;
+    projection->memory_accesses = source.memory_accesses;
+    projection->call_boundaries = source.call_boundaries;
+    projection->local_input_reads = source.local_input_reads;
+    projection->effect_profile = source.effect_profile;
+    projection->calling_convention_profile = source.calling_convention_profile;
+    projection->memory_big_endian = source.memory_big_endian;
+    projection->operation_guards = source.operation_guards;
+    projection->cfg_incomplete = source.cfg_incomplete;
+    projection->post_dominance_complete = source.post_dominance_complete;
+    return projection;
+}
 
 /// Pins dense function indexes and stable local IDs selected by one validated opaque-callback contract.
 /// Stable coordinates avoid retaining pointers into either the function-work vector or graph-owned vectors.
@@ -749,10 +779,42 @@ struct SemanticUseObservationBuildResult final {
     SemanticUseObservationBuildResult result;
     model.pending_use_observation_relation_index.reset();
     model.pending_use_observation_drain_restores_completeness = false;
-    std::vector<const FunctionWork*> function_work(model.functions.size());
-    for (const auto& item : work)
-        if (item.function_index < function_work.size())
-            function_work[item.function_index] = &item;
+    // Resolve the two value details needed by this pass into dense occurrence-indexed arrays. The existing local-ID
+    // map in FunctionWork is sufficient for one linear value scan, so no second per-value hash index is retained.
+    std::vector<std::uint32_t> value_width_by_occurrence(model.occurrences.size());
+    std::vector<std::optional<std::uint32_t>> abi_argument_by_occurrence(model.occurrences.size());
+    for (const auto& item : work) {
+        if (!item.graph)
+            continue;
+        for (const auto& value : item.graph->values) {
+            const auto occurrence = item.value_occurrences.find(value.id);
+            if (occurrence == item.value_occurrences.end() || occurrence->second >= model.occurrences.size())
+                continue;
+            const auto occurrence_index = occurrence->second;
+            const auto& occurrence_record = model.occurrences[occurrence_index];
+            if (occurrence_record.function_index != item.function_index ||
+                occurrence_record.kind != SemanticNodeKind::value || occurrence_record.local_id != value.id)
+                continue;
+            if (value.storage && value.storage->size <= std::numeric_limits<std::uint32_t>::max() / 8U)
+                value_width_by_occurrence[occurrence_index] =
+                    static_cast<std::uint32_t>(value.storage->size * 8U);
+            if (!value.storage || !item.graph->calling_convention_profile)
+                continue;
+            std::optional<std::uint32_t> ordinal;
+            bool ambiguous{};
+            for (const auto& slot : item.graph->calling_convention_profile->argument_register_slots) {
+                if (slot.storage != *value.storage)
+                    continue;
+                if (ordinal && *ordinal != slot.ordinal) {
+                    ambiguous = true;
+                    break;
+                }
+                ordinal = slot.ordinal;
+            }
+            if (!ambiguous)
+                abi_argument_by_occurrence[occurrence_index] = ordinal;
+        }
+    }
 
     /// Polls only at deterministic batch boundaries so each callback runs outside a Global DFG query's lock scope.
     /// @param stage Stable stage name recorded if the caller requests cancellation.
@@ -768,48 +830,16 @@ struct SemanticUseObservationBuildResult final {
     /// @param occurrence Dense source occurrence to resolve through its function-local value directory.
     /// @return Width in bits, or zero when the source graph does not expose a bounded storage range.
     const auto value_width = [&](std::uint32_t occurrence) -> std::uint32_t {
-        if (occurrence >= model.occurrences.size())
-            return 0U;
-        const auto& source = model.occurrences[occurrence];
-        if (source.kind != SemanticNodeKind::value || source.function_index >= function_work.size() ||
-            !function_work[source.function_index])
-            return 0U;
-        const auto& graph = *function_work[source.function_index]->graph;
-        const auto value_position = graph.value_index.find(source.local_id);
-        if (value_position == graph.value_index.end() || value_position->second >= graph.values.size())
-            return 0U;
-        const auto& value = graph.values[value_position->second];
-        if (!value.storage || value.storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
-            return 0U;
-        return static_cast<std::uint32_t>(value.storage->size * 8U);
+        return occurrence < value_width_by_occurrence.size() ? value_width_by_occurrence[occurrence] : 0U;
     };
 
     /// Resolves a callee entry to one logical ABI argument only when its exact register slice is unique.
     /// @param occurrence Callee-side value occurrence selected by a resolved call-argument relation.
     /// @return Profile ordinal for an exact unique register slot; absent for stack, partial, or ambiguous mappings.
     const auto abi_argument_ordinal = [&](std::uint32_t occurrence) -> std::optional<std::uint32_t> {
-        if (occurrence >= model.occurrences.size())
-            return std::nullopt;
-        const auto& source = model.occurrences[occurrence];
-        if (source.kind != SemanticNodeKind::value || source.function_index >= function_work.size() ||
-            !function_work[source.function_index] ||
-            !function_work[source.function_index]->graph->calling_convention_profile)
-            return std::nullopt;
-        const auto& graph = *function_work[source.function_index]->graph;
-        const auto value_position = graph.value_index.find(source.local_id);
-        if (value_position == graph.value_index.end() || value_position->second >= graph.values.size() ||
-            !graph.values[value_position->second].storage)
-            return std::nullopt;
-        const auto& storage = *graph.values[value_position->second].storage;
-        std::optional<std::uint32_t> result;
-        for (const auto& slot : graph.calling_convention_profile->argument_register_slots) {
-            if (slot.storage != storage)
-                continue;
-            if (result && *result != slot.ordinal)
-                return std::nullopt;
-            result = slot.ordinal;
-        }
-        return result;
+        return occurrence < abi_argument_by_occurrence.size()
+                   ? abi_argument_by_occurrence[occurrence]
+                   : std::nullopt;
     };
 
     /// Appends one bounded role row only when both endpoints are indexed machine values/operations.
@@ -4974,15 +5004,15 @@ struct VirtualTableMetadataReadCapture final {
                         result.incomplete_reason = "static_dispatch_call_return_not_graph_value";
                     continue;
                 }
-                const auto callee_result = global_dfg.get_local_graph(
+                auto callee_lease = global_dfg.lease_local_graph(
                     *alternative.value.function, alternative.value.graph_version);
-                if (!callee_result) {
+                if (!callee_lease) {
                     result.complete = false;
                     if (result.incomplete_reason.empty())
                         result.incomplete_reason = "static_dispatch_call_return_graph_missing";
                     continue;
                 }
-                const auto& callee_graph = **callee_result;
+                const auto& callee_graph = **callee_lease;
                 std::unordered_map<GlobalDfgId, const GlobalDfgValue*> callee_values;
                 std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> callee_operations;
                 callee_values.reserve(callee_graph.values.size());
@@ -6863,6 +6893,29 @@ public:
                        telemetry::Field{"derived_image_set_identity_available",
                                          data_manifest.derived_image_set_content_id.has_value()}});
 
+        telemetry::Span graph_handoff_span{"class_recovery.compact_graph_handoff",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "class_recovery"};
+        std::uint64_t graph_handoff_count{};
+        std::uint64_t graph_handoff_operation_count{};
+        std::uint64_t graph_handoff_value_count{};
+        /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
+        /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
+        /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
+        const auto bounded_handoff_count = [](std::uint64_t count) {
+            const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            return static_cast<std::int64_t>(std::min(count, maximum));
+        };
+        /// Adds a per-function row count without wrapping aggregate work telemetry at extreme corpus sizes.
+        /// @param total Mutable aggregate that saturates at the largest signed telemetry value.
+        /// @param increment Per-function count to include in the aggregate.
+        const auto accumulate_handoff_count = [](std::uint64_t& total, std::size_t increment) {
+            const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            const auto bounded_increment = static_cast<std::uint64_t>(increment);
+            total = total > maximum - std::min(bounded_increment, maximum)
+                        ? maximum
+                        : total + std::min(bounded_increment, maximum);
+        };
         std::vector<FunctionWork> work;
         work.reserve(inventory.functions.size());
         for (const auto& function : inventory.functions) {
@@ -6871,29 +6924,59 @@ public:
             if (policy.is_cancelled && policy.is_cancelled()) {
                 const auto error = Error::make(DiagnosticCode::cancelled,
                                                "Class recovery was cancelled while scanning the function inventory");
+                graph_handoff_span.fail(error, "cancelled_during_inventory");
                 span.fail(error, "cancelled_during_inventory");
                 return std::unexpected(error);
             }
-            const auto graph_result = global_dfg.get_local_graph(function.function, function.graph_version);
-            if (!graph_result) {
-                const auto error = graph_result.error();
+            auto graph_lease = global_dfg.lease_local_graph(function.function, function.graph_version);
+            if (!graph_lease) {
+                const auto error = graph_lease.error();
+                graph_handoff_span.fail(error, "function_graph_lease");
                 span.fail(error, "function_graph_lease");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "function_graph_lease", error);
                 return std::unexpected(error);
             }
-            const auto& graph = *graph_result;
-            FunctionWork item;
-            item.graph = graph;
-            item.unique_storage_slots = make_unique_storage_slots(*graph);
-            item.function_anchor_material = make_function_anchor_material(graph->function, canonical_source_manifest);
-            item.function_anchor = make_function_anchor(graph->function, canonical_source_manifest);
-            if (const auto* module = semantic_module_for_address(canonical_source_manifest,
-                                                                 graph->function.entry)) {
-                item.module_identity = module->module_identity;
-                item.module_relative_entry = graph->function.entry.offset - module->load_base.offset;
+            const auto& graph = **graph_lease;
+            if (graph.function != function.function || graph.graph_version != function.graph_version) {
+                const auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    "A function body changed after its inventory metadata was captured",
+                    "Retry semantic-model construction against one stable Global DFG inventory revision.");
+                graph_handoff_span.fail(error, "function_graph_revision_mismatch");
+                span.fail(error, "function_graph_revision_mismatch");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "function_graph_revision_mismatch", error);
+                return std::unexpected(error);
             }
-            item.content_id = make_function_content_id(*graph, canonical_source_manifest);
+            FunctionWork item;
+            item.graph = make_function_work_graph_projection(graph);
+            item.unique_storage_slots = make_unique_storage_slots(graph);
+            item.function_anchor_material = make_function_anchor_material(graph.function, canonical_source_manifest);
+            item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest);
+            if (const auto* module = semantic_module_for_address(canonical_source_manifest,
+                                                                 graph.function.entry)) {
+                item.module_identity = module->module_identity;
+                item.module_relative_entry = graph.function.entry.offset - module->load_base.offset;
+            }
+            item.content_id = make_function_content_id(graph, canonical_source_manifest);
+            accumulate_handoff_count(graph_handoff_count, 1U);
+            accumulate_handoff_count(graph_handoff_operation_count, graph.operations.size());
+            accumulate_handoff_count(graph_handoff_value_count, graph.values.size());
             work.push_back(std::move(item));
         }
+        graph_handoff_span.attribute("class_recovery.graph_handoff.function_count",
+                                     bounded_handoff_count(graph_handoff_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.operation_count",
+                                     bounded_handoff_count(graph_handoff_operation_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.value_count",
+                                     bounded_handoff_count(graph_handoff_value_count));
+        graph_handoff_span.result("complete");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Detached compact graph facts for semantic staging",
+            std::array{telemetry::Field{"function_count", bounded_handoff_count(graph_handoff_count)},
+                       telemetry::Field{"operation_count", bounded_handoff_count(graph_handoff_operation_count)},
+                       telemetry::Field{"value_count", bounded_handoff_count(graph_handoff_value_count)}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
                    std::tie(right.function_anchor, right.content_id);
@@ -13332,9 +13415,7 @@ public:
                     });
                     if (caller == work.end())
                         continue;
-                    const auto operation = caller->graph->operation_index.find(call_occurrence.local_id);
-                    if (operation == caller->graph->operation_index.end() ||
-                        operation->second >= caller->graph->operations.size())
+                    if (!caller->operation_occurrences.contains(call_occurrence.local_id))
                         continue;
                     auto [predicates, guard_alternatives] =
                         operation_guard_facts(*caller, call_occurrence.local_id);
@@ -15591,8 +15672,16 @@ public:
             return std::unexpected(error);
         }
 
-        const auto inventory = global_dfg.get_function_inventory_snapshot();
-        if (inventory.target_snapshot_version != model.target_snapshot_version) {
+        GlobalDfgFunctionInventoryPageRequest inventory_request;
+        inventory_request.limit = 1U;
+        const auto inventory_result = global_dfg.get_function_inventory_page(inventory_request);
+        if (!inventory_result) {
+            span.fail(inventory_result.error(), "read_memory_overlay_inventory");
+            return std::unexpected(inventory_result.error());
+        }
+        const auto inventory = *inventory_result;
+        if (inventory.target_snapshot_version != model.target_snapshot_version ||
+            inventory.machine_data_snapshot_version != model.machine_data_snapshot_version) {
             const auto error = Error::make(
                 DiagnosticCode::conflict,
                 "Semantic model and Global DFG no longer share the same function/target snapshot",
@@ -15693,8 +15782,16 @@ public:
             // The scoped move-only lease is released before the next function body is acquired.
         }
 
-        if (global_dfg.get_function_inventory_snapshot().target_snapshot_version !=
-            inventory.target_snapshot_version) {
+        const auto final_inventory_result = global_dfg.get_function_inventory_page(inventory_request);
+        if (!final_inventory_result) {
+            span.fail(final_inventory_result.error(), "revalidate_memory_overlay_inventory");
+            return std::unexpected(final_inventory_result.error());
+        }
+        const auto& final_inventory = *final_inventory_result;
+        if (final_inventory.target_snapshot_version != inventory.target_snapshot_version ||
+            final_inventory.machine_data_snapshot_version != inventory.machine_data_snapshot_version ||
+            final_inventory.service_instance != inventory.service_instance ||
+            final_inventory.total_function_count != inventory.total_function_count) {
             const auto error = Error::make(
                 DiagnosticCode::conflict,
                 "Global DFG changed while memory-region bindings were being materialized",

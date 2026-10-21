@@ -160,7 +160,11 @@ semantic model.
   safely re-enter inventory without inheriting the source lock.
 - Validated asynchronous callback work records retain dense function indexes plus call-site, operation, and entry-value
   IDs, then re-resolve graph-local rows at the consuming stage. This removes cross-stage pointers into graph vectors;
-  `FunctionWork` still retains shared graph handles, so this prerequisite does not yet bound whole-build body residency.
+  `FunctionWork` now stores a detached projection of the operation, value, memory, call, CFG, guard, and ABI facts used
+  by later stages. Each source body is acquired through one move-only Global DFG lease and released after projection;
+  the `class_recovery.compact_graph_handoff` span reports aggregate function/operation/value counts. This removes PSM's
+  ownership of full Global DFG bodies, but the projection still retains core per-function records, and Global DFG's
+  compatibility input catalog and handles remain outside the service body-cache budget.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

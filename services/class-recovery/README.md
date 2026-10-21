@@ -60,6 +60,14 @@ available to callers, while exact object or allocation extent is left unknown un
 it. Adjusted subobject relations retain their certainty and operation provenance; they are not presented as proof of
 C++ inheritance.
 
+Whole-program builds enumerate revision-pinned metadata pages, acquire each source graph through a short move-only
+Global DFG lease, and hand later stages a detached projection of the operation, value, memory, call, CFG, guard, and
+ABI facts they consume. The source body lease ends immediately after the projection is built, so `FunctionWork` no
+longer pins the full service-owned graph. The `class_recovery.compact_graph_handoff` span records aggregate counts.
+This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
+also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
+reload work outside the service publication lock.
+
 ## Navigation
 
 - [Design and acceptance plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) defines the model,

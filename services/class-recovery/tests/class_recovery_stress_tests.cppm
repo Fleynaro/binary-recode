@@ -1521,6 +1521,67 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
     return input;
 }
 
+/// Proves semantic staging can consume a body through a short lease and keep only its detached graph projection.
+/// The zero-budget Global DFG cache forces the first Class Recovery acquisition to reconstruct the body after the
+/// builder handle has left scope; the expected field and reload telemetry ensure the projection preserves evidence.
+TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x924f00U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    GlobalDfgServiceOptions graph_options;
+    graph_options.maximum_resident_graph_body_bytes = 0U;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service(std::move(graph_options));
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = late_body_field_target(entry, **profile_result);
+    {
+        const auto built = global_dfg->build_function(input);
+        ASSERT_TRUE(built) << built.error().message;
+        ASSERT_EQ((*built)->function, input.function.key);
+    }
+
+    const auto model_result = semantic_service->build(*global_dfg, "compact-handoff-zero-cache-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& candidate) {
+        return !candidate.is_write && candidate.byte_offset == 0x20U && candidate.access_width_bytes == 4U;
+    });
+    ASSERT_NE(field, model.fields.end())
+        << "Releasing the source graph after handoff must not lose exact field evidence from its compact projection.";
+    EXPECT_EQ(field->strength, SemanticEvidenceStrength::must);
+
+    const auto captured = spans.spans();
+    const auto handoff = std::ranges::find_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
+        return candidate.name == "class_recovery.compact_graph_handoff" && candidate.outcome == "ok";
+    });
+    ASSERT_NE(handoff, captured.end());
+    EXPECT_TRUE(std::ranges::any_of(handoff->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.graph_handoff.function_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 1;
+    }));
+    const auto reloads = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
+        return candidate.name == "global_dfg.service.graph_body_reload" &&
+               std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "recode.global_dfg.graph_body.maximum_bytes" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 0;
+               });
+    });
+    EXPECT_GT(reloads, 0) << "Zero-budget graph residency must reload the released source body on demand.";
+    EXPECT_TRUE(std::ranges::all_of(captured, [](const telemetry::CapturedSpanRecord& candidate) {
+        if (candidate.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {
+            return attribute.key == "recode.global_dfg.graph_body.resident_bytes" &&
+                   std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == 0;
+        });
+    })) << "The short-lived handoff must not create service-owned body residency above the configured zero budget.";
+}
+
 /// Verifies an unresolved branch alternative cannot promote a conditionally reached field to exhaustive evidence.
 /// The two explicit successors are known as destinations but have unknown predicates, so the reader's offset is a
 /// valid machine observation while its execution coverage and model completeness remain open.
