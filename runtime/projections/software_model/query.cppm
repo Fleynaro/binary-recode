@@ -78,6 +78,17 @@ public:
         return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
     }
 
+    /// Returns a copy of one function by stable identity for non-SQLite fallback providers.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param entity_id Stable function entity identity to resolve.
+    /// @return The canonical function snapshot, or no value when the identity is absent.
+    [[nodiscard]] static std::optional<core::FunctionSnapshot> function_by_identity(const QueryContext& context,
+                                                                                     std::string_view entity_id) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.functions.find(core::EntityId{std::string(entity_id)});
+        return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
     /// Returns all in-memory candidates at one entry for providers that do not have a SQLite entity index.
     /// @param context Read-only project query context for the requested fallback lookup.
     /// @param address Entry address whose candidates are requested.

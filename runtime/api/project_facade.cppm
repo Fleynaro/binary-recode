@@ -9,8 +9,13 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.session;
 import recode.runtime.project.state;
+import recode.runtime.workers.task;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.task_queue.dependency_index;
 
 export namespace recode::runtime::api {
+
+namespace task_queue = recode::runtime::task_queue;
 
 /// Exposes a narrow native C++ project API without leaking runtime/service implementation types.
 class ProjectFacade final {
@@ -84,6 +89,83 @@ public:
         return session_->query();
     }
 
+    /// Returns the durable task store for queue status, task listing, and runtime-owned dispatch.
+    /// @return Shared task queue associated with the active project session.
+    [[nodiscard]] std::shared_ptr<task_queue::SqliteTaskQueue> runtime_task_queue() const {
+        return session_->runtime_task_queue();
+    }
+
+    /// Returns the durable artifact/dependency index for exact dependent-function lookups and cache reads.
+    /// @return Shared dependency index associated with the active project session.
+    [[nodiscard]] std::shared_ptr<task_queue::SqliteDependencyIndex> dependency_index() const {
+        return session_->dependency_index();
+    }
+
+    /// Queries stable reverse dependency edges through the durable project index.
+    /// @param key Stable entity category, identity, and optional facet to resolve.
+    /// @param after_function_identity Exclusive identity cursor, or empty to begin the result page.
+    /// @param limit Maximum returned functions, bounded to 500 by the index.
+    /// @return Function identities and index-coverage evidence, or a query/storage error.
+    [[nodiscard]] core::Result<task_queue::DependentFunctionPage>
+    dependent_functions(const task_queue::DependencyKey& key, std::string_view after_function_identity,
+                        std::uint32_t limit) const {
+        return session_->dependent_functions(key, after_function_identity, limit);
+    }
+
+    /// Reads compact queue counts for status panels without loading individual task records.
+    /// @return Current durable decompilation lane counts or a storage diagnostic.
+    [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {
+        return session_->runtime_task_counts();
+    }
+
+    /// Reads the current decompilation lane concurrency and enabled state.
+    /// @return Persisted queue policy, or a storage diagnostic.
+    [[nodiscard]] core::Result<task_queue::QueueConfiguration> runtime_task_configuration() const {
+        return session_->runtime_task_configuration();
+    }
+
+    /// Reads one bounded metadata page from the durable decompilation task history.
+    /// @param after_task_id Exclusive stable task cursor; zero starts at the oldest retained task.
+    /// @param limit Maximum page size, bounded to 500 by the queue.
+    /// @return Lifecycle metadata without task payload JSON, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskRecord>>
+    runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
+                      std::optional<std::string_view> status = std::nullopt,
+                      std::optional<std::string_view> function_identity = std::nullopt) const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity);
+    }
+
+    /// Reads a revision-matching durable decompilation artifact for one function identity.
+    /// @param function_identity Stable function ID to resolve from the current project revision.
+    /// @return Complete matching artifact, empty for a cold or removed function, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<task_queue::FunctionArtifactEnvelope>>
+    durable_artifact(std::string_view function_identity) const {
+        return session_->durable_artifact(function_identity);
+    }
+
+    /// Ensures the current native result is produced by the durable queue and waits for atomic artifact publication.
+    /// @param function_identity Stable function ID selected from the current project revision.
+    /// @param timeout Maximum caller wait; queued work remains durable if this caller stops waiting.
+    /// @param force_refresh Whether to enqueue a successor when a current artifact is present but lacks supported input.
+    /// @return Current native artifact or a queue/worker/revision diagnostic.
+    [[nodiscard]] core::Result<task_queue::FunctionArtifactEnvelope>
+    materialize_durable_artifact(std::string_view function_identity,
+                                 std::chrono::milliseconds timeout = std::chrono::minutes{10},
+                                 bool force_refresh = false) const {
+        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh);
+    }
+
+    /// Persists one RPC-ready function presentation beside the exact durable native artifact generation.
+    /// @param function_identity Stable function ID whose generated source/graph projection is being cached.
+    /// @param input_fingerprint Native artifact fingerprint that the presentation was built from.
+    /// @param presentation_json Versioned JSON projection containing RPC source, graph, local, and mapping fields.
+    /// @return Success or a stale-generation/storage diagnostic.
+    [[nodiscard]] core::Result<void> cache_presentation_artifact(std::string_view function_identity,
+                                                                  std::string_view input_fingerprint,
+                                                                  std::string_view presentation_json) const {
+        return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
+    }
+
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
@@ -149,10 +231,10 @@ public:
     /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
     /// @param signature_override Optional ABI snapshot to keep local type edits from changing an inferred function
     /// prototype.
-    /// @return A queued decompilation task, or a failed task when the current function is unavailable.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    /// @return A runtime task, or a failed task when the current function is unavailable.
+    [[nodiscard]] recode::runtime::workers::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
-              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              recode::runtime::workers::WorkPriority priority = recode::runtime::workers::WorkPriority::interactive,
               bool wait_for_capacity = false,
               std::vector<core::VariableDescription> local_variable_overrides = {},
               std::optional<core::FunctionSignature> signature_override = std::nullopt) {

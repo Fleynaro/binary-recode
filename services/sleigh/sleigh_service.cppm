@@ -5,26 +5,22 @@ export module recode.service.sleigh;
 import std;
 import recode.core;
 import recode.observability.telemetry;
-import recode.runtime.workers.pool;
 import sleigh_runtime;
 
 export namespace recode::services::sleigh {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
-namespace runtime = recode::runtime;
 
-/// Adapts the shared stateful Sleigh decoder into the canonical project decoder contract.
-/// One service owns a decoder handle and worker-pool reference; the mutex protects native mutable parser state, while
+/// Adapts the shared stateful Sleigh decoder into the synchronous canonical project decoder contract.
+/// One service owns a decoder handle; the mutex protects native mutable parser state, while
 /// the configuration fingerprint remains fixed to the immutable runtime selected at construction.
 class SleighService final : public core::contracts::IPCodeDecoder {
 public:
-    /// Loads one compiled SLA and associates its immutable runtime with the shared worker pool.
+    /// Loads one compiled SLA and retains its immutable runtime for synchronous runtime scheduling.
     /// @param path Compiled specification selected by the project's language/compiler configuration.
-    /// @param pool Shared worker pool that owns queued batch decoding work.
     /// @return Initialized decoder service or a resource diagnostic when the file or native runtime is unavailable.
-    static core::Result<std::shared_ptr<SleighService>> open(std::filesystem::path path,
-                                                             std::shared_ptr<runtime::workers::WorkerPool> pool) {
+    static core::Result<std::shared_ptr<SleighService>> open(std::filesystem::path path) {
         try {
             auto decoder = std::make_unique<sleigh_runtime::Decoder>(path);
             const auto loaded_specification = decoder->specification_fingerprint();
@@ -35,8 +31,8 @@ public:
             const auto configuration_fingerprint =
                 "sleigh-decoder-config-sha256-v1-" +
                 core::sha256_digest_hex("sleigh-service-adapter.v1\n" + loaded_specification);
-            return std::shared_ptr<SleighService>(new SleighService(std::move(path), std::move(decoder),
-                                                                    std::move(pool), configuration_fingerprint));
+            return std::shared_ptr<SleighService>(
+                new SleighService(std::move(path), std::move(decoder), configuration_fingerprint));
         } catch (const std::exception& error) {
             telemetry::log(telemetry::Severity::error, "sleigh", "Sleigh specification could not be initialized",
                            std::array{telemetry::Field{"recode.error.code", std::string{"resource_unavailable"}}});
@@ -107,55 +103,44 @@ public:
         return decoder_->register_storage(name);
     }
 
-    /// Queues deterministic address-ordered decoding through the shared worker pool.
+    /// Decodes one bounded address-ordered batch under the runtime caller's scheduling boundary.
     /// @param request Ordered instruction requests and their provider context.
-    /// @param context Project and operation identity whose cancellation governs the queued batch.
-    /// @return Worker task for the sorted decoded batch; queue rejection is reported as an exception to the caller.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
+    /// @param context Project identity and cancellation observation for this batch.
+    /// @return Sorted decoded batch or a domain diagnostic.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
     decode_batch(const core::contracts::DecodeBatchRequest& request,
                  core::contracts::OperationContext context) const override {
         telemetry::Span span{"sleigh.decode_batch", context.operation_id, telemetry::SpanKind::internal, "sleigh"};
         span.attribute("recode.sleigh.request_count", static_cast<std::int64_t>(request.requests.size()));
-        const auto captured_context = telemetry::capture_context(context.operation_id);
-        auto submitted = pool_->submit(
-            context.project, core::contracts::WorkPriority::analysis,
-            [this, request](core::contracts::CancellationToken token) {
-                telemetry::Span batch_span{"sleigh.decode_batch.execute", telemetry::current_operation_id(),
-                                           telemetry::SpanKind::internal, "sleigh"};
-                batch_span.attribute("recode.sleigh.request_count", static_cast<std::int64_t>(request.requests.size()));
-                core::contracts::DecodeBatchResult result;
-                result.instructions.reserve(request.requests.size());
-                for (const auto& item : request.requests) {
-                    if (token.stop_requested()) {
-                        batch_span.result("cancelled");
-                        return core::Result<core::contracts::DecodeBatchResult>{std::unexpected(
-                            core::Error::make(core::DiagnosticCode::cancelled, "Sleigh batch decode was cancelled"))};
-                    }
-                    auto decoded = decode(item);
-                    if (!decoded) {
-                        batch_span.fail("Sleigh instruction decoding failed");
-                        telemetry::log(
-                            telemetry::Severity::error, "sleigh", "Sleigh batch decode failed",
-                            std::array{
-                                telemetry::Field{"recode.sleigh.address", std::to_string(item.address.offset)},
-                                telemetry::Field{"recode.error.code", std::string{"instruction_decode_failed"}}});
-                        return core::Result<core::contracts::DecodeBatchResult>{std::unexpected(decoded.error())};
-                    }
-                    result.instructions.push_back(std::move(*decoded));
-                }
-                std::ranges::sort(result.instructions, {}, [](const auto& instruction) { return instruction.address; });
-                batch_span.attribute("recode.sleigh.decoded_count",
-                                     static_cast<std::int64_t>(result.instructions.size()));
-                batch_span.result("ok");
-                return core::Result<core::contracts::DecodeBatchResult>{std::move(result)};
-            },
-            captured_context);
-        if (!submitted) {
-            span.fail("Sleigh worker queue rejected the decode batch");
-            throw std::runtime_error(submitted.error().message);
+        telemetry::Span batch_span{"sleigh.decode_batch.execute", context.operation_id,
+                                   telemetry::SpanKind::internal, "sleigh"};
+        batch_span.attribute("recode.sleigh.request_count", static_cast<std::int64_t>(request.requests.size()));
+        core::contracts::DecodeBatchResult result;
+        result.instructions.reserve(request.requests.size());
+        for (const auto& item : request.requests) {
+            if (context.cancellation.stop_requested()) {
+                batch_span.result("cancelled");
+                span.result("cancelled");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::cancelled, "Sleigh batch decode was cancelled"));
+            }
+            auto decoded = decode(item);
+            if (!decoded) {
+                batch_span.fail("Sleigh instruction decoding failed");
+                span.fail("Sleigh instruction decoding failed");
+                telemetry::log(
+                    telemetry::Severity::error, "sleigh", "Sleigh batch decode failed",
+                    std::array{telemetry::Field{"recode.sleigh.address", std::to_string(item.address.offset)},
+                               telemetry::Field{"recode.error.code", std::string{"instruction_decode_failed"}}});
+                return std::unexpected(decoded.error());
+            }
+            result.instructions.push_back(std::move(*decoded));
         }
-        span.result("queued");
-        return std::move(*submitted);
+        std::ranges::sort(result.instructions, {}, [](const auto& instruction) { return instruction.address; });
+        batch_span.attribute("recode.sleigh.decoded_count", static_cast<std::int64_t>(result.instructions.size()));
+        batch_span.result("ok");
+        span.result("ok");
+        return result;
     }
 
     /// Returns the compiled language resource path used for diagnostics.
@@ -168,19 +153,16 @@ private:
     /// Constructs a decoder around the already initialized immutable native runtime.
     /// @param path Compiled language resource path supplied by the project configuration.
     /// @param decoder Owning handle to the compiled translator whose loaded bytes define the fingerprint.
-    /// @param pool Shared worker pool used to schedule batch decode jobs.
     /// @param configuration_fingerprint Versioned identity from the loaded SLA bytes and adapter semantics.
     SleighService(std::filesystem::path path, std::unique_ptr<sleigh_runtime::Decoder> decoder,
-                  std::shared_ptr<runtime::workers::WorkerPool> pool, std::string configuration_fingerprint)
-        : specification_path_(std::move(path)), decoder_(std::move(decoder)), pool_(std::move(pool)),
+                  std::string configuration_fingerprint)
+        : specification_path_(std::move(path)), decoder_(std::move(decoder)),
           configuration_fingerprint_(std::move(configuration_fingerprint)) {}
 
     /// Original path retained for diagnostics without participating in semantic identity.
     std::filesystem::path specification_path_;
     /// Owns the decoder runtime whose exact SLA digest is used by the configuration identity.
     std::unique_ptr<sleigh_runtime::Decoder> decoder_;
-    /// Pool that executes queued decode batches; callers retain shared ownership of its lifetime.
-    std::shared_ptr<runtime::workers::WorkerPool> pool_;
     /// Loaded-SLA digest framed with the service adapter version for analyzer currentness.
     std::string configuration_fingerprint_;
     /// Protects all access to the native translator's mutable decode state.

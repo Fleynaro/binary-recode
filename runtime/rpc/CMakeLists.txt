@@ -16,6 +16,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/project.cppm
     service/runtime_patch.cppm
     service/search.cppm
+    service/task_queue.cppm
     service/snapshot_targets.cppm
     service/trace_recording_rpc.cppm
     service/trace_test_snapshot_rpc.cppm

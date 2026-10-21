@@ -184,6 +184,58 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     EXPECT_EQ(std::get<std::string>(result_attribute->value), "references_unavailable");
 }
 
+/// Verifies a revision-matching sidecar source artifact satisfies decompiler/get without entering the generator path.
+TEST(RuntimeRpcFunction, DecompilerGetReadsDurableSourceBeforeGenerating) {
+    core::FunctionSnapshot function{
+        .key = core::FunctionKey{core::EntityId{"function.durable-source"},
+                                 core::Address{core::AddressSpaceId{"ram"}, 0x1200U}},
+        .name = "durable_source_fixture",
+    };
+    std::vector<core::FunctionSnapshot> functions{function};
+    std::vector<core::Instruction> instructions;
+    std::map<core::Address, std::size_t> instruction_positions;
+    const std::string image_id{"image.durable-source"};
+    std::uint64_t listing_version{};
+    const std::string project_id{"project.durable-source"};
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision{};
+    bool generator_called{};
+    const auto find_fixture_function = [&functions](std::string_view requested_id)
+        -> const core::FunctionSnapshot& {
+        EXPECT_EQ(requested_id, functions.front().key.entity.value());
+        return functions.front();
+    };
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .instruction_index_by_address = instruction_positions,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .find_function = find_fixture_function,
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+        .generated_source = [&generator_called](const core::FunctionSnapshot&, bool& cache_hit) {
+            generator_called = true;
+            cache_hit = false;
+            return std::string{"void generated(void) {}"};
+        },
+        .durable_source = [](const core::FunctionSnapshot&) {
+            return std::optional<std::string>{"void persisted(void) {}"};
+        },
+        .source_version = [] { return std::uint64_t{12}; },
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+
+    const auto response = endpoint.decompiler_get(object({{"functionId", "function.durable-source"}}));
+
+    EXPECT_EQ(response.at("source").string(), "void persisted(void) {}");
+    EXPECT_EQ(response.at("version").integer(), 12);
+    EXPECT_FALSE(generator_called);
+}
+
 /// Verifies native High CFG slots and phi input ordinals survive the RPC graph projection and simplification.
 TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
     core::FunctionSnapshot function{

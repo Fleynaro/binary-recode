@@ -6,7 +6,6 @@ export module recode.service.decompiler;
 import std;
 import recode.core;
 import recode.observability.telemetry;
-import recode.runtime.workers.pool;
 import decompiler;
 import recode.decompiler;
 
@@ -14,7 +13,6 @@ export namespace recode::services::decompiler {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
-namespace runtime = recode::runtime;
 
 /// Supplies the processor mode required by the x86-64 SLA for provider reads.
 [[nodiscard]] core::ProcessorContext x86_64_processor_context() {
@@ -2696,104 +2694,13 @@ private:
 /// Adapts project query/memory values to the native decompiler provider frontend.
 class DecompilerService final : public core::contracts::IDecompiler {
 public:
-    /// Constructs a service with an SLA resource, query provider, memory provider, and shared pool.
+    /// Constructs a synchronous native decompiler over immutable project providers.
+    /// @param sla_path Architecture specification resource required by the native frontend.
+    /// @param query Revision-pinned project facts used to resolve immutable native inputs.
+    /// @param memory Read-only image memory provider used during flow and SSA analysis.
     DecompilerService(std::filesystem::path sla_path, std::shared_ptr<const core::contracts::IProjectQuery> query,
-                      std::shared_ptr<const core::contracts::IMemoryProvider> memory,
-                      std::shared_ptr<runtime::workers::WorkerPool> pool)
-        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)), pool_(std::move(pool)) {
-    }
-
-    /// Queues one decompilation while capturing only immutable request values.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context) override {
-        return decompile(std::move(request), std::move(context), core::contracts::WorkPriority::interactive, false);
-    }
-
-    /// Queues one decompilation with explicit scheduling and bounded-queue behavior.
-    /// @param request Typed request containing the caller's inputs for this operation.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
-    /// @param priority Scheduling priority assigned to the native pipeline.
-    /// @param wait_for_capacity Whether submission waits for bounded queue capacity.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::WorkPriority priority, bool wait_for_capacity) {
-        const auto function_id = request.function.key.entity.value();
-        const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
-        const std::string function_address_hex = hex_offset(request.function.key.entry.offset);
-        telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
-        span.attribute("recode.function.id", function_id);
-        span.attribute("recode.function.address", function_address);
-        span.attribute("recode.decompiler.priority", static_cast<std::int64_t>(priority));
-        span.attribute("recode.decompiler.wait_for_capacity", wait_for_capacity);
-        const auto queued_at = std::chrono::steady_clock::now();
-        const auto captured_context = telemetry::capture_context(context.operation_id);
-        auto submitted = pool_->submit(
-            context.project, priority,
-            // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
-            [this, request = std::move(request), function_id, function_address, function_address_hex,
-             queued_at](core::contracts::CancellationToken token) mutable {
-                telemetry::Span queue_wait_span{"decompiler.queue_wait", telemetry::current_operation_id(),
-                                                telemetry::SpanKind::internal, "decompiler"};
-                const double queue_wait_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queued_at).count();
-                queue_wait_span.attribute("recode.decompiler.queue_wait_ms", queue_wait_ms);
-                queue_wait_span.attribute("recode.function.id", function_id);
-                queue_wait_span.attribute("recode.function.address", function_address);
-                queue_wait_span.attribute("recode.function.address_hex", function_address_hex);
-                if (token.stop_requested()) {
-                    queue_wait_span.result("cancelled_before_start");
-                    queue_wait_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"queue_wait"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
-                    telemetry::log(telemetry::Severity::debug, "decompiler",
-                                   "Decompilation cancelled before native analysis",
-                                   std::array{telemetry::Field{"recode.function.id", function_id},
-                                              telemetry::Field{"recode.function.address", function_address}});
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"))};
-                }
-                queue_wait_span.result("ready");
-                auto result = decompile_now(request);
-                if (token.stop_requested() &&
-                    !(result && result->status == core::DecompilationStatus::complete)) {
-                    telemetry::Span cancellation_span{"decompiler.cancellation", telemetry::current_operation_id(),
-                                                      telemetry::SpanKind::internal, "decompiler"};
-                    cancellation_span.attribute("recode.function.id", function_id);
-                    cancellation_span.attribute("recode.function.address", function_address);
-                    cancellation_span.attribute("recode.decompiler.stage", "after_native_execution");
-                    cancellation_span.attribute("recode.decompiler.native_result_available", static_cast<bool>(result));
-                    cancellation_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"after_native_execution"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true},
-                        telemetry::Field{"recode.decompiler.result_preserved", true}});
-                    cancellation_span.result(result ? "observed_after_result_preserved" : "observed_after_native_error");
-                    telemetry::log(telemetry::Severity::debug, "decompiler",
-                                   "Cancellation arrived after native decompilation completed",
-                                   std::array{telemetry::Field{"recode.function.id", function_id},
-                                              telemetry::Field{"recode.function.address", function_address},
-                                              telemetry::Field{"recode.decompiler.stage",
-                                                               std::string{"after_native_execution"}},
-                                              telemetry::Field{"recode.decompiler.result_preserved", true}});
-                }
-                return result;
-            },
-            captured_context, wait_for_capacity);
-        if (!submitted) {
-            span.fail("Decompiler worker queue rejected the request");
-            telemetry::log_required(
-                telemetry::Severity::error, "decompiler", "Decompiler worker queue rejected the request",
-                std::array{telemetry::Field{"recode.diagnostic.code", std::string{"worker_queue_rejected"}},
-                           telemetry::Field{"recode.diagnostic.message",
-                                            std::string{"Decompiler worker queue rejected the request"}},
-                           telemetry::Field{"recode.diagnostic.scope", std::string{"request_queue"}},
-                           telemetry::Field{"recode.diagnostic.origin", std::string{"worker_pool"}},
-                           telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                           telemetry::Field{"recode.function.id", function_id},
-                           telemetry::Field{"recode.function.address_hex", function_address_hex}});
-            throw std::runtime_error(submitted.error().message);
-        }
-        span.result("queued");
-        return std::move(*submitted);
+                      std::shared_ptr<const core::contracts::IMemoryProvider> memory)
+        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)) {
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
@@ -3856,7 +3763,6 @@ private:
     std::filesystem::path sla_path_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
-    std::shared_ptr<runtime::workers::WorkerPool> pool_;
     mutable std::mutex type_snapshot_mutex_;
     mutable std::optional<std::uint64_t> type_snapshot_revision_;
     mutable std::shared_ptr<const ProjectTypeSnapshot> type_snapshot_;

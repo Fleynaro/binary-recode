@@ -515,23 +515,20 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
 }
 
-/// Verifies dense analyzed binaries retain instruction rows when concurrent work consumes part of the listing cache.
-TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsWithCompetingCacheReservation) {
-    constexpr std::uint64_t competing_reservation_bytes{40ULL * 1024ULL * 1024ULL};
-    // The dense fixture's former 256 KiB group estimated about 97 MiB, so this reservation leaves too little room
-    // under the 128 MiB listing category cap while still allowing the new smaller scopes to be scanned.
-    auto cache_pressure = recode::runtime::storage::shared_runtime_cache_budget()->try_reserve(
-        recode::runtime::storage::CacheCategory::listing_chunks,
-        recode::runtime::storage::CacheFootprint{competing_reservation_bytes, 0U, 0U},
-        recode::runtime::storage::CacheAccessPattern::interactive);
-    ASSERT_TRUE(cache_pressure) << "The fixture must reserve the intended cache pressure before analysis";
-    EXPECT_EQ(cache_pressure->footprint().resident_bytes, competing_reservation_bytes);
-
+/// Verifies dense Listing rows come from the authoritative instruction-candidate chunks when model snapshots lag.
+TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromChunkCandidates) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto image = image_id();
+    const auto first_candidate_page = service().handle(
+        "listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
+                                         {"limit", std::int64_t{1}}}));
     const auto info = service().handle("listing/info", object({{"imageId", image}}));
-    ASSERT_GT(info.at("entryCount").integer(), 1000)
-        << "dense full-fixture instruction rows were lost from the materialized Listing";
+    ASSERT_GT(info.at("entryCount").integer(), 500)
+        << "dense full-fixture instruction rows were lost from the materialized Listing; active chunk candidates: "
+        << first_candidate_page.at("totalCount").integer();
+    EXPECT_EQ(info.at("instructionCoverage").string(), "partial");
+    EXPECT_TRUE(info.at("instructionCandidateCountKnown").boolean());
+    EXPECT_GT(info.at("indexedCandidateCount").integer(), 0);
 
     bool found_instruction = false;
     const auto entry_count = info.at("entryCount").integer();

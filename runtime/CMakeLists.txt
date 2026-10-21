@@ -27,6 +27,10 @@ set(RECODE_RUNTIME_MODULES
     storage/sqlite_listing_query.cppm
     storage/sqlite_entity_query.cppm
     storage/sqlite_projection_store.cppm
+    task_queue/sqlite_task_queue.cppm
+    task_queue/dependency_index.cppm
+    task_queue/dispatcher.cppm
+    task_queue/decompilation_snapshot.cppm
     projections/software_model/query.cppm
     projections/software_model/model_fingerprint.cppm
     projections/software_model_projection.cppm

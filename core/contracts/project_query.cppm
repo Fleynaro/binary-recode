@@ -1262,6 +1262,15 @@ public:
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 
+    /// Returns one current function snapshot by its stable project entity identity.
+    /// @param entity_id Stable function entity ID stored by durable runtime tasks and dependency edges.
+    /// @return The current snapshot or an error when the query provider cannot resolve it by identity.
+    [[nodiscard]] virtual Result<std::optional<FunctionSnapshot>> function_by_identity(std::string_view entity_id) const {
+        static_cast<void>(entity_id);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve functions by identity"));
+    }
+
     /// Returns the function containing an address, if known.
     /// @param address Address to locate inside a function body.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_containing(Address address) const = 0;
@@ -1365,6 +1374,15 @@ public:
 
     /// Returns current symbols.
     [[nodiscard]] virtual std::vector<Symbol> symbols() const = 0;
+
+    /// Resolves one symbol by stable identity without requiring callers to enumerate the project symbol catalog.
+    /// @param id Stable symbol entity identity carried by a reference or mutation.
+    /// @return The current symbol row, or no value when the identity is absent.
+    [[nodiscard]] virtual std::optional<Symbol> symbol_by_identity(std::string_view id) const {
+        const auto current = symbols();
+        const auto found = std::ranges::find(current, id, [](const auto& symbol) { return symbol.id.value(); });
+        return found == current.end() ? std::nullopt : std::optional<Symbol>{*found};
+    }
 
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;

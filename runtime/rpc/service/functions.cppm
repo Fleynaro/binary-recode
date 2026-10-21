@@ -66,6 +66,8 @@ struct FunctionRpcContext final {
     std::uint64_t& source_revision;
     /// Callback that returns generated function source and reports whether it was cached.
     std::function<std::string(const core::FunctionSnapshot&, bool&)> generated_source;
+    /// Callback that returns an unmodified current durable source artifact when no process-local source overlays apply.
+    std::function<std::optional<std::string>(const core::FunctionSnapshot&)> durable_source;
     /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
     /// Callback that retrieves the generated high-P-code artifact for a function.
@@ -563,17 +565,16 @@ public:
         }
         auto previous_signature = function.signature;
         std::vector<std::string> native_source_parameter_names;
-        if (!previous_signature && context_.facade) {
-            const auto decompiled = context_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty()) {
-                previous_signature = context_.recover_signature(function, decompiled->c_source);
-                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
+        if (context_.high_pcode_artifact) {
+            // Prototype edits need the native declaration's parameter spellings, but a durable RPC artifact already
+            // owns that source and can recover it without starting another native decompilation pass.
+            const auto generated = context_.high_pcode_artifact(function);
+            if (generated && !generated->source.empty()) {
+                if (!previous_signature)
+                    previous_signature = context_.recover_signature(function, generated->source);
+                // An analyzed signature can use PDB names while its body retains native param_N identifiers.
+                native_source_parameter_names = source_parameter_names(generated->source, function.name);
             }
-        } else if (context_.facade) {
-            // The analyzed signature can use PDB names while the body still uses the decompiler's `param_N` names.
-            const auto decompiled = context_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty())
-                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
         }
         std::vector<std::string> native_parameter_names;
         std::vector<std::string> requested_parameter_names;
@@ -634,8 +635,6 @@ public:
             core::CorrelationId{"rpc-set-function-prototype-correlation-" + function_id},
             std::nullopt,
             context_.facade->query()->current_revision(),
-            core::contracts::ExecutionMode::inline_mode,
-            core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
         auto committed = context_.facade->execute(request);
         // A completing native delta wave can publish several small revisions after this RPC reads the current
@@ -710,16 +709,29 @@ public:
         try {
             const auto function_id = required_string(params, "functionId");
             span.attribute("recode.function.id", function_id);
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
             const auto& function = context_.find_function(function_id);
             span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
 
-            const auto& artifact = context_.generated_source(function, cache_hit);
+            std::string durable_text;
+            const auto durable = context_.durable_source ? context_.durable_source(function) : std::nullopt;
+            if (!context_.facade && !durable)
+                throw RpcError{-32001, "No project is open"};
+            const std::string* artifact{};
+            if (durable) {
+                durable_text = *durable;
+                artifact = &durable_text;
+                cache_hit = true;
+                span.attribute("recode.decompiler.source_artifact.durable_hit", true);
+            } else {
+                const auto& generated = context_.generated_source(function, cache_hit);
+                artifact = &generated;
+                span.attribute("recode.decompiler.source_artifact.durable_hit", false);
+            }
             span.attribute("recode.decompiler.source_artifact.cache_hit", cache_hit);
-            span.attribute("recode.decompiler.source_artifact.cache_outcome", cache_hit ? "hit" : "generated");
+            span.attribute("recode.decompiler.source_artifact.cache_outcome",
+                           durable ? "durable_hit" : cache_hit ? "memory_hit" : "generated");
             span.attribute("recode.source.version", static_cast<std::int64_t>(context_.source_version()));
-            const std::string_view cache_outcome = cache_hit ? "cache_hit" : "generated";
+            const std::string_view cache_outcome = durable ? "durable_hit" : cache_hit ? "cache_hit" : "generated";
             span.result(cache_outcome);
             // One bounded DEBUG record makes cache-only reads visible in focused decompiler Loki queries.
             telemetry::log(
@@ -733,7 +745,7 @@ public:
                     telemetry::Field{"recode.result", std::string{cache_outcome}}});
             return object({{"functionId", function.key.entity.value()},
                            {"language", "c"},
-                           {"source", artifact},
+                           {"source", *artifact},
                            {"version", static_cast<std::int64_t>(context_.source_version())}});
         } catch (const std::exception& error) {
             // Keep the failed source stage useful in Tempo while the span helper bounds and sanitizes the exception.
@@ -1055,7 +1067,6 @@ private:
         core::contracts::CommandRequest request{
             core::CommandId{"rpc-" + edit.override_identity}, core::ProjectId{context_.project_id},
             core::CorrelationId{"rpc-instruction-override-" + edit.override_identity}, std::nullopt, revision,
-            core::contracts::ExecutionMode::inline_mode, core::contracts::WorkPriority::interactive,
             core::contracts::SetInstructionOverride{edit}};
         const auto committed = context_.facade->execute(request);
         if (!committed) {

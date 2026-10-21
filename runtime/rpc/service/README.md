@@ -3,7 +3,7 @@
 This package contains the endpoint collaborators and service-owned values
 composed by [`../backend_service.cppm`](../backend_service.cppm). Function, listing,
 type, project, search, analyzer, project event-history, snapshot-target,
-trace-recorder and trace-test snapshot endpoints receive narrow snapshots and callbacks; the composition
+trace-recorder, trace-test snapshot, and durable task-queue endpoints receive narrow snapshots and callbacks; the composition
 root retains project/session ownership and the request lock. Generated-source
 algorithms live in the `source/` child package.
 
@@ -34,6 +34,9 @@ algorithms live in the `source/` child package.
   symbol references. It borrows canonical query snapshots and uses narrow callbacks
   for source maps, generated artifacts, marker synchronization, and debugger
   watchpoints.
+- [`task_queue.cppm`](task_queue.cppm) exposes compact queue counts, keyset task-history pages, and indexed
+  entity-to-function reverse lookups. It omits handler payloads and returns explicit index-coverage evidence so an
+  incomplete dependency page cannot be misread as exhaustive.
 - [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
   queries, bookmarks, breakpoint presentation, and settings. It borrows the
   canonical snapshots and marker/settings state; live debugger breakpoint

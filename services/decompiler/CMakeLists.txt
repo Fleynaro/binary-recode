@@ -100,6 +100,6 @@ target_sources(recode_decompiler_service PUBLIC
 )
 add_library(ReCode::DecompilerService ALIAS recode_decompiler_service)
 target_link_libraries(recode_decompiler_service PUBLIC
-    ReCode::Core ReCode::RuntimeWorkers ReCode::DecompilerFrontend
+    ReCode::Core ReCode::DecompilerFrontend
 )
 target_compile_features(recode_decompiler_service PUBLIC cxx_std_23)

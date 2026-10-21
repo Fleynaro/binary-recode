@@ -67,6 +67,22 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
         std::vector<ListingRow> listing_rows;
         /// Instruction locations indexed for listing lookup.
         std::vector<std::size_t> instruction_positions;
+        /// Number of instructions in the compatibility snapshot before chunk candidates are appended.
+        std::size_t compatibility_instruction_count{};
+        /// Candidate records selected by address as bounded Listing scan pages arrive.
+        std::map<core::Address, core::contracts::ListingQueryRecord> listing_candidates_by_address;
+        /// Next raw candidate offset to request from the revision-pinned chunk stream.
+        std::size_t listing_candidate_scan_offset{};
+        /// Raw candidate count reported by the current pinned chunk stream.
+        std::size_t listing_candidate_total_count{};
+        /// Whether a candidate page has established the stream total for the current revision.
+        bool listing_candidate_total_known{};
+        /// Earliest time a failed cache admission should be retried by another Listing request.
+        std::chrono::steady_clock::time_point listing_candidate_retry_after{};
+        /// Project revision for which chunk-backed candidates were merged into the Listing index.
+        std::uint64_t listing_candidate_scan_revision{};
+        /// Whether the most recent candidate scan completed without a storage or validation error.
+        bool listing_candidate_scan_complete{};
         /// Map from function entry addresses to their positions in the function vector.
         std::map<core::Address, std::size_t> function_index_by_entry;
         /// Map from instruction addresses to their positions in the instruction vector.

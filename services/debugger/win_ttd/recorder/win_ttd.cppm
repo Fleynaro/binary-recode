@@ -188,15 +188,6 @@ private:
                              "Run the Windows TTD provider on a supported Windows installation.");
 }
 
-/// Creates an immediately fulfilled task for validation failures before process startup.
-template <class T> [[nodiscard]] inline api::Task<core::Result<T>> ready_task(core::Result<T> result) {
-    auto control = std::make_shared<api::OperationControl>();
-    control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
-    auto promise = std::make_shared<std::promise<core::Result<T>>>();
-    promise->set_value(std::move(result));
-    return api::Task<core::Result<T>>{promise->get_future().share(), std::move(control)};
-}
-
 #ifdef _WIN32
 /// Owns one Win32 handle and closes it when its scope ends.
 class ScopedHandle final {
@@ -477,47 +468,46 @@ public:
 #endif
     }
 
-    /// Starts the provider worker and reports the real TTD initialization boundary.
+    /// Starts the provider worker and waits for the real TTD recording completion boundary.
     /// @param request Validated capture target, output policy, retention, and provider settings.
-    /// @param context Operation identity and cancellation context propagated to the worker.
+    /// @param context Operation identity and read-only cancellation query propagated to the worker.
     /// @param event_sink Receives provider lifecycle transitions; an empty sink is allowed.
-    /// @return A shared asynchronous capture result whose cancellation stops recording without killing the target.
-    [[nodiscard]] api::Task<core::Result<model::RecordingResult>>
+    /// @return Completed capture result whose cancellation stops recording without killing the target.
+    [[nodiscard]] core::Result<model::RecordingResult>
     record(model::RecordingRequest request, api::OperationContext context, api::RecorderEventSink event_sink) override {
         telemetry::Span span{"debugger.trace_recorder.start", context.operation_id, telemetry::SpanKind::internal,
                              "debugger"};
         const auto captured_context = telemetry::capture_context(context.operation_id);
         if (auto validation = validate(request); !validation) {
             span.fail("TTD recording request failed validation");
-            return detail::ready_task<model::RecordingResult>(std::unexpected(validation.error()));
+            return std::unexpected(validation.error());
         }
 #ifndef _WIN32
         static_cast<void>(event_sink);
         span.fail("TTD recording is unavailable on this platform");
-        return detail::ready_task<model::RecordingResult>(std::unexpected(detail::unsupported()));
+        return std::unexpected(detail::unsupported());
 #else
         std::scoped_lock start_lock(start_mutex_);
         {
             std::scoped_lock lock(mutex_);
             if (active_)
-                return detail::ready_task<model::RecordingResult>(std::unexpected(
-                    core::Error::make(core::DiagnosticCode::conflict, "A Windows TTD recording is already active.")));
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict, "A Windows TTD recording is already active."));
         }
         if (worker_.joinable())
             worker_.join();
-        auto control = std::make_shared<api::OperationControl>();
         auto promise = std::make_shared<std::promise<core::Result<model::RecordingResult>>>();
-        auto future = promise->get_future().share();
+        auto future = promise->get_future();
         std::wstring executable;
         if (auto resolved = resolve_executable(request.provider_configuration); resolved)
             executable = std::move(*resolved);
         else
-            return detail::ready_task<model::RecordingResult>(std::unexpected(resolved.error()));
+            return std::unexpected(resolved.error());
         {
             std::scoped_lock lock(mutex_);
             if (active_)
-                return detail::ready_task<model::RecordingResult>(std::unexpected(
-                    core::Error::make(core::DiagnosticCode::conflict, "A Windows TTD recording is already active.")));
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict, "A Windows TTD recording is already active."));
             active_ = true;
             stop_requested_ = false;
             stop_sent_ = false;
@@ -528,17 +518,15 @@ public:
                                      ? std::get<model::AttachTarget>(request.target).process_id
                                      : 0U;
         }
-        control->set_status(api::OperationStatus::running);
-        const auto task_cancellation = control->cancellation();
         worker_ = std::jthread{[this, request = std::move(request), context = std::move(context), event_sink,
-                                captured_context, task_cancellation, control, promise](std::stop_token) mutable {
+                                captured_context, promise](std::stop_token) mutable {
             telemetry::ContextScope active_context{captured_context};
             telemetry::Span worker_span{"debugger.trace_recorder.record", captured_context.operation_id(),
                                         telemetry::SpanKind::internal, "debugger"};
             worker_span.attribute("recode.trace_recorder.keep_diagnostic_log", request.keep_diagnostic_log);
             core::Result<model::RecordingResult> result;
             try {
-                result = run(std::move(request), context, task_cancellation, event_sink);
+                result = run(std::move(request), context, event_sink);
             } catch (const std::exception& exception) {
                 result = std::unexpected(
                     core::Error::make(core::DiagnosticCode::io_failure,
@@ -547,7 +535,6 @@ public:
                 result = std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
                                                            "The Windows TTD recorder failed unexpectedly."));
             }
-            control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
             if (!result)
                 worker_span.fail("TTD recording failed");
             else
@@ -563,7 +550,7 @@ public:
             recording_initialized_ = false;
         }};
         span.result("started");
-        return api::Task<core::Result<model::RecordingResult>>{std::move(future), std::move(control)};
+        return future.get();
 #endif
     }
 
@@ -864,14 +851,12 @@ private:
     /// Executes one validated TTD request and translates native process state to a generic result.
     /// @param request Capture target, output path, diagnostic-log retention, and TTD settings.
     /// @param context Operation context propagated from the recording RPC.
-    /// @param task_cancellation Cancellation signal owned by the provider task.
     /// @param event_sink Lifecycle callback used to publish initialization and finalization transitions.
     /// @return Completed trace metadata, or a bounded provider/filesystem diagnostic.
     [[nodiscard]] core::Result<model::RecordingResult> run(model::RecordingRequest request,
                                                            const api::OperationContext& context,
-                                                           const api::CancellationToken& task_cancellation,
                                                            const api::RecorderEventSink& event_sink) {
-        if (context.cancellation.stop_requested() || task_cancellation.stop_requested())
+        if (context.cancellation.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "The trace recording was cancelled before TTD started."));
         std::uint64_t event_suffix = next_event_id_.fetch_add(1, std::memory_order_relaxed);
@@ -987,7 +972,7 @@ private:
             }
             if (WaitForSingleObject(recorder_process.get(), 0) == WAIT_OBJECT_0)
                 break;
-            if (context.cancellation.stop_requested() || task_cancellation.stop_requested())
+            if (context.cancellation.stop_requested())
                 (void)stop();
             if (current_process_id() != 0) {
                 const auto event = model::RecorderEvent{model::RecordingState::initializing, current_process_id(), {}};
@@ -1016,12 +1001,12 @@ private:
             recording_initialized_ = true;
         }
         emit(event_sink, {model::RecordingState::recording, target_pid, {}});
-        if (context.cancellation.stop_requested() || task_cancellation.stop_requested())
+        if (context.cancellation.stop_requested())
             (void)stop();
 
         for (;;) {
             read_output();
-            if (context.cancellation.stop_requested() || task_cancellation.stop_requested())
+            if (context.cancellation.stop_requested())
                 (void)stop();
             bool stop_waiting = false;
             {

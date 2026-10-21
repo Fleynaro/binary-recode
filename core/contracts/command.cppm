@@ -17,7 +17,6 @@ import recode.core.instruction;
 import recode.core.reference;
 import recode.core.function_signature;
 import recode.core.variable;
-import recode.core.contracts.operation;
 import recode.core.contracts.pe_loader;
 import recode.core.contracts.pcode_decoder;
 
@@ -161,10 +160,6 @@ struct CommandRequest {
     std::optional<CausationId> causation;
     /// Project revision required before the requested state change can commit.
     std::optional<Revision> expected_revision;
-    /// Execution mode selected for the operation.
-    ExecutionMode mode{ExecutionMode::inline_mode};
-    /// Scheduling priority assigned to the operation.
-    WorkPriority priority{WorkPriority::interactive};
     /// Serialized event data needed to rebuild projected state.
     CommandPayload payload;
 };

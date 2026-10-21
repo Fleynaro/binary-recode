@@ -67,7 +67,7 @@ public:
     /// @return Success after the entire batch is visible, or a diagnostic after preserving the prior state and
     /// checkpoint. A cancellation request rolls back the complete batch.
     [[nodiscard]] virtual Result<void> apply_batch(std::span<const events::EventEnvelope> events,
-                                                   CancellationToken cancellation = {}) = 0;
+                                                   CancellationQuery cancellation = {}) = 0;
 
     /// Returns the last event sequence applied to the projection.
     [[nodiscard]] virtual Revision checkpoint() const = 0;
@@ -82,7 +82,7 @@ public:
     /// @return Success after the source is fully consumed, or the first read, projection, or rebuild diagnostic.
     /// The default preserves compatibility by materializing history; scalable implementations should override it.
     [[nodiscard]] virtual Result<void> rebuild_stream(const EventHistoryReader& read_history,
-                                                       CancellationToken cancellation = {}) {
+                                                       CancellationQuery cancellation = {}) {
         std::vector<events::EventEnvelope> history;
         const EventBatchVisitor collect = [&history, cancellation](std::span<const events::EventEnvelope> batch) {
             if (cancellation.stop_requested())

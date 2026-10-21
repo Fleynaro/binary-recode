@@ -13,7 +13,8 @@ This directory owns focused GoogleTest coverage for runtime worker, event, persi
 - [`analysis_scheduler_runtime_tests.cppm`](analysis_scheduler_runtime_tests.cppm) covers analyzer read-set fingerprints, scheduler result publication and failure handling, registry validation, and trigger coalescing.
 - [`runtime_tests.cppm`](runtime_tests.cppm) is the small exported support module for deterministic event envelopes, Markdown report writing, and temporary project paths shared by the scenario modules.
 - [`fixed_result_analyzer.cppm`](fixed_result_analyzer.cppm) provides the deterministic analyzer test double used by scheduler scenarios.
-- [`persistence_child_process.cppm`](persistence_child_process.cppm) owns the Win32 child-process harness and crash-boundary inputs shared by event-log and retained-blob tests.
+- [`persistence_child_process.cppm`](persistence_child_process.cppm) owns the bounded Win32 child-process harness and crash-boundary inputs shared by event-log, retained-blob, and durable task-queue process-claim tests.
+- [`task_queue_runtime_tests.cppm`](task_queue_runtime_tests.cppm) covers durable queue transitions, generation coalescing, gated mutation recovery, independent-connection contention, and cross-process task claiming.
 - [`analysis_input_tests.cppm`](analysis_input_tests.cppm) covers bounded analyzer inputs, deterministic work keys, safe result reuse, concurrent coalescing, failure, and cancellation.
 - [`external_input_currentness_tests.cppm`](external_input_currentness_tests.cppm) verifies artifact digest and decoder-identity checks.
 - [`event_history_description_tests.cppm`](event_history_description_tests.cppm) verifies bounded event-history summaries and payload handling.

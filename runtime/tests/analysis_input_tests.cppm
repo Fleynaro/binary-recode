@@ -11,10 +11,33 @@ import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
 import recode.runtime.projections.software_model;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import std;
 
 namespace recode::runtime::tests {
 namespace {
+
+/// Builds the core operation value while retaining cancellation only as a read-only view into runtime-owned state.
+/// @param project Project identity associated with the analysis run.
+/// @param revision Snapshot revision that the analyzer must not outlive.
+/// @param operation_id Stable tracing identity assigned by the test caller.
+/// @param control Optional runtime operation state used by tests that exercise cancellation.
+/// @return Synchronous analyzer context with no worker or task ownership in the core contract.
+[[nodiscard]] core::contracts::OperationContext make_analysis_operation_context(
+    const core::ProjectId& project, core::Revision revision, std::string operation_id,
+    std::shared_ptr<workers::OperationControl> control = {}) {
+    core::contracts::CancellationQuery cancellation;
+    if (control) {
+        const auto token = control->cancellation();
+        cancellation = core::contracts::CancellationQuery{[token] { return token.stop_requested(); }};
+    }
+    return core::contracts::OperationContext{
+        .project = project,
+        .read_revision = revision,
+        .cancellation = std::move(cancellation),
+        .operation_id = core::OperationId{std::move(operation_id)},
+    };
+}
 
 /// Retains the observable input contract delivered to the analyzer during one scheduler invocation.
 struct CapturedAnalyzerInput {
@@ -69,25 +92,26 @@ public:
     /// Rejects the legacy input route so the test detects any scheduler regression to snapshot-only dispatch.
     /// @param snapshot Legacy snapshot supplied by callers that have not migrated to AnalyzerInput.
     /// @param event_batch Legacy trigger events that would accompany the snapshot.
-    /// @param context Operation context retained by the resulting task.
-    /// @return Ready task containing an error because this test requires descriptor-aware dispatch.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Operation context supplied by the runtime scheduler.
+    /// @return Error because this test requires descriptor-aware dispatch.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalysisSnapshot& snapshot, core::events::EventBatch event_batch,
             core::contracts::OperationContext context) override {
         static_cast<void>(snapshot);
         static_cast<void>(event_batch);
-        return ready_task(std::unexpected(core::Error::make(
-                              core::DiagnosticCode::invalid_argument,
-                              "Scheduler bypassed the descriptor-aware analyzer input overload")),
-                          std::move(context.operation));
+        static_cast<void>(context);
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "Scheduler bypassed the descriptor-aware analyzer input overload"));
     }
 
     /// Records the owned input slice and returns its captured partition set as the result dependency declaration.
     /// @param input Snapshot, scope, trigger batch, WorkKey, and materialized collection pages for this analyzer.
-    /// @param context Parent operation whose control handle remains attached to the returned task.
-    /// @return Ready successful result that echoes the exact declared partition tokens.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Parent operation supplied for cancellation and trace identity.
+    /// @return Successful result that echoes the exact declared partition tokens.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalyzerInput& input, core::contracts::OperationContext context) override {
+        static_cast<void>(context);
         ++captured_->invocation_count;
         captured_->revision = input.snapshot.revision;
         captured_->scope = input.scope;
@@ -104,24 +128,10 @@ public:
         core::contracts::AnalyzerResult result{input.snapshot.revision};
         for (const auto& partition : input.partitions)
             result.input_read_set.partitions.push_back(partition.read);
-        return ready_task(std::move(result), std::move(context.operation));
+        return result;
     }
 
 private:
-    /// Wraps one test result in the valid ready-task contract consumed by the scheduler.
-    /// @param result Analyzer result or intentional test diagnostic to deliver immediately.
-    /// @param operation Operation control observed by the scheduler after task completion.
-    /// @return Ready shared-future task retaining the supplied control handle.
-    [[nodiscard]] static core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
-    ready_task(core::Result<core::contracts::AnalyzerResult> result,
-               std::shared_ptr<core::contracts::OperationControl> operation) {
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::AnalyzerResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(std::move(result));
-        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{std::move(future),
-                                                                                    std::move(operation)};
-    }
-
     /// Shared destination for assertions after the scheduler finishes invoking the analyzer.
     std::shared_ptr<CapturedAnalyzerInput> captured_;
 };
@@ -141,33 +151,33 @@ public:
     /// Rejects the legacy path so this test requires scheduler-owned AnalyzerInput materialization.
     /// @param snapshot Legacy project snapshot not accepted by this analyzer fixture.
     /// @param event_batch Legacy trigger batch not accepted by this analyzer fixture.
-    /// @param context Operation state attached to the rejected task.
-    /// @return Ready task with a diagnostic identifying an incorrect scheduler dispatch path.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Operation context supplied by the runtime scheduler.
+    /// @return Diagnostic identifying an incorrect scheduler dispatch path.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalysisSnapshot& snapshot, core::events::EventBatch event_batch,
             core::contracts::OperationContext context) override {
         static_cast<void>(snapshot);
         static_cast<void>(event_batch);
-        return ready_task(std::unexpected(core::Error::make(
-                              core::DiagnosticCode::invalid_argument,
-                              "Scheduler bypassed the descriptor-aware analyzer input overload")),
-                          std::move(context.operation));
+        static_cast<void>(context);
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "Scheduler bypassed the descriptor-aware analyzer input overload"));
     }
 
-    /// Records the leader's revision and returns its unresolved shared result task.
+    /// Records the leader's revision and waits synchronously for the shared test result.
     /// @param input Exact partitioned input used as the coalescing identity.
-    /// @param context Caller operation attached to the leader task.
-    /// @return Shared pending result completed by the coordinating test thread.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Caller operation supplied for cancellation and trace identity.
+    /// @return Shared result completed by the coordinating test thread.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalyzerInput& input, core::contracts::OperationContext context) override {
+        static_cast<void>(context);
         {
             std::scoped_lock lock{start_mutex_};
             leader_revision_ = input.snapshot.revision;
             invocation_count_.fetch_add(1U, std::memory_order_release);
         }
         started_.notify_all();
-        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{result_future_,
-                                                                                   std::move(context.operation)};
+        return result_future_.get();
     }
 
     /// Waits for the scheduler's one allowed leader invocation to reach the pending task.
@@ -202,20 +212,6 @@ public:
     }
 
 private:
-    /// Wraps a test result in the shared-future task contract consumed by the scheduler.
-    /// @param result Analyzer result or intentional test diagnostic delivered immediately.
-    /// @param operation Operation state observed by the scheduler after task completion.
-    /// @return Ready task retaining the supplied operation control.
-    [[nodiscard]] static core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
-    ready_task(core::Result<core::contracts::AnalyzerResult> result,
-               std::shared_ptr<core::contracts::OperationControl> operation) {
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::AnalyzerResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(std::move(result));
-        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{std::move(future),
-                                                                                    std::move(operation)};
-    }
-
     /// Promise owned by the test thread that completes the shared leader result once.
     std::promise<core::Result<core::contracts::AnalyzerResult>> completion_promise_;
     /// Shared future returned to the scheduler's single leader task.
@@ -272,9 +268,7 @@ TEST(AnalysisSchedulerInputContract, MaterializesAndReusesExactReadOnlyWorkKeys)
     ASSERT_TRUE(registry->register_analyzer(std::make_shared<InputContractAnalyzer>(captured)));
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{
-        project, snapshot.revision, operation->cancellation(), operation, core::OperationId{"input-contract-run"}};
+    auto context = make_analysis_operation_context(project, snapshot.revision, "input-contract-run");
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
     ASSERT_TRUE(report) << (report ? "" : report.error().message);
@@ -293,10 +287,7 @@ TEST(AnalysisSchedulerInputContract, MaterializesAndReusesExactReadOnlyWorkKeys)
 
     // The second identical call is safe to reuse because the descriptor opted in and the result had no output,
     // diagnostics, dynamic reads, or prerequisites beyond its exact declared complete collection slices.
-    auto repeated_operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext repeated_context{
-        project, snapshot.revision, repeated_operation->cancellation(), repeated_operation,
-        core::OperationId{"input-contract-repeat"}};
+    auto repeated_context = make_analysis_operation_context(project, snapshot.revision, "input-contract-repeat");
     const auto repeated = scheduler.run(snapshot, core::events::EventBatch{}, std::move(repeated_context));
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
     EXPECT_EQ(repeated->reused_work_count, 1U);
@@ -310,10 +301,7 @@ TEST(AnalysisSchedulerInputContract, MaterializesAndReusesExactReadOnlyWorkKeys)
     trigger.event_type = "InputContractChanged";
     core::events::EventBatch changed_events;
     changed_events.events.push_back(std::move(trigger));
-    auto changed_operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext changed_context{
-        project, snapshot.revision, changed_operation->cancellation(), changed_operation,
-        core::OperationId{"input-contract-changed-event"}};
+    auto changed_context = make_analysis_operation_context(project, snapshot.revision, "input-contract-changed-event");
     const auto changed = scheduler.run(snapshot, changed_events, std::move(changed_context));
     ASSERT_TRUE(changed) << (changed ? "" : changed.error().message);
     EXPECT_EQ(changed->reused_work_count, 1U);
@@ -336,10 +324,8 @@ TEST(AnalysisSchedulerInputContract, MaterializesAndReusesExactReadOnlyWorkKeys)
     changed_snapshot.query = changed_query;
     changed_snapshot.revision = changed_query->current_revision();
     ASSERT_NE(changed_snapshot.revision, snapshot.revision);
-    auto changed_model_operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext changed_model_context{
-        project, changed_snapshot.revision, changed_model_operation->cancellation(), changed_model_operation,
-        core::OperationId{"input-contract-changed-model"}};
+    auto changed_model_context =
+        make_analysis_operation_context(project, changed_snapshot.revision, "input-contract-changed-model");
     const auto changed_model = scheduler.run(changed_snapshot, changed_events, std::move(changed_model_context));
     ASSERT_TRUE(changed_model) << (changed_model ? "" : changed_model.error().message);
     EXPECT_EQ(changed_model->reused_work_count, 0U);
@@ -364,9 +350,7 @@ TEST(AnalysisSchedulerInputContract, CoalescesConcurrentIdenticalReadOnlyWork) {
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
     auto create_context = [&](std::string operation_id) {
-        auto operation = std::make_shared<core::contracts::OperationControl>();
-        return core::contracts::OperationContext{project, snapshot.revision, operation->cancellation(), operation,
-                                                 core::OperationId{std::move(operation_id)}};
+        return make_analysis_operation_context(project, snapshot.revision, std::move(operation_id));
     };
 
     auto leader = std::async(std::launch::async, [&] {
@@ -424,9 +408,7 @@ TEST(AnalysisSchedulerInputContract, RetriesAfterFailedInFlightReadOnlyWork) {
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
     auto create_context = [&](std::string operation_id) {
-        auto operation = std::make_shared<core::contracts::OperationControl>();
-        return core::contracts::OperationContext{project, snapshot.revision, operation->cancellation(), operation,
-                                                 core::OperationId{std::move(operation_id)}};
+        return make_analysis_operation_context(project, snapshot.revision, std::move(operation_id));
     };
 
     auto leader = std::async(std::launch::async, [&] {
@@ -483,10 +465,9 @@ TEST(AnalysisSchedulerInputContract, CancellingCoalescedFollowerDoesNotCancelLea
     ASSERT_TRUE(registry->register_analyzer(analyzer));
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
-    auto leader_operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext leader_context{
-        project, snapshot.revision, leader_operation->cancellation(), leader_operation,
-        core::OperationId{"coalescing-cancel-leader"}};
+    auto leader_operation = std::make_shared<workers::OperationControl>();
+    auto leader_context = make_analysis_operation_context(project, snapshot.revision,
+                                                          "coalescing-cancel-leader", leader_operation);
     auto leader = std::async(std::launch::async, [&] {
         return scheduler.run(snapshot, core::events::EventBatch{}, leader_context);
     });
@@ -500,10 +481,9 @@ TEST(AnalysisSchedulerInputContract, CancellingCoalescedFollowerDoesNotCancelLea
         return;
     }
 
-    auto follower_operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext follower_context{
-        project, snapshot.revision, follower_operation->cancellation(), follower_operation,
-        core::OperationId{"coalescing-cancel-follower"}};
+    auto follower_operation = std::make_shared<workers::OperationControl>();
+    auto follower_context = make_analysis_operation_context(project, snapshot.revision,
+                                                            "coalescing-cancel-follower", follower_operation);
     std::promise<void> follower_entered_promise;
     auto follower_entered = follower_entered_promise.get_future();
     auto follower = std::async(std::launch::async, [&] {

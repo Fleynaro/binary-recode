@@ -1,0 +1,366 @@
+// Module purpose: This module claims durable project tasks, runs registered handlers outside the SQLite writer lock,
+// and records bounded retry/completion outcomes while leaving backlog in the sidecar instead of process memory.
+export module recode.runtime.task_queue.dispatcher;
+
+import std;
+import recode.core;
+import recode.observability.telemetry;
+import recode.runtime.task_queue.sqlite_store;
+
+export namespace recode::runtime::task_queue {
+
+namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
+
+/// Carries one handler result and states whether its durable outcome was already recorded atomically.
+struct TaskHandlerResult final {
+    /// Compact result key persisted in the queue history when the dispatcher owns completion.
+    std::string result_key;
+    /// True when a handler committed task status in the same transaction as its result artifact.
+    bool queue_state_recorded{};
+};
+
+/// Runs one durable queue lane with configured handler slots, round-robin claims, and a process-local lease owner.
+class DurableTaskDispatcher final {
+public:
+    /// Handler for one claimed task; successful handlers return a compact durable result key.
+    using Handler = std::function<core::Result<TaskHandlerResult>(const TaskRecord&, std::stop_token)>;
+
+    /// Binds one queue, owner identity, and task handler to the durable polling lifecycle.
+    /// @param queue Durable SQLite task store shared by this project session.
+    /// @param queue_name Queue lane whose configured concurrency is enforced by atomic claims.
+    /// @param session_id Live project session whose heartbeat protects its gated mutation batches.
+    /// @param lease_owner Unique process/session owner recorded on every claim.
+    /// @param handler Registered operation for the queue's supported task kinds.
+    /// @param poll_interval Maximum idle delay before due retries and externally enqueued work are noticed.
+    /// @return A dispatcher that has not started, or throws when its required identity/callback is invalid.
+    DurableTaskDispatcher(std::shared_ptr<SqliteTaskQueue> queue, std::string queue_name, std::string session_id,
+                          std::string lease_owner, Handler handler,
+                          std::chrono::milliseconds poll_interval = std::chrono::milliseconds{200})
+        : queue_(std::move(queue)), queue_name_(std::move(queue_name)), session_id_(std::move(session_id)),
+          lease_owner_(std::move(lease_owner)), handler_(std::move(handler)),
+          poll_interval_(std::max(std::chrono::milliseconds{10}, poll_interval)) {
+        if (!queue_ || queue_name_.empty() || session_id_.empty() || lease_owner_.empty() || !handler_)
+            throw std::invalid_argument("Durable task dispatch requires a queue, lane, session, owner, and handler");
+    }
+
+    /// Stops and joins the polling thread before releasing its queue and handler references.
+    ~DurableTaskDispatcher() {
+        stop();
+    }
+
+    /// Prevents copying a thread-owning dispatcher.
+    DurableTaskDispatcher(const DurableTaskDispatcher&) = delete;
+
+    /// Prevents copying a thread-owning dispatcher.
+    DurableTaskDispatcher& operator=(const DurableTaskDispatcher&) = delete;
+
+    /// Starts the bounded heartbeat and per-queue worker threads once.
+    /// @param paused Whether task claims should wait for a later project-recovery barrier.
+    /// @return Success or a lifecycle diagnostic when the dispatcher is already active or cannot start.
+    [[nodiscard]] core::Result<void> start(bool paused = false) {
+        const auto configuration = queue_->configuration(queue_name_);
+        if (!configuration)
+            return std::unexpected(configuration.error());
+        const auto requested_workers = std::max<std::uint32_t>(1U, configuration->concurrency_limit);
+        std::unique_lock lock{lifecycle_mutex_};
+        if (!worker_threads_.empty() || heartbeat_thread_.joinable())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Durable task dispatcher is already running"));
+        try {
+            dispatch_enabled_ = !paused;
+            worker_count_ = requested_workers;
+            worker_available_.assign(worker_count_, false);
+            claim_cursor_ = 0U;
+            heartbeat_thread_ = std::jthread([this](std::stop_token stop) { heartbeat(stop); });
+            worker_threads_.reserve(worker_count_);
+            for (std::size_t worker_index = 0U; worker_index < worker_count_; ++worker_index)
+                worker_threads_.emplace_back(
+                    [this, worker_index](std::stop_token stop) { run(stop, worker_index); });
+        } catch (const std::exception& error) {
+            auto partial_workers = std::move(worker_threads_);
+            auto partial_heartbeat = std::move(heartbeat_thread_);
+            lock.unlock();
+            for (auto& worker : partial_workers)
+                worker.request_stop();
+            partial_heartbeat.request_stop();
+            wake_condition_.notify_all();
+            claim_condition_.notify_all();
+            for (auto& worker : partial_workers)
+                if (worker.joinable())
+                    worker.join();
+            if (partial_heartbeat.joinable())
+                partial_heartbeat.join();
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to start durable task queue workers",
+                                                     error.what()));
+        }
+        return {};
+    }
+
+    /// Enables task claims only after the project event log and disposable projection have been recovered.
+    void enable_dispatch() noexcept {
+        {
+            std::scoped_lock lock{lifecycle_mutex_};
+            dispatch_enabled_ = true;
+        }
+        wake_condition_.notify_all();
+        claim_condition_.notify_all();
+    }
+
+    /// Wakes an idle lane after new tasks become visible or a dispatch gate is released.
+    void wake() noexcept {
+        wake_generation_.fetch_add(1U, std::memory_order_release);
+        wake_condition_.notify_all();
+        claim_condition_.notify_all();
+    }
+
+    /// Stops accepting claims and joins the active handler before returning.
+    void stop() noexcept {
+        std::vector<std::jthread> joining_workers;
+        std::jthread joining_heartbeat;
+        {
+            std::scoped_lock lock{lifecycle_mutex_};
+            if (worker_threads_.empty() && !heartbeat_thread_.joinable())
+                return;
+            for (auto& worker : worker_threads_)
+                worker.request_stop();
+            heartbeat_thread_.request_stop();
+            joining_workers = std::move(worker_threads_);
+            joining_heartbeat = std::move(heartbeat_thread_);
+        }
+        wake_condition_.notify_all();
+        claim_condition_.notify_all();
+        for (auto& worker : joining_workers)
+            if (worker.joinable())
+                worker.join();
+        if (joining_heartbeat.joinable())
+            joining_heartbeat.join();
+    }
+
+private:
+    /// Keeps the project heartbeat fresh while worker slots spend time inside long native operations.
+    /// @param stop Cooperative lifecycle signal that interrupts the bounded heartbeat wait during shutdown.
+    void heartbeat(std::stop_token stop) noexcept {
+        telemetry::ContextScope context{telemetry::capture_context()};
+        telemetry::Span span{"task_queue.heartbeat", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.task_queue.name", queue_name_);
+        while (!stop.stop_requested()) {
+            bool dispatch_enabled{};
+            {
+                std::scoped_lock lock{lifecycle_mutex_};
+                dispatch_enabled = dispatch_enabled_;
+            }
+            if (const auto renewed = queue_->heartbeat_session(session_id_); !renewed)
+                record_dispatch_error(renewed.error(), "renew_session_heartbeat");
+            if (dispatch_enabled) {
+                const auto released = queue_->release_recovered_batches(session_id_);
+                if (!released)
+                    record_dispatch_error(released.error(), "recover_abandoned_batches");
+            }
+            wait_for_wake(stop, std::chrono::seconds{1});
+        }
+        span.result("stopped");
+    }
+
+    /// Claims and runs tasks on one configured slot while SQLite enforces the same durable concurrency ceiling.
+    /// @param stop Cooperative lifecycle signal used to stop new claims and interrupt idle waits.
+    /// @param worker_index Stable zero-based slot used by round-robin claim admission and telemetry.
+    void run(std::stop_token stop, std::size_t worker_index) noexcept {
+        telemetry::ContextScope context{telemetry::capture_context()};
+        telemetry::Span loop_span{"task_queue.dispatcher", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "task_queue"};
+        loop_span.attribute("recode.task_queue.name", queue_name_);
+        loop_span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+        std::uint64_t claimed_count{};
+        std::uint64_t completed_count{};
+        std::uint64_t failed_count{};
+        while (!stop.stop_requested()) {
+            bool dispatch_enabled{};
+            {
+                std::scoped_lock lock{lifecycle_mutex_};
+                dispatch_enabled = dispatch_enabled_;
+            }
+            if (!dispatch_enabled) {
+                wait_for_wake(stop);
+                continue;
+            }
+            if (!acquire_claim_slot(stop, worker_index))
+                continue;
+            const auto promoted = queue_->promote_due_retries();
+            if (!promoted) {
+                release_claim_slot(worker_index);
+                record_dispatch_error(promoted.error(), "promote_retries");
+                wait_for_wake(stop);
+                continue;
+            }
+            const auto claimed = queue_->claim_next(queue_name_, lease_owner_, std::chrono::hours{1});
+            if (!claimed) {
+                release_claim_slot(worker_index);
+                record_dispatch_error(claimed.error(), "claim_task");
+                wait_for_wake(stop);
+                continue;
+            }
+            if (!claimed->has_value()) {
+                release_claim_slot(worker_index);
+                wait_for_wake(stop);
+                continue;
+            }
+
+            auto record = std::move(**claimed);
+            ++claimed_count;
+            telemetry::Span task_span{"task_queue.execute", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "task_queue"};
+            task_span.attribute("recode.task_queue.name", record.queue_name);
+            task_span.attribute("recode.task.id", record.task_id);
+            task_span.attribute("recode.task.kind", record.task_kind);
+            task_span.attribute("recode.task.attempt", static_cast<std::int64_t>(record.attempt_count));
+            task_span.attribute("recode.task_queue.worker_index", static_cast<std::int64_t>(worker_index));
+            core::Result<TaskHandlerResult> result = std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Task handler did not return a result"));
+            try {
+                result = handler_(record, stop);
+            } catch (const std::exception& error) {
+                result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                          "Durable task handler threw an exception", error.what()));
+            } catch (...) {
+                result = std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                          "Durable task handler threw a non-standard exception"));
+            }
+            if (result) {
+                if (result->queue_state_recorded) {
+                    ++completed_count;
+                    task_span.result(result->result_key == "superseded" ? "superseded" : "completed_atomically");
+                    continue;
+                }
+                const auto completed = queue_->complete(record.task_id, lease_owner_, result->result_key);
+                if (completed) {
+                    ++completed_count;
+                    task_span.result("completed");
+                } else {
+                    ++failed_count;
+                    task_span.fail(completed.error(), "complete_task");
+                    record_dispatch_error(completed.error(), "complete_task");
+                }
+            } else {
+                const bool retryable = result.error().code != core::DiagnosticCode::invalid_argument &&
+                                       result.error().code != core::DiagnosticCode::unsupported;
+                const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
+                                                               8U);
+                const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);
+                const auto failed = queue_->fail(record.task_id, lease_owner_, result.error().message, retryable, 5U,
+                                                  retry_delay);
+                ++failed_count;
+                if (!failed)
+                    task_span.fail(failed.error(), "record_failure");
+                else
+                    task_span.fail(result.error(), retryable ? "retry_scheduled" : "terminal_failure");
+            }
+        }
+        loop_span.attribute("recode.task_queue.claimed_count", static_cast<std::int64_t>(claimed_count));
+        loop_span.attribute("recode.task_queue.completed_count", static_cast<std::int64_t>(completed_count));
+        loop_span.attribute("recode.task_queue.failed_count", static_cast<std::int64_t>(failed_count));
+        loop_span.result("stopped");
+    }
+
+    /// Waits for this idle slot's turn in the rotating worker order before it attempts a durable claim.
+    /// @param stop Cooperative lifecycle signal that wakes the selector during shutdown.
+    /// @param worker_index Slot requesting permission to perform one claim attempt.
+    /// @return True after the slot becomes next among currently idle workers; false after shutdown.
+    [[nodiscard]] bool acquire_claim_slot(std::stop_token stop, std::size_t worker_index) {
+        std::unique_lock lock{claim_mutex_};
+        worker_available_[worker_index] = true;
+        claim_condition_.notify_all();
+        const auto selected = claim_condition_.wait_for(lock, stop, poll_interval_, [this, worker_index, stop] {
+            if (stop.stop_requested())
+                return true;
+            for (std::size_t distance = 0U; distance < worker_count_; ++distance) {
+                const auto candidate = (claim_cursor_ + distance) % worker_count_;
+                if (worker_available_[candidate])
+                    return candidate == worker_index;
+            }
+            return false;
+        });
+        if (stop.stop_requested()) {
+            worker_available_[worker_index] = false;
+            return false;
+        }
+        if (!selected)
+            return false;
+        worker_available_[worker_index] = false;
+        claim_cursor_ = (worker_index + 1U) % worker_count_;
+        claim_condition_.notify_all();
+        return true;
+    }
+
+    /// Returns an unused slot to the rotating selector after a claim attempt finds no task or fails.
+    /// @param worker_index Slot whose claim attempt ended without starting a handler.
+    void release_claim_slot(std::size_t worker_index) noexcept {
+        {
+            std::scoped_lock lock{claim_mutex_};
+            worker_available_[worker_index] = true;
+        }
+        claim_condition_.notify_all();
+    }
+
+    /// Waits only when no task is immediately claimable so durable work remains bounded in SQLite.
+    /// @param stop Cooperative shutdown token that wakes the wait before the next claim.
+    /// @param maximum_wait Maximum idle delay before external producers or retry timers are rechecked.
+    void wait_for_wake(std::stop_token stop, std::chrono::milliseconds maximum_wait = std::chrono::milliseconds{0}) {
+        const auto observed_generation = wake_generation_.load(std::memory_order_acquire);
+        std::unique_lock lock{wake_mutex_};
+        wake_condition_.wait_for(lock, stop,
+                                 maximum_wait.count() > 0 ? maximum_wait : poll_interval_,
+                                 [this, observed_generation] {
+            return wake_generation_.load(std::memory_order_acquire) != observed_generation;
+        });
+    }
+
+    /// Emits a bounded diagnostic for dispatcher storage failures without including task payloads.
+    /// @param error Storage or state-transition diagnostic returned by the durable queue.
+    /// @param stage Fixed lifecycle stage that identifies the failed queue operation.
+    void record_dispatch_error(const core::Error& error, std::string_view stage) const {
+        telemetry::log_diagnostic(telemetry::Severity::error, "task_queue",
+                                  "Durable task dispatcher could not " + std::string(stage), error);
+    }
+
+    /// Durable store that owns the claim/lease/status state machine.
+    std::shared_ptr<SqliteTaskQueue> queue_;
+    /// Queue name whose concurrency and priority policy are applied by claims.
+    std::string queue_name_;
+    /// Live project identity used to keep gated work from other still-active sessions closed.
+    std::string session_id_;
+    /// Unique session owner token required for every completion or failure transition.
+    std::string lease_owner_;
+    /// Registered executor for the durable kinds supported by this dispatcher.
+    Handler handler_;
+    /// Idle poll bound for durable inserts performed by another process or session.
+    std::chrono::milliseconds poll_interval_;
+    /// Protects thread start, move-out, and join ownership from concurrent lifecycle calls.
+    std::mutex lifecycle_mutex_;
+    /// Remains false while startup replays authoritative events and rebuilds the disposable projection.
+    bool dispatch_enabled_{};
+    /// Configured maximum number of independent in-flight handlers for this lane.
+    std::size_t worker_count_{1U};
+    /// Owns one durable queue heartbeat independently from potentially long-running worker calls.
+    std::jthread heartbeat_thread_;
+    /// Owns the configured bounded number of task execution slots.
+    std::vector<std::jthread> worker_threads_;
+    /// Separates condition-variable wait state from lifecycle ownership.
+    std::mutex wake_mutex_;
+    /// Wakes the loop on shutdown or a local enqueue/gate release notification.
+    std::condition_variable_any wake_condition_;
+    /// Monotonic wake count prevents a notification racing with the beginning of an idle wait from being lost.
+    std::atomic_uint64_t wake_generation_{};
+    /// Protects the available worker set and next round-robin claim position.
+    std::mutex claim_mutex_;
+    /// Wakes idle slots after a claim turn changes, queue mutation, dispatch enable, or shutdown.
+    std::condition_variable_any claim_condition_;
+    /// Idle worker slots eligible to receive the next round-robin claim attempt.
+    std::vector<bool> worker_available_;
+    /// First slot considered by the next round-robin claim selection.
+    std::size_t claim_cursor_{};
+};
+
+} // namespace recode::runtime::task_queue

@@ -67,6 +67,69 @@ TEST(RuntimeInfrastructureTest, SqliteStatementChecksBindingSteppingAndFinalizat
     EXPECT_NE(missing_row.error().message.find("returned no row"), std::string::npos);
 }
 
+/// Verifies a second connection waits briefly for a WAL writer instead of converting ordinary contention into a
+/// failed queue or artifact transaction.
+TEST(RuntimeInfrastructureTest, SqliteBusyTimeoutWaitsForConcurrentWriter) {
+    const auto directory = temporary_project_path("sqlite-busy-timeout");
+    const auto first = storage::SqliteConnection::open(directory / "shared.sqlite");
+    ASSERT_TRUE(first);
+    const auto second = storage::SqliteConnection::open(directory / "shared.sqlite");
+    ASSERT_TRUE(second);
+    ASSERT_TRUE((*first)->execute("CREATE TABLE writes(value INTEGER NOT NULL);"));
+    ASSERT_TRUE((*first)->execute("BEGIN IMMEDIATE;"));
+
+    // The independent writer must keep the first transaction open long enough to exercise SQLite's busy handler.
+    std::jthread release_writer{[connection = *first] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        static_cast<void>(connection->execute("COMMIT;"));
+    }};
+    ASSERT_TRUE((*second)->execute("INSERT INTO writes(value) VALUES(1);"));
+    release_writer.join();
+
+    const auto stored_value = (*second)->scalar_u64("SELECT value FROM writes;");
+    ASSERT_TRUE(stored_value);
+    EXPECT_EQ(*stored_value, 1U);
+}
+
+/// Verifies runtime sidecar identity is tagged, unrelated SQLite data is rejected, and corrupt bytes are preserved.
+TEST(RuntimeInfrastructureTest, RuntimeSidecarIdentityRejectsUnrelatedAndCorruptFiles) {
+    const auto directory = temporary_project_path("runtime-sidecar-identity");
+    const auto valid = storage::SqliteConnection::open(directory / "runtime.sqlite");
+    ASSERT_TRUE(valid) << (valid ? "" : valid.error().message);
+    ASSERT_TRUE((*valid)->ensure_runtime_sidecar_identity());
+    ASSERT_TRUE((*valid)->verify_integrity());
+    const auto application_id = (*valid)->scalar_u64("PRAGMA application_id;");
+    ASSERT_TRUE(application_id);
+    EXPECT_EQ(*application_id, storage::runtime_sidecar_application_id);
+
+    const auto unrelated = storage::SqliteConnection::open(directory / "unrelated.sqlite");
+    ASSERT_TRUE(unrelated) << (unrelated ? "" : unrelated.error().message);
+    ASSERT_TRUE((*unrelated)->execute("CREATE TABLE unrelated_project_state(value TEXT NOT NULL);"));
+    const auto rejected = (*unrelated)->ensure_runtime_sidecar_identity();
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::conflict);
+    const auto preserved_table = (*unrelated)->query_text_rows(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='unrelated_project_state';");
+    ASSERT_TRUE(preserved_table);
+    ASSERT_EQ(preserved_table->size(), 1U);
+
+    const auto corrupt_path = directory / "corrupt.sqlite";
+    const std::string corrupt_bytes{"not-a-sqlite-runtime-sidecar"};
+    {
+        std::ofstream corrupt_file{corrupt_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(corrupt_file);
+        corrupt_file.write(corrupt_bytes.data(), static_cast<std::streamsize>(corrupt_bytes.size()));
+        ASSERT_TRUE(corrupt_file);
+    }
+    const auto corrupt_open = storage::SqliteConnection::open(corrupt_path);
+    EXPECT_FALSE(corrupt_open);
+    std::ifstream retained_file{corrupt_path, std::ios::binary};
+    ASSERT_TRUE(retained_file);
+    const std::string retained_bytes{std::istreambuf_iterator<char>{retained_file},
+                                     std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(retained_bytes, corrupt_bytes);
+}
+
 /// Verifies typed bindings survive statement reuse and direct schema changes release and reprepare cached SQL.
 TEST(RuntimeInfrastructureTest, SqliteCachedTypedBindingsReuseAndInvalidateAfterSchemaChange) {
     const auto directory = temporary_project_path("sqlite-cached-typed-bindings");

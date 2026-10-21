@@ -513,7 +513,7 @@ public:
             } else if (record->live) {
                 if (record->continuation_active.load(std::memory_order_acquire)) {
                     try {
-                        static_cast<void>(record->live->pause(debugger_detail::current_operation_context()).get());
+                        static_cast<void>(record->live->pause(debugger_detail::current_operation_context()));
                     } catch (...) {
                     }
                 }
@@ -851,9 +851,8 @@ private:
         request.initialization = initializer_symbol ? core::RuntimeLibraryInitializationPolicy::exported_symbol
                                                     : core::RuntimeLibraryInitializationPolicy::automatic;
         request.initializer_symbol = std::move(initializer_symbol);
-        auto task =
-            record->live->load_runtime_library(std::move(request), debugger_detail::current_operation_context());
-        auto outer = debugger_detail::require_result(task.get());
+        auto outer = debugger_detail::require_result(
+            record->live->load_runtime_library(std::move(request), debugger_detail::current_operation_context()));
         if (!outer) {
             span.attribute("recode.runtime_library.failure_code", static_cast<std::int64_t>(outer.error().code));
             span.fail("Runtime library load failed");
@@ -910,7 +909,7 @@ private:
         }
         auto record = create_live_record(options);
         record->process_owned = true;
-        auto launched = record->live->launch(std::move(request), debugger_detail::current_operation_context()).get();
+        auto launched = record->live->launch(std::move(request), debugger_detail::current_operation_context());
         if (!launched) {
             static_cast<void>(record->live->set_event_sink({}));
             erase_session(record->id);
@@ -964,7 +963,7 @@ private:
         }
         auto record = create_live_record(options);
         record->process_owned = false;
-        auto attached = record->live->attach(std::move(request), debugger_detail::current_operation_context()).get();
+        auto attached = record->live->attach(std::move(request), debugger_detail::current_operation_context());
         if (!attached) {
             static_cast<void>(record->live->set_event_sink({}));
             erase_session(record->id);
@@ -1053,7 +1052,7 @@ private:
             if (action != "detach" && action != "terminate")
                 throw RpcError{-32602, "Live session close action must be 'detach' or 'terminate'"};
             if (record->continuation_active.load(std::memory_order_acquire))
-                static_cast<void>(record->live->pause(debugger_detail::current_operation_context()).get());
+                static_cast<void>(record->live->pause(debugger_detail::current_operation_context()));
             if (record->live->state() != model::SessionState::exited) {
                 if (action == "detach")
                     debugger_detail::require_result(record->live->detach());
@@ -1413,7 +1412,7 @@ private:
         return JsonValue{std::move(result)};
     }
 
-    /// Starts a live continue task asynchronously so later pause requests remain dispatchable.
+    /// Starts a runtime-owned thread for the synchronous continue contract so later pause RPCs remain dispatchable.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue continue_execution(const JsonValue& params) {
         const auto record = find_session_from(params);
@@ -1424,22 +1423,24 @@ private:
             throw RpcError{-32009, "A continue operation is already active for this session"};
         telemetry::Span span{"debugger.continue", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
-        auto task = record->live->continue_execution(debugger_detail::current_operation_context());
+        auto live = record->live;
+        auto context = debugger_detail::current_operation_context();
         const auto publisher = event_publisher();
         const auto session_id = record->id;
         const std::weak_ptr<SessionRecord> weak_record{record};
-        record->continuation =
-            std::jthread([weak_record, task = std::move(task), publisher, session_id](std::stop_token) mutable {
+        record->continuation = std::jthread([weak_record, live = std::move(live), context = std::move(context),
+                                             publisher, session_id](std::stop_token) mutable {
                 core::Result<model::StopReason> result =
-                    std::unexpected{core::Error::make(core::DiagnosticCode::unknown, "Continue task did not complete")};
+                    std::unexpected{core::Error::make(core::DiagnosticCode::unknown,
+                                                      "Continue operation did not complete")};
                 try {
-                    result = task.get();
+                    result = live->continue_execution(std::move(context));
                 } catch (const std::exception&) {
                     result = std::unexpected{
-                        core::Error::make(core::DiagnosticCode::unknown, "Continue task raised an exception")};
+                        core::Error::make(core::DiagnosticCode::unknown, "Continue operation raised an exception")};
                 } catch (...) {
                     result = std::unexpected{
-                        core::Error::make(core::DiagnosticCode::unknown, "Continue task failed unexpectedly")};
+                        core::Error::make(core::DiagnosticCode::unknown, "Continue operation failed unexpectedly")};
                 }
                 const auto active = weak_record.lock();
                 if (active) {
@@ -1488,8 +1489,8 @@ private:
             throw RpcError{-32002, "A recorded trace cannot be paused as a live process"};
         telemetry::Span span{"debugger.pause", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
-        const auto stopped =
-            debugger_detail::require_result(record->live->pause(debugger_detail::current_operation_context()).get());
+        const auto stopped = debugger_detail::require_result(
+            record->live->pause(debugger_detail::current_operation_context()));
         span.result("ok");
         return debugger_detail::serialize_stop_reason(stopped);
     }
@@ -1506,15 +1507,20 @@ private:
         span.attribute("recode.debugger.step.source_level", source_level);
         if (record->live) {
             const auto context = debugger_detail::current_operation_context();
-            auto task = action == "into" && source_level   ? record->live->step_source_line(true, context)
-                        : action == "over" && source_level ? record->live->step_source_line(false, context)
-                        : action == "into"                 ? record->live->step_into(context)
-                        : action == "over"                 ? record->live->step_over(context)
-                        : action == "out" ? record->live->step_out(context)
-                                          : debugger_contracts::Task<core::Result<model::StopReason>>{};
-            if (!task.valid())
+            const auto step_result = [&]() -> core::Result<model::StopReason> {
+                if (action == "into" && source_level)
+                    return record->live->step_source_line(true, context);
+                if (action == "over" && source_level)
+                    return record->live->step_source_line(false, context);
+                if (action == "into")
+                    return record->live->step_into(context);
+                if (action == "over")
+                    return record->live->step_over(context);
+                if (action == "out")
+                    return record->live->step_out(context);
                 throw RpcError{-32602, "Live step action must be 'into', 'over', or 'out'"};
-            const auto stopped = debugger_detail::require_result(task.get());
+            }();
+            const auto stopped = debugger_detail::require_result(step_result);
             span.result("ok");
             return debugger_detail::serialize_stop_reason(stopped);
         }
@@ -1594,10 +1600,8 @@ private:
                 std::uint64_t instructions_executed{};
                 bool line_changed = false;
                 while (instructions_executed < maximum_instructions) {
-                    auto task = record->live->step_over(debugger_detail::current_operation_context());
-                    if (!task.valid())
-                        throw RpcError{-32001, "The debugger could not queue a line-step instruction"};
-                    stopped = debugger_detail::require_result(task.get());
+                    stopped = debugger_detail::require_result(
+                        record->live->step_over(debugger_detail::current_operation_context()));
                     ++instructions_executed;
                     if (stopped.kind != model::StopReasonKind::step_complete)
                         break;

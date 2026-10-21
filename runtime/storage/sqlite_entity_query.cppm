@@ -1131,6 +1131,31 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Selects one active function event by the stable-identity index.
+    /// @param entity_id Stable project function identity stored by runtime task rows.
+    /// @return The verified current event, no value when the function was removed, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    function_by_identity(std::string_view entity_id) const {
+        if (entity_id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity lookup requires a non-empty entity ID"));
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? AND aggregate_kind='function' "
+            "AND entity_id=?;",
+            std::array<std::string, 2>{project_.value(), std::string(entity_id)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::events::EventEnvelope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[1] != entity_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function identity index returned an ambiguous current row"));
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "function", "FunctionStateChanged");
+        if (!event)
+            return std::unexpected(event.error());
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
     /// Loads every exact-entry function identity without collapsing distinct active candidates.
     /// @param address Entry address whose active function candidates are requested.
     /// @return Verified events in entity-ID order, or a resource/index/history diagnostic.

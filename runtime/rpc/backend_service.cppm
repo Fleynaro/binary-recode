@@ -23,6 +23,7 @@ import recode.runtime.rpc.service.events;
 import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
+import recode.runtime.rpc.service.task_queue;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -64,6 +65,7 @@ using recode::runtime::rpc::service::RuntimePatchFunctionSource;
 using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
+using recode::runtime::rpc::service::TaskQueueRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
@@ -259,7 +261,7 @@ public:
         if (method == "instruction/override")
             return function_rpc_service().instruction_override(params);
         if (method == "listing/info")
-            return listing_rpc_service().listing_info(params);
+            return listing_info(params);
         if (method == "listing/range")
             return listing_range(params);
         if (method == "listing/candidatePage")
@@ -269,11 +271,11 @@ public:
         if (method == "listing/candidateAddress")
             return listing_rpc_service().listing_candidate_address(params);
         if (method == "listing/xrefs")
-            return listing_rpc_service().listing_xrefs(params);
+            return listing_rpc_service(true).listing_xrefs(params);
         if (method == "listing/resolvePosition")
-            return listing_rpc_service().listing_resolve_position(params);
+            return listing_rpc_service(true).listing_resolve_position(params);
         if (method == "listing/edges")
-            return listing_rpc_service().listing_edges(params);
+            return listing_rpc_service(true).listing_edges(params);
         if (method == "listing/bookmarks")
             return listing_rpc_service().listing_bookmarks();
         if (method == "listing/bookmark/create")
@@ -352,6 +354,12 @@ public:
             return search_rpc_service().search_delete(params);
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
+        if (method == "function/dependents")
+            return TaskQueueRpcService{project_state_.facade}.dependents(params);
+        if (method == "taskQueue/status")
+            return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "taskQueue/list")
+            return TaskQueueRpcService{project_state_.facade}.list(params);
         if (method == "symbol/references")
             return search_rpc_service().symbol_references(params);
         throw RpcError{-32601, "Unknown method: " + std::string(method)};
@@ -1324,6 +1332,13 @@ private:
         query_state_.function_index_by_entry.clear();
         query_state_.instruction_index_by_address.clear();
         query_state_.function_instruction_indices.clear();
+        query_state_.listing_candidate_scan_revision = 0U;
+        query_state_.listing_candidate_scan_complete = false;
+        query_state_.compatibility_instruction_count = 0U;
+        query_state_.listing_candidates_by_address.clear();
+        query_state_.listing_candidate_scan_offset = 0U;
+        query_state_.listing_candidate_total_count = 0U;
+        query_state_.listing_candidate_retry_after = {};
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.functions.clear();
@@ -1366,6 +1381,7 @@ private:
         });
         std::ranges::sort(query_state_.instructions,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+        query_state_.compatibility_instruction_count = query_state_.instructions.size();
         // Current snapshots may omit an unbuilt CFG; derive this transient view from canonical listing facts when needed.
         for (auto& function : query_state_.functions)
             if (function.blocks.empty() && !function.listing_state_stale)
@@ -1397,9 +1413,156 @@ private:
         // Scoped source edits retain the global inventory; full model replacement clears derived state with artifacts.
         if (!preserve_source_artifacts)
             source_state_.repository.clear_generated_global_symbols();
-        std::size_t next_function = 0;
-        for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
-             ++instruction_index) {
+        rebuild_listing_rows();
+        // Keep the document identity and revision current even while a newly opened project has no decoded rows yet.
+        // Listing callers use these values to request the first page and to detect stale background snapshots.
+        query_state_.image_id = "image." + project_state_.descriptor.id;
+        listing_state_.listing_version = query->current_revision().value;
+    }
+
+    /// Advances the chunk-backed instruction inventory in bounded batches when the compatibility snapshot is sparse.
+    /// The user-facing Listing needs an ordered row index, but one RPC must not monopolize cache capacity while the
+    /// project still has concurrent analysis work; successfully read pages remain available while later pages retry.
+    /// @post Each indexed address appears once and the latest published candidate wins over alternatives at that address.
+    void ensure_listing_candidates_materialized() {
+        if (!query_state_.project_query)
+            return;
+        const auto revision = query_state_.project_query->current_revision().value;
+        if (query_state_.listing_candidate_scan_revision != revision) {
+            query_state_.listing_candidate_scan_revision = revision;
+            query_state_.listing_candidate_scan_complete = false;
+            query_state_.listing_candidates_by_address.clear();
+            query_state_.listing_candidate_scan_offset = 0U;
+            query_state_.listing_candidate_total_count = 0U;
+            query_state_.listing_candidate_total_known = false;
+            query_state_.listing_candidate_retry_after = {};
+        }
+        if (query_state_.listing_candidate_scan_complete ||
+            query_state_.listing_candidate_retry_after > std::chrono::steady_clock::now())
+            return;
+
+        telemetry::Span span{"rpc.listing.candidate_materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.listing.revision", static_cast<std::int64_t>(revision));
+        // Keeping each read to 64 candidates limits how many dense address scopes one cache lease must admit.
+        constexpr std::size_t page_size{64U};
+        constexpr std::size_t maximum_pages_per_request{8U};
+        std::size_t pages_read{};
+        bool cache_pressure{};
+        while (pages_read < maximum_pages_per_request &&
+               (query_state_.listing_candidate_scan_offset == 0U ||
+                query_state_.listing_candidate_scan_offset < query_state_.listing_candidate_total_count)) {
+            const auto offset = query_state_.listing_candidate_scan_offset;
+            auto page = query_state_.project_query->listing_page(
+                offset, page_size, core::contracts::ListingQueryDirection::forward, {},
+                core::contracts::QueryAccessPattern::sequential_scan);
+            if (!page) {
+                // Legacy providers do not expose chunk candidates; their existing instruction snapshot stays authoritative.
+                if (page.error().code == core::DiagnosticCode::unsupported) {
+                    query_state_.listing_candidate_scan_complete = true;
+                    span.result("candidate_stream_unsupported");
+                    return;
+                }
+                if (page.error().code == core::DiagnosticCode::resource_unavailable) {
+                    // Keep the already indexed prefix visible, then retry after analysis or another large read releases
+                    // its shared cache leases. Failing the entire Listing here would hide useful completed pages.
+                    cache_pressure = true;
+                    query_state_.listing_candidate_retry_after =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+                    span.attribute("recode.listing.candidate.failed_offset", static_cast<std::int64_t>(offset));
+                    span.attribute("recode.error.code",
+                                   std::string{core::diagnostic_code_name(page.error().code)});
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "listing", "candidate_materialize",
+                                              page.error());
+                    break;
+                }
+                span.fail(page.error().message);
+                telemetry::log_diagnostic(telemetry::Severity::error, "listing", "candidate_materialize", page.error());
+                throw RpcError{-32001, "Unable to materialize Listing instruction candidates: " + page.error().message};
+            }
+            query_state_.listing_candidate_total_count = page->total_count;
+            query_state_.listing_candidate_total_known = true;
+            if (const auto valid = core::contracts::validate_listing_query_page(
+                    *page, offset, page_size, query_state_.listing_candidate_total_count);
+                !valid) {
+                span.fail(valid.error().message);
+                telemetry::log_diagnostic(telemetry::Severity::error, "listing", "candidate_materialize",
+                                          valid.error());
+                throw RpcError{-32001, "Listing candidate scan returned an invalid page: " + valid.error().message};
+            }
+            for (auto& candidate : page->records) {
+                const auto address = candidate.instruction.key.address;
+                const auto existing = query_state_.listing_candidates_by_address.find(address);
+                // The generic Listing presents one decode per address; a later publication is the current choice.
+                if (existing == query_state_.listing_candidates_by_address.end() ||
+                    std::tie(existing->second.publication_sequence, existing->second.candidate_identity) <
+                        std::tie(candidate.publication_sequence, candidate.candidate_identity))
+                    query_state_.listing_candidates_by_address.insert_or_assign(address, std::move(candidate));
+            }
+            if (page->records.empty() && offset < query_state_.listing_candidate_total_count) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Listing candidate scan stopped before its advertised total");
+                span.fail(error.message);
+                telemetry::log_diagnostic(telemetry::Severity::error, "listing", "candidate_materialize", error);
+                throw RpcError{-32001, "Unable to materialize Listing instruction candidates: " + error.message};
+            }
+            query_state_.listing_candidate_scan_offset += page->records.size();
+            ++pages_read;
+        }
+
+        // A failed first page leaves the total unknown; zero is not evidence that the stream is empty.
+        query_state_.listing_candidate_scan_complete = query_state_.listing_candidate_total_known &&
+            query_state_.listing_candidate_scan_offset >= query_state_.listing_candidate_total_count;
+        if (!query_state_.listing_candidate_scan_complete && !cache_pressure)
+            query_state_.listing_candidate_retry_after =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+
+        const auto previous_row_count = query_state_.listing_rows.size();
+        const auto previous_instruction_count = query_state_.instructions.size();
+        // Rebuild from the immutable compatibility prefix so each retry can replace a previously selected alternative.
+        query_state_.instructions.resize(query_state_.compatibility_instruction_count);
+        std::set<core::Address> existing_addresses;
+        for (const auto& instruction : query_state_.instructions)
+            existing_addresses.insert(instruction.key.address);
+        for (const auto& [address, candidate] : query_state_.listing_candidates_by_address)
+            if (existing_addresses.insert(address).second)
+                query_state_.instructions.push_back(candidate.instruction);
+        std::ranges::sort(query_state_.instructions,
+                          [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+
+        // Reindex the enlarged instruction vector before callers derive function ownership, rows, or XREF positions.
+        query_state_.instruction_index_by_address.clear();
+        query_state_.function_instruction_indices.assign(query_state_.functions.size(), {});
+        for (std::size_t index = 0U; index < query_state_.instructions.size(); ++index) {
+            const auto& instruction = query_state_.instructions[index];
+            query_state_.instruction_index_by_address.try_emplace(instruction.key.address, index);
+            for (std::size_t function_index = 0U; function_index < query_state_.functions.size(); ++function_index)
+                if (query_state_.functions[function_index].body.contains(instruction.key.address))
+                    query_state_.function_instruction_indices[function_index].push_back(index);
+        }
+        rebuild_listing_rows();
+        if (query_state_.listing_rows.size() != previous_row_count ||
+            query_state_.instructions.size() != previous_instruction_count)
+            ++listing_state_.listing_version;
+        span.attribute("recode.listing.candidate.total_count",
+                       static_cast<std::int64_t>(query_state_.listing_candidate_total_count));
+        span.attribute("recode.listing.candidate.unique_address_count",
+                       static_cast<std::int64_t>(query_state_.listing_candidates_by_address.size()));
+        span.attribute("recode.listing.candidate.scan_offset",
+                       static_cast<std::int64_t>(query_state_.listing_candidate_scan_offset));
+        span.attribute("recode.listing.instruction_count", static_cast<std::int64_t>(query_state_.instructions.size()));
+        span.result(query_state_.listing_candidate_scan_complete ? "materialized"
+                                                                 : cache_pressure ? "partial_cache_pressure"
+                                                                                  : "partial_scan");
+    }
+
+    /// Rebuilds the stable logical Listing order from functions, canonical instructions, and standalone symbols.
+    /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
+    /// @post Every row is address-sorted, with function headers preceding same-address instructions.
+    void rebuild_listing_rows() {
+        query_state_.listing_rows.clear();
+        std::size_t next_function{};
+        for (std::size_t instruction_index{}; instruction_index < query_state_.instructions.size(); ++instruction_index) {
             const auto& instruction = query_state_.instructions[instruction_index];
             while (next_function < query_state_.functions.size() &&
                    query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
@@ -1412,7 +1575,7 @@ private:
             query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
             ++next_function;
         }
-        for (std::size_t symbol_index = 0; symbol_index < query_state_.symbols.size(); ++symbol_index) {
+        for (std::size_t symbol_index{}; symbol_index < query_state_.symbols.size(); ++symbol_index) {
             const auto& symbol = query_state_.symbols[symbol_index];
             if (!symbol.address)
                 continue;
@@ -1440,15 +1603,10 @@ private:
             return left.data_row < right.data_row;
         });
         query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
-        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
+        for (std::size_t position{}; position < query_state_.listing_rows.size(); ++position) {
             const auto& row = query_state_.listing_rows[position];
-            if (!row.function_header && !row.data_row &&
-                row.instruction_index < query_state_.instruction_positions.size())
+            if (!row.function_header && !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
                 query_state_.instruction_positions[row.instruction_index] = position;
-        }
-        if (!query_state_.instructions.empty()) {
-            query_state_.image_id = "image." + project_state_.descriptor.id;
-            listing_state_.listing_version = query->current_revision().value;
         }
     }
 
@@ -2034,6 +2192,28 @@ private:
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return artifact->source;
                 },
+            .durable_source = [this](const core::FunctionSnapshot& function) -> std::optional<std::string> {
+                // Durable native C predates process-local editor overlays, so only a pristine source view may reuse it.
+                const bool has_process_local_overlays = !source_state_.function_renames.empty() ||
+                                                        !source_state_.variable_renames.empty() ||
+                                                        !source_state_.global_renames.empty() ||
+                                                        !source_state_.global_type_overrides.empty() ||
+                                                        !source_state_.local_type_overrides.empty() ||
+                                                        !source_state_.local_variable_type_bindings.empty() ||
+                                                        !source_state_.local_type_signature_overrides.empty();
+                if (has_process_local_overlays || !project_state_.facade)
+                    return std::nullopt;
+                const auto stored = project_state_.facade->durable_artifact(function.key.entity.value());
+                if (!stored)
+                    throw RpcError{-32000, stored.error().message};
+                if (!stored->has_value())
+                    return std::nullopt;
+                const auto document = JsonValue::parse(stored->value().artifact_json);
+                const auto* source = document.find("source");
+                if (source == nullptr || !source->is_string())
+                    throw RpcError{-32000, "Durable function artifact has no supported generated-source field"};
+                return source->string();
+            },
             .source_version = [this] { return source_rpc_.source_version(); },
             .high_pcode_artifact = [this](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle {
@@ -2124,9 +2304,42 @@ private:
                                                   bool enabled) { synchronize_listing_address(address, enabled); }}};
     }
 
+    /// Re-pins the Listing model when asynchronous project commits have advanced beyond its cached row snapshot.
+    /// The runtime task queue and load-triggered analyzers can publish project events after workspace initialization
+    /// returns, while this RPC service intentionally keeps a materialized row index for fast virtualized pages.
+    /// @post Cached row indexes describe the newest successfully pinned project revision before Listing RPC use.
+    void refresh_listing_snapshot_if_stale() {
+        if (!project_state_.facade)
+            return;
+        const auto live_query = project_state_.facade->query();
+        if (!live_query)
+            return;
+        const auto live_revision = live_query->current_revision().value;
+        const auto cached_revision = query_state_.project_query
+                                         ? query_state_.project_query->current_revision().value
+                                         : std::uint64_t{};
+        if (query_state_.project_query && cached_revision == live_revision)
+            return;
+
+        telemetry::Span span{"rpc.listing.snapshot_refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.listing.cached_revision", static_cast<std::int64_t>(cached_revision));
+        span.attribute("recode.listing.live_revision", static_cast<std::int64_t>(live_revision));
+        // Keep the user's process-local source overlays while rebuilding only the materialized Listing snapshot.
+        refresh_model(true);
+        const auto refreshed_revision = query_state_.project_query
+                                            ? query_state_.project_query->current_revision().value
+                                            : std::uint64_t{};
+        span.attribute("recode.listing.refreshed_revision", static_cast<std::int64_t>(refreshed_revision));
+        span.result(refreshed_revision == live_revision ? "refreshed" : "project_still_advancing");
+    }
+
     /// Builds listing endpoints from pinned canonical snapshots, process-local state, and bounded query callbacks.
     /// @return Request-local Listing service whose callbacks stay on the currently pinned project revision.
-    [[nodiscard]] ListingRpcService listing_rpc_service() {
+    [[nodiscard]] ListingRpcService listing_rpc_service(bool materialize_instruction_candidates = false) {
+        refresh_listing_snapshot_if_stale();
+        if (materialize_instruction_candidates)
+            ensure_listing_candidates_materialized();
         std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
@@ -2492,12 +2705,36 @@ private:
         }
     }
 
+    /// Returns listing metadata together with the current instruction-index coverage.
+    /// @param params Image identity required by the listing info endpoint.
+    /// @return Listing row count, version, settings, and honest candidate-scan progress.
+    [[nodiscard]] JsonValue listing_info(const JsonValue& params) {
+        auto response = listing_rpc_service(true).listing_info(params);
+        attach_listing_candidate_coverage(response);
+        return response;
+    }
+
+    /// Adds bounded candidate progress to a listing response so the UI can distinguish partial scans from empty code.
+    /// @param response Listing info or range DTO whose row count and version match the current indexed snapshot.
+    void attach_listing_candidate_coverage(JsonValue& response) const {
+        auto& fields = response.object();
+        fields["entryCount"] = static_cast<std::int64_t>(query_state_.listing_rows.size());
+        fields["version"] = static_cast<std::int64_t>(listing_state_.listing_version);
+        fields["instructionCoverage"] = query_state_.listing_candidate_scan_complete ? "complete" : "partial";
+        fields["instructionCandidateCountKnown"] = query_state_.listing_candidate_total_known;
+        fields["indexedInstructionCount"] = static_cast<std::int64_t>(query_state_.instructions.size());
+        fields["indexedCandidateCount"] = static_cast<std::int64_t>(query_state_.listing_candidates_by_address.size());
+        fields["totalInstructionCandidates"] =
+            static_cast<std::int64_t>(query_state_.listing_candidate_total_count);
+    }
+
     /// Re-decodes one static listing page from the explicitly selected debugger session.
     /// @param params Image and bounded page request, optionally carrying a debugger session identity.
     /// @return Static rows when no session is selected, otherwise the same rows overlaid with session memory facts.
     /// @throws RpcError When the session cannot be mapped to this image or a debugger memory request fails.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) {
-        auto response = listing_rpc_service().listing_range(params);
+        auto response = listing_rpc_service(true).listing_range(params);
+        attach_listing_candidate_coverage(response);
         const auto* session_parameter = params.find("debugSessionId");
         if (session_parameter == nullptr)
             return response;

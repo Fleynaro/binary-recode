@@ -3,13 +3,11 @@ export module recode.service.function_id;
 import std;
 import recode.core;
 import recode.observability.telemetry;
-import recode.runtime.workers.pool;
 import function_id;
 
 export namespace recode::services::function_id {
 
 namespace core = recode::core;
-namespace runtime = recode::runtime;
 namespace telemetry = recode::observability::telemetry;
 
 /// Adapts one immutable packed Function ID database to the core database contract.
@@ -60,37 +58,31 @@ private:
 /// Runs the original Function ID hasher/scorer against a revision-stamped query.
 class FunctionIdService final : public core::contracts::IFunctionIdMatcher {
 public:
-    /// Constructs a service over a database, immutable project query, and shared worker pool.
+    /// Constructs a synchronous matcher over a database and immutable project query.
     FunctionIdService(std::shared_ptr<const FunctionIdDatabaseService> database,
-                      std::shared_ptr<const core::contracts::IProjectQuery> query,
-                      std::shared_ptr<runtime::workers::WorkerPool> pool)
-        : database_(std::move(database)), query_(std::move(query)), pool_(std::move(pool)) {}
+                      std::shared_ptr<const core::contracts::IProjectQuery> query)
+        : database_(std::move(database)), query_(std::move(query)) {}
 
-    /// Queues relation-aware identification on the shared pool.
-    [[nodiscard]] core::contracts::Task<core::Result<core::FunctionIdResult>>
+    /// Performs relation-aware identification inside the runtime caller's scheduling boundary.
+    [[nodiscard]] core::Result<core::FunctionIdResult>
     identify(core::FunctionSnapshot function, core::FunctionIdOptions options,
              core::contracts::OperationContext context) override {
         telemetry::Span span{"function_id.identify.schedule", context.operation_id, telemetry::SpanKind::internal,
                              "function_id"};
         span.attribute("recode.function.id", function.key.entity.value());
         span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
-        const auto captured_context = telemetry::capture_context(context.operation_id);
-        auto submitted = pool_->submit(
-            context.project, core::contracts::WorkPriority::analysis,
-            [this, function = std::move(function),
-             options = std::move(options)](core::contracts::CancellationToken token) {
-                if (token.stop_requested())
-                    return core::Result<core::FunctionIdResult>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::cancelled, "Function ID identification was cancelled"))};
-                return identify_now(function, options);
-            },
-            captured_context);
-        if (!submitted) {
-            span.fail("Function ID worker queue rejected the request");
-            throw std::runtime_error(submitted.error().message);
+        if (context.cancellation.stop_requested()) {
+            const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "Function ID identification was cancelled before matching");
+            span.fail(error, "cancelled");
+            return std::unexpected(error);
         }
-        span.result("queued");
-        return std::move(*submitted);
+        auto result = identify_now(function, options);
+        if (!result)
+            span.fail(result.error(), "match_failed");
+        else
+            span.result("matched");
+        return result;
     }
 
 private:
@@ -170,7 +162,6 @@ private:
     std::filesystem::path database_path_;
     std::shared_ptr<const FunctionIdDatabaseService> database_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
-    std::shared_ptr<runtime::workers::WorkerPool> pool_;
 };
 
 } // namespace recode::services::function_id

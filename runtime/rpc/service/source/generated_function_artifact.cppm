@@ -7,6 +7,140 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import std;
 
+namespace generated_function_artifact_detail {
+
+namespace core = recode::core;
+namespace rpc = recode::runtime::rpc;
+
+/// Converts one fact-state discriminator to its stable durable spelling.
+/// @param state Variable fact certainty retained with a generated local binding.
+/// @return Stable vocabulary understood by every supported artifact schema version.
+[[nodiscard]] std::string_view fact_state_name(core::FactState state) noexcept {
+    switch (state) {
+    case core::FactState::unknown:
+        return "unknown";
+    case core::FactState::unavailable:
+        return "unavailable";
+    case core::FactState::empty:
+        return "empty";
+    case core::FactState::present:
+        return "present";
+    }
+    return "unknown";
+}
+
+/// Parses the stable fact-state spelling and rejects future values instead of misreading their meaning.
+/// @param value JSON string containing one supported fact-state name.
+/// @return Matching core fact state.
+/// @throws std::runtime_error when the persisted name is unsupported.
+[[nodiscard]] core::FactState parse_fact_state(const rpc::JsonValue& value) {
+    if (!value.is_string())
+        throw std::runtime_error("Generated artifact variable fact state must be a string");
+    const auto& name = value.string();
+    if (name == "unknown")
+        return core::FactState::unknown;
+    if (name == "unavailable")
+        return core::FactState::unavailable;
+    if (name == "empty")
+        return core::FactState::empty;
+    if (name == "present")
+        return core::FactState::present;
+    throw std::runtime_error("Generated artifact contains an unsupported variable fact state");
+}
+
+/// Parses one decimal unsigned JSON string without accepting partial or overflowing values.
+/// @param value JSON string containing a decimal storage offset.
+/// @param label Field name used to locate malformed persisted data.
+/// @return Parsed unsigned value.
+/// @throws std::runtime_error when the string is not a complete unsigned integer.
+[[nodiscard]] std::uint64_t parse_u64(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_string())
+        throw std::runtime_error("Generated artifact " + std::string(label) + " must be a decimal string");
+    const auto& text = value.string();
+    std::uint64_t parsed{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("Generated artifact contains an invalid " + std::string(label));
+    return parsed;
+}
+
+/// Parses one nonnegative integer that must fit a 32-bit storage-size field.
+/// @param value JSON integer encoding a byte count.
+/// @param label Field name used to locate malformed persisted data.
+/// @return Parsed 32-bit count.
+/// @throws std::runtime_error for negative or out-of-range counts.
+[[nodiscard]] std::uint32_t parse_u32(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_integer())
+        throw std::runtime_error("Generated artifact " + std::string(label) + " must be an integer");
+    const auto parsed = value.integer();
+    if (parsed < 0 || static_cast<std::uint64_t>(parsed) > std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("Generated artifact contains an out-of-range " + std::string(label));
+    return static_cast<std::uint32_t>(parsed);
+}
+
+/// Converts a local variable binding into a versioned JSON object, including ABI pieces and live-range scope.
+/// @param variable Generated local identity and recovered storage/type facts.
+/// @return Portable object that can be restored without retaining a native decompiler pointer.
+[[nodiscard]] rpc::JsonValue variable_json(const core::VariableDescription& variable) {
+    rpc::JsonValue::Array storage;
+    for (const auto& piece : variable.storage.pieces)
+        storage.emplace_back(rpc::JsonValue::Object{
+            {"space", std::string(piece.space.name())}, {"offset", std::to_string(piece.offset)},
+            {"size", static_cast<std::int64_t>(piece.size)}});
+    rpc::JsonValue::Array live_ranges;
+    for (const auto& range : variable.live_ranges)
+        live_ranges.emplace_back(rpc::JsonValue::Object{
+            {"startSpace", std::string(range.start.space.name())},
+            {"startOffset", std::to_string(range.start.offset)},
+            {"endSpace", std::string(range.end.space.name())},
+            {"endOffset", std::to_string(range.end.offset)}});
+    return rpc::JsonValue::Object{
+        {"id", variable.id.value()}, {"nameState", std::string(fact_state_name(variable.name_state))},
+        {"name", variable.name}, {"typeState", std::string(fact_state_name(variable.type_state))},
+        {"type", variable.type.value()}, {"storageState", std::string(fact_state_name(variable.storage_state))},
+        {"storage", std::move(storage)}, {"liveRangesState", std::string(fact_state_name(variable.live_ranges_state))},
+        {"liveRanges", std::move(live_ranges)}, {"source", variable.source}, {"isolated", variable.isolated},
+        {"committed", variable.committed},
+        {"firstUseAddress", variable.first_use_address ? rpc::JsonValue{std::to_string(*variable.first_use_address)}
+                                                        : rpc::JsonValue{}}};
+}
+
+/// Restores one local binding after validating every identity, state, address, and storage piece.
+/// @param value JSON object produced by `variable_json` for one source artifact generation.
+/// @return Owned variable description with no process-local native dependencies.
+/// @throws std::runtime_error when a required field is missing or malformed.
+[[nodiscard]] core::VariableDescription parse_variable(const rpc::JsonValue& value) {
+    if (!value.is_object())
+        throw std::runtime_error("Generated artifact local binding must be an object");
+    core::VariableDescription variable;
+    variable.id = core::EntityId{value.at("id").string()};
+    variable.name_state = parse_fact_state(value.at("nameState"));
+    variable.name = value.at("name").string();
+    variable.type_state = parse_fact_state(value.at("typeState"));
+    variable.type = core::DataTypeId{value.at("type").string()};
+    variable.storage_state = parse_fact_state(value.at("storageState"));
+    for (const auto& piece : value.at("storage").array()) {
+        variable.storage.pieces.emplace_back(piece.at("space").string(), parse_u64(piece.at("offset"), "storage offset"),
+                                             parse_u32(piece.at("size"), "storage size"));
+    }
+    variable.live_ranges_state = parse_fact_state(value.at("liveRangesState"));
+    for (const auto& range : value.at("liveRanges").array()) {
+        variable.live_ranges.push_back(core::AddressRange{
+            core::Address{core::AddressSpaceId{range.at("startSpace").string()},
+                         parse_u64(range.at("startOffset"), "live-range start")},
+            core::Address{core::AddressSpaceId{range.at("endSpace").string()},
+                         parse_u64(range.at("endOffset"), "live-range end")}});
+    }
+    variable.source = value.at("source").string();
+    variable.isolated = value.at("isolated").boolean();
+    variable.committed = value.at("committed").boolean();
+    if (const auto* first_use = value.find("firstUseAddress"); first_use != nullptr && !first_use->is_null())
+        variable.first_use_address = parse_u64(*first_use, "first-use address");
+    return variable;
+}
+
+} // namespace generated_function_artifact_detail
+
 export namespace recode::runtime::rpc::service::source {
 
 using recode::runtime::rpc::JsonValue;
@@ -44,6 +178,65 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array instruction_mappings;
     /// The instruction coverage mappings associated with this generated function artifact.
     JsonValue::Array instruction_coverage_mappings;
+
+    /// Converts every RPC-ready field to JSON so the durable sidecar can replace the process-local LRU after restart.
+    /// @return Versioned portable projection; the signature is restored from the canonical or inferred prototype.
+    [[nodiscard]] JsonValue to_json() const {
+        JsonValue::Array serialized_globals;
+        for (const auto& global : globals)
+            serialized_globals.emplace_back(JsonValue::Object{{"id", global.id}, {"name", global.name},
+                                                               {"typeId", global.type_id}, {"space", global.space},
+                                                               {"address", std::to_string(global.address)},
+                                                               {"size", static_cast<std::int64_t>(global.size)}});
+        JsonValue::Object serialized_locals;
+        for (const auto& [identity, variable] : local_symbol_bindings)
+            serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
+        return JsonValue::Object{
+            {"schemaVersion", std::int64_t{1}}, {"source", source}, {"highPcode", high_pcode},
+            {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
+            {"highPcodeLocalVariables", high_pcode_local_variables}, {"localSymbolBindings", std::move(serialized_locals)},
+            {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
+            {"highControlFlowEdges", high_control_flow_edges}, {"highPcodeSourceNodes", high_pcode_source_nodes},
+            {"globals", std::move(serialized_globals)}, {"entries", entries},
+            {"instructionMappings", instruction_mappings}, {"instructionCoverageMappings", instruction_coverage_mappings}};
+    }
+
+    /// Restores one RPC-ready projection after checking its schema and reconstructing strongly typed local bindings.
+    /// @param value Parsed JSON object produced by `to_json`.
+    /// @param recovered_signature Canonical explicit or durable inferred prototype associated with this function.
+    /// @return Reusable generated artifact detached from the current process cache.
+    /// @throws std::runtime_error when schema, graph arrays, globals, or local bindings are malformed.
+    [[nodiscard]] static GeneratedFunctionArtifact from_json(const JsonValue& value,
+                                                              std::optional<recode::core::FunctionSignature>
+                                                                  recovered_signature = std::nullopt) {
+        if (!value.is_object() || !value.at("schemaVersion").is_integer() || value.at("schemaVersion").integer() != 1)
+            throw std::runtime_error("Generated artifact presentation schema is unsupported");
+        GeneratedFunctionArtifact artifact;
+        artifact.source = value.at("source").string();
+        artifact.high_pcode = value.at("highPcode").string();
+        artifact.signature = std::move(recovered_signature);
+        artifact.high_pcode_operations = value.at("highPcodeOperations").array();
+        artifact.high_pcode_values = value.at("highPcodeValues").array();
+        artifact.high_pcode_local_variables = value.at("highPcodeLocalVariables").array();
+        for (const auto& [identity, variable] : value.at("localSymbolBindings").object())
+            artifact.local_symbol_bindings.emplace(
+                identity, generated_function_artifact_detail::parse_variable(variable));
+        artifact.high_pcode_instructions = value.at("highPcodeInstructions").array();
+        artifact.high_control_flow_blocks = value.at("highControlFlowBlocks").array();
+        artifact.high_control_flow_edges = value.at("highControlFlowEdges").array();
+        artifact.high_pcode_source_nodes = value.at("highPcodeSourceNodes").array();
+        for (const auto& global_value : value.at("globals").array()) {
+            artifact.globals.push_back(GeneratedGlobalSymbol{
+                global_value.at("id").string(), global_value.at("name").string(), global_value.at("typeId").string(),
+                global_value.at("space").string(),
+                generated_function_artifact_detail::parse_u64(global_value.at("address"), "global address"),
+                generated_function_artifact_detail::parse_u32(global_value.at("size"), "global size")});
+        }
+        artifact.entries = value.at("entries").array();
+        artifact.instruction_mappings = value.at("instructionMappings").array();
+        artifact.instruction_coverage_mappings = value.at("instructionCoverageMappings").array();
+        return artifact;
+    }
 };
 
 } // namespace recode::runtime::rpc::service::source

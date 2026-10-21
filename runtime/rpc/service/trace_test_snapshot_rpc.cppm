@@ -9,6 +9,7 @@ import recode.runtime.api.project;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.snapshot_targets;
+import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.snapshot_abi;
 import recode.service.debugger.win_ttd;
@@ -31,6 +32,7 @@ using recode::runtime::rpc::object;
 using recode::runtime::rpc::service::snapshot_targets::resolve_snapshot_runtime_entry;
 using recode::runtime::rpc::service::snapshot_targets::snapshot_kernel_api_import_call_targets;
 using recode::runtime::rpc::service::snapshot_targets::snapshot_pdb_call_targets;
+namespace generated_source = recode::runtime::rpc::service::source;
 
 /// Supplies short-lived borrowed project facts and backend-owned path/function adapters to snapshot RPC handling.
 /// The context is valid only while BackendService holds its serialized request and state locks.
@@ -989,13 +991,33 @@ private:
         return context;
     }
 
+    /// Loads one complete native snapshot from the durable queue without bypassing generation fencing.
+    /// @param function Current function snapshot whose native artifact is required for snapshot analysis.
+    /// @return Restored native evidence or a queue, publication, or schema diagnostic.
+    [[nodiscard]] core::Result<core::Decompilation>
+    durable_decompilation(const core::FunctionSnapshot& function) const {
+        if (!context_.facade)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Snapshot generation requires an open project"));
+        const auto artifact = context_.facade->materialize_durable_artifact(function.key.entity.value());
+        if (!artifact)
+            return std::unexpected(artifact.error());
+        try {
+            const auto envelope = JsonValue::parse(artifact->artifact_json);
+            return generated_source::GeneratedFunctionArtifactBuilder::restore_from_durable(function, envelope);
+        } catch (const std::exception& error) {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Durable native snapshot provenance is malformed", error.what()));
+        }
+    }
+
     /// Attaches completed High-Pcode graphs for known same-image callees that occur in the selected function body.
     /// @param context Mutable target schema context whose known callees will receive graph provenance when available.
     /// @param target Selected function metadata used to resolve the analyzed address space.
     /// @param decompilation Selected function graph used to restrict work to actual direct CALL targets.
     /// @param query Immutable project view used to resolve a callee entry to its current function identity.
     /// @return Number of callees whose complete graphs were attached; unresolved callees retain ABI-only schemas.
-    /// @sideeffects Queues interactive decompilation work and records bounded telemetry for fallback cases.
+    /// @sideeffects Requests durable queue work for callees and records bounded telemetry for fallback cases.
     [[nodiscard]] std::size_t attach_snapshot_callee_decompilations(
         test_snapshots::HighPcodeSnapshotContext& context, const snapshot_facts::SnapshotTargetFacts& target,
         const core::Decompilation& decompilation,
@@ -1026,19 +1048,17 @@ private:
             const auto function = query->function_at(entry);
             if (!function || function->key == target.function.key)
                 continue;
-            auto task = context_.facade->decompile(function->key, core::contracts::WorkPriority::interactive,
-                                                         false);
-            if (!task.valid()) {
+            auto graph = durable_decompilation(*function);
+            if (!graph) {
                 telemetry::log(telemetry::Severity::warning, "rpc",
-                               "Snapshot callee graph could not be queued; retaining its ABI-only schema",
+                               "Snapshot callee graph is unavailable; retaining its ABI-only schema",
                                std::array{telemetry::Field{"recode.snapshot.callee_rva",
                                                            static_cast<std::int64_t>(callee.identity.relative_address.value_or(0U))},
                                           telemetry::Field{"recode.snapshot.failure_stage",
-                                                           std::string{"decompile_queue"}}});
+                                                           std::string{"durable_artifact"}}});
                 continue;
             }
-            auto graph = task.get();
-            if (!graph || graph->status != core::DecompilationStatus::complete || graph->pcode_provenance.empty()) {
+            if (graph->status != core::DecompilationStatus::complete || graph->pcode_provenance.empty()) {
                 telemetry::log(telemetry::Severity::warning, "rpc",
                                "Snapshot callee graph is unavailable; retaining its ABI-only schema",
                                std::array{telemetry::Field{"recode.snapshot.callee_rva",
@@ -1063,13 +1083,7 @@ private:
     [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
     prepare_high_pcode_snapshot_request(const snapshot_facts::SnapshotTargetFacts& target,
                                         const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-        auto decompile_task = context_.facade->decompile(
-            target.function.key, core::contracts::WorkPriority::interactive, false);
-        if (!decompile_task.valid())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::queue_full,
-                "Decompiler could not queue the selected snapshot target."));
-        auto decompiled = decompile_task.get();
+        auto decompiled = durable_decompilation(target.function);
         if (!decompiled)
             return std::unexpected(decompiled.error());
 

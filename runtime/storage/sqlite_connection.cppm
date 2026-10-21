@@ -329,6 +329,9 @@ namespace core = recode::core;
 /// Keeps the storage implementation bound directly to the shared telemetry facade.
 namespace telemetry = recode::observability::telemetry;
 
+/// SQLite application ID marking the project-local runtime.sqlite task, dependency, and artifact sidecar.
+inline constexpr std::uint32_t runtime_sidecar_application_id{0x52454344U};
+
 /// Selects SQLite temporary-storage behavior while keeping the engine default as the production baseline.
 enum class SqliteTempStore : std::uint8_t {
     database_default, ///< Use SQLite's compiled or configured temporary-storage default.
@@ -354,6 +357,8 @@ struct SqliteConnectionOptions final {
     SqliteTempStore temp_store{SqliteTempStore::database_default};
     /// Synchronous policy; both supported choices preserve FULL-or-stronger commit durability.
     SqliteSynchronousMode synchronous{SqliteSynchronousMode::full};
+    /// Maximum time SQLite waits for another connection or process to finish a write transaction.
+    std::chrono::milliseconds busy_timeout{std::chrono::seconds{5}};
 };
 
 /// Reports effective PRAGMA settings read from the live SQLite connection used by the measured workload.
@@ -445,6 +450,11 @@ public:
         if (options.synchronous != SqliteSynchronousMode::full && options.synchronous != SqliteSynchronousMode::extra)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "SQLite synchronous mode must be FULL or EXTRA"));
+        if (options.busy_timeout < std::chrono::milliseconds::zero() ||
+            options.busy_timeout > std::chrono::seconds{60})
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "SQLite busy timeout must be between zero and sixty seconds"));
         sqlite3* handle{};
         const auto result =
             sqlite3_open_v2(path.string().c_str(), &handle,
@@ -457,6 +467,14 @@ public:
                                                      "Check the projection directory and SQLite installation."));
         }
         auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle));
+        // The runtime sidecar is intentionally shared by independent queue and dependency-index connections; a
+        // bounded SQLite retry absorbs short WAL writer collisions without turning transient contention into lost
+        // durable work.
+        const auto busy_timeout_result = sqlite3_busy_timeout(handle, static_cast<int>(options.busy_timeout.count()));
+        if (busy_timeout_result != SQLITE_OK)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, sqlite3_errmsg(handle),
+                "SQLite could not configure its bounded cross-connection writer wait."));
         // SQLite only accepts a page-size change before pages are written and before WAL mode is selected.
         if (options.page_size_bytes) {
             if (const auto page_size = connection->execute("PRAGMA page_size=" +
@@ -513,6 +531,82 @@ public:
                 return std::unexpected(configured.error());
         }
         return connection;
+    }
+
+    /// Verifies that an existing file is empty or belongs to the runtime task/artifact schema.
+    /// Legacy sidecars without an application ID are accepted only when their version table already identifies a
+    /// runtime component; unrelated SQLite databases are rejected without changing their journal mode or schema.
+    /// @return Success for a new or recognized runtime sidecar, or a diagnostic that leaves unrelated data intact.
+    [[nodiscard]] core::Result<void> verify_runtime_sidecar_identity() const {
+        const auto application_id = scalar_u64("PRAGMA application_id;");
+        if (!application_id)
+            return std::unexpected(application_id.error());
+        if (*application_id == runtime_sidecar_application_id)
+            return {};
+        if (*application_id != 0U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "SQLite file belongs to a different application and cannot be used as the runtime sidecar",
+                "Keep the file in place and configure the project to use its runtime.sqlite sidecar."));
+
+        const auto tables = query_text_rows(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';");
+        if (!tables)
+            return std::unexpected(tables.error());
+        if (!tables->empty()) {
+            const auto schema_table = query_text_rows(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_schema_versions';");
+            if (!schema_table)
+                return std::unexpected(schema_table.error());
+            if (schema_table->empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "SQLite file has application tables but is not a recognized runtime sidecar",
+                    "Preserve the database and restore the project's runtime.sqlite file before reopening."));
+            const auto runtime_component = query_text_rows(
+                "SELECT component FROM runtime_schema_versions WHERE component IN ('task_queue','dependency_index') "
+                "LIMIT 1;");
+            if (!runtime_component)
+                return std::unexpected(runtime_component.error());
+            if (runtime_component->empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "SQLite file has no recognized task-queue or dependency-index schema",
+                    "Preserve the database and restore a compatible runtime.sqlite sidecar."));
+        }
+        return {};
+    }
+
+    /// Installs the stable runtime application ID after a caller has verified the existing file is compatible.
+    /// @return Success with the sidecar identity recorded, or an actionable SQLite write diagnostic.
+    [[nodiscard]] core::Result<void> ensure_runtime_sidecar_identity() const {
+        if (const auto verified = verify_runtime_sidecar_identity(); !verified)
+            return std::unexpected(verified.error());
+        const auto application_id = scalar_u64("PRAGMA application_id;");
+        if (!application_id)
+            return std::unexpected(application_id.error());
+        if (*application_id == runtime_sidecar_application_id)
+            return {};
+        if (const auto marked = execute("PRAGMA application_id=" +
+                                        std::to_string(runtime_sidecar_application_id) + ";"); !marked)
+            return std::unexpected(marked.error());
+        return {};
+    }
+
+    /// Runs SQLite's bounded-message integrity scan before a project enables durable queue recovery or mutation writes.
+    /// @return Success for a single `ok` result, or a recovery diagnostic that preserves the sidecar file.
+    [[nodiscard]] core::Result<void> verify_integrity() const {
+        const auto result = query_text_rows("PRAGMA integrity_check(1);");
+        if (!result)
+            return std::unexpected(result.error());
+        if (result->size() == 1U && result->front().size() == 1U && result->front().front() == "ok")
+            return {};
+        const auto detail = result->empty() || result->front().empty() ? std::string{"No integrity result was returned"}
+                                                                       : result->front().front();
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::projection_failure,
+            "Runtime SQLite sidecar failed its integrity check: " + detail,
+            "Keep runtime.sqlite unchanged and restore or repair it from a known-good copy before reopening the project."));
     }
 
     /// Opens an existing database without write access so a pinned query cannot mutate project state.

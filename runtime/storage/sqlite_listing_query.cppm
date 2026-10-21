@@ -1171,25 +1171,65 @@ private:
         const auto cache_access = access == contracts::QueryAccessPattern::sequential_scan
                                       ? CacheAccessPattern::sequential_scan
                                       : CacheAccessPattern::interactive;
-        auto resident_budget = cache_budget_->try_reserve(
-            CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
-            cache_access);
-        while (!resident_budget &&
-               (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache) &&
-               !recent_scope_keys_.empty()) {
-            // Transient scans may evict their own cold groups so retained bytes do not starve bounded scan admission.
-            const auto evicted_key = std::move(recent_scope_keys_.back());
-            recent_scope_keys_.pop_back();
-            const auto evicted = cached_groups_.find(evicted_key);
-            if (evicted != cached_groups_.end()) {
+        constexpr std::size_t maximum_cache_admission_retries{12U};
+        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{25};
+        const auto retry_started = std::chrono::steady_clock::now();
+        std::size_t cache_admission_retry_count{};
+        const auto evict_cold_local_groups = [&] {
+            while (!recent_scope_keys_.empty()) {
+                // This query may release only its own LRU leases; another pinned revision owns its cache independently.
+                const auto evicted_key = std::move(recent_scope_keys_.back());
+                recent_scope_keys_.pop_back();
+                const auto evicted = cached_groups_.find(evicted_key);
+                if (evicted == cached_groups_.end())
+                    continue;
                 cached_scope_bytes_ -= evicted->second->encoded_byte_length;
                 cached_decoded_bytes_ -= evicted->second->decoded_byte_length;
                 cached_groups_.erase(evicted);
             }
+        };
+        auto resident_budget = cache_budget_->try_reserve(
+            CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
+            cache_access);
+        const auto limits = cache_budget_->limits();
+        const auto listing_category_index = static_cast<std::size_t>(CacheCategory::listing_chunks);
+        const auto sequential_reserve = access == contracts::QueryAccessPattern::sequential_scan
+                                           ? limits.interactive_reserve_bytes
+                                           : std::uint64_t{};
+        const bool can_fit_when_other_leases_release =
+            estimated_resident_bytes <= limits.category_limits[listing_category_index].resident_bytes &&
+            sequential_reserve <= limits.total_resident_bytes &&
+            estimated_resident_bytes <= limits.total_resident_bytes - sequential_reserve;
+        // Decompiler workers and interactive Listing pages share one process budget. If another revision briefly
+        // owns the available leases, wait for that bounded work to release them instead of converting contention
+        // into an apparently successful but instruction-empty compatibility snapshot.
+        while (!resident_budget && can_fit_when_other_leases_release &&
+               cache_admission_retry_count < maximum_cache_admission_retries && !cancellation.stop_requested()) {
+            if (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache)
+                evict_cold_local_groups();
+            std::this_thread::sleep_for(cache_admission_retry_delay);
+            if (cancellation.stop_requested())
+                break;
+            ++cache_admission_retry_count;
             resident_budget = cache_budget_->try_reserve(
-                CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
-                cache_access);
+                CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U}, cache_access);
         }
+        if (!resident_budget && cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        const auto admission_wait = std::chrono::steady_clock::now() - retry_started;
+        const auto admission_wait_ms = static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(admission_wait).count());
+        if (resident_budget && cache_admission_retry_count != 0U)
+            telemetry::log(telemetry::Severity::debug, "storage",
+                           "Listing scope admitted after shared cache pressure cleared",
+                           std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
+                                      telemetry::Field{"recode.cache.access_pattern",
+                                                       std::string{access == contracts::QueryAccessPattern::sequential_scan
+                                                                       ? "sequential_scan"
+                                                                       : "interactive"}},
+                                      telemetry::Field{"recode.cache.admission_retry_count",
+                                                       static_cast<std::int64_t>(cache_admission_retry_count)},
+                                      telemetry::Field{"recode.cache.admission_wait_ms", admission_wait_ms}});
         if (!resident_budget) {
             // Returning a pressure diagnostic is safer than decoding an unaccounted scope beyond the shared cap.
             const auto reported_bytes = std::min<std::uint64_t>(
@@ -1199,6 +1239,9 @@ private:
                 std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
                            telemetry::Field{"recode.cache.requested_resident_bytes",
                                             static_cast<std::int64_t>(reported_bytes)},
+                           telemetry::Field{"recode.cache.admission_retry_count",
+                                            static_cast<std::int64_t>(cache_admission_retry_count)},
+                           telemetry::Field{"recode.cache.admission_wait_ms", admission_wait_ms},
                            telemetry::Field{"recode.cache.access_pattern",
                                             std::string{access == contracts::QueryAccessPattern::sequential_scan
                                                             ? "sequential_scan"

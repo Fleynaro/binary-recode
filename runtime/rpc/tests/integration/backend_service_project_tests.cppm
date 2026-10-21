@@ -164,6 +164,48 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
                      "search must contain");
 }
 
+/// Verifies that task queue RPCs expose bounded durable status and dependency coverage without returning handler data.
+/// The unanalysed shared project supplies stable empty or partial-index state, while parameter failures protect the
+/// endpoint's SQLite paging bounds before any rows are materialized.
+TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndDependencyPages) {
+    const auto status = service().handle("taskQueue/status", object({}));
+    EXPECT_EQ(status.at("queue").string(), "decompilation");
+    EXPECT_TRUE(status.at("enabled").boolean());
+    EXPECT_TRUE(status.at("counts").is_object());
+    EXPECT_TRUE(status.at("counts").find("pending") != nullptr);
+    EXPECT_TRUE(status.at("counts").find("running") != nullptr);
+    EXPECT_TRUE(status.at("backfill").is_object());
+
+    const auto task_page = service().handle("taskQueue/list", object({{"limit", std::int64_t{2}}}));
+    EXPECT_EQ(task_page.at("queue").string(), "decompilation");
+    ASSERT_TRUE(task_page.at("tasks").is_array());
+    EXPECT_LE(task_page.at("tasks").array().size(), 2U);
+    for (const auto& task : task_page.at("tasks").array()) {
+        EXPECT_TRUE(task.find("taskId") != nullptr);
+        EXPECT_TRUE(task.find("functionId") != nullptr);
+        EXPECT_TRUE(task.find("status") != nullptr);
+        EXPECT_EQ(task.find("payload"), nullptr) << task.stringify();
+        EXPECT_EQ(task.find("artifact"), nullptr) << task.stringify();
+    }
+
+    const auto dependents = service().handle(
+        "function/dependents", object({{"entityKind", "globalSymbol"},
+                                       {"entityId", "global:task-queue-rpc-nonexistent"},
+                                       {"limit", std::int64_t{2}}}));
+    EXPECT_EQ(dependents.at("entityKind").string(), "globalSymbol");
+    EXPECT_TRUE(dependents.at("functions").is_array());
+    EXPECT_LE(dependents.at("functions").array().size(), 2U);
+    EXPECT_TRUE(dependents.find("coverage") != nullptr);
+    EXPECT_TRUE(dependents.find("complete") != nullptr);
+
+    expect_rpc_error([&] { return service().handle("taskQueue/list", object({{"limit", std::int64_t{501}}})); },
+                     -32602, "limit");
+    expect_rpc_error([&] {
+        return service().handle("function/dependents", object({{"entityKind", "unsupported"},
+                                                                 {"entityId", "global:invalid"}}));
+    }, -32602, "entityKind");
+}
+
 /// Verifies generated functions are deferred until analysis completes and materialized afterward.
 /// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
 /// accepted analysis must start deferred publication without delaying its RPC response on decompilation. A private

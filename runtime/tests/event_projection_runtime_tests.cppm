@@ -27,6 +27,7 @@ import recode.runtime.storage.objects.store;
 import recode.runtime.storage.retained_blob_store;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import recode.test_report_snapshots;
 import std;
 namespace recode::runtime::tests {
@@ -1581,10 +1582,12 @@ TEST(RuntimeInfrastructureTest, ProjectionBatchCancellationPreservesPriorRevisio
         make_projection_test_envelope(core::events::symbol_state_changed(project, second_symbol, correlation), 2U,
                                       "projection-cancelled-second"),
     };
-    core::contracts::OperationControl operation;
+    workers::OperationControl operation;
     operation.request_cancel();
 
-    const auto applied = projection->apply_batch(batch, operation.cancellation());
+    const auto cancellation = core::contracts::CancellationQuery{
+        [token = operation.cancellation()] { return token.stop_requested(); }};
+    const auto applied = projection->apply_batch(batch, cancellation);
     ASSERT_FALSE(applied);
     EXPECT_EQ(applied.error().code, core::DiagnosticCode::cancelled);
     EXPECT_EQ(projection->checkpoint().value, 0U);
@@ -2324,9 +2327,10 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryCancellationResumesAfterTheDur
     auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
     auto bus = std::make_shared<event_bus::EventBus>();
     auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
-    core::contracts::OperationControl control;
+    workers::OperationControl control;
     projections::ProjectionRecoveryOptions options;
-    options.cancellation = control.cancellation();
+    options.cancellation = core::contracts::CancellationQuery{
+        [token = control.cancellation()] { return token.stop_requested(); }};
     options.progress = [&control](const projections::ProjectionRecoveryProgress& progress) {
         if (progress.batches_completed == 1U)
             control.request_cancel();
@@ -2346,6 +2350,156 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryCancellationResumesAfterTheDur
     EXPECT_EQ(projection->symbols().size(), event_count);
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Owns temporary paths until the function-local SQLite handles have been destroyed.
+class ScopedProjectionTestDirectories final {
+public:
+    /// Removes every tracked directory after earlier-declared SQLite and event-log objects leave scope.
+    ~ScopedProjectionTestDirectories() {
+        for (const auto& path : paths_) {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    }
+
+    /// Tracks one already-created fixture path for last-in-scope cleanup.
+    /// @param path Temporary project directory whose open handles are owned by later locals.
+    void track(std::filesystem::path path) {
+        paths_.push_back(std::move(path));
+    }
+
+private:
+    /// Temporary project directories removed after local infrastructure handles close.
+    std::vector<std::filesystem::path> paths_;
+};
+
+/// Verifies durable refresh preparation precedes event append, failed preparation prevents the mutation, and an
+/// append failure can release its now-redundant work without advancing project history.
+TEST(RuntimeInfrastructureTest, CommitHooksEnqueueBeforeEventLogAndReleaseOnlyAtKnownBoundaries) {
+    ScopedProjectionTestDirectories cleanup;
+    const core::ProjectId project{"commit-hook-boundary-project"};
+    const core::CorrelationId correlation{"commit-hook-boundary-correlation"};
+    const auto make_symbol_draft = [&] {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"commit-hook-symbol"};
+        symbol.name = "Boundary";
+        symbol.namespace_name = "runtime-test";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+
+    const auto rejected_directory = temporary_project_path("commit-hook-rejected");
+    cleanup.track(rejected_directory);
+    auto rejected_log = event_store::AppendOnlyLog::open(rejected_directory / "events.log");
+    ASSERT_TRUE(rejected_log);
+    auto rejected_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        rejected_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *rejected_log);
+    ASSERT_TRUE(rejected_projection_store->open(project));
+    auto rejected_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, rejected_projection_store);
+    auto rejected_bus = std::make_shared<event_bus::EventBus>();
+    auto rejected_coordinator =
+        projections::ProjectionCoordinator{*rejected_log, rejected_projection, rejected_projection_store, rejected_bus};
+    bool after_boundary_called{};
+    projections::ProjectionCommitHooks failed_enqueue_hooks;
+    failed_enqueue_hooks.before_append = [](core::Revision revision,
+                                            std::span<const core::events::EventDraft> drafts) {
+        EXPECT_EQ(revision.value, 0U);
+        EXPECT_EQ(drafts.size(), 1U);
+        // A durable queue write failure must abort before the event log can make the mutation authoritative.
+        return core::Result<void>{std::unexpected(core::Error::make(
+            core::DiagnosticCode::io_failure, "Injected queue persistence failure"))};
+    };
+    failed_enqueue_hooks.after_boundary = [&after_boundary_called](std::string_view) {
+        after_boundary_called = true;
+        return core::Result<void>{};
+    };
+    const auto rejected_draft = make_symbol_draft();
+    const auto rejected = rejected_coordinator.commit(project, std::span{&rejected_draft, 1U}, std::nullopt,
+                                                        std::move(failed_enqueue_hooks));
+    ASSERT_FALSE(rejected);
+    EXPECT_FALSE(after_boundary_called);
+    const auto rejected_revision = (*rejected_log)->last_revision(project);
+    ASSERT_TRUE(rejected_revision);
+    EXPECT_EQ(rejected_revision->value, 0U);
+
+    const auto failed_append_directory = temporary_project_path("commit-hook-append-failure");
+    cleanup.track(failed_append_directory);
+    std::vector<std::string> append_observed_order;
+    std::vector<std::string> lifecycle;
+    const auto append_fault = [&append_observed_order, &lifecycle](event_store::EventLogAppendFaultPoint point) {
+        if (point == event_store::EventLogAppendFaultPoint::before_commit_flush) {
+            append_observed_order = lifecycle;
+            return true;
+        }
+        return false;
+    };
+    auto failed_append_log =
+        event_store::AppendOnlyLog::open(failed_append_directory / "events.log", append_fault);
+    ASSERT_TRUE(failed_append_log);
+    auto failed_append_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        failed_append_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *failed_append_log);
+    ASSERT_TRUE(failed_append_projection_store->open(project));
+    auto failed_append_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, failed_append_projection_store);
+    auto failed_append_bus = std::make_shared<event_bus::EventBus>();
+    auto failed_append_coordinator = projections::ProjectionCoordinator{
+        *failed_append_log, failed_append_projection, failed_append_projection_store, failed_append_bus};
+    projections::ProjectionCommitHooks append_failure_hooks;
+    append_failure_hooks.before_append = [&lifecycle](core::Revision revision,
+                                                       std::span<const core::events::EventDraft>) {
+        EXPECT_EQ(revision.value, 0U);
+        lifecycle.emplace_back("refresh_work_durable");
+        return core::Result<void>{};
+    };
+    append_failure_hooks.after_boundary = [&lifecycle](std::string_view boundary) {
+        lifecycle.emplace_back(boundary);
+        return core::Result<void>{};
+    };
+    const auto append_failure_draft = make_symbol_draft();
+    const auto append_failure = failed_append_coordinator.commit(
+        project, std::span{&append_failure_draft, 1U}, std::nullopt, std::move(append_failure_hooks));
+    ASSERT_FALSE(append_failure);
+    EXPECT_EQ(append_observed_order, (std::vector<std::string>{"refresh_work_durable"}));
+    EXPECT_EQ(lifecycle, (std::vector<std::string>{"refresh_work_durable", "append_failed"}));
+    const auto failed_revision = (*failed_append_log)->last_revision(project);
+    ASSERT_TRUE(failed_revision);
+    EXPECT_EQ(failed_revision->value, 0U);
+
+    const auto successful_directory = temporary_project_path("commit-hook-success");
+    cleanup.track(successful_directory);
+    auto successful_log = event_store::AppendOnlyLog::open(successful_directory / "events.log");
+    ASSERT_TRUE(successful_log);
+    auto successful_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        successful_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *successful_log);
+    ASSERT_TRUE(successful_projection_store->open(project));
+    auto successful_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, successful_projection_store);
+    auto successful_bus = std::make_shared<event_bus::EventBus>();
+    auto successful_coordinator = projections::ProjectionCoordinator{
+        *successful_log, successful_projection, successful_projection_store, successful_bus};
+    std::vector<std::string> successful_lifecycle;
+    projections::ProjectionCommitHooks successful_hooks;
+    successful_hooks.before_append = [&successful_lifecycle](core::Revision revision,
+                                                              std::span<const core::events::EventDraft>) {
+        EXPECT_EQ(revision.value, 0U);
+        successful_lifecycle.emplace_back("refresh_work_durable");
+        return core::Result<void>{};
+    };
+    successful_hooks.after_boundary = [&successful_lifecycle, &successful_projection](
+                                          std::string_view boundary) {
+        EXPECT_EQ(boundary, "projection_visible");
+        EXPECT_EQ(successful_projection->checkpoint().value, 1U);
+        successful_lifecycle.emplace_back(boundary);
+        return core::Result<void>{};
+    };
+    const auto successful_draft = make_symbol_draft();
+    const auto successful_commit = successful_coordinator.commit(
+        project, std::span{&successful_draft, 1U}, std::nullopt, std::move(successful_hooks));
+    ASSERT_TRUE(successful_commit) << (successful_commit ? "" : successful_commit.error().message);
+    EXPECT_EQ(successful_lifecycle, (std::vector<std::string>{"refresh_work_durable", "projection_visible"}));
+
 }
 
 } // namespace

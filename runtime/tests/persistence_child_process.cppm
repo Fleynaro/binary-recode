@@ -1,5 +1,5 @@
-// Module purpose: Owns the Win32 child-process harness and deterministic crash inputs shared by persistence recovery tests.
-// The module keeps process handles scoped to one test helper boundary and exposes only the crash-test result contract.
+// Module purpose: Owns the bounded Win32 child-process harness and deterministic crash inputs shared by runtime tests.
+// Persistence recovery and durable queue tests use it to exercise process termination and independent SQLite owners.
 module;
 
 #ifdef _WIN32
@@ -28,18 +28,25 @@ struct ChildProcessOutcome final {
     DWORD win32_error{};
 };
 
-/// Starts the persistence-crash GoogleTest case in a child process and waits for its bounded exit result.
-/// @param executable Absolute path of the currently running runtime test binary.
-/// @param working_directory Directory containing the parent's baseline event log and selected fault marker.
+/// Starts one filtered copy of the runtime test executable and waits for its bounded completion.
+/// @param executable Absolute path of the test binary to relaunch.
+/// @param argument_tail Quoted command-line arguments placed after the executable name.
+/// @param working_directory Isolated directory shared with the child for its manifest and SQLite fixture.
+/// @param timeout Maximum child lifetime before the helper terminates it and reports a timeout.
 /// @return Launch, timeout, exit-code, or Win32 failure details without leaking process handles.
-[[nodiscard]] ChildProcessOutcome run_persistence_crash_child(const std::filesystem::path& executable,
-                                                              const std::filesystem::path& working_directory) {
+[[nodiscard]] ChildProcessOutcome run_runtime_test_child(const std::filesystem::path& executable,
+                                                         std::wstring_view argument_tail,
+                                                         const std::filesystem::path& working_directory,
+                                                         std::chrono::milliseconds timeout) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
     const auto executable_text = executable.wstring();
-    std::wstring command_line =
-        L"\"" + executable_text + L"\" --gtest_filter=RuntimePersistenceCrash.ChildTerminatesAtInjectedBoundary";
+    std::wstring command_line = L"\"" + executable_text + L"\"";
+    if (!argument_tail.empty()) {
+        command_line.push_back(L' ');
+        command_line.append(argument_tail);
+    }
     std::vector<wchar_t> mutable_command{command_line.begin(), command_line.end()};
     mutable_command.push_back(L'\0');
 
@@ -47,9 +54,11 @@ struct ChildProcessOutcome final {
                        nullptr, working_directory.c_str(), &startup, &process) == FALSE)
         return ChildProcessOutcome{false, false, 0U, GetLastError()};
 
-    const auto wait_result = WaitForSingleObject(process.hProcess, 15'000U);
+    const auto bounded_timeout = static_cast<DWORD>(std::clamp<std::int64_t>(timeout.count(), 1,
+                                                                            INFINITE - 1LL));
+    const auto wait_result = WaitForSingleObject(process.hProcess, bounded_timeout);
     if (wait_result == WAIT_TIMEOUT) {
-        // A bounded fixture must not leave a stuck child holding the test's temporary project directory open.
+        // A bounded fixture must not leave a stuck child holding the shared project directory open.
         static_cast<void>(TerminateProcess(process.hProcess, 87U));
         static_cast<void>(WaitForSingleObject(process.hProcess, 5'000U));
         CloseHandle(process.hThread);
@@ -73,6 +82,17 @@ struct ChildProcessOutcome final {
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return ChildProcessOutcome{true, false, exit_code, error};
+}
+
+/// Starts the persistence-crash GoogleTest case in a child process and waits for its bounded exit result.
+/// @param executable Absolute path of the currently running runtime test binary.
+/// @param working_directory Directory containing the parent's baseline event log and selected fault marker.
+/// @return Launch, timeout, exit-code, or Win32 failure details without leaking process handles.
+[[nodiscard]] ChildProcessOutcome run_persistence_crash_child(const std::filesystem::path& executable,
+                                                              const std::filesystem::path& working_directory) {
+    constexpr auto child_arguments =
+        std::wstring_view{L"--gtest_filter=RuntimePersistenceCrash.ChildTerminatesAtInjectedBoundary"};
+    return run_runtime_test_child(executable, child_arguments, working_directory, std::chrono::seconds{15});
 }
 
 /// Reads the absolute executable path needed to relaunch this GoogleTest binary on Windows.

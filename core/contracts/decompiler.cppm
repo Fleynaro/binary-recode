@@ -9,7 +9,6 @@ import recode.core.diagnostics;
 import recode.core.function;
 import recode.core.identifiers;
 import recode.core.contracts.memory_provider;
-import recode.core.contracts.operation;
 import recode.core.contracts.pcode_decoder;
 import recode.core.contracts.project_query;
 
@@ -51,14 +50,9 @@ public:
     /// Releases a decompiler service through its contract.
     virtual ~IDecompiler() = default;
 
-    /// Queues an expensive decompilation task against the captured immutable project inputs.
+    /// Runs one decompilation against the exact immutable providers captured in the request.
     /// @param request Typed request containing the caller's inputs for this operation.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<Decompilation>>
-    decompile(DecompileRequest request, OperationContext context) = 0;
-
-    /// Runs one explicitly synchronous test/CLI decompilation.
-    /// @param request Typed request containing the caller's inputs for this operation.
+    /// @return Complete native output, a listing fallback, or a domain diagnostic when execution cannot continue.
     [[nodiscard]] virtual Result<Decompilation> decompile_now(const DecompileRequest& request) = 0;
 };
 

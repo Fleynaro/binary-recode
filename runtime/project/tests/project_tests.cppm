@@ -15,6 +15,7 @@ import recode.runtime.project.state;
 import recode.runtime.project.session;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
+import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
 import analyzer;
@@ -481,8 +482,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
 
     const core::contracts::CommandRequest rename{
         core::CommandId{"rename-command"}, config.id, core::CorrelationId{"rename-correlation"}, std::nullopt,
-        facade->state().revision, core::contracts::ExecutionMode::inline_mode,
-        core::contracts::WorkPriority::interactive,
+        facade->state().revision,
         core::contracts::RenameFunction{selected.key, "entry_renamed", "user"}};
     const auto renamed = facade->execute(rename);
     ASSERT_TRUE(renamed) << (renamed ? "" : renamed.error().message);
@@ -492,11 +492,23 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     auto decompilation = facade->decompile(selected.key);
     const auto result = decompilation.get();
     ASSERT_TRUE(result) << (result ? "" : result.error().message);
-    EXPECT_EQ(decompilation.control()->status(), core::contracts::OperationStatus::completed);
+    EXPECT_EQ(decompilation.control()->status(), recode::runtime::workers::OperationStatus::completed);
     EXPECT_EQ(result->function, selected.key);
     EXPECT_FALSE(result->c_source.empty());
     EXPECT_FALSE(result->markup_nodes.empty());
     EXPECT_FALSE(result->instruction_provenance.empty());
+
+    // Force one durable successor to cover pending coalescing, running-successor generation fencing, and atomic
+    // artifact publication through the runtime queue rather than a transient RPC decompiler task.
+    const auto durable_artifact = facade->materialize_durable_artifact(
+        selected.key.entity.value(), std::chrono::minutes{2}, true);
+    ASSERT_TRUE(durable_artifact) << (durable_artifact ? "" : durable_artifact.error().message);
+    EXPECT_EQ(durable_artifact->function_identity, selected.key.entity.value());
+    EXPECT_NE(durable_artifact->artifact_json.find("rpcBuildInput"), std::string::npos);
+    const auto cached_durable_artifact = facade->materialize_durable_artifact(selected.key.entity.value());
+    ASSERT_TRUE(cached_durable_artifact)
+        << (cached_durable_artifact ? "" : cached_durable_artifact.error().message);
+    EXPECT_EQ(cached_durable_artifact->task_id, durable_artifact->task_id);
 
     std::vector<core::FunctionKey> batch_keys;
     const auto batch_count = std::min<std::size_t>(5U, repeated_functions.size());
