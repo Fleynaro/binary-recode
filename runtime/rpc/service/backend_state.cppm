@@ -55,7 +55,7 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
     /// Keeps canonical query snapshots and their address indexes coherent under the backend request lock.
     struct BackendQueryState final {
-        /// Pinned canonical project query matching the copied instruction, function, and symbol snapshots below.
+        /// Live project query used to capture request-local pins for the copied instruction, function, and symbol snapshots below.
         std::shared_ptr<const core::contracts::IProjectQuery> project_query;
         /// Projected function records owned or indexed by this value.
         std::vector<core::FunctionSnapshot> functions;

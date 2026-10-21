@@ -17,6 +17,7 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
@@ -41,7 +42,7 @@ namespace recode::runtime::rpc::tests {
 /// Provides one real PE-backed BackendService to every RPC integration test.
 export class BackendServiceIntegrationTest : public ::testing::Test {
 protected:
-    /// Creates the native service and loads the real executable once per suite.
+    /// Creates the native service with process-resolved SQLite settings and loads the real executable once per suite.
     static void SetUpTestSuite() {
         fixture_path_for_general_tests_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
         fixture_path_ = fixture_path_for_general_tests_;
@@ -63,7 +64,9 @@ protected:
                            snapshot_fixture_path_.string() + "'";
             return;
         }
-        service_ = std::make_unique<BackendService>();
+        service_ = std::make_unique<BackendService>(
+            recode::runtime::rpc::service::source::FunctionGenerationConfiguration{},
+            runtime_rpc_test_sqlite_configuration());
         try {
             const auto response =
                 service_->handle("project/create", object({{"project", object({{"id", "rpc-real-project"},

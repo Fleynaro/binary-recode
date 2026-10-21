@@ -38,7 +38,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
         ("recode-runtime-rpc-ordinary-project-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService ordinary_service;
+    BackendService ordinary_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
     const auto created = ordinary_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-ordinary-project"},
                                                       {"name", "Ordinary user project"},
@@ -70,7 +70,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         ("recode-runtime-rpc-invalid-fixture-profile-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService invalid_service;
+    BackendService invalid_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
     expect_rpc_error(
         [&] {
             return invalid_service.handle(
@@ -88,7 +88,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
 /// Verifies the empty-service readiness snapshot and rejects lifecycle operations that require an open project.
 /// A fresh backend instance isolates validation failures from the shared PE fixture used by the other cases.
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
-    BackendService empty_service;
+    BackendService empty_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
     const auto ready = empty_service.handle("workspace/load", object({}));
     EXPECT_EQ(ready.at("image").at("imageId").string(), "no-image");
     EXPECT_TRUE(ready.at("functions").array().empty());
@@ -174,7 +174,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
                                ("recode-runtime-rpc-project-lifecycle-" +
                                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory isolated_project{isolated_root};
-    BackendService isolated_service;
+    BackendService isolated_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
     const auto created = isolated_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-project-lifecycle"},
                                                       {"name", "RPC lifecycle integration project"},

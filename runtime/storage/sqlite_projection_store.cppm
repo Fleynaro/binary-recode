@@ -53,6 +53,8 @@ public:
                                    std::shared_ptr<storage_objects::ObjectStore> object_store = {},
                                    std::shared_ptr<core::contracts::IEventStore> event_store = {})
         : path_(std::move(path)), connection_options_(std::move(connection_options)),
+          database_location_(connection_options_.memory_database ? make_sqlite_memory_location()
+                                                                 : sqlite_file_location(path_)),
           object_store_(std::move(object_store)), event_store_(std::move(event_store)) {}
 
     /// Opens the database and initializes the durable projection schema.
@@ -61,7 +63,9 @@ public:
         telemetry::Span span{"storage.sqlite_projection.open", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project.value());
-        auto connection = SqliteConnection::open(path_, connection_options_);
+        span.attribute("recode.storage.sqlite.ram_mode", database_location_.in_memory);
+        span.attribute("recode.storage.sqlite.mmap_enabled", connection_options_.mmap_enabled);
+        auto connection = SqliteConnection::open(database_location_, connection_options_);
         if (!connection) {
             if (is_rebuildable_sqlite_corruption(connection.error())) {
                 if (const auto removed = remove_projection_database_files(); !removed) {
@@ -690,7 +694,8 @@ public:
             return {};
         // Live reference reads use an isolated read-only connection so async listing work cannot collide with the
         // projection's writer connection while it commits analyzer or listing events.
-        return std::make_shared<SqliteReferenceQuery>(path_);
+        return std::make_shared<SqliteReferenceQuery>(database_location_, connection_options_.mmap_enabled,
+                                                      connection_options_.mmap_size_bytes);
     }
 
     /// Opens an immutable read transaction whose reference rows match one exact project revision.
@@ -708,7 +713,8 @@ public:
             span.fail(error, "validate_store");
             return std::unexpected(error);
         }
-        auto connection = SqliteConnection::open_readonly(path_);
+        auto connection = SqliteConnection::open_readonly(database_location_, connection_options_.mmap_enabled,
+                                                           connection_options_.mmap_size_bytes);
         if (!connection) {
             span.fail(connection.error(), "open_reader");
             return std::unexpected(connection.error());
@@ -764,7 +770,8 @@ public:
             span.fail(error, "validate_store");
             return std::unexpected(error);
         }
-        auto connection = SqliteConnection::open_readonly(path_);
+        auto connection = SqliteConnection::open_readonly(database_location_, connection_options_.mmap_enabled,
+                                                           connection_options_.mmap_size_bytes);
         if (!connection) {
             span.fail(connection.error(), "open_reader");
             return std::unexpected(connection.error());
@@ -819,7 +826,8 @@ public:
             span.fail(error, "validate_store");
             return std::unexpected(error);
         }
-        auto connection = SqliteConnection::open_readonly(path_);
+        auto connection = SqliteConnection::open_readonly(database_location_, connection_options_.mmap_enabled,
+                                                           connection_options_.mmap_size_bytes);
         if (!connection) {
             span.fail(connection.error(), "open_reader");
             return std::unexpected(connection.error());
@@ -943,6 +951,8 @@ private:
         project_.reset();
         checkpoint_revision_ = core::Revision{0U};
         object_manifest_identity_ = empty_object_manifest_identity();
+        if (database_location_.in_memory)
+            return {};
         const std::array paths{path_, std::filesystem::path{path_.string() + "-wal"},
                                std::filesystem::path{path_.string() + "-shm"},
                                std::filesystem::path{path_.string() + "-journal"}};
@@ -2652,9 +2662,15 @@ public:
     [[nodiscard]] core::Result<void> flush() override {
         telemetry::Span span{"storage.sqlite_projection.flush", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
-        span.attribute("recode.storage.sqlite.checkpoint.mode", "PASSIVE");
+        span.attribute("recode.storage.sqlite.checkpoint.mode",
+                       database_location_.in_memory ? "not_applicable_memory_database" : "PASSIVE");
         if (!connection_)
             return {};
+        if (database_location_.in_memory) {
+            // The authoritative event log already owns durable recovery data; an in-memory DB has no WAL to checkpoint.
+            span.result("memory_database");
+            return {};
+        }
         const auto checkpoint = connection_->query_text_rows("PRAGMA wal_checkpoint(PASSIVE);");
         if (!checkpoint) {
             span.attribute("recode.storage.sqlite.failure_stage", "passive_checkpoint");
@@ -3666,8 +3682,10 @@ private:
 
     /// Filesystem location of the SQLite database backing these projections.
     std::filesystem::path path_;
-    /// Optional page/cache/mapping settings selected by the isolated benchmark runner.
+    /// In-memory selection, default mmap behavior, and optional connection tuning selected by runtime or benchmarks.
     SqliteConnectionOptions connection_options_;
+    /// Stable per-project database identity shared by the writer and every live or revision-pinned reader.
+    SqliteDatabaseLocation database_location_;
     /// Immutable project objects resolved by durable listing-scope reducers.
     std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// Authoritative event source used for on-demand payload hydration and preceding type snapshots.

@@ -290,8 +290,13 @@ public:
     explicit SqliteReferenceQuery(std::shared_ptr<SqliteConnection> connection) : connection_(std::move(connection)) {}
 
     /// Creates a live query facade that opens one bounded read transaction for each operation.
-    /// @param path Filesystem path of the project's SQLite projection database.
-    explicit SqliteReferenceQuery(std::filesystem::path path) : path_(std::move(path)) {}
+    /// @param location Shared file or in-memory identity of the project's SQLite projection.
+    /// @param mmap_enabled Whether file-backed reader connections should request mapped database reads.
+    /// @param mmap_size_bytes Optional explicit mapping ceiling for benchmark or caller overrides.
+    explicit SqliteReferenceQuery(SqliteDatabaseLocation location, bool mmap_enabled = true,
+                                  std::optional<std::uint64_t> mmap_size_bytes = std::nullopt)
+        : database_location_(std::move(location)), mmap_enabled_(mmap_enabled),
+          mmap_size_bytes_(mmap_size_bytes) {}
 
     /// Counts outgoing reference rows at one address without copying their payloads.
     /// @param source Exact source address whose outgoing rows are counted.
@@ -374,7 +379,7 @@ private:
             return result;
         }
 
-        auto connection = SqliteConnection::open_readonly(path_);
+        auto connection = SqliteConnection::open_readonly(database_location_, mmap_enabled_, mmap_size_bytes_);
         if (!connection) {
             span.fail(connection.error(), "open_live_reader");
             return Result{std::unexpected(connection.error())};
@@ -558,8 +563,12 @@ private:
 
     /// Read-only connection retained only by immutable snapshots that must keep historical rows visible.
     std::shared_ptr<SqliteConnection> connection_;
-    /// Database path used to open isolated live readers without sharing the projection writer connection.
-    std::filesystem::path path_;
+    /// Shared database identity used to open live readers without sharing the projection writer handle.
+    SqliteDatabaseLocation database_location_;
+    /// Whether each file-backed live reader should use SQLite's memory-mapped I/O.
+    bool mmap_enabled_{true};
+    /// Optional explicit read-only mapping ceiling propagated from the projection store's connection policy.
+    std::optional<std::uint64_t> mmap_size_bytes_;
 };
 
 } // namespace recode::runtime::storage

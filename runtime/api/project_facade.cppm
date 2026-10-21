@@ -36,6 +36,13 @@ public:
         return session_->analyze();
     }
 
+    /// Starts deferred automatic native analysis after project-specific initialization writes are complete.
+    /// @post Queues a full refresh so events committed while analysis was deferred are included.
+    /// @return None; project lifecycle state changes and background analysis may begin after this call.
+    void enable_automatic_analysis() {
+        session_->enable_automatic_analysis();
+    }
+
     /// Runs analysis using the caller's selected analyzer options.
     /// @param options Options that configure how this operation runs.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze(recode::analyzer::AnalysisOptions options) {

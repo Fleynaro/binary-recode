@@ -17,6 +17,7 @@ if(BUILD_TESTING)
             project_model_runtime_tests.cppm
             retained_blob_runtime_tests.cppm
             runtime_tests.cppm
+            sqlite_ram_mode_tests.cppm
             worker_pool_runtime_tests.cppm
     )
     target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime ReCode::PeLoader ReCode::SleighRuntime

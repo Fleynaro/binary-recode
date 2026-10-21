@@ -138,9 +138,11 @@ span count, transaction-control span count, separate event-log/database/WAL file
 after ingestion, and per-table/index page sizes. Compare ingestion and replay time along with those counters and
 database/WAL sizes; a faster isolated run is not sufficient to change production settings.
 
-One T04 comparison on the same Windows x64 build used 10K instructions for the tuning sweep and 100K for the larger
-production path. The 10K values below are single runs, so small timing differences are not stable enough to select a
-new default:
+The historical T04 comparison below predates the runtime's mmap-enabled default and used mmap off for the default
+case. It remains a single-run record of the earlier storage baseline, not evidence for the current mmap default. A new
+comparison should explicitly run with `--sqlite-mmap-bytes=0` and `--sqlite-mmap-bytes=9223372036854775807` on the
+same build and dataset. That comparison used 10K instructions for the tuning sweep and 100K for the larger path; the
+10K values are single runs, so small timing differences are not stable enough to select a default:
 
 | Writer setting | Ingest (ms) | Replay (ms) | Query p95 (µs) | Project files (bytes) |
 | --- | ---: | ---: | ---: | ---: |

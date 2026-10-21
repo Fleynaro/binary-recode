@@ -10,6 +10,7 @@ This directory owns focused GoogleTest coverage for runtime worker, event, persi
 - [`event_store_runtime_tests.cppm`](event_store_runtime_tests.cppm) covers SQLite statement behavior, streamed history bounds, chunked partial-operation retry, event-log framing/recovery, oversized frame rejection, and legacy frames.
 - [`retained_blob_runtime_tests.cppm`](retained_blob_runtime_tests.cppm) covers retained-payload integrity, publication faults, and process-crash recovery.
 - [`project_model_runtime_tests.cppm`](project_model_runtime_tests.cppm) covers partition fingerprints, scoped reads, bounded enumeration, stable paging, and unsupported partition handling.
+- [`sqlite_ram_mode_tests.cppm`](sqlite_ram_mode_tests.cppm) covers independent mmap/RAM-mode defaults and precedence, file-backed mmap enable/disable behavior, shared in-memory projection reads, writer synchronization behind pinned readers, and ephemeral database lifetime.
 - [`analysis_scheduler_runtime_tests.cppm`](analysis_scheduler_runtime_tests.cppm) covers analyzer read-set fingerprints, scheduler result publication and failure handling, registry validation, and trigger coalescing.
 - [`runtime_tests.cppm`](runtime_tests.cppm) is the small exported support module for deterministic event envelopes, Markdown report writing, and temporary project paths shared by the scenario modules.
 - [`fixed_result_analyzer.cppm`](fixed_result_analyzer.cppm) provides the deterministic analyzer test double used by scheduler scenarios.

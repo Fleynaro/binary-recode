@@ -102,9 +102,9 @@ private:
         context_.refresh_model(preserve_source_artifacts);
     }
 
-    /// Selects the model query whose SQLite readers are already pinned for this backend revision.
-    /// @return Current immutable project query, or the live facade query before the backend has built a current pin.
-    /// A matching revision lets Listing reuse its existing SQLite readers; a stale pin must not hide recent type edits.
+    /// Selects the newest canonical model query used by standalone source and type resolution operations.
+    /// @return Current live facade query, or the backend's last query when no facade is available.
+    /// Request handlers that need a stable multi-step view pass their local pin directly to nested helpers.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> type_lookup_query() const {
         const auto& pinned_query = context_.query_state.project_query;
         if (pinned_query) {
@@ -129,20 +129,23 @@ private:
     BackendSourceRpcContext context_;
 
 private:
-    /// Finds directly called project functions from the same pinned listing pages used by function reports.
+    /// Finds directly called project functions from lazy listing pages used by generated-source reports.
     /// @param function Caller snapshot whose body bounds the listing reads and whose flow targets are resolved locally.
+    /// @param project_query Optional caller query reused for all listing-page reads.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
-    /// @throws std::runtime_error when a pinned listing page fails or violates its pagination contract.
+    /// @throws std::runtime_error when a listing page fails or violates its pagination contract.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*>
-    called_functions(const core::FunctionSnapshot& function) const {
+    called_functions(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
         if (function_index == context_.query_state.function_index_by_entry.end())
             return {};
 
         std::map<core::Address, core::Instruction> instructions_by_address;
-        bool use_snapshot_fallback = !context_.query_state.project_query;
-        if (context_.query_state.project_query) {
-            const auto& query = context_.query_state.project_query;
+        const auto query = project_query ? std::move(project_query) : context_.query_state.project_query;
+        bool use_snapshot_fallback = !query;
+        if (query) {
             for (const auto& body_range : function.body.ranges()) {
                 std::size_t offset{};
                 std::optional<std::size_t> expected_total;
@@ -160,6 +163,19 @@ private:
                     if (!page && page.error().code == core::DiagnosticCode::unsupported) {
                         // Older focused providers may expose direct snapshots without the lazy listing contract.
                         use_snapshot_fallback = true;
+                        break;
+                    }
+                    if (!page && page.error().code == core::DiagnosticCode::projection_failure &&
+                        page.error().message.find("different revisions") != std::string::npos) {
+                        // A concurrent SQLite publication can briefly separate its listing and model revisions;
+                        // generated reports can still resolve callees from the backend's matching copied rows.
+                        use_snapshot_fallback = true;
+                        telemetry::log(
+                            telemetry::Severity::warning, "source",
+                            "Generated-source call lookup used the current backend snapshot during SQLite publication",
+                            std::array{telemetry::Field{"recode.project.id", context_.project_state.descriptor.id},
+                                       telemetry::Field{"recode.error.code",
+                                                        std::string{"sqlite_query_revision_mismatch"}}});
                         break;
                     }
                     if (!page)
@@ -798,9 +814,15 @@ public:
             }
         });
     }
-    /// Builds synchronous type lookups for generated-source rendering from the current canonical query.
-    [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context() const {
-        const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+    /// Builds synchronous type lookups for generated-source rendering from one canonical query view.
+    /// @param project_query Optional caller query shared by nested rendering lookups.
+    /// @return Rendering callbacks backed by a bounded per-render type cache.
+    [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context(
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        const auto live_query = project_query ? std::move(project_query)
+                                              : context_.project_state.facade ? context_.project_state.facade->query()
+                                                                              : nullptr;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         auto type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
         type_cache->reserve(64U);
         const auto find_type = [query, type_cache](std::string_view id) -> const core::DataTypeDescriptor* {
@@ -1226,10 +1248,12 @@ public:
     /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
     /// @param function Function identity or snapshot to process.
     /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
+    /// @param project_query Optional caller query reused by nested source metadata reads.
     [[nodiscard]] source::GeneratedArtifactHandle
     generated_function_artifact(const core::FunctionSnapshot& function,
                                 const core::Decompilation* supplied_decompilation = nullptr,
-                                bool* cache_hit = nullptr) const {
+                                bool* cache_hit = nullptr,
+                                std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = source_artifact_cache_key(function);
@@ -1272,7 +1296,12 @@ public:
             result = &*owned_decompilation;
         }
 
-        const auto query = context_.project_state.facade->query();
+        // Pin only after native decompilation has returned: a long-lived request reader must not block the commit
+        // that the decompiler itself may be waiting to observe.
+        const auto live_query = project_query ? std::move(project_query) : context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to pin project metadata for generated function source."};
         const auto data_types = query->data_types();
         const auto data_objects = query->data_objects();
         const auto symbols = query->symbols();
@@ -1290,15 +1319,15 @@ public:
             .parameter_symbol_names = context_.source_state.parameter_symbol_names,
             .local_symbol_names = context_.source_state.local_symbol_names,
             .signature_for_source =
-                [this](const auto& target, std::string_view source_text) {
-                    return function_signature_for_source(target, source_text);
+                [this, query](const auto& target, std::string_view source_text) {
+                    return function_signature_for_source(target, source_text, query);
                 },
             .render_function_declaration =
-                [this](const auto& target, std::string_view source_text, const auto& signature) {
+                [this, query](const auto& target, std::string_view source_text, const auto& signature) {
                     return source::GeneratedSourceTextBuilder::render_function_declaration(
-                        target, source_text, signature, generated_source_text_context());
+                        target, source_text, signature, generated_source_text_context(query));
                 },
-            .type_name = [this](std::string_view type_id) { return type_name_for_id(type_id); },
+            .type_name = [this, query](std::string_view type_id) { return type_name_for_id(type_id, query); },
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
                 // optional name absent so the client can retain the raw storage coordinates for diagnostics.
@@ -1306,7 +1335,7 @@ public:
                     return std::string{};
                 return context_.project_state.facade->register_name(space, offset, size);
             },
-            .called_functions = [this](const auto& target) { return called_functions(target); },
+            .called_functions = [this, query](const auto& target) { return called_functions(target, query); },
             .function_source_relative_path =
                 [](const auto& target, std::string_view extension) {
                     return GeneratedSourceRepository::function_source_relative_path(target, extension);
@@ -1529,9 +1558,12 @@ public:
     /// projected it yet.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
+    /// @param project_query Optional caller query reused while resolving type names.
     /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
     [[nodiscard]] std::optional<core::FunctionSignature>
-    function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
+    function_signature_for_source(
+        const core::FunctionSnapshot& function, std::string_view source,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         if (function.signature)
             return function.signature;
         if (const auto preserved = context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
@@ -1660,8 +1692,12 @@ public:
             return normalized;
         };
         std::map<std::string, core::DataTypeId> type_ids_by_spelling;
-        for (const auto& candidate : context_.project_state.facade->query()->data_types())
-            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id)),
+        const auto live_query = project_query ? std::move(project_query) : context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            return std::nullopt;
+        for (const auto& candidate : query->data_types())
+            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id, query)),
                                              core::DataTypeId{candidate.id});
         const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
             const auto resolved = type_ids_by_spelling.find(normalize(spelling));
@@ -1716,13 +1752,16 @@ public:
 
     /// Resolves a missing canonical ABI through the generated-artifact cache and retains the lightweight parsed result.
     /// @param function Canonical function snapshot whose editable prototype is requested.
+    /// @param project_query Optional caller query reused by source generation and type recovery.
     /// @return Stored or recovered signature, or no value when native source has no complete prototype.
     /// @throws RpcError when native source generation cannot be queued or completed.
     /// @post A completed recovery, including an unparseable or absent prototype, is cached until function invalidation
     /// or source revision change; thrown failures remain retryable. The generated artifact is available to the next
     /// source request without repeating its native decompilation while the bounded artifact entry remains resident.
     [[nodiscard]] std::optional<core::FunctionSignature>
-    recoverable_function_signature(const core::FunctionSnapshot& function) const {
+    recoverable_function_signature(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         if (function.signature)
             return function.signature;
         const auto function_id = function.key.entity.value();
@@ -1733,11 +1772,17 @@ public:
             return cached->second.signature;
         // The artifact builder owns source-generation decompilation and stores its output in the bounded LRU. Metadata
         // can then reuse that same source immediately, while this smaller map retains the ABI after artifact eviction.
-        const auto artifact = generated_function_artifact(function);
+        const auto artifact = generated_function_artifact(function, nullptr, nullptr, project_query);
         std::optional<core::FunctionSignature> signature;
-        if (artifact)
+        if (artifact) {
+            const auto live_query = project_query ? std::move(project_query)
+                                                  : context_.project_state.facade
+                                                        ? context_.project_state.facade->query()
+                                                        : nullptr;
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
             signature = artifact->signature ? artifact->signature
-                                            : function_signature_for_source(function, artifact->source);
+                                            : function_signature_for_source(function, artifact->source, query);
+        }
         context_.source_state.recovered_function_signatures.insert_or_assign(
             function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
         return signature;
@@ -2040,8 +2085,12 @@ public:
 
     /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
     /// @param id Stable identity of the item to look up or change.
-    [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
-        const auto query = type_lookup_query();
+    /// @param project_query Optional caller query reused with the surrounding RPC operation.
+    /// @return C++ source spelling for the type, or its stable ID when no descriptor can be resolved.
+    [[nodiscard]] std::string source_type_spelling_for_id(
+        std::string_view id, std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
             return query ? query->data_type(type_id) : std::nullopt;
         };
@@ -2062,8 +2111,12 @@ public:
 
     /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
     /// @param id Stable identity of the item to look up or change.
-    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
-        const auto query = type_lookup_query();
+    /// @param project_query Optional caller query reused with the surrounding RPC operation.
+    /// @return User-facing type spelling or a stable fallback when no descriptor can be resolved.
+    [[nodiscard]] std::string type_name_for_id(
+        std::string_view id, std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        const auto live_query = project_query ? std::move(project_query) : type_lookup_query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
             return query ? query->data_type(type_id) : std::nullopt;
         };

@@ -17,6 +17,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.storage.objects.store;
 import recode.runtime.workers.pool;
 import recode.observability.telemetry;
@@ -65,11 +66,15 @@ public:
     /// @param config Durable project configuration used to open the session.
     /// @param workers Shared worker pool used to schedule asynchronous work.
     /// @param bus Event bus shared by the project sessions.
+    /// @param sqlite_configuration Startup SQLite settings shared by every project opened in this runtime.
     static core::Result<std::shared_ptr<ProjectSession>>
-    open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus) {
+    open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus,
+         storage::SqliteRuntimeConfiguration sqlite_configuration = {}) {
         telemetry::Span open_span{"project.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                   "project"};
         open_span.attribute("recode.project.id", config.id.value());
+        open_span.attribute("recode.storage.sqlite.ram_mode", sqlite_configuration.ram_mode);
+        open_span.attribute("recode.storage.sqlite.mmap_enabled", sqlite_configuration.mmap_enabled);
         std::error_code error;
         const auto fail_open = [&open_span, &config](std::string_view stage, const core::Error& diagnostic)
             -> core::Result<std::shared_ptr<ProjectSession>> {
@@ -105,8 +110,12 @@ public:
             return fail_open("event_log", log.error());
         }
         event_log_span.result("opened");
+        // The backend resolves storage policy once so every project has the same query behavior for its lifetime.
+        storage::SqliteConnectionOptions sqlite_options;
+        sqlite_options.memory_database = sqlite_configuration.ram_mode;
+        sqlite_options.mmap_enabled = sqlite_configuration.mmap_enabled;
         auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-            config.directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store, *log);
+            config.directory / "projection.sqlite", std::move(sqlite_options), *object_store, *log);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
         if (const auto opened = projection_store->open(config.id); !opened) {
@@ -176,6 +185,9 @@ public:
         }
         const auto previous_status = state_.status;
         state_.status = ProjectStatus::closing;
+        // Decoder lookups can be nested under pinned SQLite readers, so close revokes the separate read handle without
+        // waiting for the session mutex from those callers.
+        decoder_read_handle_.store({}, std::memory_order_release);
         // Keep the journal writable until an in-flight coordinator can persist its cancelled terminal marker.
         if (active_analysis_operation_)
             active_analysis_operation_->request_cancel();
@@ -200,6 +212,39 @@ public:
                        std::array{telemetry::Field{"recode.project.id", config_.id.value()},
                                   telemetry::Field{"recode.project.close.revision",
                                                    static_cast<std::int64_t>(state_.revision.value)}});
+    }
+
+    /// Enables automatic native analysis after project loading and fixture writes have finished.
+    /// @post A full refresh is queued so events committed while the scheduler was disabled are still analyzed.
+    /// @return None; the existing worker pool receives the retained full-refresh request when available.
+    void enable_automatic_analysis() {
+        telemetry::Span span{"project.analysis.automatic_enable", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            // A close racing project initialization must not restart background analysis on a shutting-down session.
+            if (automatic_analysis_stopping_) {
+                span.result("session_stopping");
+                return;
+            }
+            if (automatic_analysis_enabled_) {
+                span.result("already_enabled");
+                return;
+            }
+            automatic_analysis_enabled_ = true;
+            config_.automatic_analysis_enabled = true;
+            // The loader's events were intentionally ignored while initialization owned the project write lane.
+            automatic_analysis_full_refresh_required_ = true;
+        }
+        span.attribute("recode.analysis.automatic_scheduler.enabled", true);
+        span.attribute("recode.analysis.full_refresh_required", true);
+        span.result("enabled_full_refresh_requested");
+        telemetry::log(telemetry::Severity::info, "analysis",
+                       "Automatic native analysis enabled after project initialization",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.analysis.full_refresh_required", true}});
+        schedule_pending_automatic_analysis();
     }
 
     /// Removes the weak event-bus observer if the owner releases this session without calling close.
@@ -268,17 +313,25 @@ private:
         }
     }
 
+    /// Returns the immutable project decoder for read-only operations that may run beside a pinned SQLite query.
+    /// @return Shared decoder while the session accepts reads, or empty after close begins.
+    /// The atomic handle is published after primary loading and revoked when close begins, so these reads never take
+    /// the session mutex that analysis needs while committing SQLite-backed projections.
+    [[nodiscard]] std::shared_ptr<sleigh_service::SleighService> decoder_for_read() const noexcept {
+        return decoder_read_handle_.load(std::memory_order_acquire);
+    }
+
 public:
     /// Decodes one instruction using the project-scoped decoder.
     /// @param request Address and bytes supplied to the project decoder.
     /// @return Decoded instruction or a diagnostic when the decoder is unavailable or rejects the input.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed || !decoder_)
+        const auto decoder = decoder_for_read();
+        if (!decoder)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_unavailable, "Sleigh decoder is not initialized"));
-        return decoder_->decode(request);
+        return decoder->decode(request);
     }
 
     /// Returns the processor register name for a project decoder storage range.
@@ -287,10 +340,10 @@ public:
     /// @param size Register storage width in bytes.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
                                             std::uint32_t size) const {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed || !decoder_)
+        const auto decoder = decoder_for_read();
+        if (!decoder)
             return {};
-        return decoder_->register_name(space_name, offset, size);
+        return decoder->register_name(space_name, offset, size);
     }
 
     /// Commits a complete canonical data-type snapshot through the event log.
@@ -414,9 +467,13 @@ public:
                                                   std::optional<core::Address> upper_bound) {
             return decode_entry(entry, correlation, upper_bound);
         };
-        return project_loading::PrimaryBinaryLoader::load(config_, state_, next_operation_, loader_, workers_, image_,
-                                                          decoder_, decompiler_, architecture_, projection_, span,
-                                                          object_store_, commit_callback, decode_entry_callback);
+        auto loaded = project_loading::PrimaryBinaryLoader::load(
+            config_, state_, next_operation_, loader_, workers_, image_, decoder_, decompiler_, architecture_,
+            projection_, span, object_store_, commit_callback, decode_entry_callback);
+        // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
+        if (loaded)
+            decoder_read_handle_.store(decoder_, std::memory_order_release);
+        return loaded;
     }
 
     /// Starts analysis with the established complete native profile.
@@ -1825,6 +1882,8 @@ private:
     ProjectConfig config_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Atomic decoder ownership for read-only requests that cannot wait on the session commit mutex.
+    std::atomic<std::shared_ptr<sleigh_service::SleighService>> decoder_read_handle_;
     /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
     std::condition_variable analysis_finished_;
     /// True from coordinator entry until analyze_impl has reacquired the session lock after every exit.

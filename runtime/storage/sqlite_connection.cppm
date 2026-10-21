@@ -338,17 +338,53 @@ enum class SqliteTempStore : std::uint8_t {
 
 /// Selects a synchronous mode that does not weaken the existing full-commit durability contract.
 enum class SqliteSynchronousMode : std::uint8_t {
-    full,  ///< Sync the WAL at each transaction commit; this is the production default.
-    extra, ///< Request SQLite's strongest synchronous mode while retaining FULL behavior in WAL mode.
+    full,  ///< Sync the disk-backed WAL at each transaction commit; this is the file-projection default.
+    extra, ///< Request SQLite's strongest synchronous mode for file-backed projections that support it.
 };
 
-/// Holds optional, validated SQLite settings used by isolated storage measurements.
+/// Coordinates shared in-memory SQLite connections so readers can coexist while projection writes wait for snapshots.
+struct SqliteMemoryAccessGate final {
+    /// Synchronizes writer transactions against the lifetime of active in-memory reader transactions.
+    std::shared_mutex mutex;
+};
+
+/// Identifies one file database or a named shared in-memory database used by a projection and its readers.
+struct SqliteDatabaseLocation final {
+    /// Native SQLite filename or URI passed to `sqlite3_open_v2`.
+    std::string sqlite_name;
+    /// True when SQLite must use a shared, process-local `mode=memory` database.
+    bool in_memory{};
+    /// Shared read/write gate required because SQLite shared-cache memory databases do not provide WAL snapshots.
+    std::shared_ptr<SqliteMemoryAccessGate> memory_access_gate;
+};
+
+/// Creates a file-backed SQLite location without changing its caller-owned filesystem path.
+/// @param path Durable projection file selected by the project or benchmark.
+/// @return Location passed to SQLite's native open API.
+[[nodiscard]] inline SqliteDatabaseLocation sqlite_file_location(const std::filesystem::path& path) {
+    return {path.string(), false, {}};
+}
+
+/// Creates a unique named in-memory SQLite database shared by writer and snapshot-reader connections.
+/// @return Process-local URI and synchronization gate; the database exists while any SQLite connection remains open.
+[[nodiscard]] inline SqliteDatabaseLocation make_sqlite_memory_location() {
+    static std::atomic<std::uint64_t> next_memory_database_id{};
+    const auto identifier = next_memory_database_id.fetch_add(1U, std::memory_order_relaxed);
+    return {"file:recode-runtime-projection-" + std::to_string(identifier) + "?mode=memory&cache=shared", true,
+            std::make_shared<SqliteMemoryAccessGate>()};
+}
+
+/// Holds optional, validated SQLite tuning values used by the runtime or isolated storage measurements.
 struct SqliteConnectionOptions final {
+    /// Uses a process-local named `:memory:` projection instead of a durable SQLite database file.
+    bool memory_database{};
+    /// Requests memory-mapped reads for file-backed databases; disabled only by explicit connection policy.
+    bool mmap_enabled{true};
     /// New-database page size to request before enabling WAL; unset preserves the existing database setting.
     std::optional<std::uint32_t> page_size_bytes;
     /// Per-connection page-cache budget in KiB; unset preserves SQLite's built-in cache budget.
     std::optional<std::uint32_t> cache_size_kib;
-    /// Per-connection memory-map limit in bytes; unset preserves SQLite's current mapping policy.
+    /// Explicit per-connection mapping ceiling in bytes; zero disables mmap and an unset value follows mmap_enabled.
     std::optional<std::uint64_t> mmap_size_bytes;
     /// Temporary-store mode to apply before the schema or event workload is created.
     SqliteTempStore temp_store{SqliteTempStore::database_default};
@@ -356,9 +392,13 @@ struct SqliteConnectionOptions final {
     SqliteSynchronousMode synchronous{SqliteSynchronousMode::full};
 };
 
+/// Requests SQLite's largest supported mmap window; the library caps it to its compile-time/VFS limit.
+inline constexpr std::uint64_t sqlite_mmap_limit_bytes{
+    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())};
+
 /// Reports effective PRAGMA settings read from the live SQLite connection used by the measured workload.
 struct SqlitePragmaSettings final {
-    /// Effective journal mode, expected to remain `wal` for the projection writer.
+    /// Effective journal mode, `wal` for file projections and `memory` for an in-memory projection.
     std::string journal_mode;
     /// Effective SQLite page size in bytes.
     std::int64_t page_size_bytes{};
@@ -415,12 +455,29 @@ using SqliteParameter = std::variant<std::string, std::int64_t, std::vector<std:
 /// Owns one SQLite connection, its bounded cached-write statements, and the synchronization boundary for SQL access.
 class SqliteConnection final {
 public:
-    /// Opens a SQLite database in read/write/create mode with WAL and FULL-or-stronger durability.
-    /// @param path Filesystem path of the selected artifact or resource.
-    /// @param options Optional tuning values used by reproducible storage measurements.
+    /// Opens a file database or a private named in-memory database when selected by the connection options.
+    /// @param path Filesystem path ignored only when `options.memory_database` requests a volatile database.
+    /// @param options In-memory selection, mmap policy, and optional tuning values for reproducible measurements.
     /// @return Owned connection with the requested effective settings, or an open/tuning diagnostic.
     static core::Result<std::shared_ptr<SqliteConnection>> open(const std::filesystem::path& path,
                                                                  SqliteConnectionOptions options = {}) {
+        if (options.memory_database)
+            return open(make_sqlite_memory_location(), std::move(options));
+        return open(sqlite_file_location(path), std::move(options));
+    }
+
+    /// Opens a file-backed or shared in-memory SQLite database with validated read/write settings.
+    /// @param location Exact SQLite filename/URI and optional synchronization gate shared with readers.
+    /// @param options Validated cache, mmap, and temporary-storage settings for this connection.
+    /// @return Owned connection with effective settings, or an open/tuning diagnostic.
+    static core::Result<std::shared_ptr<SqliteConnection>> open(const SqliteDatabaseLocation& location,
+                                                                 SqliteConnectionOptions options = {}) {
+        if (location.in_memory != options.memory_database ||
+            (location.in_memory && !location.memory_access_gate))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "SQLite connection options do not match the selected database location",
+                "Use a named memory location with memory mode enabled, or a file location with memory mode disabled."));
         if (options.page_size_bytes &&
             (*options.page_size_bytes < 512U || *options.page_size_bytes > 65'536U ||
              !std::has_single_bit(*options.page_size_bytes)))
@@ -446,9 +503,9 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "SQLite synchronous mode must be FULL or EXTRA"));
         sqlite3* handle{};
-        const auto result =
-            sqlite3_open_v2(path.string().c_str(), &handle,
-                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+        const int open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX |
+                               (location.in_memory ? SQLITE_OPEN_URI : SQLITE_OPEN_CREATE);
+        const auto result = sqlite3_open_v2(location.sqlite_name.c_str(), &handle, open_flags, nullptr);
         if (result != SQLITE_OK) {
             const std::string message = handle ? sqlite3_errmsg(handle) : "SQLite could not allocate a connection";
             if (handle)
@@ -456,7 +513,7 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure, message,
                                                      "Check the projection directory and SQLite installation."));
         }
-        auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle));
+        auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle, location));
         // SQLite only accepts a page-size change before pages are written and before WAL mode is selected.
         if (options.page_size_bytes) {
             if (const auto page_size = connection->execute("PRAGMA page_size=" +
@@ -472,14 +529,17 @@ public:
                     "SQLite could not change the existing database page size before WAL initialization",
                     "Use the requested page size only with a new database file."));
         }
-        const auto journal_mode = connection->query_text_rows("PRAGMA journal_mode=WAL;");
+        const auto journal_name = location.in_memory ? "MEMORY" : "WAL";
+        const auto journal_mode =
+            connection->query_text_rows("PRAGMA journal_mode=" + std::string{journal_name} + ";");
         if (!journal_mode)
             return std::unexpected(journal_mode.error());
         if (journal_mode->size() != 1U || journal_mode->front().size() != 1U ||
-            journal_mode->front().front() != "wal")
+            journal_mode->front().front() != (location.in_memory ? "memory" : "wal"))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "SQLite could not enable the required WAL journal mode",
-                "Use a writable filesystem that supports SQLite WAL and its shared-memory files."));
+                location.in_memory ? "The in-memory projection requires SQLite's MEMORY journal mode."
+                                   : "Use a writable filesystem that supports SQLite WAL and its shared-memory files."));
         const auto synchronous = options.synchronous == SqliteSynchronousMode::full ? "FULL" : "EXTRA";
         if (const auto durability = connection->execute("PRAGMA synchronous=" + std::string{synchronous} + ";");
             !durability)
@@ -487,27 +547,38 @@ public:
         const auto effective_synchronous = connection->scalar_u64("PRAGMA synchronous;");
         if (!effective_synchronous)
             return std::unexpected(effective_synchronous.error());
-        if (*effective_synchronous < 2U)
+        if (!location.in_memory && *effective_synchronous < 2U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "SQLite did not retain FULL-or-stronger synchronous durability",
                 "Check the SQLite build and filesystem before opening the project projection."));
         if (const auto foreign_keys = connection->execute("PRAGMA foreign_keys=ON;"); !foreign_keys)
             return std::unexpected(foreign_keys.error());
-        if (options.cache_size_kib) {
+        // In-memory databases already keep their full contents in SQLite's memory VFS.
+        const auto cache_size_kib = options.cache_size_kib.value_or(location.in_memory ? 65'536U : 0U);
+        if (options.cache_size_kib || location.in_memory) {
             if (const auto cache = connection->execute("PRAGMA cache_size=-" +
-                                                       std::to_string(*options.cache_size_kib) + ";");
+                                                       std::to_string(cache_size_kib) + ";");
                 !cache)
                 return std::unexpected(cache.error());
         }
-        if (options.mmap_size_bytes) {
+        // Mapped I/O applies only to file-backed databases; explicitly write zero when disabled so nonstandard
+        // SQLite builds cannot retain a compile-time mapping default from an earlier connection policy.
+        if (!location.in_memory) {
+            const auto mmap_size_bytes = options.mmap_size_bytes.value_or(
+                options.mmap_enabled ? sqlite_mmap_limit_bytes : std::uint64_t{});
             if (const auto mmap = connection->execute("PRAGMA mmap_size=" +
-                                                      std::to_string(*options.mmap_size_bytes) + ";");
+                                                      std::to_string(mmap_size_bytes) + ";");
                 !mmap)
                 return std::unexpected(mmap.error());
         }
-        if (options.temp_store != SqliteTempStore::database_default) {
-            const auto temp_store = options.temp_store == SqliteTempStore::memory ? "MEMORY" : "FILE";
+        // In-memory projections keep transient sort/index structures in RAM unless a benchmark explicitly overrides.
+        if (options.temp_store != SqliteTempStore::database_default || location.in_memory) {
+            const auto temp_store = options.temp_store == SqliteTempStore::memory ||
+                                            (location.in_memory &&
+                                             options.temp_store == SqliteTempStore::database_default)
+                                        ? "MEMORY"
+                                        : "FILE";
             if (const auto configured = connection->execute("PRAGMA temp_store=" + std::string{temp_store} + ";");
                 !configured)
                 return std::unexpected(configured.error());
@@ -515,13 +586,40 @@ public:
         return connection;
     }
 
-    /// Opens an existing database without write access so a pinned query cannot mutate project state.
+    /// Opens an existing file database without write access.
     /// @param path Filesystem path of the selected artifact or resource.
+    /// @param mmap_enabled Whether to request mapped reads for the file-backed database.
+    /// @param mmap_size_bytes Optional explicit mapping ceiling that overrides the boolean policy when present.
     /// @return Owned read-only SQLite connection, or an actionable open diagnostic.
-    static core::Result<std::shared_ptr<SqliteConnection>> open_readonly(const std::filesystem::path& path) {
+    static core::Result<std::shared_ptr<SqliteConnection>> open_readonly(const std::filesystem::path& path,
+                                                                          bool mmap_enabled = true,
+                                                                          std::optional<std::uint64_t> mmap_size_bytes =
+                                                                              std::nullopt) {
+        return open_readonly(sqlite_file_location(path), mmap_enabled, mmap_size_bytes);
+    }
+
+    /// Opens a read-only file connection or query-only connection to a shared in-memory projection.
+    /// @param location Exact SQLite database identity shared with its writer.
+    /// @param mmap_enabled Whether to request mapped reads for the file-backed database.
+    /// @param mmap_size_bytes Optional explicit mapping ceiling that overrides the boolean policy when present.
+    /// @return Owned query-only SQLite connection, or an actionable open diagnostic.
+    static core::Result<std::shared_ptr<SqliteConnection>> open_readonly(const SqliteDatabaseLocation& location,
+                                                                          bool mmap_enabled = true,
+                                                                          std::optional<std::uint64_t> mmap_size_bytes =
+                                                                              std::nullopt) {
+        if (location.in_memory && !location.memory_access_gate)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "SQLite memory reader requires its shared access gate"));
+        if (mmap_size_bytes &&
+            *mmap_size_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "SQLite mmap size must fit the signed PRAGMA limit"));
         sqlite3* handle{};
-        const auto result = sqlite3_open_v2(path.string().c_str(), &handle,
-                                            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+        // A shared-cache memory URI is opened read/write by SQLite; query_only restores this reader's no-write contract.
+        const int open_flags = location.in_memory
+                                   ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX
+                                   : SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX;
+        const auto result = sqlite3_open_v2(location.sqlite_name.c_str(), &handle, open_flags, nullptr);
         if (result != SQLITE_OK) {
             const std::string message = handle ? sqlite3_errmsg(handle) : "SQLite could not allocate a connection";
             if (handle)
@@ -529,11 +627,30 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure, message,
                                                      "Check that the project projection exists and is readable."));
         }
-        auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle));
-        // A pinned reference reader serves bounded pages from the disk-backed projection; cap its private cache so
-        // concurrent snapshots cannot each retain SQLite's multi-megabyte default page budget.
-        if (const auto cache_limit = connection->execute("PRAGMA cache_size=-512;"); !cache_limit)
-            return std::unexpected(cache_limit.error());
+        auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle, location));
+        if (location.in_memory) {
+            // Shared-cache table locks otherwise fail writes with SQLITE_LOCKED; holding the shared gate for the
+            // reader lifetime lets immutable snapshots overlap while writer transactions wait until they are gone.
+            connection->memory_read_lock_.emplace(location.memory_access_gate->mutex);
+            if (const auto query_only = connection->execute("PRAGMA query_only=ON;"); !query_only)
+                return std::unexpected(query_only.error());
+        }
+        if (!location.in_memory) {
+            // File snapshots retain their bounded private page cache; only memory readers skip this because their
+            // cache is shared with the writer and reapplying a smaller reader limit could evict the RAM projection.
+            if (const auto cache_limit = connection->execute("PRAGMA cache_size=-512;"); !cache_limit)
+                return std::unexpected(cache_limit.error());
+            const auto effective_mmap_size = mmap_size_bytes.value_or(
+                mmap_enabled ? sqlite_mmap_limit_bytes : std::uint64_t{});
+            if (const auto mmap = connection->execute("PRAGMA mmap_size=" +
+                                                      std::to_string(effective_mmap_size) + ";");
+                !mmap)
+                return std::unexpected(mmap.error());
+        }
+        if (location.in_memory) {
+            if (const auto temp_store = connection->execute("PRAGMA temp_store=MEMORY;"); !temp_store)
+                return std::unexpected(temp_store.error());
+        }
         return connection;
     }
 
@@ -577,10 +694,24 @@ public:
     /// Executes one SQL statement without returning rows.
     /// @param sql SQL statement to prepare or execute.
     [[nodiscard]] core::Result<void> execute(std::string_view sql) const {
+        const auto operation = sqlite_query_telemetry::operation_name(sql);
+        const bool begins_memory_write = location_.in_memory && !memory_read_lock_ &&
+                                         sqlite_query_telemetry::equals_keyword(operation, "begin");
+        const bool ends_memory_transaction = sqlite_query_telemetry::equals_keyword(operation, "commit") ||
+                                             sqlite_query_telemetry::equals_keyword(operation, "rollback");
         const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
         const bool rolls_back_transaction =
             sqlite_query_telemetry::equals_keyword(sqlite_query_telemetry::operation_name(sql), "rollback");
         const std::unique_lock cache_lock{statement_mutex_};
+        // SQLite shared-cache memory databases return SQLITE_LOCKED for table-lock conflicts; hold an application
+        // writer gate from BEGIN through COMMIT/ROLLBACK so snapshot readers can coexist without partial visibility.
+        std::optional<std::unique_lock<std::shared_mutex>> pending_write_lock;
+        if (begins_memory_write)
+            pending_write_lock.emplace(location_.memory_access_gate->mutex);
+        std::optional<std::unique_lock<std::shared_mutex>> standalone_memory_write_lock;
+        if (location_.in_memory && !memory_read_lock_ && !memory_write_lock_ && !begins_memory_write &&
+            !ends_memory_transaction)
+            standalone_memory_write_lock.emplace(location_.memory_access_gate->mutex);
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", std::int64_t{0});
         char* message{};
@@ -599,6 +730,10 @@ public:
             sqlite_query_telemetry::fail_query_span(span, error, "execute");
             return std::unexpected(error);
         }
+        if (pending_write_lock)
+            memory_write_lock_.emplace(std::move(*pending_write_lock));
+        if (ends_memory_transaction && memory_write_lock_)
+            memory_write_lock_.reset();
         return {};
     }
 
@@ -905,7 +1040,9 @@ public:
         auto journal_mode = read_text("PRAGMA journal_mode;");
         auto page_size = read_integer("PRAGMA page_size;");
         auto cache_size = read_integer("PRAGMA cache_size;");
-        auto mmap_size = read_integer("PRAGMA mmap_size;");
+        // SQLite may return no row for mmap_size on the memory VFS, where mapped file reads are inapplicable.
+        auto mmap_size = location_.in_memory ? core::Result<std::int64_t>{std::int64_t{0}}
+                                             : read_integer("PRAGMA mmap_size;");
         auto temp_store = read_integer("PRAGMA temp_store;");
         auto synchronous = read_integer("PRAGMA synchronous;");
         if (!journal_mode || !page_size || !cache_size || !mmap_size || !temp_store || !synchronous) {
@@ -1051,6 +1188,11 @@ private:
                                                                  std::span<const Value> values) const {
         const auto started = std::chrono::steady_clock::now();
         const std::scoped_lock lock{statement_mutex_};
+        // Production projection mutations run inside an explicit gated transaction; guard standalone writes too so
+        // future in-memory callers cannot accidentally bypass reader/writer serialization.
+        std::optional<std::unique_lock<std::shared_mutex>> standalone_memory_write_lock;
+        if (location_.in_memory && !memory_read_lock_ && !memory_write_lock_)
+            standalone_memory_write_lock.emplace(location_.memory_access_gate->mutex);
         add_metric(statement_statistics_.execution_calls, 1U);
         // Keep every prepare, bind, step, and reset failure on the same counter/timing path.
         const auto failed = [&](const core::Error& error) -> core::Result<std::int64_t> {
@@ -1117,9 +1259,11 @@ private:
         return changed_rows;
     }
 
-    /// Stores an already-open native SQLite connection.
-    /// @param handle Native database, process, or socket handle owned by the wrapper.
-    explicit SqliteConnection(sqlite3* handle) : handle_(handle) {}
+    /// Stores an opened SQLite connection and retains the shared database identity for its full lifetime.
+    /// @param handle Native database handle owned by the wrapper.
+    /// @param location File or named in-memory database identity used to open the handle.
+    explicit SqliteConnection(sqlite3* handle, SqliteDatabaseLocation location)
+        : handle_(handle), location_(std::move(location)) {}
 
     /// Converts the native last-error text into a core error value.
     /// @param fallback Fallback value used when the preferred value is unavailable.
@@ -1132,6 +1276,12 @@ private:
     static constexpr std::size_t maximum_cached_statements{64U};
     /// SQLite database handle owned by this connection; cached statements are cleared before it closes.
     sqlite3* handle_{};
+    /// Location and shared gate coupling this connection to the other handles for the same runtime projection.
+    SqliteDatabaseLocation location_;
+    /// Read lock retained for the lifetime of a named in-memory reader's pinned or live transaction connection.
+    std::optional<std::shared_lock<std::shared_mutex>> memory_read_lock_;
+    /// Write lock retained between BEGIN and COMMIT/ROLLBACK on the in-memory projection's writer handle.
+    mutable std::optional<std::unique_lock<std::shared_mutex>> memory_write_lock_;
     /// Serializes cached statement use and protects cumulative write counters.
     mutable std::mutex statement_mutex_;
     /// Bounded stable-write cache keyed by exact SQL text.

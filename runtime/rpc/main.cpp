@@ -7,10 +7,12 @@ import recode.runtime.rpc.http_server;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.service.source.tree;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
 namespace source = recode::runtime::rpc::service::source;
+namespace storage = recode::runtime::storage;
 
 /// Runs stdio JSON-RPC and the authenticated HTTP RPC listener in one backend process.
 /// @param argc Number of command-line arguments supplied by the process launcher.
@@ -31,6 +33,7 @@ int main(int argc, char** argv) {
     // Resolve telemetry before service construction so its one-time filter snapshot includes local configuration.
     initialize("recode-backend", environment_file);
     const auto function_generation_configuration = source::load_function_generation_configuration(environment_file);
+    const auto sqlite_configuration = storage::load_sqlite_runtime_configuration(environment_file);
     {
         telemetry::Span span{"backend.configuration.function_generation_limit", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
@@ -56,10 +59,63 @@ int main(int argc, char** argv) {
                                                    static_cast<std::int64_t>(
                                                        source::automatic_function_generation_limit)}});
     }
+    {
+        telemetry::Span span{"backend.configuration.sqlite", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.storage.sqlite.ram_mode", sqlite_configuration.ram_mode);
+        span.attribute("recode.storage.sqlite.mmap_enabled", sqlite_configuration.mmap_enabled);
+        span.attribute("recode.configuration.ram_mode.source",
+                       storage::sqlite_configuration_source_name(sqlite_configuration.ram_mode_source));
+        span.attribute("recode.configuration.ram_mode.invalid_override",
+                       sqlite_configuration.invalid_ram_mode_override);
+        span.attribute("recode.configuration.mmap.source",
+                       storage::sqlite_configuration_source_name(sqlite_configuration.mmap_source));
+        span.attribute("recode.configuration.mmap.invalid_override", sqlite_configuration.invalid_mmap_override);
+        const bool has_explicit_override =
+            sqlite_configuration.ram_mode_source != storage::SqliteConfigurationSource::default_value ||
+            sqlite_configuration.mmap_source != storage::SqliteConfigurationSource::default_value;
+        span.result(sqlite_configuration.invalid_ram_mode_override || sqlite_configuration.invalid_mmap_override
+                        ? "invalid_fallback"
+                        : has_explicit_override ? "configured" : "defaults");
+    }
+    if (sqlite_configuration.invalid_ram_mode_override) {
+        // Exclude raw values so executable-adjacent dotenv contents cannot leak into telemetry.
+        telemetry::log(telemetry::Severity::warning, "storage",
+                       "Invalid SQLite in-memory mode setting; disk-backed projection will be used",
+                       std::array{telemetry::Field{"recode.configuration.key",
+                                                    std::string{storage::sqlite_ram_mode_environment_variable}},
+                                  telemetry::Field{"recode.configuration.source",
+                                                   std::string{storage::sqlite_configuration_source_name(
+                                                       sqlite_configuration.ram_mode_source)}}});
+    }
+    if (sqlite_configuration.invalid_mmap_override) {
+        telemetry::log(telemetry::Severity::warning, "storage",
+                       "Invalid SQLite mmap setting; the enabled default will be used",
+                       std::array{telemetry::Field{"recode.configuration.key",
+                                                    std::string{storage::sqlite_mmap_enabled_environment_variable}},
+                                  telemetry::Field{"recode.configuration.source",
+                                                   std::string{storage::sqlite_configuration_source_name(
+                                                       sqlite_configuration.mmap_source)}}});
+    }
+    if (sqlite_configuration.ram_mode) {
+        // This lifecycle record confirms volatile projection use without including project paths or data.
+        telemetry::log(telemetry::Severity::info, "storage", "SQLite in-memory projection enabled",
+                       std::array{telemetry::Field{"recode.storage.sqlite.ram_mode", true},
+                                  telemetry::Field{"recode.configuration.source",
+                                                   std::string{storage::sqlite_configuration_source_name(
+                                                       sqlite_configuration.ram_mode_source)}}});
+    }
+    if (sqlite_configuration.mmap_enabled && !sqlite_configuration.ram_mode) {
+        telemetry::log(telemetry::Severity::info, "storage", "SQLite mmap enabled for file-backed projections",
+                       std::array{telemetry::Field{"recode.storage.sqlite.mmap_enabled", true},
+                                  telemetry::Field{"recode.configuration.source",
+                                                   std::string{storage::sqlite_configuration_source_name(
+                                                       sqlite_configuration.mmap_source)}}});
+    }
 
     Transport::configure_binary_stdio();
     Transport transport{std::cin, std::cout, std::cerr};
-    BackendService service{function_generation_configuration};
+    BackendService service{function_generation_configuration, sqlite_configuration};
     Server* active_server = nullptr;
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};

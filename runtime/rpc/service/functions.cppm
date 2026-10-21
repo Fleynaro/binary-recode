@@ -40,7 +40,7 @@ struct FunctionRpcContext final {
     const std::uint64_t& listing_version;
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
-    /// Revision-pinned query used for lazy listing reads that must match the copied function snapshots.
+    /// Live query used for bounded lazy reads; each query method owns a short snapshot so decompilation can await commits.
     std::shared_ptr<const core::contracts::IProjectQuery> project_query;
     /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
@@ -1140,6 +1140,19 @@ private:
                     if (!page && page.error().code == core::DiagnosticCode::unsupported) {
                         // Fall back to direct projected rows when a focused provider omits the lazy listing contract.
                         lazy_listing_available = false;
+                        break;
+                    }
+                    if (!page && page.error().code == core::DiagnosticCode::projection_failure &&
+                        page.error().message.find("different revisions") != std::string::npos) {
+                        // A concurrent publication can separate listing and model checkpoints past the bounded retry
+                        // window; report generation still has the matching copied instruction rows to use.
+                        lazy_listing_available = false;
+                        telemetry::log(
+                            telemetry::Severity::warning, "analysis",
+                            "Function report used copied listing rows during SQLite publication",
+                            std::array{telemetry::Field{"recode.project.id", context_.project_id},
+                                       telemetry::Field{"recode.error.code",
+                                                        std::string{"sqlite_query_revision_mismatch"}}});
                         break;
                     }
                     if (!page)

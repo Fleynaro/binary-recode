@@ -374,6 +374,12 @@ public:
         snapshot.query = pinned_query;
         snapshot.memory = image;
         snapshot.decoder = decoder;
+        // In the in-memory SQLite backend, each pinned query holds the database read gate until its last shared
+        // reference is released; analyzer publication must drop both coordinator and snapshot references first.
+        const auto release_query_snapshot = [&] {
+            snapshot.query.reset();
+            pinned_query.reset();
+        };
         // The session shares this handle with close() so a closing project can stop queued analysis cooperatively.
         auto operation = operation_control ? std::move(operation_control)
                                            : std::make_shared<core::contracts::OperationControl>();
@@ -603,6 +609,8 @@ public:
         // work from the abandoned revision combined with fresh legacy output. The superseded marker closes the old run
         // in the durable lifecycle stream before a fresh snapshot and trigger history are captured.
         const auto restart_stale_profile = [&](std::string_view stale_reason) -> core::Result<AnalysisSummary> {
+            // The superseded marker is itself a projection write, so it cannot run while this attempt owns a reader.
+            release_query_snapshot();
             state.status = ProjectStatus::ready;
             const auto superseded =
                 core::events::analysis_run_state_changed(config.id, run_id, "superseded", correlation);
@@ -716,22 +724,28 @@ public:
         // Compatibility analysis runs without the project lane; validate its typed external inputs against both a
         // fresh query and the immutable providers before merging any promoted result into the commit batch.
         if (!legacy_input_read_set.partitions.empty()) {
-            const auto current_query = projection->pinned_snapshot();
-            if (!current_query || current_query->current_revision() != state.revision) {
-                // A read set cannot establish freshness unless its project query is pinned to the durable revision.
-                state.status = ProjectStatus::ready;
-                span.attribute("recode.analysis.legacy_read_set_status", "current_snapshot_unavailable");
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "Project query changed before compatibility output read-set validation",
-                    "Rebuild the projection from durable history before retrying analysis.");
-                legacy_span.fail(error, "legacy_read_set_snapshot");
-                log_failure("legacy_read_set_snapshot", error);
-                return std::unexpected(error);
-            }
-            const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
-                legacy_input_read_set, *current_query, snapshot);
+            // Scope the validation snapshot so retry commits do not inherit its in-memory read gate.
+            bool legacy_snapshot_unavailable{};
+            const auto current = [&]() -> core::Result<void> {
+                const auto current_query = projection->pinned_snapshot();
+                if (!current_query || current_query->current_revision() != state.revision) {
+                    legacy_snapshot_unavailable = true;
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Project query changed before compatibility output read-set validation",
+                        "Rebuild the projection from durable history before retrying analysis."));
+                }
+                return recode::runtime::analysis::validate_analyzer_read_set_currentness(
+                    legacy_input_read_set, *current_query, snapshot);
+            }();
             if (!current) {
+                if (legacy_snapshot_unavailable) {
+                    state.status = ProjectStatus::ready;
+                    span.attribute("recode.analysis.legacy_read_set_status", "current_snapshot_unavailable");
+                    legacy_span.fail(current.error(), "legacy_read_set_snapshot");
+                    log_failure("legacy_read_set_snapshot", current.error());
+                    return std::unexpected(current.error());
+                }
                 // Conflicts are retryable stale evidence; malformed or unsupported contracts indicate rejected output.
                 const auto stale = current.error().code == core::DiagnosticCode::conflict;
                 if (stale)
@@ -747,6 +761,8 @@ public:
             span.attribute("recode.analysis.legacy_read_partition_count",
                            static_cast<std::int64_t>(legacy_input_read_set.partitions.size()));
         }
+        // Every input freshness check is complete; releasing these pins lets bounded result batches commit safely.
+        release_query_snapshot();
         if (include_legacy_profile)
             legacy_span.result("completed");
         const auto merge_started = std::chrono::steady_clock::now();

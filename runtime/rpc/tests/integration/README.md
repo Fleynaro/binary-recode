@@ -17,6 +17,8 @@ This directory contains RPC scenarios that exercise the real `BackendService` wi
 
 Each scenario module imports the shared fixture and keeps its GoogleTest cases grouped by the runtime contract they cover.
 
+In-process backend fixtures resolve SQLite settings from the test process and pass them to `BackendService`, because these cases bypass the production executable's startup configuration. Set `RECODE_SQLITE_RAM_MODE=1` on the `build.bat rpc --test` process to run project-backed RPC cases with the same full in-memory projection mode used by the backend executable.
+
 - [`backend_service_project_tests.cppm`](backend_service_project_tests.cppm) covers readiness, project creation/close, lifecycle errors, event history, and closed-project snapshots.
 - [`backend_service_analysis_tests.cppm`](backend_service_analysis_tests.cppm) covers analyzer catalog execution and PDB-backed function/global symbol resolution.
 - [`backend_service_report_tests.cppm`](backend_service_report_tests.cppm) covers generated reports for imported wrappers, PDB method namespaces, and named exports.

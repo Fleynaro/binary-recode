@@ -13,6 +13,7 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.methods;
 import recode.runtime.storage.cache_budget;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.functions;
@@ -42,6 +43,7 @@ namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
+namespace storage = recode::runtime::storage;
 namespace telemetry = recode::observability::telemetry;
 namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
 // The PE loader intentionally exports the portable namespace `pe` at module scope.
@@ -81,14 +83,18 @@ export namespace recode::runtime::rpc {
 /// source generation and can be released during a gated lifecycle drain.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core and selects debugger ownership and function-generation policy.
+    /// Starts one process-wide runtime core and selects debugger, source-generation, and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
-        source::FunctionGenerationConfiguration function_generation_configuration = {})
+        source::FunctionGenerationConfiguration function_generation_configuration = {},
+        storage::SqliteRuntimeConfiguration sqlite_configuration = {})
         : function_generation_configuration_(std::move(function_generation_configuration)),
-          runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
+          runtime_(std::make_shared<project::RuntimeCore>(
+              project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
+          debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
           source_rpc_(service::BackendSourceRpcContext{
               .project_state = project_state_,
@@ -108,10 +114,13 @@ public:
               .parse_address = [](std::string_view address) { return parse_address(address); },
           }) {}
 
-    /// Starts the standard backend with an explicitly resolved function-generation policy.
+    /// Starts the standard backend with explicitly resolved source-generation and SQLite policies.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
-    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration)
-        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration)) {}
+    /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
+    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration,
+                            storage::SqliteRuntimeConfiguration sqlite_configuration = {})
+        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration),
+                         std::move(sqlite_configuration)) {}
 
     /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
@@ -920,9 +929,12 @@ private:
 
     /// Converts one native function into fast metadata for source, listing, and prototype editing views.
     /// @param function Canonical function snapshot to describe.
+    /// @param project_query Optional caller query reused during native prototype recovery and type lookup.
     /// @return JSON metadata whose parameter names include active process-local rename overlays and whose recoverable
     /// native ABI is available for prototype editing.
-    [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
+    [[nodiscard]] JsonValue function_metadata(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
         auto result = function_summary(function).object();
@@ -930,7 +942,7 @@ private:
         bool recovery_failed = false;
         if (!signature) {
             try {
-                signature = source_rpc_.recoverable_function_signature(function);
+                signature = source_rpc_.recoverable_function_signature(function, project_query);
             } catch (const std::exception&) {
                 // Keep metadata usable when native decompilation fails without fabricating an editable ABI.
                 recovery_failed = true;
@@ -943,6 +955,10 @@ private:
         span.attribute("recode.function.signature_status",
                        signature ? (function.signature ? "known" : "recovered")
                                  : recovery_failed ? "recovery_failed" : "unknown");
+        // Prototype recovery can wait for native decompilation, so pin metadata reads only after that wait completes.
+        const auto live_query = project_query ? project_query
+                                              : project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto type_query = live_query ? live_query->pinned_snapshot() : nullptr;
         // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
@@ -952,10 +968,10 @@ private:
                     signature->parameters[index].name = rename->second.second;
             }
         const std::string function_name = function.name.empty() ? function.key.entity.value() : function.name;
-        result.emplace("signature", signature ? function_signature_text(function_name, *signature)
+        result.emplace("signature", signature ? function_signature_text(function_name, *signature, type_query)
                                               : function.name);
         result.emplace("returnType",
-                       signature ? source_rpc_.type_name_for_id(signature->return_type.value())
+                       signature ? source_rpc_.type_name_for_id(signature->return_type.value(), type_query)
                                  : std::string{"unknown"});
         result.emplace("namespace", function.namespace_name);
         if (signature) {
@@ -979,9 +995,9 @@ private:
                     object({{"id", function.key.entity.value() + ".parameter." + std::to_string(index)},
                             {"name", parameter.name},
                             {"typeId", parameter.type.value()},
-                            {"displayType", source_rpc_.type_name_for_id(parameter.type.value())}}));
+                            {"displayType", source_rpc_.type_name_for_id(parameter.type.value(), type_query)}}));
             }
-            result.emplace("prototype", function_prototype_value(*signature));
+            result.emplace("prototype", function_prototype_value(*signature, type_query));
         }
         result.emplace("parameters", std::move(parameters));
         JsonValue::Array locals;
@@ -989,7 +1005,7 @@ private:
             locals.push_back(object({{"id", variable.id.value()},
                                      {"name", variable.name},
                                      {"typeId", variable.type.value()},
-                                     {"displayType", source_rpc_.type_name_for_id(variable.type.value())}}));
+                                     {"displayType", source_rpc_.type_name_for_id(variable.type.value(), type_query)}}));
         result.emplace("locals", std::move(locals));
         span.attribute("recode.function.metadata.parameter_count",
                        static_cast<std::int64_t>(signature ? signature->parameters.size() : 0U));
@@ -999,7 +1015,10 @@ private:
 
     /// Converts the canonical core signature into the shared type/function editor payload.
     /// @param signature Function signature to assign or inspect.
-    [[nodiscard]] JsonValue function_prototype_value(const core::FunctionSignature& signature) const {
+    /// @param project_query Optional caller query reused during type-name resolution.
+    [[nodiscard]] JsonValue function_prototype_value(
+        const core::FunctionSignature& signature,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         JsonValue::Array parameters;
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             const auto& parameter = signature.parameters[index];
@@ -1007,7 +1026,7 @@ private:
             auto value = object({{"id", parameter_id},
                                  {"name", parameter.name},
                                  {"typeId", parameter.type.value()},
-                                 {"displayType", source_rpc_.type_name_for_id(parameter.type.value())},
+                                 {"displayType", source_rpc_.type_name_for_id(parameter.type.value(), project_query)},
                                  {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
                                  {"comment", parameter.comment}});
             if (parameter.storage.size() == 1) {
@@ -1026,7 +1045,7 @@ private:
         }
         return object(
             {{"returnTypeId", signature.return_type.value()},
-             {"returnTypeName", source_rpc_.type_name_for_id(signature.return_type.value())},
+             {"returnTypeName", source_rpc_.type_name_for_id(signature.return_type.value(), project_query)},
              {"parameters", std::move(parameters)},
              {"comment", signature.comment},
              {"callingConvention",
@@ -1041,14 +1060,18 @@ private:
     /// Produces a stable declaration string for listing metadata from the canonical signature.
     /// @param name Name to resolve, look up, or assign.
     /// @param signature Function signature to assign or inspect.
+    /// @param project_query Optional caller query reused while resolving type spellings.
     [[nodiscard]] std::string function_signature_text(std::string_view name,
-                                                      const core::FunctionSignature& signature) const {
-        std::string text = source_rpc_.source_type_spelling_for_id(signature.return_type.value()) + " " + std::string{name} + "(";
+                                                      const core::FunctionSignature& signature,
+                                                      std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::string text = source_rpc_.source_type_spelling_for_id(signature.return_type.value(), project_query) +
+                           " " + std::string{name} + "(";
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             if (index != 0)
                 text += ", ";
             const auto& parameter = signature.parameters[index];
-            text += source_rpc_.source_type_spelling_for_id(parameter.type.value()) + " " + parameter.name;
+            text += source_rpc_.source_type_spelling_for_id(parameter.type.value(), project_query) + " " +
+                    parameter.name;
         }
         if (signature.variadic) {
             if (!signature.parameters.empty())
@@ -1291,23 +1314,26 @@ private:
     /// Converts one native function into a listing function metadata object.
     /// @param function Function identity or snapshot to process.
     /// @param type_name_cache Request-scoped names shared by the function headers in one bounded Listing page.
+    /// @param project_query Optional caller query reused while resolving signature type spellings.
     [[nodiscard]] JsonValue listing_function(
         const core::FunctionSnapshot& function,
-        std::unordered_map<std::string, std::string>& type_name_cache) const {
+        std::unordered_map<std::string, std::string>& type_name_cache,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         std::string return_type{"unknown"};
         if (function.signature) {
             const auto& type_id = function.signature->return_type.value();
             const auto [cached, inserted] = type_name_cache.try_emplace(type_id);
             // Listing pages commonly repeat a small set of return types; hydrate each stable type identity once.
             if (inserted)
-                cached->second = source_rpc_.type_name_for_id(type_id);
+                cached->second = source_rpc_.type_name_for_id(type_id, project_query);
             return_type = cached->second;
         }
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
             {"signature",
-             function.signature ? function_signature_text(function.name, *function.signature) : function.name},
+             function.signature ? function_signature_text(function.name, *function.signature, project_query)
+                                : function.name},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"returnType", std::move(return_type)},
             {"xrefs", JsonValue::Array{}},
@@ -1316,7 +1342,7 @@ private:
         });
     }
 
-    /// Refreshes indexed views and pins one canonical query revision for Listing references and row snapshots.
+    /// Refreshes indexed views from one canonical query revision without retaining its SQLite readers between RPCs.
     /// @param preserve_source_artifacts Keeps cached generated source for unaffected functions after a scoped mutation.
     void refresh_model(bool preserve_source_artifacts = false) {
         query_state_.project_query.reset();
@@ -1335,10 +1361,10 @@ private:
         const auto live_query = project_state_.facade->query();
         if (!live_query)
             return;
-        // A background event can commit while the RPC model copies rows; pin all listing snapshots and the chunk
-        // manifest to one matching SQLite checkpoint so a transient revision gap cannot produce headers without rows.
+        // A background event can commit while the RPC model copies rows; pin the local copy to one matching SQLite
+        // checkpoint, then retain only the live facade so RAM-mode writers are not blocked between RPC requests.
         const auto query = live_query->pinned_snapshot();
-        query_state_.project_query = query;
+        query_state_.project_query = live_query;
         query_state_.functions = query->functions();
         for (auto& function : query_state_.functions) {
             if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
@@ -1693,10 +1719,9 @@ private:
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
-        // Fresh user projects wait for Analyze; persisted ready projects and explicit test fixtures keep their
-        // established load-triggered delta behavior for runtime integration coverage.
-        config.automatic_analysis_enabled = project_state_.descriptor.analysisComplete ||
-                                            !project_state_.descriptor.fixtureProfile.empty();
+        // Initial image and fixture writes must finish before analysis can retain SQLite readers across commits.
+        // A full refresh is queued below for profiles that previously enabled load-triggered delta analysis.
+        config.automatic_analysis_enabled = false;
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -1737,6 +1762,10 @@ private:
         write_descriptor();
         if (project_state_.descriptor.analysisComplete)
             run_native_analysis();
+        else if (!project_state_.descriptor.fixtureProfile.empty()) {
+            // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
+            project_state_.facade->enable_automatic_analysis();
+        }
     }
 
     /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
@@ -1990,6 +2019,8 @@ private:
 
     /// Builds the function endpoint collaborator with canonical snapshots and narrow mutation callbacks.
     [[nodiscard]] FunctionRpcService function_rpc_service() {
+        // Keep the live query here because metadata may wait for decompilation; each model read owns only a short pin.
+        const auto project_query = query_state_.project_query;
         return FunctionRpcService{FunctionRpcContext{
             .functions = query_state_.functions,
             .instructions = query_state_.instructions,
@@ -1997,10 +2028,12 @@ private:
             .image_id = query_state_.image_id,
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
-            .project_query = query_state_.project_query,
+            .project_query = project_query,
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
-            .function_metadata = [this](const core::FunctionSnapshot& function) { return function_metadata(function); },
+            .function_metadata = [this, project_query](const core::FunctionSnapshot& function) {
+                return function_metadata(function, project_query);
+            },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
             .low_pcode_operations = [this](const core::Instruction& instruction) {
                 // Stored low P-Code is authoritative; decoding only fills older snapshots that retained bytes alone.
@@ -2028,20 +2061,21 @@ private:
             .parameter_symbol_names = source_state_.parameter_symbol_names,
             .source_revision = source_state_.source_revision,
             .generated_source =
-                [this](const core::FunctionSnapshot& function, bool& cache_hit) {
-                    const auto artifact = source_rpc_.generated_function_artifact(function, nullptr, &cache_hit);
+                [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit) {
+                    const auto artifact =
+                        source_rpc_.generated_function_artifact(function, nullptr, &cache_hit, project_query);
                     if (!artifact)
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return artifact->source;
                 },
             .source_version = [this] { return source_rpc_.source_version(); },
-            .high_pcode_artifact = [this](const core::FunctionSnapshot& function)
+            .high_pcode_artifact = [this, project_query](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle {
-                return source_rpc_.generated_function_artifact(function);
+                return source_rpc_.generated_function_artifact(function, nullptr, nullptr, project_query);
             },
             .recover_signature =
-                [this](const core::FunctionSnapshot& function, std::string_view source) {
-                    return source_rpc_.function_signature_for_source(function, source);
+                [this, project_query](const core::FunctionSnapshot& function, std::string_view source) {
+                    return source_rpc_.function_signature_for_source(function, source, project_query);
                 },
             .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
             .invalidate_function_source_artifacts =
@@ -2124,9 +2158,12 @@ private:
                                                   bool enabled) { synchronize_listing_address(address, enabled); }}};
     }
 
-    /// Builds listing endpoints from pinned canonical snapshots, process-local state, and bounded query callbacks.
-    /// @return Request-local Listing service whose callbacks stay on the currently pinned project revision.
+    /// Builds listing endpoints from canonical row snapshots, process-local state, and bounded query callbacks.
+    /// @return Request-local Listing service whose query callbacks share one pinned revision for this RPC only.
     [[nodiscard]] ListingRpcService listing_rpc_service() {
+        // One request needs mutually consistent listing rows, but retaining this pin in BackendService would block
+        // writes to a shared in-memory SQLite database after the request returns.
+        const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
         std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
@@ -2137,54 +2174,55 @@ private:
             [this](const JsonValue& params) { source_rpc_.validate_image(params); },
             [](std::string_view value) { return parse_address(value); },
             [](const core::Address& value) { return address_string(value); },
-            [this, type_name_cache = std::move(type_name_cache)](const core::FunctionSnapshot& function) mutable {
-                return listing_function(function, type_name_cache);
+            [this, project_query, type_name_cache = std::move(type_name_cache)](
+                const core::FunctionSnapshot& function) mutable {
+                return listing_function(function, type_name_cache, project_query);
             },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
                 return instruction_value(instruction, owner);
             },
-            [this](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
+            [project_query](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
                    std::stop_token cancellation) {
-                if (!query_state_.project_query)
+                if (!project_query)
                     return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return query_state_.project_query->listing_page(offset, limit, direction, cancellation);
+                return project_query->listing_page(offset, limit, direction, cancellation);
             },
-            [this](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
-                if (!query_state_.project_query)
+            [project_query](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
+                if (!project_query)
                     return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return query_state_.project_query->listing_range_page(range, cancellation);
+                return project_query->listing_range_page(range, cancellation);
             },
-            [this](core::Address address, std::stop_token cancellation) {
-                if (!query_state_.project_query)
+            [project_query](core::Address address, std::stop_token cancellation) {
+                if (!project_query)
                     return core::Result<core::contracts::ListingAddressLookup>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return query_state_.project_query->lookup_listing_address(address, cancellation);
+                return project_query->lookup_listing_address(address, cancellation);
             },
-            [this](core::Address address, std::size_t offset, std::size_t limit) {
-                if (!query_state_.project_query)
+            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+                if (!project_query)
                     return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return query_state_.project_query->references_from_page_checked(address, offset, limit);
+                return project_query->references_from_page_checked(address, offset, limit);
             },
-            [this](core::Address address, std::size_t offset, std::size_t limit) {
-                if (!query_state_.project_query)
+            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+                if (!project_query)
                     return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return query_state_.project_query->references_to_page_checked(address, offset, limit);
+                return project_query->references_to_page_checked(address, offset, limit);
             },
-            [this](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
-                if (!query_state_.project_query)
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return query_state_.project_query->references_to_pages(addresses, offset, limit);
+                return project_query->references_to_pages(addresses, offset, limit);
             },
-            [this](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
-                if (!query_state_.project_query)
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return query_state_.project_query->references_from_pages(addresses, offset, limit);
+                return project_query->references_from_pages(addresses, offset, limit);
             },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);

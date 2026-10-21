@@ -1,5 +1,6 @@
-// Module purpose: Provides shared RPC assertions, JSON fixture helpers, framed-output parsing, and bounded test waits.
-// The declarations here are test-only collaborators imported by focused RPC integration scenarios.
+// Module purpose: Provides shared RPC assertions, JSON fixture helpers, runtime configuration resolution,
+// framed-output parsing, and bounded test waits. These test-only collaborators keep in-process backend fixtures
+// aligned with production startup settings while focused RPC scenarios share stable helpers.
 module;
 #include <gtest/gtest.h>
 
@@ -7,9 +8,17 @@ export module recode.runtime.rpc.backend_service.integration_test_helpers;
 
 import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.json;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import std;
 
 export namespace recode::runtime::rpc::tests {
+/// Resolves SQLite startup policy for in-process RPC services from the test process and current working directory.
+/// These fixtures bypass the production executable's startup path, so environment overrides must be injected explicitly.
+/// @return Validated settings that make process-scoped RECODE_SQLITE_RAM_MODE effective in integration fixtures.
+[[nodiscard]] recode::runtime::storage::SqliteRuntimeConfiguration runtime_rpc_test_sqlite_configuration() {
+    return recode::runtime::storage::load_sqlite_runtime_configuration({});
+}
+
 /// Resolves the checked-in TTD recording used by replay RPC integration cases.
 /// @return The repository fixture path, independent of the CTest working directory.
 [[nodiscard]] std::filesystem::path ttd_fixture_trace_path() {
