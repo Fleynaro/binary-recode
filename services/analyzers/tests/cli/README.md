@@ -674,6 +674,41 @@ are checked against their destination type.
 basename and then the executable basename beside the input PE; the PDB identity must still match before import. Set
 `pdb_path` explicitly to use a PDB from another directory.
 
+## Matched no-return analyzer profile
+
+[`non_returning_pair.json`](non_returning_pair.json) selects exactly the five requested foundation analyzers plus
+`Non-Returning Functions - Known` and `Non-Returning Functions - Discovered`. It records the Ghidra discovered-phase
+threshold (`3`), enables bookmarks, and keeps the native evidence scan serial for a deterministic baseline. The
+profile uses the bundled Function Start pattern corpus when `pattern_root` is empty. If `GHIDRA_SOURCE_DIR` points to
+the original source tree, the native Known phase reads the same `PEFunctionsThatDoNotReturn` catalog automatically.
+
+Generate a matched Ghidra oracle for a small fixture (all PyGhidra runs must use the repository wrapper):
+
+~~~powershell
+$exe = 'services\analyzers\non_returning_functions_discovered\tests\data\test_non_returning_functions_discovered.exe'
+$oracleDir = 'build\non_returning_oracle\discovered\ghidra'
+cmd /c scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py `
+  --input $exe `
+  --analyzers 'Create Address Tables,Disassemble Entry Points,Function Start Search,Reference,Subroutine References,Non-Returning Functions - Known,Non-Returning Functions - Discovered' `
+  --max-functions 0 --skip-function-reports --output-dir $oracleDir
+~~~
+
+Compare the native implementation against the generated function inventory with phase caching explicitly disabled:
+
+~~~powershell
+$env:RECODE_ANALYZER_PHASE_CACHE = '0'
+cmd /c build.bat analyzer_cli
+build\analyzer_cli.exe --exe $exe --config services\analyzers\tests\cli\non_returning_pair.json `
+  --oracle "$oracleDir\functions.json" --allowed-errors 0 `
+  --differential-report build\non_returning_oracle\discovered\native-diff
+~~~
+
+Use the same commands with the Known fixture executable and a separate output directory to isolate catalog behavior.
+Only escalate to a GTA5 matched run after a fixture comparison identifies a mismatch. Ghidra uses its registered
+defaults, including threshold `3`, bookmarks enabled, and `Repair Flow Damage` enabled. The native port currently
+rebuilds affected caller bodies but does not yet implement Ghidra's full optional `ClearFlowAndRepairCmd` behavior;
+this remaining difference is documented in each analyzer's `GHIDRA_PORT.md`.
+
 ## Live oracle verification
 
 The oracle is indexed once per pass by entry_address, so each function mutation performs a hash lookup rather than

@@ -1,22 +1,18 @@
 // MSVC x64 PE integration fixture for NoReturnFunctionAnalyzer.java.
 //
 // Authoritative Java sources:
-// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java
-// and Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NonReturningFunctionNames.java,
-// together
-// with Ghidra/Features/Base/data/noReturnFunctionConstraints.xml and
-// PEFunctionsThatDoNotReturn. The analyzer loads the PE-constrained name list,
-// strips leading underscores, creates a function for a matching label when
-// needed, sets Function.setNoReturn(true), and creates a bookmark by default.
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java,
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NonReturningFunctionNames.java, and
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java.
 //
-// Artifact rationale and expected observable result:
-// This CRT-free PE exports a local function named exactly "abort", which is a
-// real name in PEFunctionsThatDoNotReturn. The script extracts the matching
-// function's no-return flag and Non-Returning Function bookmark from Ghidra's
-// saved listing. The function returns in fixture code because the analyzer's
-// contract is name-based metadata, not execution; the harness never runs it.
-
+// This CRT-free PE exports local catalog names and includes an imported ExitProcess caller with observable code after
+// its IAT call. The Known analyzer marks the imported symbol no-return, while Ghidra retains a READ-only slot
+// reference and keeps the caller continuation. The fixture runner never executes this binary.
 extern "C" volatile unsigned int non_returning_known_sink = 0;
+
+/// Declares the imported API without a noreturn annotation so its post-call continuation remains in the PE.
+/// @param exit_code Value passed to the Windows process-exit API; the fixture never executes this call.
+extern "C" __declspec(dllimport) void __stdcall ExitProcess(unsigned int exit_code);
 
 // The exact exported name is the authoritative PE no-return database match.
 extern "C" __declspec(dllexport) __declspec(noinline) void abort() {
@@ -37,9 +33,17 @@ extern "C" __declspec(dllexport) __declspec(noinline) void returning_control() {
     non_returning_known_sink = 0xcd;
 }
 
-// References both functions so they remain in the standalone executable.
+// An imported IAT call is known not to return by name, but Ghidra has only a READ reference to its slot and does not
+// attach a call flow reference. Preserve an observable continuation to test that the native port keeps that boundary.
+extern "C" __declspec(dllexport) __declspec(noinline) void exit_process_import_caller() {
+    ExitProcess(0U);
+    non_returning_known_sink += 1U;
+}
+
+// References all fixture functions so the standalone executable retains their code and import slot.
 extern "C" __declspec(noinline) void fixture_entry() {
     abort();
     _abort();
     returning_control();
+    exit_process_import_caller();
 }

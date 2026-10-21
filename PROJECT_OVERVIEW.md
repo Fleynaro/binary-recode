@@ -178,7 +178,7 @@ Per-project files are created under the configured project directory. Current co
 
 The analyzer directories cover:
 
-- **Code and function discovery:** `disassemble_entry_points`, `function_start_search`, `external_entry_references`, `subroutine_references`, `aggressive_instruction_finder`, `shared_return_calls`, `call_fixup_installer`, and `non_returning_functions`.
+- **Code and function discovery:** `disassemble_entry_points`, `function_start_search`, `external_entry_references`, `subroutine_references`, `aggressive_instruction_finder`, `shared_return_calls`, `call_fixup_installer`, `non_returning_functions_known`, and `non_returning_functions_discovered`.
 - **References and memory facts:** `reference`, `data_reference`, `scalar_operand_references`, `constant_propagation`, `x86_constant_reference`, `create_address_tables`, `ascii_strings`, `embedded_media`, `condense_filler_bytes`, and `windows_resource_reference`.
 - **Names, types, and platform metadata:** `function_id`, `demangler_microsoft`, `pdb_universal`, `pdb_msdia`, `apply_data_archives`, and `windows_pe_x86_propagate_external_parameters`.
 - **Decompiler and ABI analysis:** `decompiler_parameter_id`, `decompiler_switch_analysis`, `stack`, `call_convention_id`, and `variadic_function_signature_override`.

@@ -438,6 +438,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(non_returning_functions) \
     X(known_non_returning_functions) \
     X(discovered_non_returning_functions) \
+    X(non_returning_repair_flow_damage) \
     X(create_analysis_bookmarks) \
     X(seed_provider_functions) \
     X(allow_shared_function_body) \
@@ -548,7 +549,8 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "function_start_search", "function_start_after_code",
         "function_start_after_data", "subroutine_references", "reference", "data_reference",
         "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
-        "known_non_returning_functions", "discovered_non_returning_functions", "create_analysis_bookmarks",
+        "known_non_returning_functions", "discovered_non_returning_functions", "non_returning_repair_flow_damage",
+        "create_analysis_bookmarks",
         "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_stack_parameters",
         "non_return_threshold", "non_returning_evidence_workers", "maximum_disassembly_instructions",
         "retain_decoded_pcode",
@@ -623,9 +625,19 @@ void validate_pcode_retention_options(const AnalysisOptions& options) {
     else if (name == "function_start_search") options.function_start_search = enabled;
     else if (name == "function_start_after_code") options.function_start_after_code = enabled;
     else if (name == "function_start_after_data") options.function_start_after_data = enabled;
-    else if (name == "non_returning_functions") options.non_returning_functions = enabled;
-    else if (name == "non_returning_functions_known") options.known_non_returning_functions = enabled;
-    else if (name == "non_returning_functions_discovered") options.discovered_non_returning_functions = enabled;
+    else if (name == "non_returning_functions_known") {
+        options.known_non_returning_functions = enabled;
+        if (enabled) {
+            // Selecting either split phase must lift the retained compatibility gate unless options override it later.
+            options.non_returning_functions = true;
+        }
+    }
+    else if (name == "non_returning_functions_discovered") {
+        options.discovered_non_returning_functions = enabled;
+        if (enabled) {
+            options.non_returning_functions = true;
+        }
+    }
     else if (name == "pdb_msdia") options.pdb_msdia = enabled;
     else if (name == "pdb_universal") options.pdb_universal = enabled;
     else if (name == "reference") options.reference = enabled;

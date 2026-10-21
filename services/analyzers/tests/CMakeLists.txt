@@ -8,7 +8,9 @@ target_sources(analyzer_cli PRIVATE
         cli/analyzer_cli_progress.cppm
         cli/analyzer_cli_runner.cppm
 )
-target_link_libraries(analyzer_cli PRIVATE analyzer nlohmann_json::nlohmann_json)
+# The profile module imports core model IFCs directly, so list their provider target explicitly for Ninja's module
+# dependency graph instead of relying on the analyzer library's transitive link closure.
+target_link_libraries(analyzer_cli PRIVATE analyzer ReCode::Core nlohmann_json::nlohmann_json)
 target_compile_features(analyzer_cli PRIVATE cxx_std_23)
 set_target_properties(analyzer_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 # Configure-time copies keep the executable's named profiles and schema current even when only JSON inputs change.

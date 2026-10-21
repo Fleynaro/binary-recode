@@ -1,16 +1,16 @@
-// Module purpose: Verifies known and discovered no-return decisions, call-fixup precedence, scan depth, and Java-style
-// post-call reference evidence through the analyzer and shared listing models.
+// Module purpose: Verifies thresholded discovered no-return decisions, call-fixup precedence, scan depth, cancellation,
+// retraction, and Java-style post-call evidence through the analyzer and shared listing models.
 
 module;
 
 #include <gtest/gtest.h>
 
-export module non_returning_functions_tests;
+export module non_returning_functions_discovered_tests;
 
 import analyzer_disassemble_entry_points;
 import analyzer_call_fixup_installer;
 import analyzer_cancellation_token;
-import analyzer_non_returning_functions;
+import analyzer_non_returning_functions_discovered;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -36,72 +36,6 @@ namespace {
     return instruction;
 }
 
-/// Verifies known PE no-return names create the target function and bookmark.
-TEST(AnalyzerPipelineTest, KnownNoReturnFunctionsAreMarked) {
-    auto context = load_fixture("non_returning_functions_known");
-    auto& options = context.options();
-    options.function_start_search = false;
-    options.subroutine_references = false;
-    options.reference = false;
-    options.data_reference = false;
-    options.scalar_operand_references = false;
-    options.stack = false;
-    options.constant_propagation = false;
-    options.known_non_returning_functions = true;
-    options.discovered_non_returning_functions = false;
-    AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
-    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
-    manager.register_analyzer(std::make_unique<KnownNoReturnFunctionsAnalyzer>());
-    const auto result = manager.analyze();
-    ASSERT_TRUE(result.completed);
-    // Copied from the known-no-return Ghidra Delta: both exact and normalized
-    // underscore spellings are marked, while the entry remains returning.
-    ASSERT_TRUE(context.functions().contains(0x140001000));
-    EXPECT_TRUE(context.functions().at(0x140001000).no_return);
-    ASSERT_TRUE(context.functions().contains(0x140001014));
-    EXPECT_TRUE(context.functions().at(0x140001014).no_return);
-    ASSERT_EQ(std::count_if(context.bookmarks().begin(), context.bookmarks().end(),
-                            [](const Bookmark& bookmark) { return bookmark.category == "Non-Returning Function"; }),
-              2U);
-    EXPECT_TRUE(std::all_of(context.functions().begin(), context.functions().end(), [](const auto& pair) {
-        return (pair.first == 0x140001000 || pair.first == 0x140001014) || !pair.second.no_return;
-    }));
-}
-
-/// Verifies a catalogued no-return name learned after the initial memory pass is handled on function changes.
-TEST(AnalyzerPipelineTest, RechecksKnownNoReturnNamesAfterFunctionIdRenames) {
-    auto context = load_fixture("non_returning_functions_known");
-    constexpr Address late_named_entry = 0x140001028;
-    context.options().known_non_returning_functions = true;
-    context.options().discovered_non_returning_functions = false;
-    ASSERT_TRUE(context.define_instruction(
-        synthetic_instruction(late_named_entry, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
-    ASSERT_TRUE(context.create_function(late_named_entry, "returning_control"));
-
-    KnownNoReturnFunctionsAnalyzer analyzer;
-    CancellationToken cancellation;
-    const std::array memory_event{AnalysisEvent{.kind = EventKind::memory_added, .addresses = {late_named_entry}}};
-    analyzer.analyze(context, memory_event, cancellation);
-    ASSERT_NE(context.function_at(late_named_entry), nullptr);
-    EXPECT_FALSE(context.function_at(late_named_entry)->no_return);
-
-    // Function ID refines an already-existing function's name after the early memory pass has finished.
-    bool dedicated_name_event_emitted{};
-    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
-        dedicated_name_event_emitted =
-            dedicated_name_event_emitted || mutation.kind == EventKind::function_name_changed;
-    });
-    ASSERT_TRUE(context.set_function_name(late_named_entry, "abort", SymbolSource::analysis));
-    EXPECT_TRUE(dedicated_name_event_emitted);
-    const std::array name_event{
-        AnalysisEvent{.kind = EventKind::function_name_changed, .addresses = {late_named_entry}}};
-    analyzer.analyze(context, name_event, cancellation);
-
-    EXPECT_TRUE(analyzer.descriptor().triggers.contains(EventKind::function_name_changed));
-    EXPECT_TRUE(context.function_at(late_named_entry)->no_return);
-}
-
 /// Verifies three independent post-call indicators mark a discovered no-return target.
 TEST(AnalyzerPipelineTest, DiscoversNoReturnFromCallEvidence) {
     auto context = load_fixture("non_returning_functions_discovered");
@@ -118,7 +52,7 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromCallEvidence) {
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
-    manager.register_analyzer(std::make_unique<NonReturningFunctionsAnalyzer>());
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
     // Copied from the discovered-no-return Ghidra Delta: four call sites to
@@ -166,8 +100,8 @@ TEST(AnalyzerPipelineTest, ParallelEvidenceScanMatchesSerialOutput) {
     populate_context(serial_context, 1U);
     populate_context(parallel_context, 8U);
 
-    NonReturningFunctionsAnalyzer serial_analyzer;
-    NonReturningFunctionsAnalyzer parallel_analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer serial_analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer parallel_analyzer;
     CancellationToken serial_cancellation;
     CancellationToken parallel_cancellation;
     serial_analyzer.analyze(serial_context, {}, serial_cancellation);
@@ -231,7 +165,7 @@ TEST(AnalyzerPipelineTest, DoesNotInferNoReturnFromIndirectExternalCallEvidence)
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 3U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -291,7 +225,7 @@ TEST(AnalyzerPipelineTest, UsesTargetOnlyFallbackForBelowThresholdEvidenceTarget
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 3U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -335,7 +269,7 @@ TEST(AnalyzerPipelineTest, DoesNotGloballyPropagateTargetOnlyNoReturn) {
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 3U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -396,7 +330,7 @@ TEST(AnalyzerPipelineTest, StopsPostCallEvidenceAtCallsAndConditionalBranches) {
         context.options().known_non_returning_functions = false;
         context.options().discovered_non_returning_functions = true;
         context.options().non_return_threshold = 2U;
-        NonReturningFunctionsAnalyzer analyzer;
+        DiscoveredNoReturnFunctionsAnalyzer analyzer;
         CancellationToken cancellation;
         analyzer.analyze(context, {}, cancellation);
 
@@ -433,7 +367,7 @@ TEST(AnalyzerPipelineTest, DoesNotTreatUd2OrDebugbreakAsInt3Evidence) {
         context.options().known_non_returning_functions = false;
         context.options().discovered_non_returning_functions = true;
         context.options().non_return_threshold = 1U;
-        NonReturningFunctionsAnalyzer analyzer;
+        DiscoveredNoReturnFunctionsAnalyzer analyzer;
         CancellationToken cancellation;
         analyzer.analyze(context, {}, cancellation);
 
@@ -478,7 +412,7 @@ TEST(AnalyzerPipelineTest, BodyLookupDoesNotTreatSamePageMembershipAsOwnership) 
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -523,7 +457,7 @@ TEST(AnalyzerPipelineTest, EarlierOverlappingBodyDoesNotCreateNoReturnEvidence) 
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -549,7 +483,7 @@ TEST(AnalyzerPipelineTest, ReusesCompletedNoReturnScanUntilContextChanges) {
             ++reference_index_checkpoints;
         }
     });
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
     const auto first_scan_checkpoints = reference_index_checkpoints;
@@ -600,7 +534,7 @@ TEST(AnalyzerPipelineTest, DefersExecutableMissingFallthroughEvidence) {
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -611,23 +545,6 @@ TEST(AnalyzerPipelineTest, DefersExecutableMissingFallthroughEvidence) {
                                              [&](const Reference& reference) { return reference.source == call; });
     ASSERT_NE(call_reference, context.references().end());
     EXPECT_EQ(call_reference->flow_override, FlowOverride::none);
-}
-
-/// Verifies the discovered phase respects the independent known-name option
-/// instead of silently marking known symbols when discovery is enabled.
-TEST(AnalyzerPipelineTest, KnownNoReturnOptionIsIndependent) {
-    auto context = load_fixture("non_returning_functions_known");
-    context.options() = {};
-    context.options().known_non_returning_functions = false;
-    context.options().discovered_non_returning_functions = true;
-    AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<KnownNoReturnFunctionsAnalyzer>());
-    manager.register_analyzer(std::make_unique<NonReturningFunctionsAnalyzer>());
-    const auto result = manager.analyze();
-    ASSERT_TRUE(result.completed);
-    EXPECT_FALSE(context.functions().contains(0x140001000));
-    EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(),
-                             [](const Bookmark& bookmark) { return bookmark.category == "Non-Returning Function"; }));
 }
 
 /// Applies an explicit PDB procedure no-return attribute and repairs calls before target-only propagation runs.
@@ -653,7 +570,7 @@ TEST(AnalyzerPipelineTest, PdbNoReturnMetadataRepairsCallers) {
 
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -699,15 +616,20 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromIndicatorBeyondFormerScanLimit) 
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
     // The far indicator is valid evidence in Ghidra's unbounded listing walk and must still repair its call edge.
     ASSERT_NE(context.function_at(target), nullptr);
     EXPECT_TRUE(context.function_at(target)->no_return);
-    ASSERT_EQ(context.references().size(), 1U);
-    EXPECT_EQ(context.references().front().flow_override, FlowOverride::call_return);
+    const auto repaired_call = std::find_if(context.references().begin(), context.references().end(),
+                                            [call, target](const Reference& reference) {
+                                                return reference.source == call && reference.target == target &&
+                                                       reference.kind == ReferenceKind::unconditional_call;
+                                            });
+    ASSERT_NE(repaired_call, context.references().end());
+    EXPECT_EQ(repaired_call->flow_override, FlowOverride::call_return);
 }
 
 /// Prevents an INT3 after a known no-return call from being counted as evidence for an earlier returning call.
@@ -757,7 +679,7 @@ TEST(AnalyzerPipelineTest, StopsFallthroughEvidenceAtKnownNoReturnCall) {
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 3U;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -826,7 +748,7 @@ TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvide
             observed_evidence_targets = progress.total;
         }
     });
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -930,7 +852,7 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromDataReferenceAfterUnownedCall) {
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -971,7 +893,7 @@ TEST(AnalyzerPipelineTest, DistinguishesReadWriteAndUnspecifiedPostCallReference
         context.options().known_non_returning_functions = false;
         context.options().discovered_non_returning_functions = true;
         context.options().non_return_threshold = 1U;
-        NonReturningFunctionsAnalyzer analyzer;
+        DiscoveredNoReturnFunctionsAnalyzer analyzer;
         CancellationToken cancellation;
         analyzer.analyze(context, {}, cancellation);
 
@@ -1013,7 +935,7 @@ TEST(AnalyzerPipelineTest, IgnoresUnrelatedDataReferenceAfterOwnedCall) {
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 1;
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
@@ -1052,12 +974,12 @@ TEST(AnalyzerPipelineTest, TargetOnlyNoReturnUsesReachableSimpleBlocks) {
     // Ghidra's SimpleBlockModel never reaches the disconnected return block, so the known no-return call is enough.
     CancellationToken cancellation;
     const std::unordered_set<Address> no_return_external_targets;
-    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+    EXPECT_TRUE(DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(
         context, candidate, no_return_external_targets, cancellation));
 
     // Making the same return block reachable changes the result because one real path now returns.
     candidate.simple_blocks.front().successors.push_back(unreachable_return);
-    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+    EXPECT_FALSE(DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(
         context, candidate, no_return_external_targets, cancellation));
 }
 
@@ -1093,7 +1015,7 @@ TEST(AnalyzerPipelineTest, TargetOnlyNoReturnResolvesInteriorSimpleBlockTargets)
     // Interior targets are not common after CFG splitting, but the address-to-block contract must remain exact.
     CancellationToken cancellation;
     const std::unordered_set<Address> no_return_external_targets;
-    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+    EXPECT_TRUE(DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(
         context, candidate, no_return_external_targets, cancellation));
 }
 
@@ -1120,7 +1042,7 @@ TEST(AnalyzerPipelineTest, DiscoveredNoReturnIndexingStopsWhenProgressObserverCa
             return reference.flow_override == FlowOverride::call_return;
         });
 
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
 
     // The observer stops indexing at its first checkpoint, and no partial target inference may repair call flow.
@@ -1159,7 +1081,7 @@ TEST(AnalyzerPipelineTest, DoesNotOverrideFallthroughCallFixupWithNoReturnEviden
     ASSERT_NE(context.function_at(target), nullptr);
     const std::string target_name = context.function_at(target)->name;
     CallFixupInstallerAnalyzer fixup_installer({CallFixupRule{target_name, "fixture_fallthrough_fixup", false, true}});
-    NonReturningFunctionsAnalyzer analyzer;
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     fixup_installer.analyze(context, {}, cancellation);
     ASSERT_EQ(context.function_at(target)->call_fixup_name, std::optional<std::string>{"fixture_fallthrough_fixup"});
@@ -1175,5 +1097,48 @@ TEST(AnalyzerPipelineTest, DoesNotOverrideFallthroughCallFixupWithNoReturnEviden
     }));
 }
 
+
+/// Verifies the default-on repair pass removes a nested PE provider entry after its only fall-through becomes unreachable.
+TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) {
+    auto context = load_fixture("non_returning_functions_discovered", "test_non_returning_repair_flow.exe");
+    auto& options = context.options();
+    options.function_start_search = false;
+    options.known_non_returning_functions = false;
+    options.discovered_non_returning_functions = true;
+    options.non_returning_repair_flow_damage = true;
+    options.non_return_threshold = 3;
+
+    // The hand-authored .pdata row is nested inside the victim caller's runtime range and becomes a provider function during manager setup.
+    const auto& runtime_functions = context.image().exception_functions();
+    const auto nested_provider = std::find_if(runtime_functions.begin(), runtime_functions.end(), [&](const auto& inner) {
+        return std::any_of(runtime_functions.begin(), runtime_functions.end(), [&](const auto& outer) {
+            return outer.begin_va < inner.begin_va && inner.begin_va < outer.end_va &&
+                   inner.end_va <= outer.end_va;
+        });
+    });
+    ASSERT_NE(nested_provider, runtime_functions.end());
+    const Address provider_entry = nested_provider->begin_va;
+    AutoAnalysisManager listing_manager(context);
+    listing_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    listing_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const auto listing_result = listing_manager.analyze();
+    ASSERT_TRUE(listing_result.completed);
+    ASSERT_TRUE(context.functions().contains(provider_entry));
+
+    // Run only the behavior under test after the listing prerequisites have seeded the PE provider and call evidence.
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // Three post-call indicators establish terminal flow at four call sites, making the nested provider unreachable.
+    EXPECT_TRUE(std::any_of(context.functions().begin(), context.functions().end(), [](const auto& item) {
+        return item.second.no_return;
+    }));
+    EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
+                  return reference.flow_override == FlowOverride::call_return;
+              }),
+              4);
+    EXPECT_FALSE(context.functions().contains(provider_entry));
+}
 } // namespace
 } // namespace recode::analyzer::tests

@@ -1,27 +1,16 @@
-// Module purpose: Resolves configured no-return names, infers no-return behavior from call-site evidence, and repairs
-// affected call flows. The module owns its detection rules while sharing symbols, call-fixup metadata, instructions,
-// references, functions, and body mutations through AnalysisContext.
-
-export module analyzer_non_returning_functions;
+// Module purpose: Infers no-return behavior from repeated post-call indicators and repairs affected native call flows.
+// It owns heuristic evidence, retraction, target-only fallback, and event-driven reconciliation independently from the
+// catalog-based Known analyzer, while relying on shared indexing mechanics from analyzer_non_returning_support.
+export module analyzer_non_returning_functions_discovered;
 
 import analyzer;
+import analyzer_non_returning_support;
 import recode.observability.telemetry;
 import std;
 
-/// Owns both no-return analysis phases provided by this feature module.
 export namespace recode::analyzer {
-/// Applies configured catalog names to local and imported symbols before discovered analysis runs.
-class KnownNoReturnFunctionsAnalyzer final : public Analyzer {
-public:
-    /// Returns the early no-return priority and metadata event contract.
-    [[nodiscard]] AnalyzerDescriptor descriptor() const override;
-
-    /// Marks known local and imported no-return symbols before flow discovery.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
-};
-
-/// Infers discovered no-return functions, owns its heuristic marks, and reconciles caller flow as later code is decoded.
-class NonReturningFunctionsAnalyzer final : public Analyzer {
+/// Infers no-return behavior from call-site evidence and reconciles heuristic decisions as the listing grows.
+class DiscoveredNoReturnFunctionsAnalyzer final : public Analyzer {
 public:
     /// Returns the FindNoReturnFunctionsAnalyzer-compatible contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
@@ -127,668 +116,10 @@ private:
 
 namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
-namespace {
-
-/// Groups stable reference-vector indices by target so repeated caller repairs avoid full-vector scans.
-using ReferenceIndicesByTarget = std::unordered_map<Address, std::vector<std::size_t>>;
-
-/// Stores imported addresses already classified as external no-return functions for constant-time probes.
-using NoReturnExternalTargets = std::unordered_set<Address>;
-
-/// Provides page-local point lookup over function bodies while one evidence pass keeps bodies stable.
-/// Repeated fall-through walks query millions of adjacent addresses, so page buckets avoid traversing a global interval
-/// tree for each instruction while exact body-range checks preserve overlapping-owner behavior.
-class FunctionBodyRangeLookup final {
-private:
-    /// Number of low address bits used to group body ranges into 4 KiB lookup pages.
-    static constexpr unsigned int body_page_shift = 12U;
-
-    /// One exact inclusive body segment clipped to a page and labeled with its function entry.
-    struct PageInterval final {
-        /// First address covered by this segment within the owning page.
-        Address start{};
-        /// Last address covered by this segment within the owning page.
-        Address end{};
-        /// Function entry returned when this segment owns a queried address.
-        Address entry{};
-    };
-
-    /// Stores exact segments plus prefix maximum ends for logarithmic page-local point lookup.
-    struct PageIntervalBucket final {
-        /// Segments sorted by start, then entry, then end for deterministic overlap resolution.
-        std::vector<PageInterval> intervals;
-        /// Greatest segment end at each interval index, allowing backwards overlap scans to stop early.
-        std::vector<Address> prefix_maximum_ends;
-    };
-
-    /// Maps an address page to exact body segments instead of testing every function that touches that page.
-    std::unordered_map<Address, PageIntervalBucket> intervals_by_page_;
-
-    /// Counts page-to-function memberships retained by the broad-phase index.
-    std::size_t indexed_page_owners_{};
-
-    /// Appends an inclusive body range as page-clipped intervals and records unique page memberships.
-    /// @param pages Destination list of unique page identifiers for one function body.
-    /// @param start First byte included in the inclusive range.
-    /// @param end Last byte included in the inclusive range.
-    /// @param entry Function entry that owns the body range.
-    void append_page_range(std::vector<Address>& pages, Address start, Address end, Address entry) {
-        if (end < start) {
-            return;
-        }
-        const Address first_page = start >> body_page_shift;
-        const Address final_page = end >> body_page_shift;
-        Address page = first_page;
-        for (;;) {
-            if (pages.empty() || pages.back() != page) {
-                pages.push_back(page);
-            }
-            const Address page_start = page << body_page_shift;
-            const Address page_end = page_start | ((Address{1U} << body_page_shift) - 1U);
-            intervals_by_page_[page].intervals.push_back(
-                PageInterval{std::max(start, page_start), std::min(end, page_end), entry});
-            if (page == final_page) {
-                return;
-            }
-            ++page;
-        }
-    }
-
-public:
-    /// Builds page buckets from the current body snapshot before any evidence-driven body mutation occurs.
-    /// @param context Analysis state whose bodies remain unchanged for the duration of the evidence walk.
-    /// @remarks Exact intervals accelerate repeated forward walks; overlaps still select the lowest entry.
-    explicit FunctionBodyRangeLookup(const AnalysisContext& context) {
-        intervals_by_page_.reserve(context.functions().size());
-        for (const auto& [entry, function] : context.functions()) {
-            std::vector<Address> pages;
-            for (const auto& range : function.body_ranges) {
-                append_page_range(pages, range.start, range.end, entry);
-            }
-            indexed_page_owners_ += pages.size();
-        }
-        for (auto& [page, bucket] : intervals_by_page_) {
-            static_cast<void>(page);
-            std::ranges::sort(bucket.intervals, [](const PageInterval& left, const PageInterval& right) {
-                return std::tie(left.start, left.entry, left.end) < std::tie(right.start, right.entry, right.end);
-            });
-            bucket.prefix_maximum_ends.reserve(bucket.intervals.size());
-            Address maximum_end{};
-            for (const auto& interval : bucket.intervals) {
-                maximum_end = std::max(maximum_end, interval.end);
-                bucket.prefix_maximum_ends.push_back(maximum_end);
-            }
-        }
-    }
-
-    /// Returns the lowest-entry function whose body contains an address.
-    /// @param context Function storage used to resolve candidate owner entries retained by the page index.
-    /// @param address Address whose containing function is requested.
-    /// @return A pointer into `context`, or null when no body range covers the address.
-    /// @remarks Page membership is only a broad phase; exact ranges preserve overlaps and the lowest-entry result.
-    /// The lookup must not outlive the context or be reused after any function body changes.
-    [[nodiscard]] const Function* find(const AnalysisContext& context, Address address) const {
-        const auto page = intervals_by_page_.find(address >> body_page_shift);
-        if (page == intervals_by_page_.end()) {
-            return nullptr;
-        }
-
-        const auto& bucket = page->second;
-        const auto after = std::upper_bound(
-            bucket.intervals.begin(), bucket.intervals.end(), address,
-            [](Address query, const PageInterval& interval) { return query < interval.start; });
-        std::size_t index = static_cast<std::size_t>(after - bucket.intervals.begin());
-        std::optional<Address> lowest_owner;
-        while (index > 0U) {
-            --index;
-            if (bucket.prefix_maximum_ends[index] < address) {
-                break;
-            }
-            const auto& interval = bucket.intervals[index];
-            if (interval.end >= address && (!lowest_owner || interval.entry < *lowest_owner)) {
-                lowest_owner = interval.entry;
-            }
-        }
-        return lowest_owner ? context.function_at(*lowest_owner) : nullptr;
-    }
-
-    /// Returns the number of address pages represented by this immutable body snapshot.
-    /// @return Page bucket count for bounded telemetry attributes.
-    [[nodiscard]] std::size_t page_count() const noexcept {
-        return intervals_by_page_.size();
-    }
-
-    /// Returns the count of page-to-function memberships used by the broad-phase map.
-    /// @return Number of owner entries across all page buckets.
-    [[nodiscard]] std::size_t indexed_page_owner_count() const noexcept {
-        return indexed_page_owners_;
-    }
-};
-
-/// Returns whether a reference carries a direct or computed call flow.
-/// @param kind Reference kind being classified.
-/// @return True for direct, conditional, computed, and external call edges.
-[[nodiscard]] bool is_call_reference(ReferenceKind kind) {
-    return kind == ReferenceKind::unconditional_call || kind == ReferenceKind::conditional_call ||
-           kind == ReferenceKind::computed_call || kind == ReferenceKind::external;
-}
-
-/// Returns whether a relation can change no-return evidence or reachable block traversal.
-/// @param kind Reference kind added to the accumulated listing.
-/// @return True for calls, data, fallthroughs, and jumps; scalar and stack facts cannot affect this analyzer.
-[[nodiscard]] bool is_no_return_relevant_reference(ReferenceKind kind) {
-    return is_call_reference(kind) || kind == ReferenceKind::fallthrough ||
-           kind == ReferenceKind::conditional_jump || kind == ReferenceKind::unconditional_jump ||
-           kind == ReferenceKind::computed_jump || kind == ReferenceKind::data;
-}
-
-/// Appends call and data-reference positions to the evidence index and call positions to the call-site index.
-/// @param context Analysis state whose append-only reference vector is being indexed.
-/// @param cancellation Cooperative stop token checked during the incremental scan.
-/// @param analyzer_name Analyzer name attached to bounded progress reports.
-/// @param indices Relevant-reference target-to-position index extended in place.
-/// @param indexed_count In/out count of the contiguous reference prefix already examined for call relations.
-/// @param call_indices Optional ordered list of call-reference positions maintained alongside the target index.
-/// @remarks Caller repair and evidence reconciliation filter this broader index to call edges, while inconsistent
-/// post-call evidence also needs incoming data edges. Scalar/stack relations never allocate target buckets. A reduced
-/// vector resets the cache.
-void append_reference_indexes(AnalysisContext& context, CancellationToken& cancellation,
-                              std::string_view analyzer_name, ReferenceIndicesByTarget& indices,
-                              std::size_t& indexed_count, std::vector<std::size_t>* call_indices) {
-    const std::size_t reference_count = context.references().size();
-    if (indexed_count > reference_count) {
-        // A fresh context or a future reference-removal feature invalidates every stored vector position.
-        indices.clear();
-        if (call_indices != nullptr) {
-            call_indices->clear();
-        }
-        indexed_count = 0U;
-    }
-    if (indexed_count == reference_count) {
-        if (reference_count != 0U) {
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = std::string{analyzer_name},
-                .phase = "reusing cached reference targets",
-                .completed = reference_count,
-                .total = reference_count,
-                .references_examined = reference_count,
-            });
-        }
-        return;
-    }
-    const std::size_t first_new_index = indexed_count;
-    if (indexed_count == 0U) {
-        indices.reserve(reference_count / 2U + 1U);
-    }
-    for (std::size_t index = first_new_index; index < reference_count; ++index) {
-        if ((index % 1024U) == 0U && cancellation.is_cancelled()) {
-            break;
-        }
-        if (index == first_new_index || (index % 65536U) == 0U) {
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = std::string{analyzer_name},
-                .phase = "indexing reference targets",
-                .completed = index,
-                .total = reference_count,
-                .references_examined = index,
-            });
-        }
-        const auto& reference = context.references()[index];
-        const bool call_reference = is_call_reference(reference.kind);
-        if (!call_reference && reference.kind != ReferenceKind::data) {
-            indexed_count = index + 1U;
-            continue;
-        }
-        indices[reference.target].push_back(index);
-        if (call_reference && call_indices != nullptr) {
-            call_indices->push_back(index);
-        }
-        indexed_count = index + 1U;
-    }
-}
-
-/// Builds the destination lookup used by a one-shot known-name pass.
-/// @param context Analysis state whose reference targets are indexed.
-/// @param cancellation Cooperative stop token checked during the full-vector scan.
-/// @param analyzer_name Analyzer name attached to bounded progress reports.
-/// @return Call-target-to-reference-index map valid until a reference is appended or reordered.
-[[nodiscard]] ReferenceIndicesByTarget index_references_by_target(AnalysisContext& context,
-                                                                  CancellationToken& cancellation,
-                                                                  std::string_view analyzer_name) {
-    ReferenceIndicesByTarget indices;
-    std::size_t indexed_count{};
-    append_reference_indexes(context, cancellation, analyzer_name, indices, indexed_count, nullptr);
-    return indices;
-}
-
-/// Creates a constant-time membership set for imported external functions marked no-return.
-/// @param context Analysis state containing imported symbols and their current no-return flags.
-/// @return Addresses whose call fall-through must be suppressed by the current analyzer state.
-[[nodiscard]] NoReturnExternalTargets index_no_return_external_targets(const AnalysisContext& context) {
-    NoReturnExternalTargets targets;
-    targets.reserve(context.external_symbols().size());
-    for (const auto& symbol : context.external_symbols()) {
-        if (symbol.no_return) {
-            targets.insert(symbol.iat_address);
-        }
-    }
-    return targets;
-}
-
-/// Returns whether an x86 instruction is Ghidra's concrete INT3 post-call indicator.
-/// @param record Decoded instruction checked at a call's return address.
-/// @param is_x86 True when the active PE language uses the x86 processor family.
-/// @return True only for an x86 INT3 instruction; other traps are not this heuristic's evidence.
-[[nodiscard]] bool is_non_return_indicator(const InstructionRecord& record, bool is_x86) {
-    if (!is_x86) {
-        return false;
-    }
-    std::string mnemonic = record.instruction.mnemonic;
-    std::transform(mnemonic.begin(), mnemonic.end(), mnemonic.begin(),
-                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-    return mnemonic == "int3";
-}
-
-/// Reports whether a call edge targets a function whose fall-through is suppressed.
-/// @param context Analysis state containing function, external-symbol, and reference no-return facts.
-/// @param reference Call edge whose target and explicit flow override are being checked.
-/// @param no_return_external_targets Imported no-return addresses indexed once for constant-time membership checks.
-/// @return True when the edge is already a `CALL_RETURN` or targets a no-return function without a returning fixup.
-[[nodiscard]] bool suppresses_call_fallthrough(const AnalysisContext& context, const Reference& reference,
-                                               const NoReturnExternalTargets& no_return_external_targets) {
-    if (!is_call_reference(reference.kind)) {
-        return false;
-    }
-    const auto* target_function = context.function_at(reference.target);
-    if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
-        // An explicit returning call-fixup is stronger than a stale generic flow override for this call.
-        return false;
-    }
-    if (reference.flow_override == FlowOverride::call_return || (target_function && target_function->no_return)) {
-        return true;
-    }
-    return no_return_external_targets.contains(reference.target);
-}
-
-/// Reports whether an instruction has an outgoing call edge that suppresses sequential flow.
-/// @param context Analysis state containing instruction references and no-return target facts.
-/// @param record Instruction whose outgoing call edges determine whether sequential execution is suppressed.
-/// @param no_return_external_targets Imported no-return addresses indexed once for constant-time membership checks.
-/// @param ignored_target Optional function entry whose own provisional no-return decision is being reevaluated.
-/// @return True when at least one outgoing call edge is already known not to return.
-[[nodiscard]] bool has_suppressed_call_fallthrough(const AnalysisContext& context, const InstructionRecord& record,
-                                                  const NoReturnExternalTargets& no_return_external_targets,
-                                                  std::optional<Address> ignored_target = std::nullopt) {
-    return std::any_of(record.reference_indices.begin(), record.reference_indices.end(), [&](std::size_t index) {
-        if (index >= context.references().size()) {
-            // Ignore a malformed or stale relation instead of inventing terminal flow from a missing edge.
-            return false;
-        }
-        const auto& reference = context.references()[index];
-        return (!ignored_target || reference.target != *ignored_target) &&
-               suppresses_call_fallthrough(context, reference, no_return_external_targets);
-    });
-}
-
-/// Removes no-return call overrides after all current evidence paths have been invalidated.
-/// @param context Analysis state whose call edges and caller bodies must be restored.
-/// @param target Entry address of the function whose no-return inference was revoked.
-/// @param reference_indices_by_target Stable reference index used to visit only calls into this target.
-/// @param cancellation Cooperative stop signal checked while restoring call sites and caller bodies.
-/// @return Number of caller bodies rebuilt after flow overrides were removed.
-[[nodiscard]] std::size_t restore_returning_callers(AnalysisContext& context, Address target,
-                                                    const ReferenceIndicesByTarget& reference_indices_by_target,
-                                                    CancellationToken& cancellation) {
-    std::set<Address> affected_callers;
-    const auto incoming = reference_indices_by_target.find(target);
-    if (incoming == reference_indices_by_target.end()) {
-        return 0U;
-    }
-    for (const std::size_t reference_index : incoming->second) {
-        if (cancellation.is_cancelled()) {
-            break;
-        }
-        const auto& reference = context.references()[reference_index];
-        if (reference.target != target || !is_call_reference(reference.kind) ||
-            reference.flow_override != FlowOverride::call_return) {
-            continue;
-        }
-        if (context.set_flow_override(reference.source, FlowOverride::none, target)) {
-            if (const auto caller = context.function_containing(reference.source)) {
-                affected_callers.insert(caller->entry);
-            }
-        }
-    }
-    for (const Address caller : affected_callers) {
-        if (cancellation.is_cancelled()) {
-            break;
-        }
-        // Rebuild only callers whose flow actually changed so restored fallthrough can re-enter their body ranges.
-        static_cast<void>(context.rebuild_function_body(caller));
-    }
-    return affected_callers.size();
-}
-
-/// Reports Java's inconsistent read/write or call references into a post-call instruction address.
-/// @param context Analysis state containing reference and current function ownership.
-/// @param function_body_lookup Interval index built before the evidence walk while function bodies are stable.
-/// @param address Fall-through instruction address whose incoming references are being checked.
-/// @param incoming_reference_indices Reference-vector indices grouped by their exact target address; the indices stay
-/// valid for this pass because the evidence walk does not append or reorder references.
-/// @param calling_function Entry of the function containing the original call, or absent for an unowned call.
-/// @return True for any call reference, or a qualifying data reference from the same preceding function.
-[[nodiscard]] bool has_inconsistent_references_to(const AnalysisContext& context,
-                                                  const FunctionBodyRangeLookup& function_body_lookup, Address address,
-                                                  const std::unordered_map<Address, std::vector<std::size_t>>&
-                                                      incoming_reference_indices,
-                                                  std::optional<Address> calling_function) {
-    const auto incoming = incoming_reference_indices.find(address);
-    if (incoming == incoming_reference_indices.end()) {
-        return false;
-    }
-    for (const std::size_t reference_index : incoming->second) {
-        const auto& reference = context.references()[reference_index];
-        if (is_call_reference(reference.kind)) {
-            return true;
-        }
-        if (reference.kind != ReferenceKind::data || reference.access == ReferenceAccess::unspecified) {
-            continue;
-        }
-        if (!calling_function) {
-            // Without an owning function, Ghidra treats any read/write reference to the following code as suspicious.
-            return true;
-        }
-        if (reference.source >= address) {
-            continue;
-        }
-        const auto* source_function = function_body_lookup.find(context, reference.source);
-        if (source_function != nullptr && source_function->entry == *calling_function) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Loads the architecture-specific no-return database used by Ghidra's
-/// NonReturningFunctionNames helper. Repository-relative fallbacks keep the
-/// native port autonomous while installed callers can provide a file path.
-[[nodiscard]] std::set<std::string> load_no_return_names(const AnalysisContext& context) {
-    std::vector<std::filesystem::path> candidates;
-    if (!context.options().no_return_names_file.empty()) {
-        candidates.push_back(context.options().no_return_names_file);
-    }
-    constexpr std::string_view relative = "Ghidra/Features/Base/data/PEFunctionsThatDoNotReturn";
-    candidates.emplace_back(relative);
-    candidates.emplace_back(std::filesystem::path{".."} / relative);
-    candidates.emplace_back(std::filesystem::path{".."} / ".." / relative);
-    candidates.emplace_back(std::filesystem::path{".."} / ".." / ".." / relative);
-    for (const auto& candidate : candidates) {
-        std::ifstream input(candidate);
-        if (!input) {
-            continue;
-        }
-        std::set<std::string> names;
-        for (std::string line; std::getline(input, line);) {
-            if (const auto comment = line.find('#'); comment != std::string::npos) {
-                line.erase(comment);
-            }
-            const auto first = line.find_first_not_of(" \t");
-            if (first == std::string::npos) {
-                continue;
-            }
-            line.erase(0, first);
-            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())) != 0) {
-                line.pop_back();
-            }
-            names.insert(line);
-        }
-        if (!names.empty()) {
-            return names;
-        }
-    }
-    return {"abort",
-            "CxxThrowException",
-            "CxxThrowException@8",
-            "CxxFrameHandler3",
-            "crtExitProcess",
-            "ExitProcess",
-            "ExitThread",
-            "exit",
-            "ExRaiseAccessViolation",
-            "ExRaiseDatatypeMisalignment",
-            "ExRaiseStatus",
-            "FreeLibraryAndExitThread",
-            "invalid_parameter_noinfo_noreturn",
-            "invoke_watson",
-            "KeBugCheck",
-            "KeBugCheckEx",
-            "longjmp",
-            "quick_exit",
-            "RpcRaiseException",
-            "terminate",
-            "___raise_securityfailure",
-            "___report_rangecheckfailure",
-            "?_Xregex_error@std@@YAXW4error_type@regex_constant@1@@Z",
-            "?_Xbad_alloc@std@@YAXXZ",
-            "?_Xlength_error@std@@YAXPBD@Z",
-            "?_Xout_of_range@std@@YAXPBD@Z",
-            "?_Xbad_function_call@std@@YAXXZ",
-            "?terminate@@YAXXZ"};
-}
-
-/// Normalizes decorated import/export names and checks the supplied exact or
-/// wildcard no-return set. Ghidra strips all leading underscores first.
-[[nodiscard]] bool known_no_return_name(std::string_view name, const std::set<std::string>& names) {
-    std::string normalized(name);
-    if (const auto separator = normalized.rfind('!'); separator != std::string::npos) {
-        normalized.erase(0, separator + 1);
-    }
-    for (const auto prefix : {std::string_view("__imp_"), std::string_view("_imp_")}) {
-        if (normalized.starts_with(prefix)) {
-            normalized.erase(0, prefix.size());
-        }
-    }
-    while (normalized.starts_with('_')) {
-        normalized.erase(normalized.begin());
-    }
-    return std::any_of(names.begin(), names.end(), [&](const std::string& candidate) {
-        std::string comparable = candidate;
-        while (comparable.starts_with('_')) {
-            comparable.erase(comparable.begin());
-        }
-        return comparable.ends_with('*') ? normalized.starts_with(comparable.substr(0, comparable.size() - 1))
-                                         : normalized == comparable;
-    });
-}
-
-/// Repairs only indexed call sites that target one no-return function.
-/// @param context Analysis state whose call overrides and caller CFGs are updated.
-/// @param target Function or imported address whose calls must become terminal.
-/// @param reference_indices_by_target Stable target index built before analyzer mutations.
-/// @param cancellation Cooperative stop signal checked between call-site updates.
-/// @return No direct result; flow overrides and rebuilt caller bodies are stored in `context`.
-void repair_callers(AnalysisContext& context, Address target,
-                    const ReferenceIndicesByTarget& reference_indices_by_target,
-                    CancellationToken& cancellation) {
-    const auto incoming = reference_indices_by_target.find(target);
-    if (incoming == reference_indices_by_target.end()) {
-        return;
-    }
-    for (const std::size_t reference_index : incoming->second) {
-        if (cancellation.is_cancelled()) {
-            break;
-        }
-        const auto& reference = context.references()[reference_index];
-        if (reference.target == target && is_call_reference(reference.kind)) {
-            if (context.set_flow_override(reference.source, FlowOverride::call_return, target)) {
-                if (const auto caller = context.function_containing(reference.source)) {
-                    // Rebuild immediately after each override to preserve the original mutation and oracle callback
-                    // ordering; the per-target index avoids scanning unrelated references before reaching this site.
-                    static_cast<void>(context.rebuild_function_body(caller->entry));
-                }
-            }
-        }
-    }
-}
-
-/// Applies the early runtime-name no-return database before call-driven discovery.
-void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEvent> events,
-                          CancellationToken& cancellation) {
-    const auto names = load_no_return_names(context);
-    std::optional<ReferenceIndicesByTarget> reference_indices_by_target;
-    const auto repair_target_callers = [&](Address target) {
-        // Function-ID names can arrive in many small batches. Delay the full reference index until a name actually
-        // changes a no-return fact so routine late symbol events remain constant-time when no catalog entry matches.
-        if (!reference_indices_by_target) {
-            reference_indices_by_target.emplace(
-                index_references_by_target(context, cancellation, "Non-Returning Functions - Known"));
-        }
-        repair_callers(context, target, *reference_indices_by_target, cancellation);
-    };
-    // Preserve one mutation path for exported, COFF, and Function-ID names so duplicate facts never repeat repairs.
-    const auto mark_function = [&](Address address, std::string_view name, bool create_if_missing) {
-        if (cancellation.is_cancelled() || !known_no_return_name(name, names)) {
-            return;
-        }
-        if (context.function_at(address) == nullptr) {
-            if (!create_if_missing || !context.create_function(address, std::string{name})) {
-                return;
-            }
-        }
-        if (context.set_function_no_return(address, true)) {
-            if (context.options().create_analysis_bookmarks) {
-                static_cast<void>(context.add_bookmark(
-                    Bookmark{address, "Non-Returning Function", "Known no-return function"}));
-            }
-            repair_target_callers(address);
-        }
-    };
-
-    const bool has_memory_added = std::ranges::any_of(events, [](const AnalysisEvent& event) {
-        return event.kind == EventKind::memory_added;
-    });
-    const bool has_external_added = std::ranges::any_of(events, [](const AnalysisEvent& event) {
-        return event.kind == EventKind::external_added;
-    });
-    if (has_memory_added) {
-        // Ghidra's byte analyzer receives memory ranges, not individual addresses. Scan complete PE providers when a
-        // range is first added because known exports and COFF labels may sit inside the range rather than at its seed.
-        for (const auto& symbol : context.image().exported_symbols()) {
-            if (symbol.forwarded || !symbol.name) {
-                continue;
-            }
-            if (!context.functions().contains(symbol.address_va) && known_no_return_name(*symbol.name, names)) {
-                static_cast<void>(context.create_function(symbol.address_va, *symbol.name));
-            }
-            mark_function(symbol.address_va, *symbol.name, false);
-        }
-        // COFF symbols are the PE equivalent of non-exported primary symbols in Ghidra's symbol table.
-        for (const auto& symbol : context.image().coff_symbols()) {
-            const auto address = context.image().rva_to_va(static_cast<pe::Rva>(symbol.value));
-            if (address && symbol.section_number > 0) {
-                mark_function(*address, symbol.name, true);
-            }
-        }
-        // Initial-memory callers may already have imported or synthesized local functions before this manager starts.
-        // Inspect that existing set once here; later name changes use the dedicated address-bearing event below.
-        for (const auto& [entry, function] : context.functions()) {
-            mark_function(entry, function.name, false);
-        }
-    }
-
-    if (has_external_added) {
-        for (const auto& symbol : context.external_symbols()) {
-            if (cancellation.is_cancelled()) {
-                return;
-            }
-            if (!known_no_return_name(symbol.name, names)) {
-                continue;
-            }
-            if (context.set_external_no_return(symbol.iat_address, true)) {
-                if (context.options().create_analysis_bookmarks) {
-                    static_cast<void>(context.add_bookmark(
-                        Bookmark{symbol.iat_address, "Non-Returning Function", "Known external no-return function"}));
-                }
-                repair_target_callers(symbol.iat_address);
-            }
-        }
-    }
-
-    // Function ID can assign a catalogued name after the initial memory event. Recheck only changed/new entries;
-    // scanning all 100K+ functions on each naming batch would turn this compatibility path into a quadratic pass.
-    for (const auto& event : events) {
-        if (event.kind != EventKind::function_name_changed) {
-            continue;
-        }
-        for (const Address address : event.addresses) {
-            const Function* const function = context.function_at(address);
-            if (function != nullptr) {
-                mark_function(function->entry, function->name, false);
-            }
-        }
-    }
-}
-
-} // namespace
-
-/// Returns the early known no-return analyzer contract.
-AnalyzerDescriptor KnownNoReturnFunctionsAnalyzer::descriptor() const {
-    return {"Non-Returning Functions - Known", 97,
-            {EventKind::memory_added, EventKind::external_added, EventKind::function_name_changed},
-            {}};
-}
-
-/// Marks known names before disassembly/function discovery scheduling.
-void KnownNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
-                                             CancellationToken& cancellation) {
-    // Ported from Ghidra:
-    // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java
-    // Relevant methods: canAnalyze(), added(), loadFunctionNamesIfNeeded(), and known function application.
-    telemetry::Span span{"analyzer.non_returning.known", telemetry::current_operation_id(),
-                         telemetry::SpanKind::internal, "analyzer"};
-    const bool enabled = context.options().non_returning_functions && context.options().known_non_returning_functions;
-    const auto known_before = static_cast<std::size_t>(std::count_if(
-        context.functions().begin(), context.functions().end(), [](const auto& item) { return item.second.no_return; }));
-    const auto external_before = static_cast<std::size_t>(std::count_if(
-        context.external_symbols().begin(), context.external_symbols().end(),
-        [](const auto& symbol) { return symbol.no_return; }));
-    span.attribute("recode.analyzer.enabled", enabled);
-    span.attribute("recode.analyzer.configured_catalog_path", !context.options().no_return_names_file.empty());
-    span.attribute("recode.analyzer.export_count", static_cast<std::int64_t>(context.image().exported_symbols().size()));
-    span.attribute("recode.analyzer.coff_symbol_count", static_cast<std::int64_t>(context.image().coff_symbols().size()));
-    span.attribute("recode.analyzer.external_symbol_count", static_cast<std::int64_t>(context.external_symbols().size()));
-    span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
-    if (enabled) {
-        mark_known_functions(context, events, cancellation);
-    }
-    const auto known_after = static_cast<std::size_t>(std::count_if(
-        context.functions().begin(), context.functions().end(), [](const auto& item) { return item.second.no_return; }));
-    const auto external_after = static_cast<std::size_t>(std::count_if(
-        context.external_symbols().begin(), context.external_symbols().end(),
-        [](const auto& symbol) { return symbol.no_return; }));
-    span.attribute("recode.analyzer.known_function_count_before", static_cast<std::int64_t>(known_before));
-    span.attribute("recode.analyzer.known_function_count_after", static_cast<std::int64_t>(known_after));
-    span.attribute("recode.analyzer.external_no_return_count_before", static_cast<std::int64_t>(external_before));
-    span.attribute("recode.analyzer.external_no_return_count_after", static_cast<std::int64_t>(external_after));
-    span.attribute("recode.analyzer.cancelled", cancellation.is_cancelled());
-    const auto outcome = !enabled ? "disabled" : cancellation.is_cancelled() ? "cancelled"
-                                   : known_after != known_before || external_after != external_before ? "matched"
-                                                                                                   : "no_match";
-    span.result(outcome);
-    telemetry::log(cancellation.is_cancelled() ? telemetry::Severity::warning
-                                               : known_after != known_before || external_after != external_before
-                                                     ? telemetry::Severity::info
-                                                     : telemetry::Severity::debug,
-                   "analyzer", "Known non-returning function analysis completed",
-                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
-                              telemetry::Field{"recode.analyzer.function_count_after",
-                                               static_cast<std::int64_t>(known_after)},
-                              telemetry::Field{"recode.analyzer.external_no_return_count_after",
-                                               static_cast<std::int64_t>(external_after)}});
-}
+using namespace recode::analyzer::non_returning_support;
 
 /// Returns the FindNoReturnFunctionsAnalyzer priority and code-event contract.
-AnalyzerDescriptor NonReturningFunctionsAnalyzer::descriptor() const {
+AnalyzerDescriptor DiscoveredNoReturnFunctionsAnalyzer::descriptor() const {
     return {"Non-Returning Functions - Discovered",
             302,
             {EventKind::code_added, EventKind::external_added, EventKind::external_changed, EventKind::reference_added,
@@ -802,7 +133,7 @@ AnalyzerDescriptor NonReturningFunctionsAnalyzer::descriptor() const {
 /// @param no_return_external_targets Imported targets already known not to return.
 /// @param cancellation Cooperative stop signal polled while indexing and traversing large bodies.
 /// @return True only when every reachable path terminates through a no-return destination.
-bool NonReturningFunctionsAnalyzer::target_only_calls_no_return(const AnalysisContext& context,
+bool DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(const AnalysisContext& context,
                                                                 const Function& function,
                                                                 const NoReturnExternalTargets& no_return_external_targets,
                                                                 CancellationToken& cancellation) {
@@ -930,7 +261,7 @@ bool NonReturningFunctionsAnalyzer::target_only_calls_no_return(const AnalysisCo
 /// @param known_names Catalog names that remain authoritative regardless of heuristic evidence changes.
 /// @param cancellation Token checked between candidate functions and caller-body rebuilds.
 /// @return Number of previously inferred no-return flags revoked after their evidence became insufficient.
-std::size_t NonReturningFunctionsAnalyzer::reconcile_inferred_no_return(
+std::size_t DiscoveredNoReturnFunctionsAnalyzer::reconcile_inferred_no_return(
     AnalysisContext& context, const std::set<std::string>& known_names,
     const ReferenceIndicesByTarget& reference_indices_by_target,
     const NoReturnExternalTargets& no_return_external_targets, CancellationToken& cancellation) {
@@ -1028,7 +359,7 @@ std::size_t NonReturningFunctionsAnalyzer::reconcile_inferred_no_return(
 /// @param events Newly delivered events; global evidence is recomputed because no-return chains can cross batches.
 /// @param cancellation Token checked while scanning shared analysis state; cancellation stops further mutations.
 /// @return No value; discovered no-return facts and call-flow repairs are written into `context`.
-void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                             CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java
@@ -1069,6 +400,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     std::size_t target_only_fallback_checks{};
     std::size_t target_only_fallback_markings{};
     std::size_t caller_repair_targets{};
+    std::size_t repair_flow_provider_functions_removed{};
     bool cancelled = false;
     if (!enabled) {
         span.result("disabled");
@@ -1209,7 +541,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 static_cast<void>(context.add_bookmark(
                     Bookmark{symbol.address_va, "Non-Returning Function", "Non-Returning Function Identified"}));
             }
-            repair_callers(context, symbol.address_va, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(context, symbol.address_va, reference_indices_by_target, cancellation);
             ++caller_repair_targets;
         }
         for (const auto& symbol : context.external_symbols()) {
@@ -1224,7 +556,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 static_cast<void>(context.add_bookmark(
                     Bookmark{symbol.iat_address, "Non-Returning Function", "External no-return function"}));
             }
-            repair_callers(context, symbol.iat_address, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(context, symbol.iat_address, reference_indices_by_target, cancellation);
             ++caller_repair_targets;
         }
     }
@@ -1241,7 +573,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             continue;
         }
         static_cast<void>(context.set_function_no_return(symbol.address, true));
-        repair_callers(context, symbol.address, reference_indices_by_target, cancellation);
+        repair_flow_provider_functions_removed += repair_callers(context, symbol.address, reference_indices_by_target, cancellation);
         ++pdb_no_return_targets;
         ++caller_repair_targets;
     }
@@ -1701,7 +1033,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                         Bookmark{target, "Non-Returning Function", "Non-Returning Function Found"}));
                 }
             }
-            repair_callers(context, target, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target, cancellation);
             ++caller_repair_targets;
             continue;
         }
@@ -1731,7 +1063,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
         if (inferred_no_return_entries_.contains(target)) {
             inferred_postcall_evidence_paths_.insert_or_assign(target, evidence_paths[target]);
         }
-        repair_callers(context, target, reference_indices_by_target, cancellation);
+        repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target, cancellation);
         ++caller_repair_targets;
     }
     no_return_retractions += reconcile_inferred_no_return(context, known_names, reference_indices_by_target,
@@ -1801,6 +1133,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     span.attribute("recode.analyzer.target_only_fallback_markings",
                    static_cast<std::int64_t>(target_only_fallback_markings));
     span.attribute("recode.analyzer.caller_repair_targets", static_cast<std::int64_t>(caller_repair_targets));
+    span.attribute("recode.analyzer.repair_flow_provider_functions_removed",
+                   static_cast<std::int64_t>(repair_flow_provider_functions_removed));
     span.attribute("recode.analyzer.no_return_functions_before", static_cast<std::int64_t>(no_return_before));
     span.attribute("recode.analyzer.no_return_functions_after", static_cast<std::int64_t>(no_return_after));
     span.attribute("recode.analyzer.self_feedback_retry", self_feedback_retry);
@@ -1830,6 +1164,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                                                static_cast<std::int64_t>(evidence_targets)},
                               telemetry::Field{"recode.analyzer.threshold_met_targets",
                                                static_cast<std::int64_t>(threshold_met_targets)},
+                              telemetry::Field{"recode.analyzer.repair_flow_provider_functions_removed",
+                                               static_cast<std::int64_t>(repair_flow_provider_functions_removed)},
                               telemetry::Field{"recode.analyzer.no_return_retractions",
                                                static_cast<std::int64_t>(no_return_retractions)},
                               telemetry::Field{"recode.analyzer.self_feedback_retry", self_feedback_retry},
@@ -1844,7 +1180,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
 /// Resets only the within-run fast path so the next manager lifecycle performs a fresh consistency pass.
 /// @param context Context whose analysis lifecycle has just closed; retained evidence still refers to its function map.
 /// @param cancelled Whether the manager ended early; a future run must retry any unfinished consistency work.
-void NonReturningFunctionsAnalyzer::analysis_ended(AnalysisContext& context, bool cancelled) {
+void DiscoveredNoReturnFunctionsAnalyzer::analysis_ended(AnalysisContext& context, bool cancelled) {
     static_cast<void>(context);
     static_cast<void>(cancelled);
     completed_analysis_checkpoint_.reset();

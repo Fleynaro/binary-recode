@@ -36,9 +36,10 @@ public:
     /// @param mutation One committed function mutation delivered before manager scheduling.
     /// @param originating_analyzer Active scheduler analyzer that caused the synchronous mutation, or a setup label.
     /// @return True while the distinct mismatch count remains within its configured limit.
-    /// @remarks Unexpected entries fail immediately. Body-range disagreements remain live candidates because later
-    /// analyzers can shrink or rebuild bodies, and no-return flags can be retracted; only candidates that survive final
-    /// reconciliation count as errors.
+    /// @remarks Unexpected non-provider entries fail immediately. Default-source PE provider placeholders remain
+    /// provisional until final reconciliation because discovered no-return flow repair can remove them later. Body-range
+    /// disagreements also remain live candidates because later analyzers can shrink or rebuild bodies, and no-return
+    /// flags can be retracted; only candidates that survive final reconciliation count as errors.
     [[nodiscard]] bool observe(const AnalysisContext& context, const AnalysisMutation& mutation,
                                std::string_view originating_analyzer) {
         if (mutation.removed) {
@@ -59,6 +60,11 @@ public:
         }
         const auto expected = functions_by_entry_.find(address);
         if (expected == functions_by_entry_.end()) {
+            if (function->provider_end) {
+                // PE unwind metadata can seed placeholders before no-return flow repair removes unreachable entries.
+                // Defer this mismatch until final reconciliation, which still rejects surviving provider entries.
+                return within_limit();
+            }
             const std::string_view source = originating_analyzer.empty() ? "analysis_setup" : originating_analyzer;
             record_mismatch("unexpected_entry:" + address_text(address),
                             "Unexpected function entry " + address_text(address) + " was discovered by analyzer '" +

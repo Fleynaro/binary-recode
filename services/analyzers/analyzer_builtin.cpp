@@ -18,7 +18,8 @@ import analyzer_disassemble_entry_points;
 import analyzer_external_entry_references;
 import analyzer_function_id;
 import analyzer_function_start_search;
-import analyzer_non_returning_functions;
+import analyzer_non_returning_functions_discovered;
+import analyzer_non_returning_functions_known;
 import analyzer_pdb_msdia;
 import analyzer_pdb_universal;
 import analyzer_reference;
@@ -51,7 +52,7 @@ void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     manager.register_analyzer(std::make_unique<ApplyDataArchivesAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
     manager.register_analyzer(std::make_unique<ExternalEntryReferencesAnalyzer>());
-    manager.register_analyzer(std::make_unique<NonReturningFunctionsAnalyzer>());
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
     manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
     manager.register_analyzer(std::make_unique<CallFixupInstallerAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());

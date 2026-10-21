@@ -629,6 +629,8 @@ struct AnalysisOptions {
     bool non_returning_functions{true};
     bool known_non_returning_functions{true};
     bool discovered_non_returning_functions{true};
+    /// Mirrors Ghidra's default-on ClearFlowAndRepairCmd pass after no-return call flow changes.
+    bool non_returning_repair_flow_damage{true};
     bool create_analysis_bookmarks{true};
     bool seed_provider_functions{true};
     // CreateFunctionCmd excludes existing function bodies unless explicitly

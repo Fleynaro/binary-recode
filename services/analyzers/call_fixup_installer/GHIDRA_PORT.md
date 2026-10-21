@@ -24,4 +24,4 @@ records metadata and repairs flow but does not claim to install payload semantic
 The shared function metadata and change event are declared in
 [`../shared/src/analyzer_types.cppm`](../shared/src/analyzer_types.cppm) and
 [`../shared/src/analyzer_context.cppm`](../shared/src/analyzer_context.cppm). The consumer regression is in
-[`../non_returning_functions/tests/non_returning_functions_tests.cppm`](../non_returning_functions/tests/non_returning_functions_tests.cppm).
+[`../non_returning_functions_discovered/tests/non_returning_functions_discovered_tests.cppm`](../non_returning_functions_discovered/tests/non_returning_functions_discovered_tests.cppm).

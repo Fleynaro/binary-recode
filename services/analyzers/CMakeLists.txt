@@ -40,7 +40,6 @@ set(ANALYZER_NAMES
     external_entry_references
     function_id
     function_start_search
-    non_returning_functions
     non_returning_functions_discovered
     non_returning_functions_known
     pdb_msdia

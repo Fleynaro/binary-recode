@@ -27,7 +27,6 @@
                       "function_start_search":  true,
                       "function_start_after_code":  false,
                       "function_start_after_data":  false,
-                      "non_returning_functions":  true,
                       "non_returning_functions_known":  true,
                       "non_returning_functions_discovered":  true,
                       "pdb_msdia":  false,

@@ -5,7 +5,8 @@ module;
 export module analyzer_global_integration_tests;
 
 import analyzer_test_support;
-import analyzer_non_returning_functions;
+import analyzer_non_returning_functions_discovered;
+import analyzer_non_returning_functions_known;
 import analyzer_cancellation_token;
 import std;
 
@@ -568,7 +569,7 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
     // remain classified as returning even when no imported external targets are available.
     const std::unordered_set<Address> no_return_external_targets;
     CancellationToken cancellation;
-    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+    EXPECT_FALSE(DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(
         context, getptd, no_return_external_targets, cancellation));
     EXPECT_FALSE(getptd.no_return);
 

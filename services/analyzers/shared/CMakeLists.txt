@@ -15,6 +15,7 @@ target_sources(analyzer_shared
             src/analyzer_context.cppm
             src/analyzer_registry.cppm
             src/analyzer_manager.cppm
+            src/non_returning_support.cppm
 )
 target_link_libraries(analyzer_shared PUBLIC ReCode::Observability PRIVATE glaze::glaze)
 

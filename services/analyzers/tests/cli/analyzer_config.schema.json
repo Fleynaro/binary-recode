@@ -95,7 +95,6 @@
                                                                                       "function_start_search",
                                                                                       "function_start_after_code",
                                                                                       "function_start_after_data",
-                                                                                      "non_returning_functions",
                                                                                       "non_returning_functions_known",
                                                                                       "non_returning_functions_discovered",
                                                                                       "pdb_msdia",
@@ -196,10 +195,6 @@
                                                                                                                 "type":  "boolean",
                                                                                                                 "description":  "Whether Function Start After Data is enabled for the analysis."
                                                                                                             },
-                                                                              "non_returning_functions":  {
-                                                                                                              "type":  "boolean",
-                                                                                                              "description":  "Whether Non Returning Functions is enabled for the analysis."
-                                                                                                          },
                                                                               "non_returning_functions_known":  {
                                                                                                                     "type":  "boolean",
                                                                                                                     "description":  "Whether Non Returning Functions Known is enabled for the analysis."
@@ -370,10 +365,10 @@
                                                                                        "description":  "Boolean AnalysisOptions setting for Constant Propagation. true enables this setting; false disables it."
                                                                                    },
                                                           "non_returning_functions":  {
-                                                                                          "title":  "Non Returning Functions",
+                                                                                          "title":  "Non-Returning Analysis Gate",
                                                                                           "default":  true,
                                                                                           "type":  "boolean",
-                                                                                          "description":  "Boolean AnalysisOptions setting for Non Returning Functions. true enables this setting; false disables it."
+                                                                                          "description":  "Compatibility gate shared by the Known and Discovered phases. Leave enabled when selecting either split analyzer."
                                                                                       },
                                                           "known_non_returning_functions":  {
                                                                                                 "title":  "Known Non Returning Functions",
@@ -387,6 +382,12 @@
                                                                                                      "type":  "boolean",
                                                                                                      "description":  "Boolean AnalysisOptions setting for Discovered Non Returning Functions. true enables this setting; false disables it."
                                                                                                  },
+                                                          "non_returning_repair_flow_damage":  {
+                                                                                                   "title":  "Repair Flow Damage",
+                                                                                                   "default":  true,
+                                                                                                   "type":  "boolean",
+                                                                                                   "description":  "Mirrors Ghidra's Discovered no-return Repair Flow Damage option. When enabled, repairs caller flow and removes default-source PE provider functions invalidated by newly non-returning paths."
+                                                                                               },
                                                           "create_analysis_bookmarks":  {
                                                                                             "title":  "Create Analysis Bookmarks",
                                                                                             "default":  true,

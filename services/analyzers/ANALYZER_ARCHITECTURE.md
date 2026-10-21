@@ -239,7 +239,7 @@ Consumes external-entry seeds supplied by the PE loader or explicitly added to t
 
 #### 6. Non-Returning Functions — Discovered — priority 302
 
-Source: [non_returning_functions.cppm](non_returning_functions/src/non_returning_functions.cppm). Triggers: code, external add/change, reference, function, PDB-symbol and flow-change events. Enabled by default and in the full profile.
+Source: [non_returning_functions_discovered.cppm](non_returning_functions_discovered/src/non_returning_functions_discovered.cppm), with shared indexing helpers in [non_returning_support.cppm](shared/src/non_returning_support.cppm). Triggers: code, external add/change, reference, function, PDB-symbol and flow-change events. Enabled by default and in the full profile.
 
 Evaluates local function exits using decoded fall-through, references and simple-block reachability. It looks for independent post-call evidence (default threshold three), including data accesses after a call and paths that reach known no-return targets; a missing decode inside executable memory is deferred rather than treated as evidence. It follows reachable blocks so unreachable returns do not invalidate a target-only no-return path. Unresolved imported IAT operand relations do not count as discovered flow targets; the known-name pass remains responsible for explicitly modeled imports. Explicit PDB procedure no-return metadata is authoritative. A call-fixup that declares fall-through suppresses an unsupported heuristic mark. The analyzer tracks witness paths so later decoding can withdraw stale inferred flags and restore caller flow.
 
@@ -279,7 +279,7 @@ Consumes materialized direct call references, including supported conditional an
 
 #### 10. Non-Returning Functions — Known — priority 97
 
-Source: [non_returning_functions.cppm](non_returning_functions/src/non_returning_functions.cppm). Triggers: memory and external add. Enabled by default and in the full profile.
+Source: [non_returning_functions_known.cppm](non_returning_functions_known/src/non_returning_functions_known.cppm), with shared catalog/index helpers in [non_returning_support.cppm](shared/src/non_returning_support.cppm). Triggers: memory, external add, and function-name changes. Enabled by default and in the full profile.
 
 Loads/normalizes the configured/default known no-return function-name catalog and matches it against PE imports/exports and available local/external symbol names before the discovered heuristic pass runs.
 
