@@ -116,6 +116,14 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.ExactReturnTargetReloadDoesNotHoldQueryLock` blocks the cold body read for one
   exhaustive direct return target and verifies unrelated function publication finishes before the read is released;
   the query retries target selection if that publication advances the snapshot and still returns the callee SSA value.
+- `GlobalDfgServiceBodyResidency.RecursiveReturnProofMemberReloadDoesNotHoldQueryLock` pins a two-member grounded
+  return-SCC root while its recursive peer is cold, blocks that peer's proof-body reload, and proves an unrelated
+  publication finishes before the read is released. It checks the partial fixed-point query reports a typed snapshot
+  conflict and that every observed reload span marks the service lock released.
+- `GlobalDfgServiceBodyResidency.ReturnRelayLeafReloadDoesNotHoldQueryLock` follows an exact return relay to a cold
+  leaf, lets relay recognition load and release that leaf once, then blocks the general fallback's second leaf read.
+  Unrelated publication must finish before release, and the changed query epoch must yield a typed conflict with both
+  reload spans marked as lock-released.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing

@@ -49,8 +49,15 @@ public:
     /// Arms exactly one later read to pause until the test releases it.
     /// @return No value; the next read announces entry and waits on the test-controlled condition variable.
     void block_next_read() {
+        block_read_after(0U);
+    }
+
+    /// Arms one later read after allowing a bounded number of intervening reads to pass through.
+    /// @param successful_reads_before_block Number of subsequent body reads to forward before the barrier is armed.
+    /// @return No value; the selected read announces entry and waits on the test-controlled condition variable.
+    void block_read_after(std::size_t successful_reads_before_block) {
         std::lock_guard lock{mutex_};
-        block_next_read_ = true;
+        reads_before_block_ = successful_reads_before_block;
         release_read_ = false;
         read_blocked_ = false;
     }
@@ -102,12 +109,16 @@ public:
         read_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
         {
             std::unique_lock lock{mutex_};
-            if (block_next_read_) {
-                block_next_read_ = false;
-                read_blocked_ = true;
-                condition_.notify_all();
-                condition_.wait(lock, [this] { return release_read_; });
-                read_blocked_ = false;
+            if (reads_before_block_) {
+                if (*reads_before_block_ > 0U) {
+                    --*reads_before_block_;
+                } else {
+                    reads_before_block_.reset();
+                    read_blocked_ = true;
+                    condition_.notify_all();
+                    condition_.wait(lock, [this] { return release_read_; });
+                    read_blocked_ = false;
+                }
             }
         }
         return backing_store_->read_function_body_record(locator);
@@ -127,8 +138,8 @@ private:
     mutable std::mutex mutex_;
     /// Wakes the test when a read reaches the barrier and wakes the reader after explicit release.
     mutable std::condition_variable condition_;
-    /// Whether the next read must stop before consulting the backing store.
-    mutable bool block_next_read_{};
+    /// Number of successful later reads to skip before the next read stops at the barrier.
+    mutable std::optional<std::size_t> reads_before_block_;
     /// Whether the test has released the currently blocked read.
     bool release_read_{};
     /// Whether an armed read is currently waiting for release.
@@ -788,6 +799,314 @@ TEST(GlobalDfgServiceBodyResidency, ExactReturnTargetReloadDoesNotHoldQueryLock)
             return field.key == "recode.global_dfg.query.target_body_prefetch_retry_count" && value && *value >= 1;
         });
     })) << "The resolver should reselect its target after unrelated publication changes the target snapshot.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies a grounded recursive-return solver reloads each cold SCC proof member outside the service snapshot lock.
+/// The requested root member remains pinned while its recursive peer is cold; unrelated publication proceeds while
+/// the peer reload is paused, proving proof-member discovery follows the normal two-phase target-lock protocol.
+TEST(GlobalDfgServiceBodyResidency, RecursiveReturnProofMemberReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-recursive-proof-member-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t member_a_entry = 0x82200U;
+    constexpr std::uint64_t member_b_entry = 0x82220U;
+    constexpr std::uint64_t caller_entry = 0x82240U;
+    constexpr std::uint64_t unrelated_entry = 0x82260U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+
+    /// Builds a two-exit recursive SCC member with one unchanged recursive return and one independent constant.
+    /// @param name Stable identity label used in generated graph nodes and body records.
+    /// @param entry Function entry separating this local body from other fixture members.
+    /// @param recursive_target Direct-call target whose return value this member relays on its recursive path.
+    /// @param terminal_value Constant independently returned by the base branch.
+    /// @return Complete Low P-code input with a branch-local grounded RAX return and a recursive relay return.
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t recursive_target,
+                                 std::uint64_t terminal_value) {
+        const auto condition = storage("unique", entry + 0x10U, 1U);
+        const auto decremented = storage("unique", entry + 0x18U, 8U);
+        FlowInfo base_branch;
+        base_branch.kind = FlowKind::conditional_branch;
+        base_branch.target = Address{AddressSpaceId{"ram"}, entry + 6U};
+        base_branch.has_fallthrough = true;
+        FlowInfo recursive_call;
+        recursive_call.kind = FlowKind::call;
+        recursive_call.target = Address{AddressSpaceId{"ram"}, recursive_target};
+        recursive_call.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_equal, condition,
+                                                 {rcx, storage("const", 0U, 8U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 6U, 8U), condition}), base_branch),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_sub, decremented,
+                                                 {rcx, storage("const", 1U, 8U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::copy, rcx, {decremented})),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", recursive_target, 8U)}), recursive_call),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow()),
+             one_operation_instruction(name, "ram", entry + 6U,
+                                       operation(PcodeOpcode::copy, rax,
+                                                 {storage("const", terminal_value, 8U)})),
+             one_operation_instruction(name, "ram", entry + 7U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+
+    const auto member_a = make_member("cold_recursive_return_A", member_a_entry, member_b_entry, 0x41U);
+    const auto member_b = make_member("cold_recursive_return_B", member_b_entry, member_a_entry, 0x52U);
+    // Keep the query root body alive so a zero-byte cache cannot make its ordinary target acquisition consume the
+    // barrier intended for the other SCC member's structural proof.
+    const auto root_member_pin = service.build_function(member_a);
+    ASSERT_TRUE(root_member_pin) << (root_member_pin ? std::string{} : root_member_pin.error().message);
+    {
+        const auto built_peer = service.build_function(member_b);
+        ASSERT_TRUE(built_peer) << (built_peer ? std::string{} : built_peer.error().message);
+    }
+
+    const FlowInfo root_call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, member_a_entry},
+                                  std::nullopt, true, false};
+    const auto caller_input = function_input(
+        "cold_recursive_return_caller", "ram", caller_entry,
+        {one_operation_instruction("cold_recursive_return_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", member_a_entry, 8U)}), root_call_flow),
+         one_operation_instruction("cold_recursive_return_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto root_call = std::ranges::find((*caller_graph)->call_boundaries, member_a_entry,
+                                             &GlobalDfgCallBoundary::direct_target);
+    ASSERT_NE(root_call, (*caller_graph)->call_boundaries.end());
+    const auto root_call_site = root_call->id;
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    // Prove this exact fixture enters the bounded component solver before using the barrier. The zero-byte cache
+    // drops B again when the warm query releases its component handle, while the explicit A pin remains alive.
+    const auto warm_summary = service.resolve_call_output(root_call_site, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(warm_summary) << (warm_summary ? std::string{} : warm_summary.error().message);
+    ASSERT_FALSE(warm_summary->has_unresolved_remainder) << warm_summary->incomplete_reason;
+    EXPECT_EQ(warm_summary->alternatives.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.solve_grounded_recursive_return_component")
+            return false;
+        const auto outcome = std::ranges::find_if(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.recursive_return.outcome";
+        });
+        return outcome != span.attributes.end() && std::get_if<std::string>(&outcome->value) &&
+               *std::get_if<std::string>(&outcome->value) == "complete";
+    })) << "The warm query must confirm this fixture is handled by the bounded two-member return-SCC solver.";
+
+    const auto publication_input = function_input(
+        "recursive_return_proof_member_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("recursive_return_proof_member_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    // A stays resident through the pinned handle; the next body-store read must therefore be B's SCC proof body.
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto resolver = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_output(root_call_site, GlobalDfgLocation{rax, false, {}});
+    });
+    const bool proof_member_read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!proof_member_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(resolver.get());
+        FAIL() << "Recursive return SCC analysis did not reload its second cold member body.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto resolved = resolver.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_release)
+        << "Reloading a recursive component proof member must release the service lock before body-store I/O.";
+    ASSERT_FALSE(resolved)
+        << "The in-flight query must reject its partial SCC proof after publication changes the target snapshot.";
+    EXPECT_EQ(resolved.error().code, DiagnosticCode::conflict);
+    EXPECT_EQ(resolved.error().message,
+              "Global DFG target snapshot changed while resolving call effects");
+
+    const auto reload_spans = spans.spans();
+    const auto reload_count = std::ranges::count_if(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    });
+    EXPECT_GE(reload_count, 2U)
+        << "The test should observe both warm and blocked reloads of the recursive proof member.";
+    EXPECT_TRUE(std::ranges::all_of(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every body reload in recursive-return query retries must report the service snapshot unlocked.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_return_component" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* member_count = std::get_if<std::int64_t>(&field.value);
+                   return field.key == "recode.global_dfg.recursive_return.component_member_count" &&
+                          member_count && *member_count == 2;
+               });
+    })) << "The blocked second body acquisition must originate in the grounded two-member SCC solver.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies the general leaf resolver reacquires a relay-chain leaf outside its active query lock.
+/// A cold leaf is first loaded to reject it as another transparent relay, then released by the zero-byte cache; the
+/// fallback leaf query must release the same lock for its second read so unrelated publication can finish.
+TEST(GlobalDfgServiceBodyResidency, ReturnRelayLeafReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-return-relay-leaf-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t leaf_entry = 0x82280U;
+    constexpr std::uint64_t relay_entry = 0x82290U;
+    constexpr std::uint64_t caller_entry = 0x822a0U;
+    constexpr std::uint64_t unrelated_entry = 0x822b0U;
+    constexpr std::uint64_t return_constant = 0xa641U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto leaf_input = function_input(
+        "cold_return_relay_leaf", "ram", leaf_entry,
+        {one_operation_instruction("cold_return_relay_leaf", "ram", leaf_entry,
+                                   operation(PcodeOpcode::copy, rax,
+                                             {storage("const", return_constant, 8U)})),
+         one_operation_instruction("cold_return_relay_leaf", "ram", leaf_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    {
+        const auto built_leaf = service.build_function(leaf_input);
+        ASSERT_TRUE(built_leaf) << (built_leaf ? std::string{} : built_leaf.error().message);
+    }
+
+    const FlowInfo leaf_call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, leaf_entry},
+                                  std::nullopt, true, false};
+    const auto relay_input = function_input(
+        "cold_return_relay", "ram", relay_entry,
+        {one_operation_instruction("cold_return_relay", "ram", relay_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", leaf_entry, 8U)}), leaf_call_flow),
+         one_operation_instruction("cold_return_relay", "ram", relay_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    // Pin the relay and caller so both cold store reads in the query must belong to the leaf.
+    const auto relay_pin = service.build_function(relay_input);
+    ASSERT_TRUE(relay_pin) << (relay_pin ? std::string{} : relay_pin.error().message);
+
+    const FlowInfo relay_call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, relay_entry},
+                                   std::nullopt, true, false};
+    const auto caller_input = function_input(
+        "cold_return_relay_caller", "ram", caller_entry,
+        {one_operation_instruction("cold_return_relay_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", relay_entry, 8U)}), relay_call_flow),
+         one_operation_instruction("cold_return_relay_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto root_call = std::ranges::find((*caller_graph)->call_boundaries, relay_entry,
+                                             &GlobalDfgCallBoundary::direct_target);
+    ASSERT_NE(root_call, (*caller_graph)->call_boundaries.end());
+    const auto root_call_site = root_call->id;
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto publication_input = function_input(
+        "return_relay_leaf_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("return_relay_leaf_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    // The relay proof reads the leaf once; the non-relay fallback must acquire the evicted body a second time.
+    blocking_store->block_read_after(1U);
+    const auto propagated_context = telemetry::capture_context();
+    auto resolver = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_output(root_call_site, GlobalDfgLocation{rax, false, {}});
+    });
+    const bool fallback_leaf_read_reached_barrier =
+        blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!fallback_leaf_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(resolver.get());
+        FAIL() << "The general leaf fallback did not reacquire its evicted return-relay target.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto resolved = resolver.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_release)
+        << "The fallback query must release its active snapshot lock before reloading the relay leaf.";
+    ASSERT_FALSE(resolved)
+        << "The in-flight fallback must reject partial resolution after concurrent publication changes its epoch.";
+    EXPECT_EQ(resolved.error().code, DiagnosticCode::conflict);
+
+    const auto reload_spans = spans.spans();
+    EXPECT_GE(std::ranges::count_if(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+                  return span.name == "global_dfg.service.graph_body_reload";
+              }),
+              2U) << "Relay proof and general leaf evaluation must each reacquire the cold body.";
+    EXPECT_TRUE(std::ranges::all_of(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Both relay-chain body reads must report that the service snapshot lock was released.";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);

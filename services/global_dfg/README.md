@@ -60,8 +60,11 @@ handoff through recursive memory-preservation summaries, callee memory effects, 
 Transparent value-flow also propagates the handoff through its nested slice resolvers and reverse caller LOAD memory
 resolution. If publication changes the target epoch during a body read, these public queries reject partial work
 instead of mixing snapshots. Public tail-stack `resolve_call_input` also reloads cold incoming caller bodies outside
-the lock and returns a conflict on epoch change. Recursive-return SCC proof-member walks and some summary paths entered
-without an active public-query lock still need separate review. These remain P2 follow-up work.
+the lock and returns a conflict on epoch change. The grounded recursive-return SCC solver uses the same handoff for
+each bounded proof member and retains the returned handle only while inspecting that member. The iterative return-
+relay fallback also keeps the active lock handoff when it enters the general leaf resolver. Some summary paths entered
+without an active public-query lock, compatibility handles, and repository record collection still need separate
+review. These remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together

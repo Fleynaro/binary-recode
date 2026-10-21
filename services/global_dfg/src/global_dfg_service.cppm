@@ -12832,6 +12832,7 @@ private:
     /// @param active_calls Ancestor boundaries that remain active while the component is summarized.
     /// @param call_depth Explicit call depth already consumed before entering this component.
     /// @param maximum_visited_states Remaining shared query-state allowance for proof and exit enumeration.
+    /// @param query_lock Active service snapshot lock released only when a selected SCC body is cold.
     /// @return Complete grounded return alternatives only when every member relays all exact exclusive recursive
     ///         call routes and the component is reachable from the requested member.
     /// @post A recursive edge cannot support itself: each emitted value comes from a literal or exact full-width
@@ -12839,7 +12840,8 @@ private:
     [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_recursive_return_component_locked(
         const GlobalDfgLocalGraph& root_graph, const GlobalDfgLocation& location,
         const GlobalDfgQueryPolicy& policy, const std::set<std::string>& active_calls,
-        std::size_t call_depth, std::size_t maximum_visited_states) const {
+        std::size_t call_depth, std::size_t maximum_visited_states,
+        std::shared_lock<std::shared_mutex>* query_lock) const {
         if (policy.return_resolution_mode != GlobalDfgReturnResolutionMode::iterative_relay_summaries ||
             location.memory_contents || location.storage.space.name() != "register" ||
             root_graph.call_boundaries.empty() ||
@@ -12958,13 +12960,14 @@ private:
                 member_graph = &root_graph;
             } else {
                 // Component membership is body-free; acquire only the bounded SCC members whose local returns are
-                // needed for this proof, and retain their owning handles while the fixed-point facts are inspected.
-                const auto acquired = functions_.acquire_by_key(key);
+                // needed for this proof. Cold member bodies must use the same two-phase snapshot protocol as every
+                // other nested resolver target, otherwise one recursive peer can block publication under this lock.
+                auto acquired = acquire_query_graph_body_locked(key, policy, query_lock);
                 if (!acquired) {
                     record_outcome("member_body_unavailable", "recursive_component_member_unavailable");
                     return std::nullopt;
                 }
-                component_graph_handles.push_back(*acquired);
+                component_graph_handles.push_back(std::move(acquired));
                 member_graph = component_graph_handles.back().get();
             }
             const auto proof = proven_grounded_recursive_return_locked(
@@ -13530,7 +13533,8 @@ private:
             for (const auto& frame : frames)
                 leaf_active_calls.insert(frame.continuation.boundary->id);
             leaf_active_calls.insert(current.boundary->id);
-            auto leaf = resolve_call_output_locked(current, location, leaf_policy, leaf_active_calls, 0U);
+            auto leaf = resolve_call_output_locked(current, location, leaf_policy, leaf_active_calls, 0U,
+                                                   query_lock);
             if (std::ranges::any_of(leaf.alternatives, [&](const auto& alternative) {
                     const auto leaf_guard_bytes = alternative.guard == "true" ? 0U : alternative.guard.size() + 4U;
                     return leaf_guard_bytes > 512U -
@@ -14939,7 +14943,8 @@ private:
                 auto exit_policy = policy;
                 exit_policy.maximum_visited_states = remaining_exit_states;
                 auto recursive_summary = solve_grounded_recursive_return_component_locked(
-                    *target, location, exit_policy, active_calls, call_depth, remaining_exit_states);
+                    *target, location, exit_policy, active_calls, call_depth, remaining_exit_states,
+                    query_lock);
                 if (!recursive_summary)
                     recursive_summary = solve_grounded_recursive_return_locked(
                         *target, location, exit_policy, active_calls, call_depth, remaining_exit_states);
