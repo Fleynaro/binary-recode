@@ -138,6 +138,10 @@ revision is returned afterward.
   then blocks discriminator analysis while it reloads the guarded caller that supplies the object tag. Concurrent
   publication must complete before release; the query reports incomplete evidence for that changed epoch, and a fresh
   analysis recovers the same-object tag proof with every reload marked as service-lock released.
+- `GlobalDfgServiceBodyResidency.InventorySnapshotReloadIsUnlockedAndExternalPinsAreAccounted` blocks a cold body
+  reload while concurrently publishing another function. It verifies publication proceeds without the service lock,
+  the compatibility snapshot retries into one coherent revision, and its span reports active exported pin owners and
+  deduplicated pinned graph bytes; releasing the snapshot then reduces those counters.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing

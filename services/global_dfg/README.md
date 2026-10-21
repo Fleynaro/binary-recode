@@ -21,7 +21,10 @@ is bound to its originating service instance and rejects foreign-service use or 
 changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
 entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
-handles at once. New consumers that can use scoped ownership should prefer `lease_local_graph`: its move-only handle
+handles at once. This compatibility snapshot copies the body-free manifest under the service lock, reloads exact body
+revisions without that lock, then validates the snapshot and retries up to three times if publication raced with
+acquisition. If a body is unavailable or the snapshot keeps changing, it returns `complete == false` with a stable
+reason instead of mixing revisions. New consumers that can use scoped ownership should prefer `lease_local_graph`: its move-only handle
 enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
 holders only; compatibility `get_local_graph` handles bypass it. Installed-function metadata and call indexes remain
 available when a body is absent from the directory's approximate LRU cache. The default resident-body budget is
@@ -31,8 +34,10 @@ graph, and verifies its function key, graph revision, and source-byte manifest b
 is configured, `source_inputs_` remains a compatibility fallback. When a body store is configured, the service keeps
 only compact returnability facts and immutable record locators; exact inputs are read on demand for reload, dependent
 caller rebuilds, or portable snapshots. These budgets cover only graph bodies owned by the directory: active leases
-and compatibility shared handles pin their bodies, `get_function_inventory_snapshot` explicitly materializes all
-handles, and no-store services retain canonical inputs. PSM still retains detached per-function facts across
+and compatibility shared handles may pin bodies beyond the LRU budget. Service spans report the count of exported
+pin-owner blocks and the deduplicated graph-body byte estimate; ordinary copies of one handle remain one owner block.
+`get_function_inventory_snapshot` still explicitly materializes all bodies, and no-store services retain canonical
+inputs. PSM still retains detached per-function facts across
 whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
 also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
@@ -105,8 +110,9 @@ or by whole-program consumers.
   checksummed records with revision/manifest verification. Without a configured body store, the retained input
   catalog supplies reconstruction data; store-backed services report missing or corrupt records as explicit errors.
   `maximum_resident_graph_body_bytes`
-  defaults to 512 MiB and zero disables service-owned body retention. This does not bound external shared handles,
-  whole-inventory compatibility snapshots, no-store `source_inputs_`, or PSM's detached per-function projections.
+  defaults to 512 MiB and zero disables service-owned body retention. External shared handles and whole-inventory
+  compatibility snapshots are counted in service telemetry but are not capped by that budget. This does not bound
+  no-store `source_inputs_` or PSM's detached per-function projections.
   Old immutable records are deliberately not deleted
   by an individual service instance because another service may share the repository; repository-wide garbage
   collection remains open.

@@ -1794,6 +1794,10 @@ struct GlobalDfgFunctionInventorySnapshot final {
     std::uint64_t machine_data_snapshot_version{};
     /// Process-local repository identity that prevents snapshots from being rebound to another service instance.
     std::uint64_t service_instance{};
+    /// False when the service could not acquire and revalidate every graph body from one coherent inventory epoch.
+    bool complete{true};
+    /// Stable bounded reason for an incomplete compatibility snapshot; empty when `complete` is true.
+    std::string incomplete_reason;
 };
 
 /// Maximum metadata rows returned by one paged function-inventory request.

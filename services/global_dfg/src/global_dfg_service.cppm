@@ -2389,6 +2389,13 @@ public:
         return stats_locked();
     }
 
+    /// Returns the same approximate body charge used by cache admission for one immutable graph.
+    /// @param graph Immutable graph whose top-level allocations should be estimated.
+    /// @return Saturating byte estimate used for cache and external-pin accounting.
+    [[nodiscard]] static std::size_t estimate_body_bytes(const GlobalDfgLocalGraph& graph) {
+        return estimate_graph_bytes(graph);
+    }
+
 private:
     /// Copies graph identity, revision, source manifest, and counts into a body-free catalog record.
     /// @param graph Immutable graph being published.
@@ -2733,6 +2740,118 @@ private:
     std::size_t maximum_bytes_{};
 };
 
+/// Accounts for graph bodies deliberately exposed through compatibility handles, inventory snapshots, and leases.
+/// The service cache may evict its own reference while these aliasing handles keep a body alive, so their unique-body
+/// byte charge must remain visible independently of the LRU charge.
+class GlobalDfgExternalGraphPinAccounting final {
+public:
+    /// One immutable view of externally retained graph owners, deduplicated by graph object identity.
+    struct Stats final {
+        /// Number of independently created public pin owners; ordinary shared-pointer copies do not add owners.
+        std::size_t active_handle_count{};
+        /// Number of distinct graph bodies held by at least one external pin owner.
+        std::size_t unique_graph_count{};
+        /// Approximate bytes for the distinct externally pinned bodies, counting each body once.
+        std::size_t unique_graph_bytes{};
+    };
+
+    /// Shared immutable graph type used by the service compatibility contract.
+    using GraphHandle = std::shared_ptr<const GlobalDfgLocalGraph>;
+
+    /// Wraps one externally returned graph in a shared owner that updates lifetime accounting.
+    /// @param graph Immutable body exposed to a caller; empty bodies remain empty.
+    /// @return Aliasing handle that keeps the body alive and accounts its unique bytes until the last copy is released.
+    [[nodiscard]] GraphHandle retain(GraphHandle graph) const {
+        if (!graph)
+            return {};
+        const auto* identity = graph.get();
+        const auto estimated_bytes = GlobalDfgFunctionGraphDirectory::estimate_body_bytes(*graph);
+        auto owner = std::make_shared<GraphPin>(state_, std::move(graph), identity, estimated_bytes);
+        return GraphHandle{std::move(owner), identity};
+    }
+
+    /// Reads current external-pin counts without retaining any graph body.
+    /// @return Active public pin owners and deduplicated body count/bytes.
+    [[nodiscard]] Stats stats() const {
+        std::lock_guard lock{state_->mutex};
+        return Stats{state_->active_handle_count, state_->pinned_bodies.size(), state_->unique_graph_bytes};
+    }
+
+private:
+    /// Tracks the lifetime of one exposed owner while allowing it to outlive the service object.
+    struct State final {
+        /// Synchronizes pin-owner counts with final graph-owner destruction.
+        mutable std::mutex mutex;
+        /// Per-graph number of external pin owners; pointer identity cannot be reused before the final owner drops.
+        std::unordered_map<const GlobalDfgLocalGraph*, std::size_t> pinned_bodies;
+        /// Number of independently exposed aliasing owner blocks currently alive.
+        std::size_t active_handle_count{};
+        /// Approximate bytes charged once for every graph body with at least one external owner.
+        std::size_t unique_graph_bytes{};
+    };
+
+    /// Owns the underlying body and removes its accounting when the final public handle copy is released.
+    class GraphPin final {
+    public:
+        /// Starts accounting one new caller-visible graph owner.
+        /// @param state Shared counter state that can outlive the service.
+        /// @param graph Immutable graph retained for the caller.
+        /// @param identity Stable in-process object identity used to deduplicate byte charges.
+        /// @param estimated_bytes Approximate allocation charge from the graph directory.
+        GraphPin(std::shared_ptr<State> state, GraphHandle graph, const GlobalDfgLocalGraph* identity,
+                 std::size_t estimated_bytes)
+            : state_(std::move(state)), graph_(std::move(graph)), identity_(identity),
+              estimated_bytes_(estimated_bytes) {
+            std::lock_guard lock{state_->mutex};
+            ++state_->active_handle_count;
+            auto [body, inserted] = state_->pinned_bodies.try_emplace(identity_, 0U);
+            if (inserted) {
+                if (estimated_bytes_ <= std::numeric_limits<std::size_t>::max() - state_->unique_graph_bytes)
+                    state_->unique_graph_bytes += estimated_bytes_;
+                else
+                    state_->unique_graph_bytes = std::numeric_limits<std::size_t>::max();
+            }
+            ++body->second;
+        }
+
+        /// Prevents duplicate accounting owners from being copied without a matching counter increment.
+        GraphPin(const GraphPin&) = delete;
+        /// Prevents duplicate accounting owners from being copied without a matching counter increment.
+        GraphPin& operator=(const GraphPin&) = delete;
+
+        /// Releases this public pin owner and removes the unique body charge after its last external owner.
+        ~GraphPin() {
+            std::lock_guard lock{state_->mutex};
+            if (state_->active_handle_count > 0U)
+                --state_->active_handle_count;
+            const auto body = state_->pinned_bodies.find(identity_);
+            if (body == state_->pinned_bodies.end())
+                return;
+            if (body->second > 1U) {
+                --body->second;
+                return;
+            }
+            state_->unique_graph_bytes = state_->unique_graph_bytes >= estimated_bytes_
+                                             ? state_->unique_graph_bytes - estimated_bytes_
+                                             : 0U;
+            state_->pinned_bodies.erase(body);
+        }
+
+    private:
+        /// Shared counter state whose lifetime matches all public graph handles.
+        std::shared_ptr<State> state_;
+        /// Immutable graph body exposed by the aliasing public pointer.
+        GraphHandle graph_;
+        /// Raw identity valid while graph_ remains alive.
+        const GlobalDfgLocalGraph* identity_{};
+        /// Approximate graph byte charge removed when this is the final pin owner.
+        std::size_t estimated_bytes_{};
+    };
+
+    /// Shared state allows outstanding public graph handles to release accounting after service destruction.
+    std::shared_ptr<State> state_{std::make_shared<State>()};
+};
+
 /// Signals that query facts became stale while a cold immutable body was loaded without the state lock.
 /// Public query boundaries discard partial work rather than mixing graph epochs.
 struct QueryTargetSnapshotChanged final {};
@@ -3010,6 +3129,8 @@ public:
                        graph->calling_convention_profile
                            ? bounded_telemetry_label(graph->calling_convention_profile->id)
                            : "none");
+        auto exposed_graph = external_graph_pin_accounting_.retain(graph);
+        annotate_external_graph_pin_stats(span);
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Function-local graph published",
                        std::array{telemetry::Field{"recode.global_dfg.graph_version",
@@ -3033,7 +3154,7 @@ public:
                                                      std::chrono::steady_clock::now() -
                                                      publication_finalization_started)
                                                      .count()));
-        return graph;
+        return exposed_graph;
     }
 
     /// Stages many immutable local graphs and rebuilds cross-function indexes once after atomic publication.
@@ -3237,6 +3358,8 @@ public:
             discard_orphaned_target_sets_locked();
             ++target_snapshot_version_;
         }
+        for (auto& graph : staged_graphs)
+            graph = external_graph_pin_accounting_.retain(std::move(graph));
         span.attribute("recode.global_dfg.batch_graph_count", static_cast<std::int64_t>(staged_graphs.size()));
         span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
         span.attribute("recode.global_dfg.body_record_count",
@@ -3252,6 +3375,7 @@ public:
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(target_snapshot_version_));
         span.attribute("recode.global_dfg.batch_result", "published");
+        annotate_external_graph_pin_stats(span);
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Function graph batch published",
                        std::array{telemetry::Field{"recode.global_dfg.batch_graph_count",
@@ -3411,7 +3535,8 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "get_local_graph", graph.error());
             return std::unexpected(graph.error());
         }
-        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>((*graph)->graph_version));
+        auto exposed_graph = external_graph_pin_accounting_.retain(*graph);
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(exposed_graph->graph_version));
         const auto body_cache = functions_.cache_stats();
         span.attribute("recode.global_dfg.graph_body.resident_count",
                        static_cast<std::int64_t>(body_cache.resident_graph_count));
@@ -3423,8 +3548,9 @@ public:
                        static_cast<std::int64_t>(std::min(
                            body_cache.maximum_bytes,
                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        annotate_external_graph_pin_stats(span);
         span.result("ok");
-        return *graph;
+        return exposed_graph;
     }
 
     /// Acquires a move-only graph-body handle under the configured active-lease limit.
@@ -3449,7 +3575,7 @@ public:
                                       acquired.error());
             return std::unexpected(acquired.error());
         }
-        auto graph = *acquired;
+        auto graph = external_graph_pin_accounting_.retain(*acquired);
 
         auto permit = std::make_shared<GraphLeasePermit>(graph_lease_budget_);
         // User-configurable size_t limits can exceed signed OTEL integer range, so clamp only their telemetry view.
@@ -3487,6 +3613,7 @@ public:
                        bounded_telemetry_count(graph_lease_budget_->active_count()));
         span.attribute("recode.global_dfg.maximum_graph_lease_count",
                        bounded_telemetry_count(graph_lease_budget_->maximum_active_leases));
+        annotate_external_graph_pin_stats(span);
         span.result("ok");
         return GlobalDfgLocalGraphLease{std::move(graph), std::move(permit)};
     }
@@ -3496,15 +3623,72 @@ public:
     [[nodiscard]] GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const override {
         telemetry::Span span{"global_dfg.service.function_inventory_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
-        std::shared_lock lock{mutex_};
         GlobalDfgFunctionInventorySnapshot snapshot;
-        snapshot.target_snapshot_version = target_snapshot_version_;
-        snapshot.machine_data_snapshot_version = machine_data_snapshot_version_;
-        snapshot.service_instance = cursor_service_identity_;
-        snapshot.functions.reserve(functions_.size());
-        for (const auto& [key, graph] : functions_) {
-            static_cast<void>(key);
-            snapshot.functions.push_back(graph);
+        constexpr std::size_t maximum_snapshot_attempts = 3U;
+        std::size_t snapshot_attempts{};
+        bool snapshot_succeeded = false;
+        for (std::size_t attempt = 0U; attempt < maximum_snapshot_attempts; ++attempt) {
+            snapshot_attempts = attempt + 1U;
+            std::vector<std::pair<std::string, std::uint64_t>> function_revisions;
+            {
+                std::shared_lock lock{mutex_};
+                snapshot.target_snapshot_version = target_snapshot_version_;
+                snapshot.machine_data_snapshot_version = machine_data_snapshot_version_;
+                snapshot.service_instance = cursor_service_identity_;
+                function_revisions.reserve(functions_.size());
+                functions_.for_each_metadata([&](std::string_view key,
+                                                 const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+                    function_revisions.emplace_back(std::string{key}, metadata.graph_version);
+                });
+            }
+
+            std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graph_handles;
+            graph_handles.reserve(function_revisions.size());
+            bool retry_snapshot = false;
+            bool body_unavailable = false;
+            for (const auto& [key, graph_version] : function_revisions) {
+                // Compatibility snapshots still return complete immutable bodies, but the potentially slow reload
+                // runs without the service lock so publication and metadata queries remain responsive.
+                const auto graph = functions_.acquire_by_key(key, graph_version);
+                if (!graph) {
+                    retry_snapshot = graph.error().code == DiagnosticCode::conflict ||
+                                     graph.error().code == DiagnosticCode::invalid_argument;
+                    body_unavailable = !retry_snapshot;
+                    break;
+                }
+                graph_handles.push_back(external_graph_pin_accounting_.retain(*graph));
+            }
+            if (body_unavailable) {
+                snapshot.incomplete_reason = "inventory_graph_body_unavailable";
+                break;
+            }
+            if (retry_snapshot)
+                continue;
+
+            {
+                std::shared_lock lock{mutex_};
+                bool revisions_still_current = target_snapshot_version_ == snapshot.target_snapshot_version &&
+                                               machine_data_snapshot_version_ ==
+                                                   snapshot.machine_data_snapshot_version;
+                for (const auto& [key, graph_version] : function_revisions) {
+                    const auto metadata = functions_.metadata_for(key);
+                    revisions_still_current = revisions_still_current && metadata &&
+                                              metadata->graph_version == graph_version;
+                }
+                if (!revisions_still_current)
+                    continue;
+            }
+            snapshot.functions = std::move(graph_handles);
+            snapshot.complete = true;
+            snapshot.incomplete_reason.clear();
+            snapshot_succeeded = true;
+            break;
+        }
+        if (!snapshot_succeeded) {
+            snapshot.complete = false;
+            if (snapshot.incomplete_reason.empty())
+                snapshot.incomplete_reason = "inventory_snapshot_changed_during_body_acquisition";
+            snapshot.functions.clear();
         }
         std::ranges::sort(snapshot.functions, [](const auto& left, const auto& right) {
             if (left->function.entry != right->function.entry)
@@ -3512,12 +3696,18 @@ public:
             return left->function.entity.value() < right->function.entity.value();
         });
         span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(snapshot.functions.size()));
+        span.attribute("recode.global_dfg.inventory_snapshot.attempt_count",
+                       static_cast<std::int64_t>(snapshot_attempts));
+        span.attribute("recode.global_dfg.inventory_snapshot.complete", snapshot.complete);
+        span.attribute("recode.global_dfg.inventory_snapshot.incomplete_reason",
+                       snapshot.incomplete_reason.empty() ? "none" : snapshot.incomplete_reason);
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(snapshot.target_snapshot_version));
         span.attribute("recode.global_dfg.machine_data_snapshot_version",
                        static_cast<std::int64_t>(snapshot.machine_data_snapshot_version));
         span.attribute("recode.global_dfg.inventory_service_identity_present", snapshot.service_instance != 0U);
-        span.result("ok");
+        annotate_external_graph_pin_stats(span);
+        span.result(snapshot.complete ? "ok" : "partial");
         return snapshot;
     }
 
@@ -18446,6 +18636,20 @@ private:
         return result;
     }
 
+    /// Adds bounded lifetime counters for compatibility handles currently pinning immutable graph bodies.
+    /// @param span Service span receiving the current exported-owner count and deduplicated byte charge.
+    /// @return No value; the attributes describe the state at this operation boundary.
+    void annotate_external_graph_pin_stats(telemetry::Span& span) const {
+        const auto stats = external_graph_pin_accounting_.stats();
+        const auto telemetry_limit = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+        span.attribute("recode.global_dfg.graph_body.external_pin_handle_count",
+                       static_cast<std::int64_t>(std::min(stats.active_handle_count, telemetry_limit)));
+        span.attribute("recode.global_dfg.graph_body.external_pinned_graph_count",
+                       static_cast<std::int64_t>(std::min(stats.unique_graph_count, telemetry_limit)));
+        span.attribute("recode.global_dfg.graph_body.external_pinned_bytes",
+                       static_cast<std::int64_t>(std::min(stats.unique_graph_bytes, telemetry_limit)));
+    }
+
     /// Serializes multi-step publication and replacement operations before they acquire the graph-state lock.
     /// This keeps staged persistence reloads and ordinary mutations from publishing over one another.
     mutable std::mutex publication_mutex_;
@@ -18489,6 +18693,8 @@ private:
     mutable std::shared_mutex mutex_;
     /// Complete function manifest directory plus a bounded LRU of immutable local graph bodies.
     GlobalDfgFunctionGraphDirectory functions_;
+    /// Tracks bodies returned by compatibility APIs, whole-inventory snapshots, and explicit lease handles.
+    GlobalDfgExternalGraphPinAccounting external_graph_pin_accounting_;
     /// Separately protects compatibility inputs because an out-of-lock body reload may race with publication.
     mutable std::shared_mutex source_inputs_mutex_;
     /// Canonical inputs retained only when no durable body store is configured for exact lazy reconstruction.

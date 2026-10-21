@@ -1571,6 +1571,109 @@ TEST(GlobalDfgServiceBodyResidency, DiscriminatorCallerReloadRunsOutsideServiceL
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies the compatibility inventory snapshot reloads outside the service lock and accounts every exported pin.
+/// Concurrent publication must force one bounded retry, while the final snapshot contains one coherent epoch and its
+/// telemetry reports deduplicated external body bytes that fall after the snapshot handles are released.
+TEST(GlobalDfgServiceBodyResidency, InventorySnapshotReloadIsUnlockedAndExternalPinsAreAccounted) {
+    constexpr std::uint64_t source_entry = 0x82500U;
+    constexpr std::uint64_t publication_entry = 0x82510U;
+    auto source = function_input(
+        "inventory_pin_source", "ram", source_entry,
+        {one_operation_instruction("inventory_pin_source", "ram", source_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    auto publication = function_input(
+        "inventory_pin_publication", "ram", publication_entry,
+        {one_operation_instruction("inventory_pin_publication", "ram", publication_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-inventory-pins-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+    {
+        const auto built = service.build_function(source);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    telemetry::SpanCaptureScope spans;
+    blocking_store->block_next_read();
+    const auto query_context = telemetry::capture_context();
+    auto inventory = std::async(std::launch::async, [&, query_context] {
+        telemetry::ContextScope context_scope{query_context};
+        return service.get_function_inventory_snapshot();
+    });
+    const bool body_read_blocked = blocking_store->wait_until_read_blocked(std::chrono::seconds{2});
+    auto concurrent_publication = std::async(std::launch::async, [&] {
+        const auto result = service.build_function(publication);
+        return static_cast<bool>(result);
+    });
+    const bool publication_completed =
+        concurrent_publication.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    auto snapshot = inventory.get();
+    const bool publication_succeeded = concurrent_publication.get();
+
+    EXPECT_TRUE(body_read_blocked)
+        << "The source graph is cold, so the compatibility snapshot should enter the body-store barrier.";
+    EXPECT_TRUE(publication_completed)
+        << "A compatibility inventory snapshot must not retain the service lock during its body reload.";
+    ASSERT_TRUE(publication_succeeded);
+    ASSERT_TRUE(snapshot.complete) << snapshot.incomplete_reason;
+    ASSERT_EQ(snapshot.functions.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(snapshot.functions, [&](const auto& graph) {
+        return graph->function == source.function.key;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(snapshot.functions, [&](const auto& graph) {
+        return graph->function == publication.function.key;
+    }));
+
+    /// Reads a numeric span attribute without depending on the order of unrelated service spans captured by the test.
+    /// @param span Captured operation span containing the requested field.
+    /// @param key Exact bounded OpenTelemetry attribute key.
+    /// @return Signed numeric value, or no value when the span omitted or mistyped the attribute.
+    const auto integer_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (field == span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    auto captured_spans = spans.spans();
+    const auto inventory_span = std::ranges::find(
+        captured_spans, "global_dfg.service.function_inventory_snapshot", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(inventory_span, captured_spans.end());
+    ASSERT_EQ(integer_attribute(*inventory_span, "recode.global_dfg.inventory_snapshot.attempt_count"), 2);
+    ASSERT_EQ(integer_attribute(*inventory_span, "recode.global_dfg.graph_body.external_pin_handle_count"), 2);
+    ASSERT_EQ(integer_attribute(*inventory_span, "recode.global_dfg.graph_body.external_pinned_graph_count"), 2);
+    const auto pinned_bytes = integer_attribute(
+        *inventory_span, "recode.global_dfg.graph_body.external_pinned_bytes");
+    ASSERT_TRUE(pinned_bytes);
+    EXPECT_GT(*pinned_bytes, 0);
+
+    // Releasing the snapshot removes its two owner blocks; the next returned handle reports only its own pin.
+    snapshot.functions.clear();
+    const auto remaining_handle = service.get_local_graph(source.function.key);
+    ASSERT_TRUE(remaining_handle) << remaining_handle.error().message;
+    captured_spans = spans.spans();
+    const auto local_graph_span = std::ranges::find(
+        captured_spans, "global_dfg.service.get_local_graph", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(local_graph_span, captured_spans.end());
+    EXPECT_EQ(integer_attribute(*local_graph_span, "recode.global_dfg.graph_body.external_pin_handle_count"), 1);
+    EXPECT_EQ(integer_attribute(*local_graph_span, "recode.global_dfg.graph_body.external_pinned_graph_count"), 1);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies ABI argument filtering reads a cold target's copied catalog facts instead of reloading its graph body.
 /// A pinned caller and zero-byte cache isolate the target lookup; a register excluded by the target profile must
 /// remain explicitly unresolved while the body store receives no read request.
