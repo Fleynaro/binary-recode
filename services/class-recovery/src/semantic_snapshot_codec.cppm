@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 40U},
+    Json root{{"schema", 41U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -597,6 +597,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
               {"machine_data_snapshot_version", model.machine_data_snapshot_version},
+              {"pending_dependency_session_identity", model.pending_dependency_session_identity},
+              {"pending_dependency_drain_restores_completeness",
+               model.pending_dependency_drain_restores_completeness},
               {"data_manifest", std::move(data_manifest)},
               {"rule_set_version", model.rule_set_version},
               {"build_policy_manifest", model.build_policy_manifest
@@ -879,6 +882,25 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                        {"target_set_open", fact.target_set_open},
                                        {"region_displacement", fact.byte_displacement
                                             ? Json(*fact.byte_displacement) : Json(nullptr)}});
+
+    auto& pending_dependencies = root["pending_dependencies"] = Json::array();
+    for (const auto& dependency : model.pending_dependencies)
+        pending_dependencies.push_back(Json{{"source_pointer", dependency.source_pointer_occurrence},
+                                            {"source_region", dependency.source_region_id},
+                                            {"source_target_group", dependency.source_target_object_group
+                                                 ? Json(*dependency.source_target_object_group) : Json(nullptr)},
+                                            {"source_context", dependency.source_context_id},
+                                            {"source_strength", std::to_underlying(dependency.source_strength)},
+                                            {"source_target_set_open", dependency.source_target_set_open},
+                                            {"source_byte_displacement", dependency.source_byte_displacement
+                                                 ? Json(*dependency.source_byte_displacement) : Json(nullptr)},
+                                            {"relation", dependency.relation_index},
+                                            {"destination", dependency.destination_occurrence},
+                                            {"bit_demand", encode_bit_range(dependency.bit_demand)},
+                                            {"role", std::to_underlying(dependency.role)},
+                                            {"context", dependency.context_id},
+                                            {"memory_epoch_fact", dependency.memory_epoch_fact_index
+                                                 ? Json(*dependency.memory_epoch_fact_index) : Json(nullptr)}});
 
     auto& escape_facts = root["escape_facts"] = Json::array();
     for (const auto& fact : model.escape_facts)
@@ -1540,6 +1562,88 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
              (!fact.target_set_open || fact.strength == SemanticEvidenceStrength::must)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Points-to fact has an invalid pointer, target, context, or certainty"));
+    }
+    if (model.pending_dependencies.empty()) {
+        if (!model.pending_dependency_session_identity.empty() ||
+            model.pending_dependency_drain_restores_completeness)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "An empty dependency worklist cannot retain a session or a completion-restoration claim"));
+    } else if (model.pending_dependency_session_identity.empty()) {
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "A pending dependency worklist must retain its pinned query-session identity"));
+    }
+    for (const auto& dependency : model.pending_dependencies) {
+        if (dependency.source_pointer_occurrence >= model.occurrences.size() ||
+            model.occurrences[dependency.source_pointer_occurrence].kind != SemanticNodeKind::value ||
+            dependency.source_region_id >= model.abstract_regions.size() ||
+            (dependency.source_target_object_group &&
+             (*dependency.source_target_object_group >= model.object_groups.size() ||
+              model.object_groups[*dependency.source_target_object_group].abstract_region !=
+                  dependency.source_region_id)) ||
+            (dependency.source_context_id != std::numeric_limits<std::uint32_t>::max() &&
+             dependency.source_context_id >= model.contexts.size()) ||
+            dependency.relation_index >= model.relations.size() ||
+            dependency.destination_occurrence >= model.occurrences.size() ||
+            model.occurrences[dependency.destination_occurrence].kind != SemanticNodeKind::value ||
+            (dependency.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             dependency.context_id >= model.contexts.size()) ||
+            (dependency.memory_epoch_fact_index &&
+             *dependency.memory_epoch_fact_index >= model.memory_state_facts.size()) ||
+            std::to_underlying(dependency.source_strength) >
+                std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            std::to_underlying(dependency.role) > std::to_underlying(SemanticUseRole::callback_event) ||
+            (dependency.bit_demand && dependency.bit_demand->begin_bit >= dependency.bit_demand->end_bit))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Pending dependency contains an invalid source, destination, relation, context, or range"));
+
+        const auto& relation = model.relations[dependency.relation_index];
+        // Restrict resumable rows to the exact relation families and full-width contracts the builder can schedule.
+        const bool forward_direction = relation.source_occurrence == dependency.source_pointer_occurrence &&
+                                       relation.destination_occurrence == dependency.destination_occurrence;
+        const bool reversed_exact_relation = relation.kind == SemanticRelationKind::exact_bits &&
+            relation.destination_occurrence == dependency.source_pointer_occurrence &&
+            relation.source_occurrence == dependency.destination_occurrence;
+        const bool address_adjustment = relation.kind == SemanticRelationKind::address_expression &&
+                                        relation.byte_displacement.has_value();
+        const bool full_value_inclusion =
+            (relation.kind == SemanticRelationKind::exact_bits ||
+             relation.kind == SemanticRelationKind::call_argument ||
+             relation.kind == SemanticRelationKind::call_return ||
+             relation.kind == SemanticRelationKind::memory_value) &&
+            relation.source_bits && relation.destination_bits &&
+            relation.source_bits->begin_bit == 0U && relation.destination_bits->begin_bit == 0U &&
+            relation.source_bits->end_bit != 0U &&
+            relation.source_bits->end_bit == relation.destination_bits->end_bit;
+        const auto expected_context = dependency.source_context_id == std::numeric_limits<std::uint32_t>::max()
+                                          ? relation.context_id : dependency.source_context_id;
+        if ((!forward_direction && !reversed_exact_relation) || (!address_adjustment && !full_value_inclusion) ||
+            dependency.bit_demand != relation.source_bits || dependency.context_id != expected_context ||
+            !std::ranges::any_of(model.points_to_facts, [&](const SemanticPointsToFact& fact) {
+                return fact.pointer_occurrence == dependency.source_pointer_occurrence &&
+                       fact.region_id == dependency.source_region_id &&
+                       fact.target_object_group == dependency.source_target_object_group &&
+                       fact.context_id == dependency.source_context_id &&
+                       fact.strength == dependency.source_strength &&
+                       fact.target_set_open == dependency.source_target_set_open &&
+                       fact.byte_displacement == dependency.source_byte_displacement;
+            }))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Pending dependency does not resolve to its source membership and directed relation"));
+        if (dependency.memory_epoch_fact_index) {
+            const auto& epoch = model.memory_state_facts[*dependency.memory_epoch_fact_index];
+            if (relation.kind != SemanticRelationKind::memory_value || !relation.boundary_occurrence ||
+                epoch.access_operation_occurrence != *relation.boundary_occurrence ||
+                (dependency.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                 epoch.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                 epoch.context_id != dependency.context_id))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Pending dependency memory epoch does not match its memory-value relation"));
+        }
     }
     for (const auto& fact : model.escape_facts) {
         if (fact.region_id >= model.abstract_regions.size() ||
@@ -2475,7 +2579,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 34U && root.value("schema", 0U) != 35U &&
                                   root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
-                                  root.value("schema", 0U) != 40U))
+                                  root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -3114,6 +3218,57 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     schema >= 29U && !row.at("region_displacement").is_null()
                         ? std::optional<std::int64_t>{row.at("region_displacement").get<std::int64_t>()}
                         : std::nullopt});
+            }
+            if (schema >= 41U) {
+                // Schema 41 is the first format that promises resumability, so missing queue metadata is corruption.
+                if (!root.contains("pending_dependencies") || !root.at("pending_dependencies").is_array() ||
+                    !root.contains("pending_dependency_session_identity") ||
+                    !root.contains("pending_dependency_drain_restores_completeness"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v41 semantic snapshots require an explicit resumable dependency worklist"));
+                model.pending_dependency_session_identity =
+                    root.at("pending_dependency_session_identity").get<std::string>();
+                model.pending_dependency_drain_restores_completeness =
+                    root.at("pending_dependency_drain_restores_completeness").get<bool>();
+                for (const auto& row : root.at("pending_dependencies")) {
+                    const auto target_group = optional_handle(row.at("source_target_group"),
+                                                             "pending dependency source object group");
+                    std::optional<SemanticBitRange> bit_demand;
+                    if (!row.at("bit_demand").is_null()) {
+                        const auto begin = row.at("bit_demand").at("begin").get<std::uint32_t>();
+                        const auto end = row.at("bit_demand").at("end").get<std::uint32_t>();
+                        if (begin >= end)
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::invalid_argument,
+                                "Pending dependency contains an empty or reversed bit demand"));
+                        bit_demand = SemanticBitRange{begin, end};
+                    }
+                    const auto memory_epoch = optional_handle(row.at("memory_epoch_fact"),
+                                                              "pending dependency memory epoch");
+                    const auto strength = row.at("source_strength").get<std::uint8_t>();
+                    const auto role = row.at("role").get<std::uint8_t>();
+                    if (!target_group || !memory_epoch)
+                        return std::unexpected(!target_group ? target_group.error()
+                                                             : memory_epoch.error());
+                    if (strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+                        role > std::to_underlying(SemanticUseRole::callback_event))
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                           "Pending dependency contains an unknown enum value"));
+                    std::optional<std::int64_t> displacement;
+                    if (!row.at("source_byte_displacement").is_null())
+                        displacement = row.at("source_byte_displacement").get<std::int64_t>();
+                    model.pending_dependencies.push_back(SemanticPendingDependency{
+                        row.at("source_pointer").get<std::uint32_t>(),
+                        row.at("source_region").get<std::uint32_t>(), *target_group,
+                        row.at("source_context").get<std::uint32_t>(),
+                        static_cast<SemanticEvidenceStrength>(strength),
+                        row.at("source_target_set_open").get<bool>(), displacement,
+                        row.at("relation").get<std::uint32_t>(),
+                        row.at("destination").get<std::uint32_t>(), bit_demand,
+                        static_cast<SemanticUseRole>(role), row.at("context").get<std::uint32_t>(),
+                        *memory_epoch});
+                }
             }
             for (const auto& row : root.at("escape_facts")) {
                 const auto sink = row.at("sink").get<std::uint8_t>();

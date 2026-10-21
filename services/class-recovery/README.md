@@ -184,7 +184,8 @@ Stable function content IDs include the effective ABI calling-convention and mac
 operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v5 format;
 direct branch targets are owner-relative only when they resolve to an instruction in the same local graph; without
 module mappings, calls and absolute memory targets retain exact address bits.
-new model identities use v19 while legacy snapshots retain their earlier model-identity format.
+models with resumable dependency rows use identity v24; models without those rows retain the rule-version-specific
+identity format, and legacy snapshots keep their earlier identity semantics.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, active hypothesis, or observed
@@ -194,8 +195,17 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v40 while
-retaining read compatibility with schemas v2-v40. Schema v40 persists multiple source STORE fragments per current-memory
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v41 while
+retaining read compatibility with schemas v2-v41. Schema v41 persists value-only resumable pointer-dependency rows,
+including source membership, relation and destination handles, demanded bits, use role, context, optional current-memory
+epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Older
+schemas migrate with an empty dependency queue. `resume_pending_dependencies` accepts a positive delta-work budget and
+returns a new immutable generation; the queued rows survive snapshot round-trips and do not retain graph pointers or
+process-local graph handles. The work budget bounds processed deltas; the compact pending descriptors for already
+scheduled relations remain in the snapshot so continuation cannot silently lose a fanout when processing stops.
+Because this generation currently retains every scheduled dependency descriptor, a high-fanout model can have more
+pending rows than its work budget; a separate storage budget with a resumable adjacency cursor remains a scale follow-up.
+Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.

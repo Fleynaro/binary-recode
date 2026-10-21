@@ -1495,6 +1495,16 @@ the mega composed-object and pointer-lifetime cases, including Mermaid validatio
 scoped to one build and cannot be serialized/resumed after budget exhaustion, it covers pointer inclusion rather than
 all semantic dependency families, and the stored memory-access occurrence is not a whole-program memory-state epoch.
 
+2026-10-20 continuation: Schema v41 now persists compact pointer-inclusion dependency rows with source membership,
+relation/destination, bit demand, semantic role, context, optional memory-state fact handle, and pinned query-session
+identity. `resume_pending_dependencies` validates the immutable generation and every queued handle, processes a caller-
+bounded delta, adds newly discovered outgoing dependencies, rebuilds query postings, and returns a new model generation.
+The v41 snapshot round-trip and a 24-step pointer-adjustment integration test cover repeated resumes, zero-budget and
+stale-digest rejection, completeness restoration, and resume-span counters. Snapshot and identity compatibility tests,
+all 161 Class Recovery GoogleTests, and Mermaid report validation pass in VERIFY mode. The processing budget currently
+does not cap queue storage: every scheduled compact descriptor is retained to avoid losing high-fanout work. P3 remains
+open for a bounded-retention adjacency cursor, resumable dependency families beyond pointer inclusion, and explicit
+whole-program memory-state epoch keys.
 ### P4 — Context and symbolic memory
 
 - [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.

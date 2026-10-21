@@ -26,6 +26,7 @@ target_sources(class_recovery_tests
             class_recovery_stress_tests.cppm
             class_recovery_type_capability_tests.cppm
             class_recovery_regular_type_graph_tests.cppm
+            class_recovery_dependency_resume_tests.cppm
             class_recovery_packed_demand_integration_tests.cppm
             ../../global_dfg/tests/global_dfg_test_support.cppm
             ../../global_dfg/tests/global_dfg_report_generator.cppm
@@ -39,6 +40,10 @@ target_link_libraries(class_recovery_tests PRIVATE
     GTest::gtest_main
 )
 target_compile_features(class_recovery_tests PRIVATE cxx_std_23)
+if(MSVC)
+    # This aggregate module test translation unit exceeds the COFF section limit under current MSVC without bigobj.
+    target_compile_options(class_recovery_tests PRIVATE /bigobj)
+endif()
 target_compile_definitions(class_recovery_tests PRIVATE
     RECODE_CLASS_RECOVERY_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/class_recovery"
     RECODE_CLASS_RECOVERY_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports"

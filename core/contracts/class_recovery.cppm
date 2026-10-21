@@ -1043,6 +1043,40 @@ struct SemanticPointsToFact final {
     friend bool operator==(const SemanticPointsToFact&, const SemanticPointsToFact&) = default;
 };
 
+/// Captures one deferred pointer-inclusion delta without retaining a graph pointer or process-local node ID.
+/// Source membership is repeated as a compact value key so canonical point-table sorting cannot invalidate it.
+struct SemanticPendingDependency final {
+    /// Source pointer occurrence whose possible region must cross one relation.
+    std::uint32_t source_pointer_occurrence{};
+    /// Source region membership selected by this delta.
+    std::uint32_t source_region_id{};
+    /// Candidate source object view, absent for the shared unknown region.
+    std::optional<std::uint32_t> source_target_object_group;
+    /// Context on the source region membership before applying the relation.
+    std::uint32_t source_context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Certainty of the source membership whose delta is waiting.
+    SemanticEvidenceStrength source_strength{SemanticEvidenceStrength::unknown};
+    /// Whether the source membership has unresolved targets beyond represented regions.
+    bool source_target_set_open{true};
+    /// Signed coordinate of the source pointer inside its region, when known.
+    std::optional<std::int64_t> source_byte_displacement;
+    /// Relation row supplying transfer direction and provenance within this immutable model generation.
+    std::uint32_t relation_index{};
+    /// Destination pointer occurrence selected by the relation direction.
+    std::uint32_t destination_occurrence{};
+    /// Exact source bits demanded by this relation, absent when the whole pointer value is used.
+    std::optional<SemanticBitRange> bit_demand;
+    /// Machine role that keeps this dependency distinct from another interpretation of the same value.
+    SemanticUseRole role{SemanticUseRole::operation_operand};
+    /// Context to attach to the derived target membership, or UINT32_MAX when unconditional.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Memory-state fact that defines this transfer's event epoch, when a memory relation has one.
+    std::optional<std::uint32_t> memory_epoch_fact_index;
+
+    /// Compares the complete persisted dependency key used for identity and snapshot round-trips.
+    friend bool operator==(const SemanticPendingDependency&, const SemanticPendingDependency&) = default;
+};
+
 /// Identifies how a represented region becomes observable outside its current local analysis boundary.
 enum class SemanticEscapeSink : std::uint8_t {
     /// Pointer is written into process-wide absolute storage.
@@ -1860,6 +1894,12 @@ struct ProgramSemanticModel final {
     std::vector<SemanticPointsToFact> points_to_facts;
     /// Possible region publication, return, unknown-call, and callback escape routes.
     std::vector<SemanticEscapeFact> escape_facts;
+    /// Typed pointer-inclusion deltas retained when the build work budget stopped before reaching a fixed point.
+    std::vector<SemanticPendingDependency> pending_dependencies;
+    /// Pinned query-session identity shared by every pending dependency in this generation.
+    std::string pending_dependency_session_identity;
+    /// True only when draining pending dependencies can restore completeness without another known frontier.
+    bool pending_dependency_drain_restores_completeness{};
     /// Context-qualified argument/return, PHI, memory, and derived object relations.
     std::vector<SemanticRelationFact> relations;
     /// Read-only image facts used to evaluate static indirect-call target expressions; raw bytes are never stored.
@@ -2534,6 +2574,15 @@ public:
         IGlobalDataFlowService& global_dfg, std::string_view program_identity,
         const ClassRecoveryBuildPolicy& policy = {},
         const SemanticProgramSourceManifest& source_manifest = {}) = 0;
+
+    /// Continues the value-only pointer dependency worklist of a partial generation without reacquiring graph bodies.
+    /// @param partial_model Immutable generation returned by build or an earlier resume call.
+    /// @param additional_work_items Maximum number of queued dependency rows to process in this delta pass.
+    /// @return A new immutable generation with newly derived points-to and escape facts and any remaining work.
+    /// @errors Returns invalid_argument for a stale/malformed generation, zero budget, or invalid pending dependency;
+    ///         the input model is never modified and other unresolved analysis limits remain explicit in frontiers.
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> resume_pending_dependencies(
+        const ProgramSemanticModel& partial_model, std::uint64_t additional_work_items) = 0;
 
     /// Reprojects a machine-derived model with a complete replacement set of reversible client hypotheses.
     /// @param machine_model Immutable model whose machine observations and graph identities remain authoritative.

@@ -1454,6 +1454,9 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     model.abstract_regions.clear();
     model.points_to_facts.clear();
     model.escape_facts.clear();
+    model.pending_dependencies.clear();
+    model.pending_dependency_session_identity.clear();
+    model.pending_dependency_drain_restores_completeness = false;
     /// Adds signed region coordinates without turning overflow into a wrapped, falsely precise address.
     /// @param left Existing pointer coordinate within its region.
     /// @param right Exact byte adjustment from one normalized address expression.
@@ -1655,6 +1658,8 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
         /// Memory access event occurrence that qualifies a memory-value relation, or UINT32_MAX otherwise.
         std::uint32_t memory_event_occurrence{std::numeric_limits<std::uint32_t>::max()};
+        /// Concrete current-memory fact used as the event epoch, when the relation resolves to one.
+        std::optional<std::uint32_t> memory_epoch_fact_index;
         /// Pinned query environment; the caller retains this string for the full worklist lifetime.
         std::string_view session_identity;
 
@@ -1722,15 +1727,13 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     }
     std::deque<PointerTransferDependency> pending_pointer_dependencies;
     std::uint64_t scheduled_dependency_count{};
-    bool dependency_scheduling_truncated{};
     bool propagation_budget_exhausted{};
     /// Schedules one newly inserted fact against the exact outgoing relations that can consume it.
     /// @param source_fact_index Index of a semantic points-to row that has not yet supplied its transfer deltas.
     /// @return No value; appends contextual dependency keys to the pending delta queue.
-    /// @sideeffects New points-to facts enqueue their outgoing relations once in stable source/relation order.
+    /// @sideeffects New points-to facts enqueue every outgoing relation in stable source/relation order. The work
+    ///             budget limits processing rather than scheduling so every deferred dependency stays resumable.
     const auto schedule_source_fact = [&](std::size_t source_fact_index) {
-        if (dependency_scheduling_truncated)
-            return;
         if (source_fact_index >= model.points_to_facts.size())
             return;
         const auto& source_fact = model.points_to_facts[source_fact_index];
@@ -1743,18 +1746,25 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             if (source_fact.context_id != no_context && relation.context_id != no_context &&
                 source_fact.context_id != relation.context_id)
                 continue;
-            // Bound retained work before enqueueing so a dense source cannot exceed the caller's memory budget.
-            if (pending_pointer_dependencies.size() >= maximum_work_items) {
-                dependency_scheduling_truncated = true;
-                return;
-            }
             const auto context = source_fact.context_id == no_context ? relation.context_id : source_fact.context_id;
             const auto memory_event_occurrence = relation.kind == SemanticRelationKind::memory_value &&
                                                          relation.boundary_occurrence
                                                      ? *relation.boundary_occurrence : no_context;
+            std::optional<std::uint32_t> memory_epoch_fact_index;
+            if (memory_event_occurrence != no_context) {
+                for (std::uint32_t state_index = 0U; state_index < model.memory_state_facts.size(); ++state_index) {
+                    const auto& state = model.memory_state_facts[state_index];
+                    if (state.access_operation_occurrence == memory_event_occurrence &&
+                        (state.context_id == context || state.context_id == no_context || context == no_context)) {
+                        memory_epoch_fact_index = state_index;
+                        break;
+                    }
+                }
+            }
             PointerTransferDependency dependency{
                 source_fact_index, transfer.relation_index, transfer.destination, relation.source_bits,
-                role_for_transfer(relation), context, memory_event_occurrence, session_identity};
+                role_for_transfer(relation), context, memory_event_occurrence, memory_epoch_fact_index,
+                session_identity};
             pending_pointer_dependencies.push_back(std::move(dependency));
             ++scheduled_dependency_count;
         }
@@ -1764,8 +1774,6 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     // separate recursive traversal. Each fact row is visited once because add_points_to reports only new rows.
     for (std::size_t source_fact_index = 0U; source_fact_index < model.points_to_facts.size(); ++source_fact_index) {
         schedule_source_fact(source_fact_index);
-        if (dependency_scheduling_truncated)
-            break;
     }
     std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
                         SemanticEvidenceStrength, std::optional<std::int64_t>, bool>> visited_transfers;
@@ -1824,9 +1832,30 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         if (add_points_to(propagated))
             schedule_source_fact(model.points_to_facts.size() - 1U);
     }
-    const auto propagation_incomplete = dependency_scheduling_truncated || propagation_budget_exhausted;
+    const auto propagation_incomplete = propagation_budget_exhausted;
+    const bool model_was_complete_before_pointer_budget = model.complete;
     if (propagation_incomplete) {
         model.complete = false;
+        if (!pending_pointer_dependencies.empty()) {
+            model.pending_dependency_session_identity = std::string{session_identity};
+            // Persist the unprocessed dependency deltas after the derived point table is canonicalized below.
+            for (const auto& dependency : pending_pointer_dependencies) {
+                if (dependency.source_fact_index >= model.points_to_facts.size())
+                    continue;
+                const auto& source_fact = model.points_to_facts[dependency.source_fact_index];
+                model.pending_dependencies.push_back(SemanticPendingDependency{
+                    source_fact.pointer_occurrence, source_fact.region_id, source_fact.target_object_group,
+                    source_fact.context_id, source_fact.strength, source_fact.target_set_open,
+                    source_fact.byte_displacement, dependency.relation_index, dependency.destination_occurrence,
+                    dependency.bit_demand, dependency.role, dependency.context_id,
+                    dependency.memory_epoch_fact_index});
+            }
+            // A later drain may restore completeness only when this queue was the sole known blocker.
+            model.pending_dependency_drain_restores_completeness = model_was_complete_before_pointer_budget &&
+                std::ranges::all_of(model.frontiers, [](const SemanticFrontier& frontier) {
+                    return frontier.reason == "points_to_propagation_budget";
+                });
+        }
         model.frontiers.push_back(SemanticFrontier{
             "points_to_propagation_budget", std::nullopt, std::nullopt,
             "The bounded inclusion work budget stopped dependency scheduling or processing with " +
@@ -2116,6 +2145,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
+    const bool has_resumable_dependencies = !model.pending_dependencies.empty();
     const bool uses_fragmented_memory_state_rules =
         model.rule_set_version == "program-semantic-model.rules.v28";
     const bool has_interprocedural_guard_projection_contract =
@@ -2147,7 +2177,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(uses_fragmented_memory_state_rules
+    identity.component(has_resumable_dependencies
+                           ? "recode.program_semantic_model.identity.v24"
+                       : uses_fragmented_memory_state_rules
                            ? "recode.program_semantic_model.identity.v23"
                        : uses_latest_interprocedural_guard_projection_rules
                            ? "recode.program_semantic_model.identity.v22"
@@ -2556,6 +2588,35 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                 identity.integer(fact.byte_displacement.has_value());
                 if (fact.byte_displacement)
                     identity.integer(std::bit_cast<std::uint64_t>(*fact.byte_displacement));
+            }
+        }
+        if (has_resumable_dependencies) {
+            identity.component("pending-pointer-dependencies.v1");
+            identity.component(model.pending_dependency_session_identity);
+            identity.integer(model.pending_dependency_drain_restores_completeness);
+            identity.integer(model.pending_dependencies.size());
+            for (const auto& dependency : model.pending_dependencies) {
+                identity.integer(dependency.source_pointer_occurrence);
+                identity.integer(dependency.source_region_id);
+                identity.integer(dependency.source_target_object_group
+                                     ? static_cast<std::uint64_t>(*dependency.source_target_object_group) + 1U : 0U);
+                identity.integer(dependency.source_context_id);
+                identity.integer(std::to_underlying(dependency.source_strength));
+                identity.integer(dependency.source_target_set_open);
+                identity.integer(dependency.source_byte_displacement.has_value());
+                if (dependency.source_byte_displacement)
+                    identity.integer(std::bit_cast<std::uint64_t>(*dependency.source_byte_displacement));
+                identity.integer(dependency.relation_index);
+                identity.integer(dependency.destination_occurrence);
+                identity.integer(dependency.bit_demand.has_value());
+                if (dependency.bit_demand) {
+                    identity.integer(dependency.bit_demand->begin_bit);
+                    identity.integer(dependency.bit_demand->end_bit);
+                }
+                identity.integer(std::to_underlying(dependency.role));
+                identity.integer(dependency.context_id);
+                identity.integer(dependency.memory_epoch_fact_index
+                                     ? static_cast<std::uint64_t>(*dependency.memory_epoch_fact_index) + 1U : 0U);
             }
         }
         identity.integer(model.escape_facts.size());
@@ -13294,6 +13355,467 @@ public:
                 telemetry::Field{"external_lifetime_contract_count",
                                  static_cast<std::int64_t>(model->external_lifetime_effect_contracts.size())}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
+    }
+
+    /// Resumes serialized pointer-inclusion deltas using only value-owned facts from a partial model.
+    /// @param partial_model Immutable partial generation returned by build or an earlier resume pass.
+    /// @param additional_work_items Maximum dependency rows to process; zero is invalid.
+    /// @return New immutable generation with derived points-to facts and any remaining resumable work.
+    /// @errors Returns invalid_argument for a stale generation, zero budget, or malformed work item. Queue overflow
+    ///         remains an explicit frontier, and the input model is never modified.
+    [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> resume_pending_dependencies(
+        const ProgramSemanticModel& partial_model, std::uint64_t additional_work_items) override {
+        telemetry::Span span{"class_recovery.resume_pending_dependencies", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        /// Saturates counters to the signed range supported by the telemetry attribute contract.
+        /// @param count Unsigned work or model-fact count.
+        /// @return Count represented as a non-negative OpenTelemetry integer.
+        const auto telemetry_count = [](std::uint64_t count) {
+            return static_cast<std::int64_t>(std::min<std::uint64_t>(
+                count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        span.attribute("class_recovery.resume.input_pending_count",
+                       telemetry_count(static_cast<std::uint64_t>(partial_model.pending_dependencies.size())));
+        span.attribute("class_recovery.resume.additional_work_items",
+                       telemetry_count(additional_work_items));
+        span.attribute("class_recovery.resume.session_identity_present",
+                       !partial_model.pending_dependency_session_identity.empty());
+        span.attribute("class_recovery.resume.input_bit_demand_count",
+                       telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
+                           partial_model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+                               return dependency.bit_demand.has_value();
+                           }))));
+        span.attribute("class_recovery.resume.input_memory_epoch_count",
+                       telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
+                           partial_model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
+                               return dependency.memory_epoch_fact_index.has_value();
+                           }))));
+        span.attribute("class_recovery.resume.may_restore_completeness",
+                       partial_model.pending_dependency_drain_restores_completeness);
+        if (additional_work_items == 0U || partial_model.model_id.empty() ||
+            make_semantic_model_identity(partial_model) != partial_model.model_id) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Resuming dependencies requires a valid model and positive work budget");
+            span.fail(error, "validate_resume_request");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_resume_request", error);
+            return std::unexpected(error);
+        }
+        /// Rejects corrupt relation handles before the resumed worklist indexes any generation-owned table.
+        /// @param dependency Persisted row whose compact references will be dereferenced during transfer.
+        /// @return True only when its source, relation direction, demand, context, and optional memory epoch agree.
+        const auto pending_dependency_is_valid = [&](const SemanticPendingDependency& dependency) {
+            constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+            if (dependency.source_pointer_occurrence >= partial_model.occurrences.size() ||
+                partial_model.occurrences[dependency.source_pointer_occurrence].kind != SemanticNodeKind::value ||
+                dependency.source_region_id >= partial_model.abstract_regions.size() ||
+                (dependency.source_target_object_group &&
+                 (*dependency.source_target_object_group >= partial_model.object_groups.size() ||
+                  partial_model.object_groups[*dependency.source_target_object_group].abstract_region !=
+                      dependency.source_region_id)) ||
+                (dependency.source_context_id != no_context &&
+                 dependency.source_context_id >= partial_model.contexts.size()) ||
+                dependency.relation_index >= partial_model.relations.size() ||
+                dependency.destination_occurrence >= partial_model.occurrences.size() ||
+                partial_model.occurrences[dependency.destination_occurrence].kind != SemanticNodeKind::value ||
+                (dependency.context_id != no_context && dependency.context_id >= partial_model.contexts.size()) ||
+                (dependency.memory_epoch_fact_index &&
+                 *dependency.memory_epoch_fact_index >= partial_model.memory_state_facts.size()) ||
+                std::to_underlying(dependency.source_strength) >
+                    std::to_underlying(SemanticEvidenceStrength::unknown) ||
+                std::to_underlying(dependency.role) > std::to_underlying(SemanticUseRole::callback_event) ||
+                (dependency.bit_demand && dependency.bit_demand->begin_bit >= dependency.bit_demand->end_bit))
+                return false;
+            const auto& relation = partial_model.relations[dependency.relation_index];
+            const bool forward = relation.source_occurrence == dependency.source_pointer_occurrence &&
+                                 relation.destination_occurrence == dependency.destination_occurrence;
+            const bool reverse_exact = relation.kind == SemanticRelationKind::exact_bits &&
+                relation.destination_occurrence == dependency.source_pointer_occurrence &&
+                relation.source_occurrence == dependency.destination_occurrence;
+            const bool address_adjustment = relation.kind == SemanticRelationKind::address_expression &&
+                                            relation.byte_displacement.has_value();
+            const bool full_value_inclusion =
+                (relation.kind == SemanticRelationKind::exact_bits ||
+                 relation.kind == SemanticRelationKind::call_argument ||
+                 relation.kind == SemanticRelationKind::call_return ||
+                 relation.kind == SemanticRelationKind::memory_value) &&
+                relation.source_bits && relation.destination_bits &&
+                relation.source_bits->begin_bit == 0U && relation.destination_bits->begin_bit == 0U &&
+                relation.source_bits->end_bit != 0U &&
+                relation.source_bits->end_bit == relation.destination_bits->end_bit;
+            const auto expected_context = dependency.source_context_id == no_context
+                                              ? relation.context_id : dependency.source_context_id;
+            if ((!forward && !reverse_exact) || (!address_adjustment && !full_value_inclusion) ||
+                dependency.bit_demand != relation.source_bits || dependency.context_id != expected_context ||
+                !std::ranges::any_of(partial_model.points_to_facts, [&](const SemanticPointsToFact& fact) {
+                    return fact.pointer_occurrence == dependency.source_pointer_occurrence &&
+                           fact.region_id == dependency.source_region_id &&
+                           fact.target_object_group == dependency.source_target_object_group &&
+                           fact.context_id == dependency.source_context_id &&
+                           fact.strength == dependency.source_strength &&
+                           fact.target_set_open == dependency.source_target_set_open &&
+                           fact.byte_displacement == dependency.source_byte_displacement;
+                }))
+                return false;
+            if (dependency.memory_epoch_fact_index) {
+                const auto& epoch = partial_model.memory_state_facts[*dependency.memory_epoch_fact_index];
+                if (relation.kind != SemanticRelationKind::memory_value || !relation.boundary_occurrence ||
+                    epoch.access_operation_occurrence != *relation.boundary_occurrence ||
+                    (dependency.context_id != no_context && epoch.context_id != no_context &&
+                     epoch.context_id != dependency.context_id))
+                    return false;
+            }
+            return true;
+        };
+        if (std::ranges::any_of(partial_model.pending_dependencies,
+                                [&](const SemanticPendingDependency& dependency) {
+                                    return !pending_dependency_is_valid(dependency);
+                                })) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Pending dependency worklist contains an invalid generation reference");
+            span.fail(error, "validate_pending_dependency");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_pending_dependency", error);
+            return std::unexpected(error);
+        }
+        if (partial_model.pending_dependencies.empty()) {
+            if (!partial_model.pending_dependency_session_identity.empty() ||
+                partial_model.pending_dependency_drain_restores_completeness) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Empty dependency worklist has inconsistent resume metadata");
+                span.fail(error, "validate_empty_worklist");
+                return std::unexpected(error);
+            }
+            span.attribute("class_recovery.resume.processed_count", std::int64_t{0});
+            span.attribute("class_recovery.resume.pending_count", std::int64_t{0});
+            span.result("no_work");
+            return std::make_shared<const ProgramSemanticModel>(partial_model);
+        }
+        if (partial_model.pending_dependency_session_identity.empty()) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Pending dependencies have no pinned query-session identity");
+            span.fail(error, "validate_resume_session");
+            return std::unexpected(error);
+        }
+
+        auto resumed = std::make_shared<ProgramSemanticModel>(partial_model);
+        const auto session_identity = resumed->pending_dependency_session_identity;
+        const bool may_restore_completeness = resumed->pending_dependency_drain_restores_completeness;
+        std::deque<SemanticPendingDependency> pending(resumed->pending_dependencies.begin(),
+                                                       resumed->pending_dependencies.end());
+        resumed->pending_dependencies.clear();
+
+        using PointsToKey = std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                                       SemanticEvidenceStrength, bool, std::optional<std::int64_t>>;
+        /// Produces the canonical key shared by pending deltas and points-to memberships.
+        /// @param pointer Pointer value occurrence.
+        /// @param region Abstract target region.
+        /// @param target Optional supporting object view.
+        /// @param context Membership context or the unconditional sentinel.
+        /// @param strength Evidence strength of the membership.
+        /// @param open True when unrepresented targets may also exist.
+        /// @param displacement Signed byte coordinate in the region, when known.
+        /// @return Exact membership key used to rebind a pending source fact.
+        const auto membership_key = [](std::uint32_t pointer, std::uint32_t region,
+                                       std::optional<std::uint32_t> target, std::uint32_t context,
+                                       SemanticEvidenceStrength strength, bool open,
+                                       std::optional<std::int64_t> displacement) {
+            return PointsToKey{pointer, region, target, context, strength, open, displacement};
+        };
+        std::map<PointsToKey, std::size_t> points_to_indexes;
+        for (std::size_t index = 0U; index < resumed->points_to_facts.size(); ++index) {
+            const auto& fact = resumed->points_to_facts[index];
+            points_to_indexes.emplace(membership_key(fact.pointer_occurrence, fact.region_id,
+                                                      fact.target_object_group, fact.context_id,
+                                                      fact.strength, fact.target_set_open,
+                                                      fact.byte_displacement), index);
+        }
+
+        /// Checks whether a value already has a machine-supported pointer interpretation.
+        /// @param occurrence Value occurrence queried for pointer evidence.
+        /// @return True when type evidence or an object-view root justifies pointer propagation.
+        const auto is_pointer_occurrence = [&](std::uint32_t occurrence) {
+            return std::ranges::any_of(resumed->type_evidence, [&](const SemanticTypeEvidence& evidence) {
+                       return evidence.subject_occurrence == occurrence &&
+                              evidence.kind == SemanticTypeKind::data_pointer;
+                   }) || std::ranges::any_of(resumed->object_groups, [&](const SemanticObjectGroup& group) {
+                       return std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end();
+                   });
+        };
+        std::map<std::uint32_t, SemanticUseRole> memory_roles_by_provenance;
+        for (const auto& use : resumed->use_observations)
+            if (use.role == SemanticUseRole::memory_read_value || use.role == SemanticUseRole::memory_write_value)
+                memory_roles_by_provenance.try_emplace(use.provenance_occurrence, use.role);
+
+        /// Represents one directed relation edge in the reconstructed transfer adjacency.
+        struct PointerTransfer final {
+            /// Destination pointer occurrence selected by the edge.
+            std::uint32_t destination{};
+            /// Relation row supplying this edge's direction and provenance.
+            std::uint32_t relation_index{};
+        };
+        std::map<std::uint32_t, std::vector<PointerTransfer>> transfers_by_source;
+        for (std::uint32_t relation_index = 0U; relation_index < resumed->relations.size(); ++relation_index) {
+            const auto& relation = resumed->relations[relation_index];
+            if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement &&
+                relation.source_occurrence < resumed->occurrences.size() &&
+                relation.destination_occurrence < resumed->occurrences.size() &&
+                resumed->occurrences[relation.source_occurrence].kind == SemanticNodeKind::value &&
+                resumed->occurrences[relation.destination_occurrence].kind == SemanticNodeKind::value) {
+                transfers_by_source[relation.source_occurrence].push_back(
+                    PointerTransfer{relation.destination_occurrence, relation_index});
+                continue;
+            }
+            const bool inclusion_relation = relation.kind == SemanticRelationKind::exact_bits ||
+                relation.kind == SemanticRelationKind::call_argument ||
+                relation.kind == SemanticRelationKind::call_return ||
+                relation.kind == SemanticRelationKind::memory_value;
+            if (!inclusion_relation || !relation.source_bits || !relation.destination_bits ||
+                relation.source_bits->begin_bit != 0U || relation.destination_bits->begin_bit != 0U ||
+                relation.source_bits->end_bit == 0U ||
+                relation.source_bits->end_bit != relation.destination_bits->end_bit ||
+                !is_pointer_occurrence(relation.source_occurrence) ||
+                !is_pointer_occurrence(relation.destination_occurrence))
+                continue;
+            transfers_by_source[relation.source_occurrence].push_back(
+                PointerTransfer{relation.destination_occurrence, relation_index});
+            if (relation.kind == SemanticRelationKind::exact_bits)
+                transfers_by_source[relation.destination_occurrence].push_back(
+                    PointerTransfer{relation.source_occurrence, relation_index});
+        }
+
+        /// Selects the most specific machine role represented by one relation category.
+        /// @param relation Directed relation that will be placed on the worklist.
+        /// @return Role preventing unlike interpretations of one value from sharing a dependency key.
+        const auto role_for_transfer = [&](const SemanticRelationFact& relation) {
+            switch (relation.kind) {
+            case SemanticRelationKind::address_expression: return SemanticUseRole::memory_address;
+            case SemanticRelationKind::call_argument: return SemanticUseRole::call_argument;
+            case SemanticRelationKind::call_return: return SemanticUseRole::returned_value;
+            case SemanticRelationKind::memory_value:
+                if (relation.boundary_occurrence) {
+                    const auto use = memory_roles_by_provenance.find(*relation.boundary_occurrence);
+                    if (use != memory_roles_by_provenance.end())
+                        return use->second;
+                }
+                return SemanticUseRole::memory_read_value;
+            default: return SemanticUseRole::operation_operand;
+            }
+        };
+
+        /// Adds a target membership and merges local provenance when another route proves the same fact.
+        /// @param fact Candidate target membership derived from one relation.
+        /// @return True only when a new membership row was appended.
+        const auto add_points_to = [&](SemanticPointsToFact fact) {
+            std::ranges::sort(fact.support_occurrences);
+            fact.support_occurrences.erase(std::unique(fact.support_occurrences.begin(),
+                                                        fact.support_occurrences.end()),
+                                           fact.support_occurrences.end());
+            const auto key = membership_key(fact.pointer_occurrence, fact.region_id, fact.target_object_group,
+                                             fact.context_id, fact.strength, fact.target_set_open,
+                                             fact.byte_displacement);
+            if (const auto prior = points_to_indexes.find(key); prior != points_to_indexes.end()) {
+                auto& supports = resumed->points_to_facts[prior->second].support_occurrences;
+                supports.insert(supports.end(), fact.support_occurrences.begin(), fact.support_occurrences.end());
+                std::ranges::sort(supports);
+                supports.erase(std::unique(supports.begin(), supports.end()), supports.end());
+                return false;
+            }
+            const auto index = resumed->points_to_facts.size();
+            points_to_indexes.emplace(key, index);
+            resumed->points_to_facts.push_back(std::move(fact));
+            return true;
+        };
+
+        /// Creates a durable transfer row and binds a memory relation to its exact state event when available.
+        /// @param source_fact Newly discovered pointer membership that can flow to another value.
+        /// @param transfer Directed source-to-destination relation selected from the adjacency map.
+        /// @return Context-, role-, range-, session-, and memory-epoch-qualified pending dependency.
+        const auto make_dependency = [&](const SemanticPointsToFact& source_fact,
+                                         const PointerTransfer& transfer) {
+            const auto& relation = resumed->relations[transfer.relation_index];
+            const auto context = source_fact.context_id == std::numeric_limits<std::uint32_t>::max()
+                                    ? relation.context_id : source_fact.context_id;
+            constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+            const auto event = relation.kind == SemanticRelationKind::memory_value && relation.boundary_occurrence
+                                   ? *relation.boundary_occurrence : no_context;
+            std::optional<std::uint32_t> memory_epoch;
+            if (event != no_context) {
+                for (std::uint32_t index = 0U; index < resumed->memory_state_facts.size(); ++index) {
+                    const auto& state = resumed->memory_state_facts[index];
+                    if (state.access_operation_occurrence == event &&
+                        (state.context_id == context || state.context_id == no_context || context == no_context)) {
+                        memory_epoch = index;
+                        break;
+                    }
+                }
+            }
+            return SemanticPendingDependency{
+                source_fact.pointer_occurrence, source_fact.region_id, source_fact.target_object_group,
+                source_fact.context_id, source_fact.strength, source_fact.target_set_open,
+                source_fact.byte_displacement, transfer.relation_index, transfer.destination,
+                relation.source_bits, role_for_transfer(relation), context, memory_epoch};
+        };
+
+        std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                            SemanticEvidenceStrength, std::optional<std::int64_t>, bool>> visited_states;
+        std::uint64_t processed_count{};
+        std::set<std::uint32_t> displacement_overflow_relations;
+        while (!pending.empty() && processed_count < additional_work_items) {
+            auto dependency = std::move(pending.front());
+            pending.pop_front();
+            ++processed_count;
+            const auto source_key = membership_key(dependency.source_pointer_occurrence,
+                                                   dependency.source_region_id,
+                                                   dependency.source_target_object_group,
+                                                   dependency.source_context_id,
+                                                   dependency.source_strength,
+                                                   dependency.source_target_set_open,
+                                                   dependency.source_byte_displacement);
+            const auto source_index = points_to_indexes.find(source_key);
+            if (source_index == points_to_indexes.end()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Pending dependency source membership is no longer present");
+                span.fail(error, "resolve_pending_source");
+                return std::unexpected(error);
+            }
+            const auto source_fact = resumed->points_to_facts[source_index->second];
+            const auto& relation = resumed->relations[dependency.relation_index];
+            auto displacement = source_fact.byte_displacement;
+            if (relation.kind == SemanticRelationKind::address_expression && displacement) {
+                const auto amount = *relation.byte_displacement;
+                const bool overflow = (amount > 0 && *displacement > std::numeric_limits<std::int64_t>::max() - amount) ||
+                                      (amount < 0 && *displacement < std::numeric_limits<std::int64_t>::min() - amount);
+                if (overflow) {
+                    if (displacement_overflow_relations.insert(dependency.relation_index).second) {
+                        resumed->complete = false;
+                        resumed->frontiers.push_back(SemanticFrontier{
+                            "points_to_coordinate_overflow", relation.boundary_occurrence,
+                            source_fact.target_object_group,
+                            "A resumed signed address adjustment exceeds the region-coordinate range; the target "
+                            "remains represented with an unknown coordinate."});
+                    }
+                    continue;
+                }
+                displacement = *displacement + amount;
+            }
+            const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(source_fact.strength), std::to_underlying(relation.strength)));
+            const bool target_set_open = source_fact.target_set_open ||
+                                         relation.strength != SemanticEvidenceStrength::must;
+            const auto context = dependency.context_id;
+            const auto state_key = std::tuple{dependency.destination_occurrence, source_fact.region_id,
+                                              source_fact.target_object_group, context, strength, displacement,
+                                              target_set_open};
+            if (!visited_states.insert(state_key).second)
+                continue;
+            std::vector<std::uint32_t> supports{source_fact.pointer_occurrence};
+            supports.insert(supports.end(), relation.support_occurrences.begin(),
+                            relation.support_occurrences.end());
+            if (relation.boundary_occurrence)
+                supports.push_back(*relation.boundary_occurrence);
+            const bool inserted = add_points_to(SemanticPointsToFact{
+                dependency.destination_occurrence, source_fact.region_id, source_fact.target_object_group,
+                context, std::move(supports), strength, target_set_open, displacement});
+            if (!inserted)
+                continue;
+
+            const auto destination_index = points_to_indexes.at(membership_key(
+                dependency.destination_occurrence, source_fact.region_id, source_fact.target_object_group,
+                context, strength, target_set_open, displacement));
+            const auto outgoing = transfers_by_source.find(dependency.destination_occurrence);
+            if (outgoing == transfers_by_source.end())
+                continue;
+            const auto& propagated_fact = resumed->points_to_facts[destination_index];
+            for (const auto& transfer : outgoing->second) {
+                const auto& next_relation = resumed->relations[transfer.relation_index];
+                if (propagated_fact.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                    next_relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                    propagated_fact.context_id != next_relation.context_id)
+                    continue;
+                pending.push_back(make_dependency(propagated_fact, transfer));
+            }
+        }
+
+        // New memberships may widen an existing escape sink, but never remove its earlier conservative alternative.
+        const auto existing_escapes = resumed->escape_facts;
+        for (const auto& escape : existing_escapes)
+            for (const auto& points_to : resumed->points_to_facts) {
+                if (points_to.pointer_occurrence != escape.pointer_occurrence ||
+                    (escape.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                     points_to.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                     escape.context_id != points_to.context_id))
+                    continue;
+                auto additional = escape;
+                additional.region_id = points_to.region_id;
+                additional.context_id = escape.context_id == std::numeric_limits<std::uint32_t>::max()
+                                            ? points_to.context_id : escape.context_id;
+                additional.strength = static_cast<SemanticEvidenceStrength>(std::max(
+                    std::to_underlying(escape.strength), std::to_underlying(points_to.strength)));
+                additional.target_set_open = escape.target_set_open || points_to.target_set_open ||
+                                             additional.strength != SemanticEvidenceStrength::must;
+                additional.byte_displacement = points_to.byte_displacement;
+                resumed->escape_facts.push_back(std::move(additional));
+            }
+
+        const bool has_unprocessed_work = !pending.empty();
+        if (has_unprocessed_work) {
+            resumed->pending_dependencies.assign(pending.begin(), pending.end());
+            resumed->pending_dependency_session_identity = session_identity;
+            resumed->complete = false;
+        } else {
+            resumed->pending_dependency_session_identity.clear();
+            resumed->pending_dependency_drain_restores_completeness = false;
+            // Retire this worklist's frontier even when an unrelated frontier still keeps the model partial.
+            std::erase_if(resumed->frontiers, [](const SemanticFrontier& frontier) {
+                return frontier.reason == "points_to_propagation_budget";
+            });
+            if (may_restore_completeness) {
+                resumed->complete = resumed->frontiers.empty();
+            } else {
+                resumed->complete = false;
+            }
+        }
+        std::ranges::sort(resumed->points_to_facts, [](const SemanticPointsToFact& left,
+                                                       const SemanticPointsToFact& right) {
+            return std::tie(left.pointer_occurrence, left.region_id, left.target_object_group, left.context_id,
+                            left.strength, left.target_set_open, left.byte_displacement, left.support_occurrences) <
+                   std::tie(right.pointer_occurrence, right.region_id, right.target_object_group, right.context_id,
+                            right.strength, right.target_set_open, right.byte_displacement, right.support_occurrences);
+        });
+        resumed->points_to_facts.erase(std::unique(resumed->points_to_facts.begin(),
+                                                    resumed->points_to_facts.end()),
+                                       resumed->points_to_facts.end());
+        std::ranges::sort(resumed->escape_facts, [](const SemanticEscapeFact& left,
+                                                    const SemanticEscapeFact& right) {
+            return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
+                            left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
+                   std::tie(right.region_id, right.pointer_occurrence, right.sink, right.boundary_occurrence,
+                            right.context_id, right.strength, right.target_set_open, right.byte_displacement);
+        });
+        resumed->escape_facts.erase(std::unique(resumed->escape_facts.begin(), resumed->escape_facts.end()),
+                                    resumed->escape_facts.end());
+        resumed->model_id = make_semantic_model_identity(*resumed);
+        rebuild_semantic_query_index(*resumed);
+        span.attribute("class_recovery.resume.processed_count", telemetry_count(processed_count));
+        span.attribute("class_recovery.resume.pending_count",
+                       telemetry_count(static_cast<std::uint64_t>(resumed->pending_dependencies.size())));
+        span.attribute("class_recovery.resume.points_to_fact_count",
+                       telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size())));
+        span.attribute("class_recovery.resume.complete", resumed->complete);
+        span.result(resumed->complete ? "complete" : has_unprocessed_work ? "partial" : "frontier");
+        telemetry::log_required(
+            resumed->complete ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", "Pointer dependency delta pass completed",
+            std::array{telemetry::Field{"processed_dependency_count", telemetry_count(processed_count)},
+                       telemetry::Field{"pending_dependency_count",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            resumed->pending_dependencies.size()))},
+                       telemetry::Field{"points_to_fact_count",
+                                        telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size()))},
+                       telemetry::Field{"analysis_session_present", !session_identity.empty()},
+                       telemetry::Field{"complete", resumed->complete}});
+        return std::shared_ptr<const ProgramSemanticModel>{std::move(resumed)};
     }
 
     /// Rebuilds hypothesis projections from an immutable machine-derived model and a complete client input set.
