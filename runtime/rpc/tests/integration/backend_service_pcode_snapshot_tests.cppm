@@ -42,7 +42,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesAndStart
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    const std::array<std::string_view, 1> target_names{"filler_engine_a"};
+    const std::array<std::string_view, 2> target_names{"filler_engine_a", "filler_engine_b"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(target_names)) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001000");
     const auto tests_directory = test_directory_for_function(function_id);
@@ -86,6 +86,28 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesAndStart
     EXPECT_EQ(code.at("transferredSize").integer(), 16) << code.stringify();
     EXPECT_TRUE(code.at("complete").boolean()) << code.stringify();
     EXPECT_EQ(code.at("hexBytes").string(), "0x8b05ae6a010083c0118905a56a0100c3") << code.stringify();
+
+    // The adjacent analyzed function is outside the selected VM body, so its zero-filled VM view must preserve its PE decode.
+    const auto image = image_id();
+    const auto zero_code = object({{"imageId", image}, {"address", "0x140001020"}});
+    const auto zero_position = service().handle("listing/resolvePosition", zero_code).at("position").integer();
+    const auto offline_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", zero_position}, {"count", std::int64_t{1}}}));
+    ASSERT_EQ(offline_page.at("entries").array().size(), 1U) << offline_page.stringify();
+    const auto& offline_instruction = offline_page.at("entries").array().front();
+    ASSERT_EQ(offline_instruction.at("kind").string(), "instruction") << offline_instruction.stringify();
+    ASSERT_TRUE(offline_instruction.at("mnemonic").string() != "ADD" &&
+                offline_instruction.at("mnemonic").string() != "add") << offline_instruction.stringify();
+
+    const auto runtime_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", zero_position},
+                                  {"count", std::int64_t{1}}, {"debugSessionId", session_id}}));
+    ASSERT_EQ(runtime_page.at("entries").array().size(), 1U) << runtime_page.stringify();
+    const auto& zero_memory_instruction = runtime_page.at("entries").array().front();
+    EXPECT_TRUE(zero_memory_instruction.at("zeroMemoryFallback").boolean()) << zero_memory_instruction.stringify();
+    EXPECT_EQ(zero_memory_instruction.at("bytes").string(), offline_instruction.at("bytes").string());
+    EXPECT_EQ(zero_memory_instruction.at("mnemonic").string(), offline_instruction.at("mnemonic").string());
+    EXPECT_EQ(zero_memory_instruction.at("operands").string(), offline_instruction.at("operands").string());
 #endif
 }
 
@@ -135,6 +157,45 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesMutualRe
         << "The TTD trace did not produce a call-bearing mutual_alpha snapshot: " << target.stringify();
 
     const auto request = object({{"functionId", function_id}, {"snapshotPath", recursive_snapshot_path.string()}});
+    const auto execution = service().handle("pcodeSnapshot/test", request);
+    EXPECT_TRUE(execution.at("passed").boolean()) << execution.stringify();
+    EXPECT_EQ(execution.at("mismatchCount").integer(), 0) << execution.stringify();
+    EXPECT_GT(execution.at("operationsExecuted").integer(), 0) << execution.stringify();
+#endif
+}
+
+/// Verifies that the RPC-captured `scale` invocation executes its LEA-derived Low P-Code and matches TTD state.
+/// This specifically protects the scaled-index `INT_MULT` followed by `INT_ADD` sequence emitted for `param_1 * 3`.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesScaleLea) {
+// The checked-in trace requires Microsoft's Windows-only TTD replay API; other builds retain the suite with a skip.
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    // The PDB fixture stores this static method under its qualified owner name even though its rendered listing name is `scale`.
+    const std::array<std::string_view, 1> target_names{"demangle_fixture::Calculator::scale"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(target_names)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("demangle_fixture::Calculator::scale");
+    const auto tests_directory = test_directory_for_function(function_id);
+    std::error_code error;
+    std::filesystem::create_directories(tests_directory, error);
+    ASSERT_FALSE(error) << error.message();
+
+    const auto trace_path = project_snapshot_trace(project_root_);
+    const auto capture = service().handle(
+        "traceTestSnapshot/create",
+        object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{64}}}));
+    ASSERT_EQ(capture.at("targets").array().size(), 1U) << capture.stringify();
+    const auto& target = capture.at("targets").array().front();
+    ASSERT_EQ(target.at("status").string(), "created") << target.stringify();
+    ASSERT_GT(target.at("snapshotsCreated").integer(), 0) << target.stringify();
+    ASSERT_FALSE(target.at("snapshotFiles").array().empty()) << target.stringify();
+
+    auto snapshot_path = std::filesystem::path{target.at("snapshotFiles").array().front().string()};
+    // Resolve project-relative snapshot names from the only generated function folder this scenario materializes.
+    if (!snapshot_path.is_absolute())
+        snapshot_path = tests_directory / "snapshots" / snapshot_path;
+    ASSERT_TRUE(std::filesystem::is_regular_file(snapshot_path)) << snapshot_path.string();
+    const auto request = object({{"functionId", function_id}, {"snapshotPath", snapshot_path.string()}});
     const auto execution = service().handle("pcodeSnapshot/test", request);
     EXPECT_TRUE(execution.at("passed").boolean()) << execution.stringify();
     EXPECT_EQ(execution.at("mismatchCount").integer(), 0) << execution.stringify();

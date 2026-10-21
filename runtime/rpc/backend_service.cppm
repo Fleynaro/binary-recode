@@ -2680,6 +2680,7 @@ private:
                            static_cast<std::int64_t>(spans.size()));
             std::size_t updated_rows{};
             std::size_t fallback_rows{};
+            std::size_t zero_memory_fallback_rows{};
             // A single decoder or type-formatting failure must not discard live bytes already read for the page.
             const auto show_runtime_data_bytes = [](JsonValue& entry,
                                                     std::span<const std::uint8_t> runtime_bytes) {
@@ -2750,6 +2751,13 @@ private:
                         continue;
                     }
 
+                    if (std::ranges::all_of(runtime_bytes, [](std::uint8_t value) { return value == 0U; })) {
+                        // Undefined VM memory reads as zero, so retain the analyzed PE decode for this row and tag its source.
+                        entry.object()["zeroMemoryFallback"] = true;
+                        ++zero_memory_fallback_rows;
+                        continue;
+                    }
+
                     try {
                         const core::contracts::DecodeRequest decode_request{
                             target.static_address, core::Bytes{std::vector<std::uint8_t>{runtime_bytes.begin(),
@@ -2803,6 +2811,8 @@ private:
             span.attribute("recode.listing.runtime_overlay.row_count", static_cast<std::int64_t>(updated_rows));
             span.attribute("recode.listing.runtime_overlay.fallback_row_count",
                            static_cast<std::int64_t>(fallback_rows));
+            span.attribute("recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                           static_cast<std::int64_t>(zero_memory_fallback_rows));
             span.result(fallback_rows == 0U ? "ok" : "partial");
             telemetry::log(fallback_rows == 0U ? telemetry::Severity::debug : telemetry::Severity::warning,
                            "listing", fallback_rows == 0U ? "Runtime listing page overlaid"
@@ -2812,7 +2822,9 @@ private:
                                       telemetry::Field{"recode.listing.runtime_overlay.memory_read_count",
                                                        static_cast<std::int64_t>(spans.size())},
                                       telemetry::Field{"recode.listing.runtime_overlay.fallback_row_count",
-                                                       static_cast<std::int64_t>(fallback_rows)}});
+                                                       static_cast<std::int64_t>(fallback_rows)},
+                                      telemetry::Field{"recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                                                       static_cast<std::int64_t>(zero_memory_fallback_rows)}});
             return response;
         } catch (const RpcError& error) {
             span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);

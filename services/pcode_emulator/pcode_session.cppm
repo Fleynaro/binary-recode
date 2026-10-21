@@ -1210,7 +1210,9 @@ private:
                 result_value = behavior->evaluateUnary(static_cast<ghidra::int4>(operation.output->size),
                                                        static_cast<ghidra::int4>(input_bytes[0].size()), *first);
             } else {
-                if (input_bytes.size() != 2U || input_bytes[0].size() != input_bytes[1].size())
+                // SUBPIECE's second varnode is a byte offset and may be narrower than the value it slices.
+                if (input_bytes.size() != 2U ||
+                    (opcode != core::PcodeOpcode::subpiece && input_bytes[0].size() != input_bytes[1].size()))
                     return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                              "The binary P-Code operation requires equal-width inputs"));
                 auto second = decode_scalar(input_bytes[1]);
