@@ -304,9 +304,15 @@ struct GlobalDfgServiceOptions final {
     /// When supplied, publication persists the input before exposing the graph and keeps only its opaque locator in
     /// the body-record directory. The graph-body directory can rebuild an evicted body from this record.
     std::shared_ptr<IGlobalDfgFunctionBodyStore> function_body_store;
-    /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers are not counted.
-    /// Zero disables explicit graph-body leases without affecting get_local_graph.
+    /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers use a separate
+    /// service-wide external-pin budget. Zero disables explicit leases without affecting get_local_graph.
     std::size_t maximum_active_graph_leases{128U};
+    /// Maximum independent public graph-owner blocks retained across build, compatibility, snapshot, and lease APIs.
+    /// Ordinary shared-pointer copies reuse their owner's one slot; APIs reject newly exposed handles at this limit.
+    std::size_t maximum_external_graph_pin_handles{65'536U};
+    /// Maximum approximate unique graph-body bytes retained by public graph-owner blocks across the service.
+    /// Existing handles remain valid when the limit is reached; new graph-returning operations are rejected.
+    std::size_t maximum_external_graph_pin_bytes{2ULL * 1024ULL * 1024ULL * 1024ULL};
     /// Maximum number of graph bodies one compatibility inventory snapshot may retain at once.
     /// Larger inventories return an incomplete snapshot and must use metadata pages plus scoped leases.
     std::size_t maximum_compatibility_snapshot_graphs{256U};
@@ -324,8 +330,8 @@ struct GlobalDfgServiceOptions final {
     /// Approximate byte budget for graph bodies retained by the Global DFG directory.
     /// Bodies larger than this budget, or bodies that cannot fit after unpinned LRU eviction, remain transient and
     /// are reconstructed from the immutable body store (or compatibility source-input catalog) on next access.
-    /// Zero disables resident graph-body caching; explicit graph leases and compatibility shared handles may pin a
-    /// body beyond this service-owned cache budget for their lifetime.
+    /// Zero disables resident graph-body caching; public graph owners may pin a body beyond this LRU budget subject to
+    /// maximum_external_graph_pin_handles and maximum_external_graph_pin_bytes.
     std::size_t maximum_resident_graph_body_bytes{512U * 1024U * 1024U};
     /// Maximum aggregate estimated bytes of cold peer graph bodies retained by one grounded recursive-return SCC proof.
     /// Over-budget components fall back to ordinary conservative resolution before any peer body is acquired.
@@ -2022,15 +2028,17 @@ public:
     /// Builds and publishes one immutable local graph from the supplied Low P-code snapshot.
     /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
     /// @return A handle to the published function-local graph.
-    /// @errors Returns an input diagnostic when addresses, P-code operands, or body identity are invalid.
+    /// @errors Returns an input diagnostic when addresses, P-code operands, or body identity are invalid, or
+    ///         resource_unavailable if the service cannot reserve an external pin for the returned body.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> build_function(
         const GlobalDfgFunctionInput& input) = 0;
 
     /// Builds and publishes a coherent batch of isolated function graphs with one cross-function index refresh.
     /// @param inputs Function metadata, decoded instruction flow, and Low P-code machine facts to stage together.
     /// @return Graph handles in input order; an empty batch is a successful no-op.
-    /// @errors Returns invalid_argument for duplicate function identities and the first input/build diagnostic;
-    ///         no graph or target relation from the batch is published when staging fails.
+    /// @errors Returns invalid_argument for duplicate function identities and the first input/build diagnostic, or
+    ///         resource_unavailable if the complete result cannot reserve external pins; no graph or target relation
+    ///         from the batch is published when staging or pin reservation fails.
     [[nodiscard]] virtual Result<std::vector<std::shared_ptr<const GlobalDfgLocalGraph>>> build_functions(
         std::span<const GlobalDfgFunctionInput> inputs) = 0;
 
@@ -2053,7 +2061,7 @@ public:
 
     /// Returns one immutable local graph by stable function identity.
     /// @param function Stable identity of the graph to find.
-    /// @return The immutable graph handle, or a typed not-found diagnostic.
+    /// @return The immutable graph handle, or a typed not-found/external-pin-budget diagnostic.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> get_local_graph(
         const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
@@ -2061,16 +2069,17 @@ public:
     /// @param function Stable function identity of the graph to lease.
     /// @param expected_graph_version Optional inventory revision that must still be installed.
     /// @return Immutable graph access whose lifetime returns one slot to the bounded lease budget.
-    /// @errors Returns resource_unavailable for a missing graph or exhausted lease budget and invalid_argument for a
-    ///         stale expected graph revision. Release the lease by moving it out of scope before acquiring more bodies.
+    /// @errors Returns resource_unavailable for a missing graph or exhausted lease/external-pin budget and
+    ///         invalid_argument for a stale expected graph revision. Release the lease by moving it out of scope
+    ///         before acquiring more bodies.
     [[nodiscard]] virtual Result<GlobalDfgLocalGraphLease> lease_local_graph(
         const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
     /// Returns all installed local graphs when they fit the configured compatibility snapshot budgets.
     /// @return Immutable function inventory and target revision suitable for bounded automatic discovery.
-    /// @errors Returns an incomplete snapshot with no graph handles when graph-count/byte limits are exceeded, a body
-    /// is unavailable, or the inventory changes during acquisition. Use metadata pages and scoped leases for larger
-    /// inventories; allocation failure follows the process policy.
+    /// @errors Returns an incomplete snapshot with no graph handles when graph-count/byte limits or the shared
+    /// external-pin budget are exceeded, a body is unavailable, or the inventory changes during acquisition. Use
+    /// metadata pages and scoped leases for larger inventories; allocation failure follows the process policy.
     [[nodiscard]] virtual GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const = 0;
 
     /// Returns one revision-pinned page of graph metadata without copying or retaining body handles.

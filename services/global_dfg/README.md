@@ -27,20 +27,24 @@ reject oversized inventories before loading bodies, then reloads exact body revi
 the captured revision and actual estimates. When either configured budget is exceeded, or acquisition races with
 publication, it returns `complete == false` and no graph handles; it never returns a prefix as a complete inventory.
 Larger consumers should use metadata pages and acquire/release one `lease_local_graph` body at a time. The move-only
-lease enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
-holders only; compatibility `get_local_graph` handles bypass it. Installed-function metadata and call indexes remain
-available when a body is absent from the directory's approximate LRU cache. The default resident-body budget is
+lease enforces the configured concurrent lease count and releases its permit at scope exit. All public body owners,
+including build results, compatibility handles, inventory snapshots, and leases, also share the external pin budgets:
+`maximum_external_graph_pin_handles` (65,536 owner blocks) and `maximum_external_graph_pin_bytes` (2 GiB unique
+estimated body bytes) by default. Ordinary shared-pointer copies reuse their owner's count. At either limit, graph-returning
+queries return `resource_unavailable`; single and batch builds reserve result pins before publication, so a failed
+reservation leaves the new graph unpublished. Inventory snapshots return an empty incomplete result if the shared pin
+budget is exhausted. Installed-function metadata and call indexes remain available when a body is absent from the
+directory's approximate LRU cache. The default resident-body budget is
 512 MiB; setting `GlobalDfgServiceOptions::maximum_resident_graph_body_bytes` to zero disables service-owned body
 retention. A cache miss reads and checksum-validates the revision-qualified body record, rebuilds the immutable local
 graph, and verifies its function key, graph revision, and source-byte manifest before returning it. When no body store
 is configured, `source_inputs_` remains a compatibility fallback. When a body store is configured, the service keeps
 only compact returnability facts and immutable record locators; exact inputs are read on demand for reload, dependent
-caller rebuilds, or portable snapshots. These budgets cover only graph bodies owned by the directory: active leases
-and compatibility shared handles may pin bodies beyond the LRU budget. Service spans report the count of exported
-pin-owner blocks and the deduplicated graph-body byte estimate; ordinary copies of one handle remain one owner block.
-Compatibility inventory snapshots are bounded by both body count and estimated graph bytes, while individual
-`get_local_graph` results and graph-build return handles remain outside that cap. No-store services retain canonical
-inputs. PSM still retains detached per-function facts across
+caller rebuilds, or portable snapshots. The resident LRU remains a service-owned cache, while external pin accounting
+now enforces independent owner-count and unique-body-byte caps for all returned handles. Service spans report current
+and configured external-pin counts and bytes; ordinary copies of one handle remain one owner block. Compatibility
+inventory snapshots are additionally bounded by both body count and estimated graph bytes. No-store services retain
+canonical inputs. PSM still retains detached per-function facts across
 whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
 also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
@@ -77,9 +81,9 @@ exact-revision handoff; publication during either wait rejects the old query epo
 seeding uses the body-free function identity and revision catalog instead of reloading every caller in the closure;
 zero-cache regressions verify unrelated caller bodies stay cold. Discriminator analysis now forwards the same handoff
 through stale-tag memory resolution, provenance call routes, and reverse caller guard analysis, returning explicit
-partial evidence if publication changes the snapshot during any of those reads. Compatibility handles,
-whole-inventory snapshots, and repository record collection remain outside the byte-budgeted graph-body cache. These
-remain P2 follow-up work.
+partial evidence if publication changes the snapshot during any of those reads. Public graph handles and inventory
+snapshots now have service-wide owner-count and unique-body-byte caps in addition to the directory LRU; repository
+record collection and detached PSM projection scaling remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
@@ -114,8 +118,9 @@ or by whole-program consumers.
   catalog supplies reconstruction data; store-backed services report missing or corrupt records as explicit errors.
   `maximum_resident_graph_body_bytes`
   defaults to 512 MiB and zero disables service-owned body retention. External shared handles and whole-inventory
-  compatibility snapshots are counted in service telemetry but are not capped by that budget. This does not bound
-  no-store `source_inputs_` or PSM's detached per-function projections.
+  compatibility snapshots can pin bodies beyond this LRU budget, but they obey the separate service-wide external
+  owner-count and unique-byte caps described above. This does not bound no-store `source_inputs_` or PSM's detached
+  per-function projections.
   Old immutable records are deliberately not deleted
   by an individual service instance because another service may share the repository; repository-wide garbage
   collection remains open.

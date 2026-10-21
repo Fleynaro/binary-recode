@@ -2759,20 +2759,36 @@ public:
         std::size_t unique_graph_count{};
         /// Approximate bytes for the distinct externally pinned bodies, counting each body once.
         std::size_t unique_graph_bytes{};
+        /// Maximum independent public graph-owner blocks allowed for this service instance.
+        std::size_t maximum_handle_count{};
+        /// Maximum unique graph-body bytes allowed for this service instance.
+        std::size_t maximum_unique_graph_bytes{};
     };
 
     /// Shared immutable graph type used by the service compatibility contract.
     using GraphHandle = std::shared_ptr<const GlobalDfgLocalGraph>;
 
-    /// Wraps one externally returned graph in a shared owner that updates lifetime accounting.
+    /// Creates one externally returned graph owner if the service-wide pin budget allows it.
     /// @param graph Immutable body exposed to a caller; empty bodies remain empty.
-    /// @return Aliasing handle that keeps the body alive and accounts its unique bytes until the last copy is released.
-    [[nodiscard]] GraphHandle retain(GraphHandle graph) const {
+    /// @return Aliasing handle accounting its unique bytes until its final shared-pointer copy is released.
+    /// @errors Returns resource_unavailable when the active owner or unique-body byte budget is exhausted.
+    [[nodiscard]] Result<GraphHandle> try_retain(GraphHandle graph) const {
         if (!graph)
-            return {};
+            return GraphHandle{};
         const auto* identity = graph.get();
         const auto estimated_bytes = GlobalDfgFunctionGraphDirectory::estimate_body_bytes(*graph);
         auto owner = std::make_shared<GraphPin>(state_, std::move(graph), identity, estimated_bytes);
+        if (!owner->acquired()) {
+            const bool byte_budget = owner->rejection_reason() == "body_byte_budget";
+            auto error = Error::make(
+                DiagnosticCode::resource_unavailable,
+                byte_budget ? "Global DFG external graph-body byte budget has been reached"
+                            : "Global DFG external graph-handle limit has been reached",
+                byte_budget
+                    ? "Release graph handles or raise maximum_external_graph_pin_bytes before requesting more bodies."
+                    : "Release graph handles or raise maximum_external_graph_pin_handles before requesting more owners.");
+            return std::unexpected(std::move(error));
+        }
         return GraphHandle{std::move(owner), identity};
     }
 
@@ -2780,12 +2796,16 @@ public:
     /// @return Active public pin owners and deduplicated body count/bytes.
     [[nodiscard]] Stats stats() const {
         std::lock_guard lock{state_->mutex};
-        return Stats{state_->active_handle_count, state_->pinned_bodies.size(), state_->unique_graph_bytes};
+        return Stats{state_->active_handle_count, state_->pinned_bodies.size(), state_->unique_graph_bytes,
+                    state_->maximum_handle_count, state_->maximum_unique_graph_bytes};
     }
 
 private:
     /// Tracks the lifetime of one exposed owner while allowing it to outlive the service object.
     struct State final {
+        /// Captures immutable service limits so outstanding handles can retire after service destruction.
+        State(std::size_t maximum_handles, std::size_t maximum_bytes)
+            : maximum_handle_count(maximum_handles), maximum_unique_graph_bytes(maximum_bytes) {}
         /// Synchronizes pin-owner counts with final graph-owner destruction.
         mutable std::mutex mutex;
         /// Per-graph number of external pin owners; pointer identity cannot be reused before the final owner drops.
@@ -2794,6 +2814,10 @@ private:
         std::size_t active_handle_count{};
         /// Approximate bytes charged once for every graph body with at least one external owner.
         std::size_t unique_graph_bytes{};
+        /// Hard count budget for independent aliasing owner blocks.
+        const std::size_t maximum_handle_count{};
+        /// Hard unique-body byte budget for independent aliasing owner blocks.
+        const std::size_t maximum_unique_graph_bytes{};
     };
 
     /// Owns the underlying body and removes its accounting when the final public handle copy is released.
@@ -2809,7 +2833,17 @@ private:
             : state_(std::move(state)), graph_(std::move(graph)), identity_(identity),
               estimated_bytes_(estimated_bytes) {
             std::lock_guard lock{state_->mutex};
-            ++state_->active_handle_count;
+            if (state_->active_handle_count >= state_->maximum_handle_count) {
+                rejection_reason_ = "handle_budget";
+                return;
+            }
+            const auto existing_body = state_->pinned_bodies.find(identity_);
+            if (existing_body == state_->pinned_bodies.end() &&
+                estimated_bytes_ > state_->maximum_unique_graph_bytes -
+                                       std::min(state_->unique_graph_bytes, state_->maximum_unique_graph_bytes)) {
+                rejection_reason_ = "body_byte_budget";
+                return;
+            }
             auto [body, inserted] = state_->pinned_bodies.try_emplace(identity_, 0U);
             if (inserted) {
                 if (estimated_bytes_ <= std::numeric_limits<std::size_t>::max() - state_->unique_graph_bytes)
@@ -2817,8 +2851,18 @@ private:
                 else
                     state_->unique_graph_bytes = std::numeric_limits<std::size_t>::max();
             }
+            ++state_->active_handle_count;
             ++body->second;
+            acquired_ = true;
         }
+
+        /// Reports whether the lifetime token reserved both global budgets.
+        /// @return True after accounting succeeded; rejected temporary owners must not affect counters.
+        [[nodiscard]] bool acquired() const noexcept { return acquired_; }
+
+        /// Reports the bounded reason a candidate owner did not fit.
+        /// @return Stable low-cardinality reason suitable for creating a typed diagnostic.
+        [[nodiscard]] std::string_view rejection_reason() const noexcept { return rejection_reason_; }
 
         /// Prevents duplicate accounting owners from being copied without a matching counter increment.
         GraphPin(const GraphPin&) = delete;
@@ -2827,6 +2871,8 @@ private:
 
         /// Releases this public pin owner and removes the unique body charge after its last external owner.
         ~GraphPin() {
+            if (!acquired_)
+                return;
             std::lock_guard lock{state_->mutex};
             if (state_->active_handle_count > 0U)
                 --state_->active_handle_count;
@@ -2852,10 +2898,22 @@ private:
         const GlobalDfgLocalGraph* identity_{};
         /// Approximate graph byte charge removed when this is the final pin owner.
         std::size_t estimated_bytes_{};
+        /// True only when this owner incremented the shared lifetime counters.
+        bool acquired_{};
+        /// Stable reason retained only for a rejected, short-lived candidate.
+        std::string_view rejection_reason_;
     };
 
     /// Shared state allows outstanding public graph handles to release accounting after service destruction.
-    std::shared_ptr<State> state_{std::make_shared<State>()};
+    std::shared_ptr<State> state_;
+
+public:
+    /// Configures hard caps shared by every externally returned graph owner from this service.
+    /// @param maximum_handles Maximum simultaneous aliasing owner blocks; shared_ptr copies are not new owners.
+    /// @param maximum_unique_graph_bytes Maximum approximate bytes for all distinct externally pinned graph bodies.
+    explicit GlobalDfgExternalGraphPinAccounting(std::size_t maximum_handles,
+                                                std::size_t maximum_unique_graph_bytes)
+        : state_(std::make_shared<State>(maximum_handles, maximum_unique_graph_bytes)) {}
 };
 
 /// Signals that query facts became stale while a cold immutable body was loaded without the state lock.
@@ -2874,7 +2932,9 @@ public:
           maximum_value_flow_cursor_bytes_(options_.maximum_value_flow_cursor_bytes),
           maximum_slice_cursor_sessions_(options_.maximum_slice_cursor_sessions),
           maximum_slice_cursor_bytes_(options_.maximum_slice_cursor_bytes),
-          cursor_service_identity_(next_service_cursor_identity()) {
+          cursor_service_identity_(next_service_cursor_identity()),
+          external_graph_pin_accounting_(options_.maximum_external_graph_pin_handles,
+                                         options_.maximum_external_graph_pin_bytes) {
         // The directory callback is bound only after all constructor-owned catalogs are initialized. Reload facts
         // live in body-free metadata or the separately synchronized no-store input map, so body I/O can run unlocked.
         functions_.configure(
@@ -2887,6 +2947,8 @@ public:
     /// Builds and publishes one immutable local graph from the supplied Low P-code snapshot.
     /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
     /// @return Immutable graph handle or a typed input/build diagnostic.
+    /// @errors Returns resource_unavailable without publishing when the external graph-pin budget cannot reserve the
+    ///         caller-visible result handle.
     [[nodiscard]] Result<std::shared_ptr<const GlobalDfgLocalGraph>>
     build_function(const GlobalDfgFunctionInput& input) override {
         telemetry::Span span{"global_dfg.service.build_function", telemetry::current_operation_id(),
@@ -3030,6 +3092,17 @@ public:
                 return std::unexpected(persisted.error());
             }
         }
+        // Reserve the caller-visible owner before publishing so an exhausted external-pin budget cannot turn a
+        // successful mutation into an error response after the graph became visible.
+        auto exposed_graph_result = external_graph_pin_accounting_.try_retain(graph);
+        if (!exposed_graph_result) {
+            span.fail(exposed_graph_result.error(), "external_graph_pin_budget");
+            annotate_external_graph_pin_stats(span);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "external_graph_pin_budget",
+                                      exposed_graph_result.error());
+            return std::unexpected(exposed_graph_result.error());
+        }
+        auto exposed_graph = std::move(*exposed_graph_result);
         std::size_t invalidated_target_set_count = 0U;
         GlobalDfgFunctionGraphDirectory::CacheStats body_cache_stats;
         const std::array<GlobalDfgFunctionGraphDirectory::GraphHandle, 1U> primary_published_graph{graph};
@@ -3135,7 +3208,6 @@ public:
                        graph->calling_convention_profile
                            ? bounded_telemetry_label(graph->calling_convention_profile->id)
                            : "none");
-        auto exposed_graph = external_graph_pin_accounting_.retain(graph);
         annotate_external_graph_pin_stats(span);
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Function-local graph published",
@@ -3166,8 +3238,9 @@ public:
     /// Stages many immutable local graphs and rebuilds cross-function indexes once after atomic publication.
     /// @param inputs Function snapshots in any order; direct calls resolve against the complete published set.
     /// @return Immutable graph handles in input order, or an empty vector for an empty batch.
-    /// @errors Returns invalid_argument for duplicate function keys and the first graph validation/build error;
-    ///         no graph from the batch is visible if staging fails.
+    /// @errors Returns invalid_argument for duplicate function keys, the first graph validation/build error, or
+    ///         resource_unavailable when the external graph-pin budget cannot reserve every result handle; no graph
+    ///         from the batch is visible if staging or handle reservation fails.
     [[nodiscard]] Result<std::vector<std::shared_ptr<const GlobalDfgLocalGraph>>> build_functions(
         std::span<const GlobalDfgFunctionInput> inputs) override {
         telemetry::Span span{"global_dfg.service.build_functions", telemetry::current_operation_id(),
@@ -3329,6 +3402,24 @@ public:
             }
         }
 
+        // Reserve the complete public result before atomic publication; partial pin admission must never publish only
+        // some graphs and then return an error for a batch whose caller received no handles.
+        std::vector<GlobalDfgFunctionGraphDirectory::GraphHandle> returned_graphs;
+        returned_graphs.reserve(staged_graphs.size());
+        for (const auto& graph : staged_graphs) {
+            auto exposed = external_graph_pin_accounting_.try_retain(graph);
+            if (!exposed) {
+                span.fail(exposed.error(), "external_graph_pin_budget");
+                span.attribute("recode.global_dfg.external_graph_pin.reserved_batch_handles",
+                               static_cast<std::int64_t>(returned_graphs.size()));
+                annotate_external_graph_pin_stats(span);
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "external_graph_pin_budget",
+                                          exposed.error());
+                return std::unexpected(exposed.error());
+            }
+            returned_graphs.push_back(std::move(*exposed));
+        }
+
         std::size_t invalidated_target_set_count = 0U;
         {
             std::unique_lock lock{mutex_};
@@ -3364,8 +3455,7 @@ public:
             discard_orphaned_target_sets_locked();
             ++target_snapshot_version_;
         }
-        for (auto& graph : staged_graphs)
-            graph = external_graph_pin_accounting_.retain(std::move(graph));
+        staged_graphs = std::move(returned_graphs);
         span.attribute("recode.global_dfg.batch_graph_count", static_cast<std::int64_t>(staged_graphs.size()));
         span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
         span.attribute("recode.global_dfg.body_record_count",
@@ -3528,7 +3618,7 @@ public:
 
     /// Returns one immutable local graph by stable function identity.
     /// @param function Stable identity of the graph to find.
-    /// @return Immutable graph handle or a typed missing-resource diagnostic.
+    /// @return Immutable graph handle or a typed missing-resource/external-pin-budget diagnostic.
     [[nodiscard]] Result<std::shared_ptr<const GlobalDfgLocalGraph>>
     get_local_graph(const FunctionKey& function,
                     std::optional<std::uint64_t> expected_graph_version = {}) const override {
@@ -3541,7 +3631,15 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "get_local_graph", graph.error());
             return std::unexpected(graph.error());
         }
-        auto exposed_graph = external_graph_pin_accounting_.retain(*graph);
+        auto exposed_graph_result = external_graph_pin_accounting_.try_retain(*graph);
+        if (!exposed_graph_result) {
+            span.fail(exposed_graph_result.error(), "external_graph_pin_budget");
+            annotate_external_graph_pin_stats(span);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "external_graph_pin_budget",
+                                      exposed_graph_result.error());
+            return std::unexpected(exposed_graph_result.error());
+        }
+        auto exposed_graph = std::move(*exposed_graph_result);
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(exposed_graph->graph_version));
         const auto body_cache = functions_.cache_stats();
         span.attribute("recode.global_dfg.graph_body.resident_count",
@@ -3564,7 +3662,8 @@ public:
     /// @param expected_graph_version Optional inventory revision that must still be installed.
     /// @return Immutable graph access whose destruction returns one active slot to the lease budget.
     /// @errors Returns resource_unavailable for a missing graph or exhausted budget and invalid_argument for a stale
-    ///         graph revision. The compatibility get_local_graph API remains available without this lease limit.
+    ///         graph revision or exhausted external graph pin budget. Compatibility get_local_graph calls use the
+    ///         same external pin budgets but do not consume an explicit-lease permit.
     [[nodiscard]] Result<GlobalDfgLocalGraphLease>
     lease_local_graph(const FunctionKey& function,
                       std::optional<std::uint64_t> expected_graph_version = {}) const override {
@@ -3581,8 +3680,6 @@ public:
                                       acquired.error());
             return std::unexpected(acquired.error());
         }
-        auto graph = external_graph_pin_accounting_.retain(*acquired);
-
         auto permit = std::make_shared<GraphLeasePermit>(graph_lease_budget_);
         // User-configurable size_t limits can exceed signed OTEL integer range, so clamp only their telemetry view.
         const auto bounded_telemetry_count = [](std::size_t count) {
@@ -3602,6 +3699,16 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "lease_local_graph", error);
             return std::unexpected(std::move(error));
         }
+
+        auto graph_result = external_graph_pin_accounting_.try_retain(*acquired);
+        if (!graph_result) {
+            span.fail(graph_result.error(), "external_graph_pin_budget");
+            annotate_external_graph_pin_stats(span);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "external_graph_pin_budget",
+                                      graph_result.error());
+            return std::unexpected(graph_result.error());
+        }
+        auto graph = std::move(*graph_result);
 
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
         const auto body_cache = functions_.cache_stats();
@@ -3709,6 +3816,8 @@ public:
             bool retry_snapshot = false;
             bool body_unavailable = false;
             bool actual_body_byte_limit_exceeded = false;
+            bool external_pin_budget_exceeded = false;
+            std::optional<Error> external_pin_error;
             std::size_t acquired_body_bytes{};
             for (const auto& [key, graph_version] : function_revisions) {
                 // Immutable publication metadata passed preflight; verify the loaded estimate before exporting handles.
@@ -3729,7 +3838,13 @@ public:
                     break;
                 }
                 acquired_body_bytes += body_bytes;
-                graph_handles.push_back(external_graph_pin_accounting_.retain(*graph));
+                auto exposed = external_graph_pin_accounting_.try_retain(*graph);
+                if (!exposed) {
+                    external_pin_budget_exceeded = true;
+                    external_pin_error = exposed.error();
+                    break;
+                }
+                graph_handles.push_back(std::move(*exposed));
             }
             if (actual_body_byte_limit_exceeded) {
                 snapshot.incomplete_reason = "inventory_snapshot_body_byte_limit";
@@ -3746,6 +3861,14 @@ public:
                                               "recode.global_dfg.inventory_snapshot.maximum_body_bytes",
                                               bounded_telemetry_count(
                                                   options_.maximum_compatibility_snapshot_body_bytes)}});
+                break;
+            }
+            if (external_pin_budget_exceeded) {
+                snapshot.incomplete_reason = "inventory_snapshot_external_pin_limit";
+                span.attribute("recode.global_dfg.inventory_snapshot.external_pin_budget_exceeded", true);
+                if (external_pin_error)
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                              "inventory_snapshot_external_pin_budget", *external_pin_error);
                 break;
             }
             if (body_unavailable) {
@@ -18821,6 +18944,10 @@ private:
                        static_cast<std::int64_t>(std::min(stats.unique_graph_count, telemetry_limit)));
         span.attribute("recode.global_dfg.graph_body.external_pinned_bytes",
                        static_cast<std::int64_t>(std::min(stats.unique_graph_bytes, telemetry_limit)));
+        span.attribute("recode.global_dfg.graph_body.maximum_external_pin_handle_count",
+                       static_cast<std::int64_t>(std::min(stats.maximum_handle_count, telemetry_limit)));
+        span.attribute("recode.global_dfg.graph_body.maximum_external_pinned_bytes",
+                       static_cast<std::int64_t>(std::min(stats.maximum_unique_graph_bytes, telemetry_limit)));
     }
 
     /// Serializes multi-step publication and replacement operations before they acquire the graph-state lock.

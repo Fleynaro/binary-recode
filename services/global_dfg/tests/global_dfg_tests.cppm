@@ -1807,6 +1807,120 @@ TEST(GlobalDfgServiceBodyResidency, InventorySnapshotReloadIsUnlockedAndExternal
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies compatibility handles and snapshots stop pinning bodies at the shared owner-count budget.
+/// A rejected graph lookup must not increment accounting, and the first handle's release must immediately make one
+/// owner slot available again without changing the installed function catalog.
+TEST(GlobalDfgServiceBodyResidency, ExternalGraphHandleBudgetRejectsUntilRelease) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDfgServiceOptions options;
+    options.maximum_external_graph_pin_handles = 1U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t entry = 0x82480U;
+    const auto input = function_input(
+        "external_pin_budget_function", "ram", entry,
+        {one_operation_instruction("external_pin_budget_function", "ram", entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    {
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    auto first_handle = service.get_local_graph(input.function.key);
+    ASSERT_TRUE(first_handle) << first_handle.error().message;
+    const auto rejected_handle = service.get_local_graph(input.function.key);
+    ASSERT_FALSE(rejected_handle);
+    EXPECT_EQ(rejected_handle.error().code, DiagnosticCode::resource_unavailable);
+
+    const auto rejected_snapshot = service.get_function_inventory_snapshot();
+    EXPECT_FALSE(rejected_snapshot.complete);
+    EXPECT_EQ(rejected_snapshot.incomplete_reason, "inventory_snapshot_external_pin_limit");
+    EXPECT_TRUE(rejected_snapshot.functions.empty())
+        << "A compatibility inventory must not return a partial prefix when its shared pin budget is full.";
+
+    first_handle->reset();
+    const auto released_slot_handle = service.get_local_graph(input.function.key);
+    ASSERT_TRUE(released_slot_handle) << released_slot_handle.error().message;
+    const auto current_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(current_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.get_local_graph" && span.outcome == "error" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* count = std::get_if<std::int64_t>(&field.value);
+                   return field.key == "recode.global_dfg.graph_body.maximum_external_pin_handle_count" && count &&
+                          *count == 1;
+               });
+    })) << "The rejected lookup span must expose the configured service-wide owner cap.";
+}
+
+/// Verifies an output graph exceeding the global pin-byte limit is rejected before it becomes publicly installed.
+/// This keeps the build contract atomic: callers never receive an error after the service has already published the
+/// body whose returned owner could not be accounted.
+TEST(GlobalDfgServiceBodyResidency, ExternalGraphByteBudgetRejectsBuildBeforePublication) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDfgServiceOptions options;
+    options.maximum_external_graph_pin_bytes = 1U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t entry = 0x824a0U;
+    const auto input = function_input(
+        "external_pin_byte_budget_function", "ram", entry,
+        {one_operation_instruction("external_pin_byte_budget_function", "ram", entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+
+    const auto build = service.build_function(input);
+    ASSERT_FALSE(build);
+    EXPECT_EQ(build.error().code, DiagnosticCode::resource_unavailable);
+    const auto lookup = service.get_local_graph(input.function.key);
+    EXPECT_FALSE(lookup);
+    EXPECT_EQ(lookup.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_NE(lookup.error().message, build.error().message)
+        << "The failed body build must leave no installed graph for a later lookup.";
+
+    const auto current_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(current_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.build_function" && span.outcome == "error" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.error.stage" &&
+                          std::get_if<std::string>(&field.value) &&
+                          *std::get_if<std::string>(&field.value) == "external_graph_pin_budget";
+               });
+    })) << "The build span must identify external-pin admission as the rejection stage.";
+}
+
+/// Verifies a batch that cannot reserve all returned graph pins publishes neither graph and leaks no partial pins.
+/// The first staged result fits the one-owner budget, but admission of the second must fail before atomic publication;
+/// releasing the reservation prefix must leave both keys absent and allow later graph requests to reach that absence.
+TEST(GlobalDfgServiceBodyResidency, ExternalGraphHandleBudgetRejectsBatchBeforePublication) {
+    GlobalDfgServiceOptions options;
+    options.maximum_external_graph_pin_handles = 1U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t first_entry = 0x824c0U;
+    constexpr std::uint64_t second_entry = 0x824d0U;
+    const auto first_input = function_input(
+        "external_pin_batch_first", "ram", first_entry,
+        {one_operation_instruction("external_pin_batch_first", "ram", first_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto second_input = function_input(
+        "external_pin_batch_second", "ram", second_entry,
+        {one_operation_instruction("external_pin_batch_second", "ram", second_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const std::array inputs{first_input, second_input};
+
+    const auto publication = service.build_functions(inputs);
+    ASSERT_FALSE(publication);
+    EXPECT_EQ(publication.error().code, DiagnosticCode::resource_unavailable);
+    const auto first_lookup = service.get_local_graph(first_input.function.key);
+    const auto second_lookup = service.get_local_graph(second_input.function.key);
+    ASSERT_FALSE(first_lookup);
+    ASSERT_FALSE(second_lookup);
+    EXPECT_NE(first_lookup.error().message, publication.error().message)
+        << "The failed reservation prefix must be released instead of consuming the sole external owner slot.";
+    EXPECT_NE(second_lookup.error().message, publication.error().message)
+        << "The later graph in the rejected batch must remain absent from the function catalog.";
+}
+
 /// Verifies ABI argument filtering reads a cold target's copied catalog facts instead of reloading its graph body.
 /// A pinned caller and zero-byte cache isolate the target lookup; a register excluded by the target profile must
 /// remain explicitly unresolved while the body store receives no read request.

@@ -115,7 +115,8 @@ revision is returned afterward.
 - `GlobalDfgInventory.BoundedGraphLeasesReleaseOnMoveAndDestruction` verifies that move-only explicit graph leases
   consume one configured permit until destruction, that zero disables them, and that exhaustion is visible in
   bounded telemetry. The permit count limits explicit lease owners only; service-owned graph bodies are independently
-  bounded by the byte-budgeted LRU, while compatibility handles can pin their bodies beyond that budget.
+  bounded by the byte-budgeted LRU. Public graph owners also share hard handle-count and unique-body-byte limits across
+  compatibility, build-result, inventory-snapshot, and lease APIs.
 - `GlobalDfgServiceBodyResidency.BodyFreeCallSiteQueriesAndUpdatesDoNotReloadEvictedOwners` blocks a cold
   `resolve_value_at` reload and verifies `resolve_call_input` and `resolve_call_output` join it without holding the
   service state lock; call-site snapshots, target lookup, address-based target updates, metadata inventory, and another
@@ -153,6 +154,14 @@ revision is returned afterward.
   reload while concurrently publishing another function. It verifies publication proceeds without the service lock,
   the compatibility snapshot retries into one coherent revision, and its span reports active exported pin owners and
   deduplicated pinned graph bytes; releasing the snapshot then reduces those counters.
+- `GlobalDfgServiceBodyResidency.ExternalGraphHandleBudgetRejectsUntilRelease` configures one external owner slot,
+  checks a second compatibility handle and a full inventory snapshot are rejected without exposing extra bodies, and
+  verifies releasing the first handle makes the slot available again.
+- `GlobalDfgServiceBodyResidency.ExternalGraphByteBudgetRejectsBuildBeforePublication` sets the body-pin byte cap below
+  one graph's estimate and verifies the build returns `resource_unavailable` before publishing the graph.
+- `GlobalDfgServiceBodyResidency.ExternalGraphHandleBudgetRejectsBatchBeforePublication` lets one staged result fit a
+  one-owner cap, then verifies failure to reserve the next result releases the reservation prefix and publishes
+  neither function.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing
