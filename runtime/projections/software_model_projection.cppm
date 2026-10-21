@@ -1302,26 +1302,19 @@ public:
             log_listing_query_failure("instructions", query.error());
             query_succeeded = false;
         } else {
-            std::size_t offset{};
-            while (true) {
-                auto page = (*query)->page(offset, core::contracts::maximum_listing_query_page_size,
-                                           core::contracts::ListingQueryDirection::forward, {},
-                                           core::contracts::QueryAccessPattern::sequential_scan);
-                if (!page) {
-                    log_listing_query_failure("instructions", page.error());
-                    query_succeeded = false;
-                    break;
-                }
-                // Refresh rebuilds the complete compatibility vector once, so its traversal must not fill or promote
-                // the interactive listing LRU and displace scope groups needed by visible Listing pages.
-                for (auto& record : page->records) {
+            // A one-pass storage scan loads each dense scope once while this canonical compatibility vector is built.
+            const auto scanned = (*query)->for_each_candidate(
+                [&selected](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
                     auto& current = selected[record.instruction.key.address];
+                    // The chunk publication sequence decides whether a candidate supersedes a legacy row or an older
+                    // alternative at the same address.
                     if (record.publication_sequence >= current.first)
                         current = {record.publication_sequence, std::move(record.instruction)};
-                }
-                offset += page->records.size();
-                if (!page->has_more || page->records.empty())
-                    break;
+                    return {};
+                });
+            if (!scanned) {
+                log_listing_query_failure("instructions", scanned.error());
+                query_succeeded = false;
             }
         }
         std::vector<core::Instruction> result;

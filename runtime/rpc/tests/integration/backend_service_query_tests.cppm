@@ -515,20 +515,19 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
 }
 
-/// Verifies dense Listing rows come from the authoritative instruction-candidate chunks when model snapshots lag.
+/// Verifies the project snapshot materializes dense chunk-backed instructions and Listing reads do not rescan them.
 TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromChunkCandidates) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto image = image_id();
-    const auto first_candidate_page = service().handle(
-        "listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
-                                         {"limit", std::int64_t{1}}}));
+    recode::observability::telemetry::SpanCaptureScope captured_listing_info;
     const auto info = service().handle("listing/info", object({{"imageId", image}}));
     ASSERT_GT(info.at("entryCount").integer(), 500)
-        << "dense full-fixture instruction rows were lost from the materialized Listing; active chunk candidates: "
-        << first_candidate_page.at("totalCount").integer();
-    EXPECT_EQ(info.at("instructionCoverage").string(), "partial");
-    EXPECT_TRUE(info.at("instructionCandidateCountKnown").boolean());
-    EXPECT_GT(info.at("indexedCandidateCount").integer(), 0);
+        << "dense full-fixture instruction rows were lost from the materialized Listing";
+    EXPECT_EQ(info.find("instructionCoverage"), nullptr);
+    const auto listing_scan_count = std::ranges::count_if(captured_listing_info.spans(), [](const auto& span) {
+        return span.name == "rpc.listing.candidate_materialize";
+    });
+    EXPECT_EQ(listing_scan_count, 0) << "Listing metadata must not launch an incremental candidate scan";
 
     bool found_instruction = false;
     const auto entry_count = info.at("entryCount").integer();

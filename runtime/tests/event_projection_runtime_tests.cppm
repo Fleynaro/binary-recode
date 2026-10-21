@@ -531,6 +531,67 @@ TEST(RuntimeInfrastructureTest, CommittedFunctionFactsPersistAndReplayWithoutTra
     assert_facts(*replayed_function_rows);
 }
 
+/// Verifies a dense compatibility snapshot decodes one large chunk scope once instead of rereading it per page.
+TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) {
+    const auto directory = temporary_project_path("listing-compatibility-single-scan");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"listing-compatibility-single-scan-project"};
+    const core::CorrelationId correlation{"listing-compatibility-single-scan-correlation"};
+    constexpr std::size_t instruction_count{600U};
+    constexpr std::uint64_t first_address{0x140001000ULL};
+    constexpr std::uint64_t scope_start =
+        first_address - first_address % recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr std::uint64_t scope_end =
+        scope_start + recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    std::vector<core::Instruction> instructions;
+    instructions.reserve(instruction_count);
+    for (std::size_t index{}; index < instruction_count; ++index) {
+        core::Instruction instruction;
+        instruction.key = core::InstructionKey{
+            core::EntityId{"listing-scan-instruction-" + std::to_string(index)},
+            {core::AddressSpaceId{"ram"}, first_address + index}};
+        instruction.length = 1U;
+        instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.mnemonic = "nop";
+        instruction.assembly = "nop";
+        instruction.provenance = "sleigh";
+        instructions.push_back(std::move(instruction));
+    }
+    const recode::runtime::storage::listing::InstructionChunkHeader header{
+        core::AddressSpaceId{"ram"}, "primary-image", scope_start, scope_end, "sleigh", "primary-binary",
+        std::string(64U, 'a'), "decoder-scan-v1-" + std::string(64U, 'b')};
+    auto draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, header, instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*draft, 1U}));
+
+    std::vector<core::Instruction> materialized;
+    std::size_t chunk_deserializations{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        materialized = projection->instructions();
+        chunk_deserializations = static_cast<std::size_t>(std::ranges::count_if(
+            captured_spans.spans(), [](const auto& span) {
+                return span.name == "storage.instruction_chunk.deserialize";
+            }));
+    }
+    EXPECT_EQ(materialized.size(), instruction_count);
+    // Six hundred rows cross the positional page limit, but the full scan must decode their shared scope only once.
+    EXPECT_EQ(chunk_deserializations, 1U);
+}
+
 /// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
 TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentlyAndReplays) {
     const auto directory = temporary_project_path("listing-chunk-event-replay");
