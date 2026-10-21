@@ -549,11 +549,16 @@ construction in focused tests. Create one service per analysis/project state and
 decoder/provider supplies them.
 
 ```cpp
+import recode.service.global_dfg.function_body_store;
+
 using namespace recode::core::contracts;
 using recode::services::global_dfg::make_global_dfg_service;
+using recode::services::global_dfg::FileGlobalDfgFunctionBodyStore;
 
 GlobalDfgServiceOptions options;
 options.default_calling_convention_profile = resolved_abi_profile; // optional
+// body_repository_path is supplied by the owning project/session configuration.
+options.function_body_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(body_repository_path); // optional
 auto service = make_global_dfg_service(options);
 
 // input_a and input_b contain function identities, decoded instruction flow,
@@ -596,6 +601,14 @@ typed error formatting, and validation that the selected operation/call site is 
 should pin `expected_graph_version` and `expected_target_snapshot_version` when they require a reproducible query
 against a previously observed snapshot. Most query methods return `Result<T>` for invalid/missing identities, while
 traversal methods return their bounded result directly with `incomplete` and `incomplete_reason`.
+
+When a function-body store is configured, `build_function` and `build_functions` encode the resolved canonical input,
+including its digest-only source-byte manifest, and persist it before publishing that graph revision. A failed record
+write fails publication so the service never exposes a graph that it cannot later reconstruct from the configured
+repository. `load_portable_snapshot` rebuilds the graphs and idempotently writes the same revision records. The
+service-level locator directory is metadata only at this stage: all graph bodies remain resident, query APIs do not
+yet reload evicted bodies, and old records are retained because a shared repository may be used by another service
+instance. Repository-wide record collection and bounded graph residency are follow-up work.
 
 ### Service API reference
 

@@ -50,13 +50,15 @@ or by whole-program consumers.
   consumes Global DFG to recover simple class-like layouts; this is not part of the production service API.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
 - [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
- portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers. It
-  also exposes checksummed, canonical per-function input encode/decode helpers so a future body repository can
-  reload one body without parsing a whole-program snapshot.
+  portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers. It
+  also exposes checksummed, canonical per-function input encode/decode helpers for independently stored graph bodies.
 - [src/global_dfg_function_body_store.cppm](src/global_dfg_function_body_store.cppm) implements the injected
   filesystem artifact capability for immutable per-function records, with bounded I/O, idempotent publication,
-  conflict detection, and repository lifecycle spans. The service has not yet switched its installed graph catalog to
-  this backing store; that eviction/reload integration remains an open P2 gate.
+  conflict detection, and repository lifecycle spans. When `GlobalDfgServiceOptions::function_body_store` is set,
+  graph publication persists the checksummed canonical input before exposing a revision and tracks its opaque locator;
+  portable reload writes/reuses the same records. The service still retains every installed graph and does not yet
+  reload an evicted graph on query. Old immutable records are deliberately not deleted by an individual service
+  instance because another service may share the repository; repository-wide garbage collection remains open.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.

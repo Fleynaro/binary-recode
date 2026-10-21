@@ -226,6 +226,19 @@ private:
            std::to_string(function.entry.offset);
 }
 
+/// Derives a stable opaque locator for one function revision without embedding entity names in repository paths.
+/// @param function Stable function key whose body is persisted.
+/// @param body_revision Exact graph revision encoded in the standalone input record.
+/// @return Lowercase SHA-256 locator accepted by the bounded body-store contract.
+[[nodiscard]] std::string function_body_record_locator(const FunctionKey& function, std::uint64_t body_revision) {
+    std::string identity_material{"global-dfg-function-body-record-locator.v1"};
+    append_machine_data_identity_component(identity_material, function.entity.value());
+    append_machine_data_identity_component(identity_material, function.entry.space.name());
+    append_machine_data_identity_integer(identity_material, function.entry.offset);
+    append_machine_data_identity_integer(identity_material, body_revision);
+    return hypothesis_digest_hex(identity_material);
+}
+
 /// Produces an address-only lookup key for direct call targets without scanning installed functions.
 /// @param space Code address-space name carried by the caller's machine snapshot.
 /// @param offset Constant direct-target address bits from the raw Low P-code operand.
@@ -1974,6 +1987,7 @@ public:
             return std::unexpected(built.error());
         }
         auto graph = std::make_shared<const GlobalDfgLocalGraph>(std::move(*built));
+        revision_input.source_body_manifest = graph->source_body_manifest;
         std::vector<GlobalDfgFunctionInput> revised_dependent_inputs;
         std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> revised_dependent_graphs;
         std::size_t no_return_dependent_terminal_edge_count{};
@@ -1997,9 +2011,36 @@ public:
                 dependent_graph->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
                     return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
                 }));
+            dependent_input.source_body_manifest = dependent_graph->source_body_manifest;
             revised_dependent_inputs.push_back(std::move(dependent_input));
             revised_dependent_graphs.push_back(
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
+        }
+        std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
+                                             const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
+            auto locator = persist_function_body_record(staged_input, staged_graph);
+            if (!locator)
+                return std::unexpected(locator.error());
+            if (*locator)
+                body_records_to_publish.insert_or_assign(function_key(staged_graph.function), **locator);
+            return {};
+        };
+        if (const auto persisted = persist_staged_body(revision_input, *graph); !persisted) {
+            span.fail(persisted.error(), "body_record_persist");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "body_record_persist",
+                                      persisted.error());
+            return std::unexpected(persisted.error());
+        }
+        for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            if (const auto persisted = persist_staged_body(revised_dependent_inputs[index],
+                                                           *revised_dependent_graphs[index]);
+                !persisted) {
+                span.fail(persisted.error(), "dependent_body_record_persist");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "dependent_body_record_persist", persisted.error());
+                return std::unexpected(persisted.error());
+            }
         }
         std::size_t invalidated_target_set_count = 0U;
         {
@@ -2009,12 +2050,14 @@ public:
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(function_key(graph->function));
             invalidate_replaced_analysis_targets_locked(function_key(graph->function));
             replace_returnability_summary_locked(previous_fact, replacement_fact);
+            publish_body_record_locator_locked(function_key(graph->function), body_records_to_publish);
             functions_.insert_or_assign(function_key(graph->function), graph);
             source_inputs_.insert_or_assign(function_key(graph->function), revision_input);
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
+                publish_body_record_locator_locked(dependent_key, body_records_to_publish);
                 functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
                 source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
             }
@@ -2022,6 +2065,9 @@ public:
             rebuild_reverse_callers_locked();
             ++target_snapshot_version_;
         }
+        span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
+        span.attribute("recode.global_dfg.body_record_count",
+                       static_cast<std::int64_t>(body_records_to_publish.size()));
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
         span.attribute("recode.global_dfg.function_operation_count",
                        static_cast<std::int64_t>(graph->operations.size()));
@@ -2158,6 +2204,7 @@ public:
                 return std::unexpected(built.error());
             }
             accumulate_transfer_edge_counts(*built);
+            revision_input.source_body_manifest = built->source_body_manifest;
             staged_inputs.push_back(std::move(revision_input));
             staged_graphs.push_back(std::make_shared<const GlobalDfgLocalGraph>(std::move(*built)));
         }
@@ -2178,9 +2225,40 @@ public:
                 return std::unexpected(dependent_graph.error());
             }
             accumulate_transfer_edge_counts(*dependent_graph);
+            dependent_input.source_body_manifest = dependent_graph->source_body_manifest;
             revised_dependent_inputs.push_back(std::move(dependent_input));
             revised_dependent_graphs.push_back(
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
+        }
+
+        std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
+                                             const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
+            auto locator = persist_function_body_record(staged_input, staged_graph);
+            if (!locator)
+                return std::unexpected(locator.error());
+            if (*locator)
+                body_records_to_publish.insert_or_assign(function_key(staged_graph.function), **locator);
+            return {};
+        };
+        for (std::size_t index = 0U; index < staged_graphs.size(); ++index) {
+            if (const auto persisted = persist_staged_body(staged_inputs[index], *staged_graphs[index]);
+                !persisted) {
+                span.fail(persisted.error(), "body_record_persist");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "body_record_persist",
+                                          persisted.error());
+                return std::unexpected(persisted.error());
+            }
+        }
+        for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            if (const auto persisted = persist_staged_body(revised_dependent_inputs[index],
+                                                           *revised_dependent_graphs[index]);
+                !persisted) {
+                span.fail(persisted.error(), "dependent_body_record_persist");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "dependent_body_record_persist", persisted.error());
+                return std::unexpected(persisted.error());
+            }
         }
 
         std::size_t invalidated_target_set_count = 0U;
@@ -2192,6 +2270,7 @@ public:
                 const auto key = function_key(staged_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(key);
                 invalidate_replaced_analysis_targets_locked(key);
+                publish_body_record_locator_locked(key, body_records_to_publish);
                 functions_.insert_or_assign(key, staged_graphs[index]);
                 source_inputs_.insert_or_assign(key, std::move(staged_inputs[index]));
             }
@@ -2199,6 +2278,7 @@ public:
                 const auto key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(key);
                 invalidate_replaced_analysis_targets_locked(key);
+                publish_body_record_locator_locked(key, body_records_to_publish);
                 functions_.insert_or_assign(key, revised_dependent_graphs[index]);
                 source_inputs_.insert_or_assign(key, std::move(revised_dependent_inputs[index]));
             }
@@ -2207,8 +2287,10 @@ public:
             rebuild_reverse_callers_locked();
             ++target_snapshot_version_;
         }
-
         span.attribute("recode.global_dfg.batch_graph_count", static_cast<std::int64_t>(staged_graphs.size()));
+        span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
+        span.attribute("recode.global_dfg.body_record_count",
+                       static_cast<std::int64_t>(body_records_to_publish.size()));
         span.attribute("recode.global_dfg.invalidated_call_target_set_count",
                        static_cast<std::int64_t>(invalidated_target_set_count));
         span.attribute("recode.global_dfg.no_return_dependent_graph_count",
@@ -2294,9 +2376,25 @@ public:
                                           dependent_graph.error());
                 return std::unexpected(dependent_graph.error());
             }
+            dependent_input.source_body_manifest = dependent_graph->source_body_manifest;
             revised_dependent_inputs.push_back(std::move(dependent_input));
             revised_dependent_graphs.push_back(
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
+        }
+
+        std::map<std::string, std::string, std::less<>> body_records_to_publish;
+        for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
+            auto locator = persist_function_body_record(revised_dependent_inputs[index],
+                                                        *revised_dependent_graphs[index]);
+            if (!locator) {
+                span.fail(locator.error(), "dependent_body_record_persist");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "dependent_body_record_persist", locator.error());
+                return std::unexpected(locator.error());
+            }
+            if (*locator)
+                body_records_to_publish.insert_or_assign(
+                    function_key(revised_dependent_graphs[index]->function), **locator);
         }
 
         std::size_t invalidated_target_set_count{};
@@ -2305,12 +2403,14 @@ public:
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(owner_key);
             invalidate_replaced_analysis_targets_locked(owner_key);
             replace_returnability_summary_locked(previous_fact, std::nullopt);
+            function_body_record_locators_.erase(owner_key);
             functions_.erase(owner_key);
             source_inputs_.erase(owner_key);
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
+                publish_body_record_locator_locked(dependent_key, body_records_to_publish);
                 functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
                 source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
             }
@@ -2318,6 +2418,9 @@ public:
             rebuild_reverse_callers_locked();
             ++target_snapshot_version_;
         }
+        span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
+        span.attribute("recode.global_dfg.body_record_count",
+                       static_cast<std::int64_t>(body_records_to_publish.size()));
         span.attribute("recode.global_dfg.no_return_dependent_graph_count",
                        static_cast<std::int64_t>(revised_dependent_graphs.size()));
         span.attribute("recode.global_dfg.invalidated_call_target_set_count",
@@ -3392,7 +3495,9 @@ public:
             std::shared_lock lock{mutex_};
             previous_target_snapshot = target_snapshot_version_;
         }
-        GlobalDataFlowService staged{GlobalDfgServiceOptions{snapshot->default_calling_convention_profile}};
+        auto staged_options = options_;
+        staged_options.default_calling_convention_profile = snapshot->default_calling_convention_profile;
+        GlobalDataFlowService staged{std::move(staged_options)};
         staged.next_graph_version_.store(first_graph_revision, std::memory_order_relaxed);
         const auto rebuilt_graphs = staged.build_functions(snapshot->functions);
         if (!rebuilt_graphs) {
@@ -3454,6 +3559,7 @@ public:
         const auto previous_machine_data_version = machine_data_snapshot_version_;
         functions_.swap(staged.functions_);
         source_inputs_.swap(staged.source_inputs_);
+        function_body_record_locators_.swap(staged.function_body_record_locators_);
         no_return_entry_summaries_.swap(staged.no_return_entry_summaries_);
         known_no_return_entry_keys_.swap(staged.known_no_return_entry_keys_);
         target_sets_.swap(staged.target_sets_);
@@ -3497,6 +3603,9 @@ public:
                        static_cast<std::int64_t>(target_snapshot_version_));
         span.attribute("recode.global_dfg.machine_data_snapshot_version",
                        static_cast<std::int64_t>(machine_data_snapshot_version_));
+        span.attribute("recode.global_dfg.body_record_count",
+                       static_cast<std::int64_t>(function_body_record_locators_.size()));
+        lock.unlock();
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Portable service snapshot published",
                        std::array{telemetry::Field{"recode.global_dfg.function_count",
@@ -6448,6 +6557,42 @@ private:
             if (proves_no_return(summary))
                 known_no_return_entry_keys_.insert(key);
         }
+    }
+
+    /// Persists the exact canonical input needed to reconstruct one staged graph revision.
+    /// @param input Resolved function snapshot that produced the graph, including its effective ABI profile.
+    /// @param graph Immutable staged graph whose service revision and byte manifest must match the record.
+    /// @return The opaque record locator, or an empty optional when no body store is configured.
+    /// @errors Returns the codec or store diagnostic; callers must not publish the graph after a persistence failure.
+    [[nodiscard]] Result<std::optional<std::string>> persist_function_body_record(
+        const GlobalDfgFunctionInput& input, const GlobalDfgLocalGraph& graph) const {
+        if (!options_.function_body_store)
+            return std::optional<std::string>{};
+
+        auto record_input = input;
+        record_input.body_revision = graph.graph_version;
+        record_input.source_body_manifest = graph.source_body_manifest;
+        auto encoded_record = encode_global_dfg_function_input(record_input);
+        if (!encoded_record)
+            return std::unexpected(encoded_record.error());
+
+        const auto locator = function_body_record_locator(graph.function, graph.graph_version);
+        const auto stored = options_.function_body_store->write_function_body_record(locator, *encoded_record);
+        if (!stored)
+            return std::unexpected(stored.error());
+        return std::optional<std::string>{locator};
+    }
+
+    /// Replaces one function's latest body locator while the graph-state mutex is held.
+    /// @param function_identity Canonical service key owning the newly published graph.
+    /// @param staged_locators Opaque locators prepared before the graph publication lock was acquired.
+    /// @return No value; leaves the locator directory unchanged when persistence is disabled.
+    void publish_body_record_locator_locked(
+        std::string_view function_identity, const std::map<std::string, std::string, std::less<>>& staged_locators) {
+        const auto staged = staged_locators.find(function_identity);
+        if (staged == staged_locators.end())
+            return;
+        function_body_record_locators_.insert_or_assign(std::string{function_identity}, staged->second);
     }
 
     /// Reserves a globally unique graph revision no lower than the caller's source body revision.
@@ -16180,6 +16325,8 @@ private:
     std::map<std::string, std::shared_ptr<const GlobalDfgLocalGraph>> functions_;
     /// Original inputs retained so snapshots can rebuild graphs without serializing derived IDs or pointers.
     std::map<std::string, GlobalDfgFunctionInput> source_inputs_;
+    /// Opaque locators for persisted canonical inputs, independent from the currently resident graph ownership map.
+    std::map<std::string, std::string, std::less<>> function_body_record_locators_;
     /// Alias-safe no-return counts keyed by address, so one graph update does not rescan the program catalog.
     std::unordered_map<std::string, FunctionEntryReturnabilitySummary> no_return_entry_summaries_;
     /// Exact entry keys whose installed aliases all promise no normal return.

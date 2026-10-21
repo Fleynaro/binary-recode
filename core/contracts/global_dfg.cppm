@@ -300,6 +300,11 @@ public:
 struct GlobalDfgServiceOptions final {
     /// Default resolved ABI profile applied only to functions without a per-function profile.
     std::optional<recode::core::AbiCallingConventionProfile> default_calling_convention_profile;
+    /// Optional independent storage for canonical function inputs retained as a reload source for each graph revision.
+    /// When supplied, publication persists the input before exposing the graph and keeps only its opaque locator in
+    /// the body-record directory. The current compatibility graph catalog still retains graph bodies; eviction is a
+    /// separate residency step.
+    std::shared_ptr<IGlobalDfgFunctionBodyStore> function_body_store;
     /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers are not counted.
     /// Zero disables explicit graph-body leases without affecting get_local_graph.
     std::size_t maximum_active_graph_leases{128U};

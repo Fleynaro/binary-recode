@@ -10,6 +10,10 @@ source-input record can reload one graph revision and source-byte manifest witho
 instruction bytes, and rejects checksum corruption before rebuilding.
 `GlobalDfgBodyStore.PersistsImmutableBoundedRecords` verifies filesystem persistence across store instances,
 idempotent writes, locator conflict rejection, path-safe locators, idempotent erasure, and bounded repository spans.
+`GlobalDfgServiceBodyStore.PersistsPublishedRevisionsAndReloadsCanonicalInputs` verifies service publication stores
+the exact graph revision before exposure, portable reload reuses its record, replacements get new immutable records,
+storage failure prevents publication, and removal from one service leaves artifacts available to other repository
+consumers. Service-level body eviction and repository-wide stale-record collection remain unimplemented.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.

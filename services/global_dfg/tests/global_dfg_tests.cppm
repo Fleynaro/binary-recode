@@ -91,6 +91,138 @@ TEST(GlobalDfgBodyStore, PersistsImmutableBoundedRecords) {
     })) << "Repository reloads should be visible without logging locator or body contents.";
 }
 
+/// Verifies service publication persists the exact revision before exposing its graph and reload reuses that record.
+/// The final replacement/removal checks also document that immutable records remain available to another service
+/// instance sharing the repository; stale-record reclamation requires a repository-wide ownership protocol.
+TEST(GlobalDfgServiceBodyStore, PersistsPublishedRevisionsAndReloadsCanonicalInputs) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-service-body-store-test-" + sequence);
+    auto body_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = body_store;
+
+    /// Builds a byte-annotated one-operation body whose register source can distinguish successive revisions.
+    /// @param entry Function entry shared by all revisions under test.
+    /// @param source_register Register offset read by the sole COPY operation.
+    /// @return Canonical Low P-code fixture with enough machine-byte provenance to verify the stored manifest.
+    const auto make_input = [](std::uint64_t entry, std::uint64_t source_register) {
+        auto instruction = one_operation_instruction(
+            "service_body_store_fixture", "ram", entry,
+            operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                      {storage("register", source_register, 8U)}));
+        instruction.architecture = "x86_64-body-store-service-test";
+        instruction.length = 2U;
+        instruction.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+        return function_input("service_body_store_fixture", "ram", entry, {std::move(instruction)});
+    };
+
+    /// Counts immutable record files under the test-owned temporary repository and surfaces iterator failures.
+    /// @return Number of `.gdfbody` files currently present in the dedicated test directory.
+    const auto count_records = [&]() {
+        std::error_code iteration_error;
+        std::size_t count{};
+        for (std::filesystem::directory_iterator item{root, iteration_error}, end;
+             !iteration_error && item != end; item.increment(iteration_error)) {
+            if (item->path().extension() == ".gdfbody")
+                ++count;
+        }
+        EXPECT_FALSE(iteration_error) << iteration_error.message();
+        return count;
+    };
+
+    auto input = make_input(0x81900U, 0x00U);
+    GlobalDataFlowService service{options};
+    const auto first_graph = service.build_function(input);
+    ASSERT_TRUE(first_graph) << (first_graph ? std::string{} : first_graph.error().message);
+    ASSERT_EQ(count_records(), 1U);
+
+    /// Reads and validates the sole immutable artifact using the production decoder rather than inspecting JSON text.
+    /// @return Decoded canonical input record whose identity and graph revision match the published graph.
+    const auto read_only_record = [&]() {
+        std::error_code iteration_error;
+        std::filesystem::directory_iterator item{root, iteration_error}, end;
+        EXPECT_FALSE(iteration_error) << iteration_error.message();
+        EXPECT_NE(item, end);
+        if (iteration_error || item == end)
+            return Result<GlobalDfgFunctionInput>{std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable, "Stored body record is missing", "Inspect the test repository."))};
+        const auto locator = item->path().stem().string();
+        const auto encoded = body_store->read_function_body_record(locator);
+        EXPECT_TRUE(encoded) << (encoded ? std::string{} : encoded.error().message);
+        if (!encoded)
+            return Result<GlobalDfgFunctionInput>{std::unexpected(encoded.error())};
+        EXPECT_EQ(encoded->find("\"bytes\":"), std::string::npos)
+            << "Persisted source provenance must not retain raw decoder bytes.";
+        return decode_global_dfg_function_input(*encoded);
+    };
+
+    const auto stored_first = read_only_record();
+    ASSERT_TRUE(stored_first) << (stored_first ? std::string{} : stored_first.error().message);
+    EXPECT_EQ(stored_first->function.key.entity.value(), input.function.key.entity.value());
+    EXPECT_EQ(stored_first->body_revision, (*first_graph)->graph_version);
+    EXPECT_EQ(stored_first->source_body_manifest, (*first_graph)->source_body_manifest);
+
+    const auto portable_snapshot = service.save_portable_snapshot();
+    ASSERT_TRUE(portable_snapshot) << (portable_snapshot ? std::string{} : portable_snapshot.error().message);
+    GlobalDataFlowService restored_service{options};
+    const auto loaded = restored_service.load_portable_snapshot(*portable_snapshot);
+    ASSERT_TRUE(loaded) << (loaded ? std::string{} : loaded.error().message);
+    const auto restored_graph = restored_service.get_local_graph((*first_graph)->function);
+    ASSERT_TRUE(restored_graph) << (restored_graph ? std::string{} : restored_graph.error().message);
+    EXPECT_EQ((*restored_graph)->graph_version, (*first_graph)->graph_version);
+    EXPECT_EQ(count_records(), 1U)
+        << "Loading the same revision should reuse its immutable locator instead of duplicating the record.";
+
+    const auto second_input = make_input(0x81900U, 0x08U);
+    const auto second_graph = service.build_function(second_input);
+    ASSERT_TRUE(second_graph) << (second_graph ? std::string{} : second_graph.error().message);
+    EXPECT_GT((*second_graph)->graph_version, (*first_graph)->graph_version);
+    EXPECT_EQ(count_records(), 2U)
+        << "Replacing one service revision must not delete an older artifact still readable through a shared store.";
+
+    const auto removed = service.remove_function((*second_graph)->function);
+    ASSERT_TRUE(removed) << (removed ? std::string{} : removed.error().message);
+    EXPECT_FALSE(service.get_local_graph((*second_graph)->function));
+    EXPECT_EQ(count_records(), 2U)
+        << "Removing one service catalog entry does not revoke immutable records from other store consumers.";
+
+    const auto blocked_root = root / "not-a-directory";
+    {
+        std::ofstream blocker{blocked_root, std::ios::binary};
+        ASSERT_TRUE(blocker.good());
+        blocker << "file";
+    }
+    auto failing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(blocked_root);
+    GlobalDfgServiceOptions failing_options;
+    failing_options.function_body_store = failing_store;
+    GlobalDataFlowService failing_service{failing_options};
+    const auto failed_publication = failing_service.build_function(make_input(0x81a00U, 0x00U));
+    ASSERT_FALSE(failed_publication);
+    EXPECT_EQ(failed_publication.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_FALSE(failing_service.get_local_graph(make_input(0x81a00U, 0x00U).function.key))
+        << "A service configured for durable body reconstruction must not publish a graph when its record cannot be stored.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.build_function" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.body_record_persisted" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "Graph publication spans must distinguish durable and in-memory-only service configurations.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.build_function" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* value = std::get_if<std::string>(&field.value);
+                   return field.key == "recode.error.stage" && value && *value == "body_record_persist";
+               });
+    })) << "A durable-record failure must remain visible on the parent graph-publication span.";
+}
+
 /// Captures exact decoded source bytes as digest-only provenance and reports incomplete byte coverage truthfully.
 /// The two complete bodies share function-relative coordinates but use different process bases; the incomplete body
 /// proves a partial encoding cannot be promoted to a complete source-content identity.
