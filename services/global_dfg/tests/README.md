@@ -21,6 +21,10 @@ remains body-free. `ByteBudgetEvictsAndReloadsExactOlderRevision` calibrates equ
 LRU eviction under a one-body budget, and checks reconstruction from the exact stored revision without a retained
 Low P-code fallback. No-store compatibility instances still retain canonical inputs; repository-wide stale-record
 collection remains open.
+`GlobalDfgServiceBodyResidency.CallSiteAndLocalQueryReloadDoNotHoldGraphStateLock` parks a call-site snapshot in a
+blocking body store while local input-summary queries, metadata inventory, an address-target update, and publication
+run; the test proves body acquisition does not retain the global state or publication lock and that the exact graph
+revision is returned afterward.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.

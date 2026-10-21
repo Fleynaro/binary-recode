@@ -428,10 +428,10 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
-/// Verifies a slow body-store reload does not keep graph publication waiting for the service state lock.
-/// The reader is deliberately stopped inside the store while a second function is built; publication must finish
-/// before the test releases the read, proving that keyed acquisition detached its storage wait from service state.
-TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
+/// Verifies call-site snapshots and local input summaries reload bodies without blocking graph publication.
+/// The call-site query is stopped inside the store while a local query, metadata inventory, and a second build run;
+/// publication must finish before release, proving call-site owner bodies are acquired outside service state.
+TEST(GlobalDfgServiceBodyResidency, CallSiteAndLocalQueryReloadDoNotHoldGraphStateLock) {
     telemetry::SpanCaptureScope spans;
     const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-unlocked-body-read-" + sequence);
@@ -444,32 +444,43 @@ TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
 
     /// Creates independent one-operation bodies used to distinguish reload from concurrent publication.
     /// @param entry Function entry and instruction address for the fixture.
-    /// @return Canonical COPY input with stable register and unique-space storage.
+    /// @return Canonical function input with a direct CALL followed by a register read and a terminal RETURN.
     const auto make_input = [](std::uint64_t entry) {
-        auto instruction = one_operation_instruction(
+        FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, entry + 0x100U}, std::nullopt, true,
+                           false};
+        auto call_instruction = one_operation_instruction(
             "unlocked_body_read_fixture", "ram", entry,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", entry + 0x100U)}), call_flow);
+        auto copy_instruction = one_operation_instruction(
+            "unlocked_body_read_fixture", "ram", entry + 1U,
             operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
                       {storage("register", 0x08U, 8U)}));
-        return function_input("unlocked_body_read_fixture", "ram", entry, {std::move(instruction)});
+        auto return_instruction = one_operation_instruction(
+            "unlocked_body_read_fixture", "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow());
+        return function_input("unlocked_body_read_fixture", "ram", entry,
+                              {std::move(call_instruction), std::move(copy_instruction),
+                               std::move(return_instruction)});
     };
 
     const auto reload_input = make_input(0x81b00U);
     const auto publication_input = make_input(0x81b20U);
     std::uint64_t reload_revision{};
-    GlobalDfgId reload_operation{};
+    std::string reload_call_site;
     {
         const auto built = service.build_function(reload_input);
         ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
         reload_revision = (*built)->graph_version;
         ASSERT_FALSE((*built)->operations.empty());
-        reload_operation = (*built)->operations.front().id;
+        ASSERT_FALSE((*built)->call_boundaries.empty());
+        reload_call_site = (*built)->call_boundaries.front().id;
     }
 
     blocking_store->block_next_read();
     const auto propagated_context = telemetry::capture_context();
     auto reader = std::async(std::launch::async, [&, propagated_context] {
         telemetry::ContextScope context_scope{propagated_context};
-        return service.lease_local_graph(reload_input.function.key, reload_revision);
+        return service.get_call_site_snapshot(reload_call_site);
     });
     const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
     if (!read_reached_barrier) {
@@ -481,6 +492,26 @@ TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
         return;
     }
 
+    std::promise<void> local_query_started;
+    auto local_reader = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        local_query_started.set_value();
+        return service.local_may_read_input(reload_input.function.key,
+                                            storage("register", 0x08U, 8U), reload_revision);
+    });
+    local_query_started.get_future().wait();
+    std::promise<void> target_update_started;
+    auto target_updater = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        target_update_started.set_value();
+        return service.update_call_targets_at(
+            reload_input.function.key, Address{AddressSpaceId{"ram"}, 0x81b00U},
+            {Address{AddressSpaceId{"ram"}, 0x81c00U}}, true);
+    });
+    target_update_started.get_future().wait();
+    const bool target_update_waited_for_body =
+        target_updater.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout;
+
     const auto write_count_before_publication = blocking_store->write_attempt_count();
     GlobalDfgFunctionInventoryPageRequest inventory_request;
     inventory_request.limit = 4U;
@@ -490,9 +521,7 @@ TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
     });
     const bool inventory_finished_before_read_release =
         inventory_reader.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
-    std::atomic_bool publication_worker_started{};
     auto publisher = std::async(std::launch::async, [&, propagated_context] {
-        publication_worker_started.store(true, std::memory_order_release);
         telemetry::ContextScope context_scope{propagated_context};
         return service.build_function(publication_input);
     });
@@ -502,75 +531,27 @@ TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
     // Always release and join both operations before asserting, including when publication regresses to blocking.
     blocking_store->release_blocked_read();
     {
-        auto reloaded_graph = reader.get();
+        auto input_summary = reader.get();
+        auto local_summary = local_reader.get();
+        auto target_update = target_updater.get();
         auto inventory = inventory_reader.get();
         auto published_graph = publisher.get();
-        ASSERT_TRUE(reloaded_graph) << (reloaded_graph ? std::string{} : reloaded_graph.error().message);
+        ASSERT_TRUE(input_summary) << (input_summary ? std::string{} : input_summary.error().message);
+        ASSERT_TRUE(local_summary) << (local_summary ? std::string{} : local_summary.error().message);
+        ASSERT_TRUE(target_update) << (target_update ? std::string{} : target_update.error().message);
         ASSERT_TRUE(inventory) << (inventory ? std::string{} : inventory.error().message);
         ASSERT_TRUE(published_graph) << (published_graph ? std::string{} : published_graph.error().message);
 
-        // Publication telemetry is correlated by its newly assigned revision to show whether the wait was before
-        // entering the serialized publication path or inside graph construction/persistence.
-        std::optional<std::int64_t> publication_lock_wait_ms;
-        std::optional<std::int64_t> preflight_state_lock_wait_ms;
-        double publication_span_duration_ms{-1.0};
-        for (const auto& captured_span : spans.spans()) {
-            if (captured_span.name != "global_dfg.service.build_function")
-                continue;
-            const auto version = std::ranges::find_if(captured_span.attributes, [](const telemetry::Field& field) {
-                return field.key == "recode.global_dfg.graph_version";
-            });
-            if (version == captured_span.attributes.end())
-                continue;
-            const auto* observed_version = std::get_if<std::int64_t>(&version->value);
-            if (!observed_version || static_cast<std::uint64_t>(*observed_version) !=
-                                         (*published_graph)->graph_version)
-                continue;
-            publication_span_duration_ms = captured_span.duration_ms;
-            const auto wait = std::ranges::find_if(captured_span.attributes, [](const telemetry::Field& field) {
-                return field.key == "recode.global_dfg.publication_lock_wait_ms";
-            });
-            if (wait != captured_span.attributes.end())
-                if (const auto* observed_wait = std::get_if<std::int64_t>(&wait->value))
-                    publication_lock_wait_ms = *observed_wait;
-            const auto preflight_wait = std::ranges::find_if(
-                captured_span.attributes, [](const telemetry::Field& field) {
-                    return field.key == "recode.global_dfg.build.preflight_state_lock_wait_ms";
-                });
-            if (preflight_wait != captured_span.attributes.end())
-                if (const auto* observed_wait = std::get_if<std::int64_t>(&preflight_wait->value))
-                    preflight_state_lock_wait_ms = *observed_wait;
-            break;
-        }
-        std::string slow_stage_spans;
-        for (const auto& captured_span : spans.spans()) {
-            if (captured_span.name.starts_with("global_dfg.") && captured_span.duration_ms >= 50.0) {
-                slow_stage_spans += captured_span.name + "=" + std::to_string(captured_span.duration_ms) + "ms; ";
-            }
-            if (captured_span.name != "global_dfg.service.build_function")
-                continue;
-            for (const auto& field : captured_span.attributes) {
-                if (field.key.starts_with("recode.global_dfg.build.")) {
-                    if (const auto* value = std::get_if<std::int64_t>(&field.value))
-                        slow_stage_spans += field.key + "=" + std::to_string(*value) + "; ";
-                }
-            }
-        }
-
         EXPECT_TRUE(inventory_finished_before_read_release)
             << "Metadata-only inventory must not wait behind an unrelated function-body reload.";
+        EXPECT_TRUE(target_update_waited_for_body)
+            << "The call-target update should be waiting on the intentionally blocked exact-revision body reload.";
         EXPECT_TRUE(publication_finished_before_read_release)
-            << "A blocked graph-body read must not hold the service graph-state lock needed to publish another function; "
-            << "durable write attempts before releasing the reader: "
-            << (write_attempts_before_read_release - write_count_before_publication)
-            << ", publication-lock wait ms: " << publication_lock_wait_ms.value_or(-1)
-            << ", preflight-state-lock wait ms: " << preflight_state_lock_wait_ms.value_or(-1)
-            << ", publication span duration ms: " << publication_span_duration_ms
-            << ", publisher thread started: " << publication_worker_started.load(std::memory_order_acquire)
-            << ", long spans: " << slow_stage_spans << ".";
-        EXPECT_EQ((*reloaded_graph)->graph_version, reload_revision);
-        ASSERT_FALSE((*reloaded_graph)->operations.empty());
-        EXPECT_EQ((*reloaded_graph)->operations.front().id, reload_operation);
+            << "A blocked graph-body read must not hold the service graph-state lock needed to publish another function.";
+        EXPECT_GT(write_attempts_before_read_release, write_count_before_publication)
+            << "The concurrent publication should complete its durable body write before the blocked reload is released.";
+        EXPECT_EQ(input_summary->caller_graph_version, reload_revision);
+        EXPECT_EQ(local_summary->graph_version, reload_revision);
         EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
             return span.name == "global_dfg.service.graph_body_reload" &&
                    std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {

@@ -38,6 +38,14 @@ also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
+The directory's keyed acquisition reloads a body without holding the service graph-state lock and revalidates the
+requested graph revision before exposing the handle. Local input summaries, local guards, discriminator roots,
+call-target snapshots, call-site snapshots, and address-based target updates use this two-phase handoff where a
+single owner graph can be identified first. Call-site snapshots revalidate the owner row after acquiring the body,
+then retain a shared state lock only while reading the matching target overlay. Cross-function slice, memory, and
+resolution traversals still have paths that can acquire additional graph bodies under the service state lock; those
+paths remain a P2 follow-up and are not covered by the out-of-lock guarantee above.
+
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
 with the coherent graph/call and machine-data revisions; the environment retains the immutable target and semantic
