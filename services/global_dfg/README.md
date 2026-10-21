@@ -22,8 +22,9 @@ changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
 entries. `get_function_inventory_snapshot` remains available for small compatibility inventories, bounded by
 `maximum_compatibility_snapshot_graphs` (256 by default) and `maximum_compatibility_snapshot_body_bytes` (128 MiB by
-default). The snapshot copies a body-free manifest under the service lock, reloads exact body revisions without that
-lock, and validates the captured revision. When either configured budget is exceeded, or acquisition races with
+default). The snapshot copies a body-free manifest under the service lock, uses publication-time byte estimates to
+reject oversized inventories before loading bodies, then reloads exact body revisions without that lock and validates
+the captured revision and actual estimates. When either configured budget is exceeded, or acquisition races with
 publication, it returns `complete == false` and no graph handles; it never returns a prefix as a complete inventory.
 Larger consumers should use metadata pages and acquire/release one `lease_local_graph` body at a time. The move-only
 lease enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease

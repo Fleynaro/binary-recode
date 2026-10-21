@@ -106,9 +106,9 @@ revision is returned afterward.
   is rejected even when both service instances have identical graph and image revision counters; telemetry records a
   bounded foreign-cursor outcome without exposing the process-local nonce.
 - `GlobalDfgInventory.CompatibilitySnapshotHonorsGraphCountBudget` rejects an oversized function catalog before any
-  body read, and `CompatibilitySnapshotHonorsEstimatedBodyByteBudget` rejects a graph that exceeds the byte allowance.
-  Both require an empty incomplete result rather than a misleading partial inventory, while the snapshot span exposes
-  the configured budgets and bounded manifest/body counts.
+  body read, and `CompatibilitySnapshotHonorsEstimatedBodyByteBudget` rejects an oversized catalog from body-free
+  publication estimates before any store read. Both require an empty incomplete result rather than a misleading partial
+  inventory, while the snapshot span exposes the configured budgets and bounded manifest/body counts.
 - `GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned` also binds each candidate view through
   `GlobalDfgQueryTargetEnvironment` and verifies service-instance rejection, compatibility-field coherence, stale
   revision behavior, overlay isolation, and a bounded telemetry attribute for pinned environments.

@@ -13723,7 +13723,8 @@ TEST(GlobalDfgInventory, CompatibilitySnapshotHonorsEstimatedBodyByteBudget) {
     EXPECT_FALSE(snapshot.complete);
     EXPECT_EQ(snapshot.incomplete_reason, "inventory_snapshot_body_byte_limit");
     EXPECT_TRUE(snapshot.functions.empty()) << "An oversized body must not escape as a partial snapshot.";
-    EXPECT_EQ(blocking_store->read_attempt_count(), 1U);
+    EXPECT_EQ(blocking_store->read_attempt_count(), 0U)
+        << "Published body-size estimates let the compatibility path reject before reading any body record.";
     const auto inventory_span = std::ranges::find(
         spans.spans(), "global_dfg.service.function_inventory_snapshot", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(inventory_span, spans.spans().end());

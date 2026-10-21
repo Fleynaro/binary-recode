@@ -2035,6 +2035,8 @@ public:
         std::size_t memory_access_count{};
         /// Call boundary count copied from the graph at publication for metadata-only inventory pages.
         std::size_t call_count{};
+        /// Approximate body-byte charge retained for preflight admission without loading the graph body.
+        std::size_t estimated_body_bytes{};
         /// Compact ABI argument/effect ranges used by call resolvers without reloading target graph bodies.
         std::optional<CallingConventionFacts> calling_convention_facts;
         /// Digest-only source-byte evidence used to reject a body record from a different source revision.
@@ -2311,8 +2313,8 @@ public:
     /// @param graph Newly published immutable function graph.
     /// @return Updated body-cache residency and budget counters.
     CacheStats insert_or_assign(std::string key, GraphHandle graph, std::string body_record_locator = {}) {
-        const auto metadata = metadata_from_graph(*graph, std::move(body_record_locator));
         const auto estimated_bytes = estimate_graph_bytes(*graph);
+        const auto metadata = metadata_from_graph(*graph, std::move(body_record_locator), estimated_bytes);
         std::unique_lock catalog_lock{catalog_mutex_};
         std::lock_guard lock{cache_mutex_};
         auto& entry = entries_[key];
@@ -2401,9 +2403,11 @@ public:
 private:
     /// Copies graph identity, revision, source manifest, and counts into a body-free catalog record.
     /// @param graph Immutable graph being published.
+    /// @param estimated_body_bytes Approximate body charge already computed for the cache admission decision.
     /// @return Metadata safe to retain after the graph body is evicted.
     [[nodiscard]] static Metadata metadata_from_graph(const GlobalDfgLocalGraph& graph,
-                                                       std::string body_record_locator) {
+                                                       std::string body_record_locator,
+                                                       std::size_t estimated_body_bytes) {
         std::optional<CallingConventionFacts> calling_convention_facts;
         if (graph.calling_convention_profile) {
             calling_convention_facts.emplace();
@@ -2430,7 +2434,7 @@ private:
         no_return_call_entries.erase(std::unique(no_return_call_entries.begin(), no_return_call_entries.end()),
                                      no_return_call_entries.end());
         return Metadata{graph.function, graph.graph_version, graph.operations.size(), graph.values.size(),
-                        graph.memory_accesses.size(), graph.call_boundaries.size(),
+                        graph.memory_accesses.size(), graph.call_boundaries.size(), estimated_body_bytes,
                         std::move(calling_convention_facts), graph.source_body_manifest,
                         std::move(body_record_locator),
                         std::move(no_return_call_entries)};
@@ -3632,6 +3636,12 @@ public:
             return static_cast<std::int64_t>(std::min(
                 value, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
         };
+        // Aggregate estimates may approach size_t's limit; saturation keeps an overflow from passing the byte cap.
+        const auto add_saturating = [](std::size_t left, std::size_t right) {
+            return right > std::numeric_limits<std::size_t>::max() - left
+                       ? std::numeric_limits<std::size_t>::max()
+                       : left + right;
+        };
         std::size_t snapshot_attempts{};
         std::size_t manifest_function_count{};
         std::size_t estimated_body_bytes{};
@@ -3654,6 +3664,7 @@ public:
                     functions_.for_each_metadata([&](std::string_view key,
                                                      const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
                         function_revisions.emplace_back(std::string{key}, metadata.graph_version);
+                        estimated_body_bytes = add_saturating(estimated_body_bytes, metadata.estimated_body_bytes);
                     });
                 }
             }
@@ -3674,15 +3685,33 @@ public:
                                                   options_.maximum_compatibility_snapshot_graphs)}});
                 break;
             }
+            if (estimated_body_bytes > options_.maximum_compatibility_snapshot_body_bytes) {
+                snapshot.incomplete_reason = "inventory_snapshot_body_byte_limit";
+                span.attribute("recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+                               bounded_telemetry_count(estimated_body_bytes));
+                span.attribute("recode.global_dfg.inventory_snapshot.maximum_body_bytes",
+                               bounded_telemetry_count(options_.maximum_compatibility_snapshot_body_bytes));
+                telemetry::log(telemetry::Severity::warning, "global_dfg",
+                               "Compatibility graph inventory exceeded its estimated body-byte budget",
+                               std::array{telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+                                              bounded_telemetry_count(estimated_body_bytes)},
+                                          telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.maximum_body_bytes",
+                                              bounded_telemetry_count(
+                                                  options_.maximum_compatibility_snapshot_body_bytes)}});
+                break;
+            }
 
             std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graph_handles;
             graph_handles.reserve(std::min(function_revisions.size(),
                                             options_.maximum_compatibility_snapshot_graphs));
             bool retry_snapshot = false;
             bool body_unavailable = false;
-            bool body_byte_limit_exceeded = false;
+            bool actual_body_byte_limit_exceeded = false;
+            std::size_t acquired_body_bytes{};
             for (const auto& [key, graph_version] : function_revisions) {
-                // Compatibility snapshots return no partial prefix; check each body charge before exposing its owner.
+                // Immutable publication metadata passed preflight; verify the loaded estimate before exporting handles.
                 const auto graph = functions_.acquire_by_key(key, graph_version);
                 if (!graph) {
                     retry_snapshot = graph.error().code == DiagnosticCode::conflict ||
@@ -3692,27 +3721,24 @@ public:
                 }
                 const auto body_bytes = GlobalDfgFunctionGraphDirectory::estimate_body_bytes(**graph);
                 if (body_bytes > options_.maximum_compatibility_snapshot_body_bytes -
-                                     std::min(estimated_body_bytes,
+                                     std::min(acquired_body_bytes,
                                               options_.maximum_compatibility_snapshot_body_bytes)) {
-                    // Report the rejected candidate too, using saturation so overflow cannot look under budget.
-                    estimated_body_bytes = body_bytes >
-                                                   std::numeric_limits<std::size_t>::max() - estimated_body_bytes
-                                               ? std::numeric_limits<std::size_t>::max()
-                                               : estimated_body_bytes + body_bytes;
-                    body_byte_limit_exceeded = true;
+                    // A decoded record may have different allocation capacity; never export handles past the actual estimate.
+                    estimated_body_bytes = add_saturating(acquired_body_bytes, body_bytes);
+                    actual_body_byte_limit_exceeded = true;
                     break;
                 }
-                estimated_body_bytes += body_bytes;
+                acquired_body_bytes += body_bytes;
                 graph_handles.push_back(external_graph_pin_accounting_.retain(*graph));
             }
-            if (body_byte_limit_exceeded) {
+            if (actual_body_byte_limit_exceeded) {
                 snapshot.incomplete_reason = "inventory_snapshot_body_byte_limit";
                 span.attribute("recode.global_dfg.inventory_snapshot.estimated_body_bytes",
                                bounded_telemetry_count(estimated_body_bytes));
                 span.attribute("recode.global_dfg.inventory_snapshot.maximum_body_bytes",
                                bounded_telemetry_count(options_.maximum_compatibility_snapshot_body_bytes));
                 telemetry::log(telemetry::Severity::warning, "global_dfg",
-                               "Compatibility graph inventory exceeded its estimated body-byte budget",
+                               "Reloaded compatibility graph inventory exceeded its estimated body-byte budget",
                                std::array{telemetry::Field{
                                               "recode.global_dfg.inventory_snapshot.estimated_body_bytes",
                                               bounded_telemetry_count(estimated_body_bytes)},
