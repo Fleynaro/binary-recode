@@ -80,18 +80,25 @@ Long entry-point and no-return scans poll cancellation inside their work loops.
 ## Optional analyzer phase cache
 
 The phase cache is opt-in. With `RECODE_ANALYZER_PHASE_CACHE` unset or set to `0`, the manager uses its legacy
-priority queue. Set it to `1` to prioritize the exact analyzer callback names in
+priority queue. Set it to `1` to place selected callbacks in a preferred queue. The manager preserves priority order
+inside both the selected and ordinary groups, but drains the selected group first even when an ordinary callback has a
+numerically earlier priority. When that group is empty, it checkpoints the analysis context and deferred ordinary
+queue, then continues with ordinary work. If ordinary work later emits an event for a selected analyzer, that callback
+runs again through the ordinary queue; it is not covered by the saved checkpoint. This ordering implements the
+cacheable-calls-first policy and is intentionally different from the legacy queue order. Compare final results against
+an uncached run before relying on a profile. Set the selected names in
 `RECODE_ANALYZER_PHASE_CACHE_ANALYZERS`; provide a persistent root directory in
 `RECODE_ANALYZER_PHASE_CACHE_DIRECTORY`. Analyzer names are case-sensitive runtime descriptor labels, separated by
-commas. `*` selects every enabled analyzer, while `-Name` or `!Name` excludes one from the preferred phase.
+commas. `*` selects every enabled analyzer, while `-Name` or `!Name` excludes one from the preferred phase. An
+option-disabled descriptor is also included by `*` because its option gate makes it a no-op; an exact name can include
+one while option-disabled even without a wildcard. An explicit exclusion still wins.
 
-The manager runs selected callbacks until their queue is empty, then writes a compact context checkpoint and the
-ordinary deferred callback queue before switching to normal priority scheduling. This is a one-way boundary. If an
-ordinary callback later emits an event for a cache-selected analyzer, that callback runs normally. A warm run restores
-the context and deferred queue, skips the cached callback prefix, and continues with ordinary callbacks. The cache key
-includes the executable bytes, resolved JSON profile, selected callback names/priorities and source files, and shared
-manager/context/codec sources. A code or profile change therefore selects a new cache directory automatically.
-Checkpoints use Glaze BEVE and are not SQLite or `events.log` output.
+The manager stores the context and deferred task queue at the phase boundary. If no selected callback runs, it skips
+checkpoint serialization. A warm run restores the context and deferred queue, skips the cached callbacks, and continues
+with ordinary work. The cache key includes the executable bytes,
+resolved JSON profile, selected callback names/priorities and source files, and shared manager/context/codec sources.
+A code or profile change therefore selects a new cache directory automatically. Checkpoints use Glaze BEVE and are
+not SQLite or `events.log` output.
 
 [`gta5_phase_cache.json`](gta5_phase_cache.json) enables exactly the eight analyzers requested for the GTA5 benchmark:
 ASCII Strings, Call-Fixup Installer, Create Address Tables, Disassemble Entry Points, Function Start Search, Reference,
@@ -509,6 +516,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | all | Enables every registered analyzer and analyzer phase, including decompiler, PDB, and data-archive analyzers. Optional analyzers that need files remain inactive until their paths are configured. |
 | default | Uses the Ghidra comparison set, including Create Address Tables, Aggressive Instruction Finder, and Decompiler Switch Analysis. Decompiler Parameter ID and the optional after-code/after-data function searches remain disabled. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
+| [shared_return_calls](shared_return_calls.json) | Enables Create Address Tables, Disassemble Entry Points, Function Start Search, Reference, Subroutine References, and Shared Return Calls with explicit default-compatible parameters. |
 | differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
 | differential_create_address_tables | Incremental baseline that adds only Create Address Tables to the exact three-analyzer differential set. |
 | differential_reference | Incremental baseline that adds only Reference to the exact four-analyzer stage-2 set; records its Java nested option defaults in the profile description. |

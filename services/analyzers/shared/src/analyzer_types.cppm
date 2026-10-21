@@ -102,6 +102,16 @@ struct AnalysisEvent {
     std::vector<AddressRange> memory_ranges;
     /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
     std::vector<AnalysisEventAddressBatch> address_batches;
+    /// Lowest analyzer priority allowed to consume events emitted by a phase-delayed operation.
+    std::int32_t minimum_analyzer_priority{};
+};
+
+/// Represents a priority-ordered disassembly command requested by an analyzer without mutating Listing state inline.
+struct AnalysisDeferredDisassembly final {
+    /// Manager priority at which the scheduled decode becomes eligible; lower values run first.
+    std::int32_t priority{};
+    /// Addresses that Ghidra's equivalent compound disassembly command processes in this callback scope.
+    std::vector<Address> targets;
 };
 
 /// Stores one deferred analyzer callback and its fully coalesced input at a phase-cache boundary.
@@ -124,10 +134,20 @@ struct AnalyzerPhaseCacheInvocation final {
     std::size_t invocation_count{};
 };
 
+/// Stores one scheduled disassembly command across an analyzer phase-cache boundary.
+struct AnalyzerPhaseCacheDisassembly final {
+    /// Manager priority at which the command becomes eligible after ordinary earlier work drains.
+    std::int32_t priority{};
+    /// Stable insertion order used to break ties between commands with equal priorities.
+    std::uint64_t sequence{};
+    /// Disassembly seeds retained as one Ghidra-style compound command.
+    std::vector<Address> targets;
+};
+
 /// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
 struct AnalyzerPhaseCacheSchedulerState final {
     /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
-    std::uint32_t schema_version{1U};
+    std::uint32_t schema_version{4U};
     /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
     std::string cache_key;
     /// Next sequence number assigned to a newly scheduled callback after restore.
@@ -140,6 +160,8 @@ struct AnalyzerPhaseCacheSchedulerState final {
     std::size_t triggered_dispatches{};
     /// Number of duplicate source mutations coalesced into existing callback batches.
     std::size_t coalesced_events{};
+    /// Analyzer subscriptions skipped because their priority preceded a delayed operation's phase boundary.
+    std::size_t priority_suppressed_dispatches{};
     /// Number of analyzer entries first scheduled before the boundary.
     std::size_t scheduled_analyzers{};
     /// Largest combined cache-preferred and ordinary queue size seen before the boundary.
@@ -150,6 +172,8 @@ struct AnalyzerPhaseCacheSchedulerState final {
     std::vector<AnalyzerPhaseCacheInvocation> invocations;
     /// Ordinary callbacks held until the cache-preferred queue drained.
     std::vector<AnalyzerPhaseCacheTask> deferred_tasks;
+    /// Delayed commands preserved so cache restore keeps the same scheduler continuation as a cold pass.
+    std::vector<AnalyzerPhaseCacheDisassembly> deferred_disassembly_commands;
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -231,6 +255,8 @@ struct Reference {
     std::optional<Address> flow_original_fallthrough;
     /// Read/write direction when the relation represents a memory access; flow edges use `unspecified`.
     ReferenceAccess access{ReferenceAccess::unspecified};
+    /// Event sequence at which this edge entered the ReferenceManager model, independent of source-code age.
+    std::uint64_t reference_added_sequence{};
 };
 
 /// Owns one decoded instruction and the references originating from it.
@@ -239,6 +265,8 @@ struct InstructionRecord {
     sleigh_runtime::Instruction instruction;
     /// Indices into the context reference vector for relations emitted by this instruction.
     std::vector<std::size_t> reference_indices;
+    /// Event sequence of the code-added mutation that made this instruction visible to analyzers.
+    std::uint64_t code_added_sequence{};
     /// Preserves candidate eligibility when benchmark mode discards the much larger ordered p-code vector.
     bool has_load_store_pcode{};
     /// Distinguishes unresolved indirect control-transfer p-code from a concrete flow target after compaction.

@@ -144,6 +144,22 @@ TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
     }));
 }
 
+/// Verifies entry-point analysis leaves an unseeded executable NOP prefix undecoded before a later shared-return callback.
+TEST(AnalyzerPipelineTest, DoesNotDecodeUnseededSharedReturnTargetPrefix) {
+    auto context = load_fixture("shared_return_calls");
+    constexpr Address target = 0x140002010ULL;
+    constexpr Address prefix_start = target - 16U;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(context.instructions().contains(target));
+    EXPECT_FALSE(context.instructions().contains(prefix_start));
+    EXPECT_FALSE(context.instructions().contains(target - 1U))
+        << "The unseeded NOP prefix must not manufacture a Ghidra fall-from edge before Shared Return runs";
+}
 /// Verifies an external-entry event disassembles its address and creates the function Ghidra's analyzer publishes.
 TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
     auto context = load_fixture("disassemble_entry_points");

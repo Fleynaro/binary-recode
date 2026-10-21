@@ -18,9 +18,16 @@ targets, Ghidra `TERMINATOR` targets such as returns, and targets with a decoded
 predecessor that falls through remain guarded. Unconditional JMP destinations
 are not Ghidra `TERMINATOR` targets even though the decoder marks them as
 stopping sequential flow. With `Allow Conditional Jumps` disabled, conditional
-jump sources are excluded; a separate unconditional contiguous candidate is not
-vetoed just because a conditional edge also reaches its destination. Missing
-targets are queued until the candidate scan ends so one new function cannot
+jump sources are excluded from candidate scans and conditional jump sources to
+known functions are not converted to `CALL_RETURN`. An unconditional
+contiguous candidate can still discover a target that also has conditional
+incoming flow; `SharedReturnAnalysisCmd` checks the candidate source and
+function-boundary state without applying the known-target conditional-source
+filter to the destination's other references. The cache-history fixture covers
+how such an earlier candidate can seed the previous-function boundary even
+when its target is not created.
+Missing targets are queued until the scan
+ends so one new function cannot
 change later candidates' neighbor lookups.
 The scan also preserves Ghidra's stateful previous/next function-boundary
 caches: a forward jump may advance the cached next entry while a later backward
@@ -35,9 +42,13 @@ mismatch exposes the boundary decision that produced it.
 The native scan intervals are built after known-target jumps have been repaired,
 matching `SharedReturnAnalysisCmd`'s operation order because those repairs can
 change the current function bodies.
-Function-added and function-body-changed work uses the exact entries carried
-by that callback; it does not reopen unrelated existing functions. Mapped
-memory events do not trigger Shared Return analysis.
+Function scope uses the exact entries carried by Java's
+`FUNCTION_ANALYZER` callback. Ghidra routes both `FUNCTION_ADDED` and
+`FUNCTION_BODY_CHANGED` records through `functionDefined(entry)`, so a changed
+body schedules another function-discovery pass. Newly added instructions are
+handled by the separate `INSTRUCTION_ANALYZER` callback, which only revisits
+jumps to existing functions. Reference-only and mapped-memory events do not
+trigger Shared Return analysis.
 Known PE IAT slots are excluded as local jump targets even when they fall inside
 an executable section; the shared context also avoids materializing local
 computed-flow references for those external slots.
@@ -49,12 +60,33 @@ instruction iterators during this analyzer's contiguous-target pass; progress
 checkpoints show scanned interval instructions, cache hits, and uncached target
 lookups.
 The native descriptor combines Ghidra's two same-name analyzer registrations:
-`SharedReturnAnalyzer` handles function additions and body changes, while
-`SharedReturnJumpAnalyzer` handles newly disassembled code. The event kinds
+`SharedReturnAnalyzer` receives function-added and function-body-changed
+callbacks because `AutoAnalysisManager` routes both through `functionDefined()`;
+`SharedReturnJumpAnalyzer` receives newly disassembled code. The event kinds
 remain distinct in the native event batch. If both scopes arrive together, the
 analyzer resolves their target functions separately, builds independent scan
-sets, and starts a fresh boundary cache for each scope. Mapped memory is not a
-Shared Return trigger.
+sets, and starts a fresh boundary cache for each scope. Reference-only and
+mapped-memory events do not widen either scope. Mapped memory is not a
+Shared Return trigger. The callback sequence boundary applies both when the
+instruction callback selects known functions and when it processes incoming
+jump edges: a reference published later cannot select a neighboring scan range
+or gain `CALL_RETURN` from the earlier callback. A statically decoded flow edge
+remains visible with its code-added instruction even though the native event
+sequence records the edge insertion immediately afterward.
+Explicit full-context calls without scheduler events inspect all current
+references. The Ghidra fixture separately calls
+`SharedReturnJumpAnalyzer.added()` with a code-added jump to an existing
+function. The Java command then discovers another unseeded jump in that
+function's adjacent range. The native counterpart is
+[`ScansContiguousRangesForNewJumpDestinations`](tests/shared_return_calls_tests.cppm).
+The staged late-reference fixture verifies that a computed edge published
+after the callback remains unmodified; its native counterpart is
+[`IgnoresIncomingReferenceAddedAfterSelectedTargetCallback`](tests/shared_return_calls_tests.cppm).
+The selection regression stages a late computed edge on an older code callback
+and checks that the edge cannot select a function whose neighboring scan would
+discover another target. Its Java fixture and native counterpart are
+[`verify_late_reference_does_not_select_old_code_callback()`](tests/data/run_ghidra.py)
+and [`LateJumpReferenceDoesNotSelectAnOldInstructionCallbackTarget`](tests/shared_return_calls_tests.cppm).
 
 The invocation-local body-owner index uses hashed page lookup while keeping
 each page's owner entries sorted and checking exact ranges, so overlapping-body

@@ -139,6 +139,18 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     std::set<Address> seeds;
     std::set<Address> external_entry_candidates;
     std::set<Address> placeholder_candidates;
+    const auto is_preserved_metadata_seed = [&context](Address address) {
+        if (context.image().entry_point_va() == address || context.external_entries().contains(address)) {
+            return true;
+        }
+        if (const auto& tls = context.image().tls(); tls &&
+            std::ranges::find(tls->callback_addresses, address) != tls->callback_addresses.end()) {
+            return true;
+        }
+        return std::ranges::any_of(context.image().exception_functions(), [address](const auto& runtime) {
+            return !runtime.chained_function && runtime.begin_va == address;
+        });
+    };
     // AutoAnalysisManager converts PE entry metadata and explicit caller seeds
     // into memory events. Consuming those addresses, rather than rebuilding a
     // global metadata set here, preserves EntryPointAnalyzer's event scope.
@@ -160,9 +172,18 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         ++memory_events;
         requested_seed_addresses += event.addresses.size();
         memory_range_count += event.memory_ranges.size();
-        const auto old_size = seeds.size();
-        seeds.insert(event.addresses.begin(), event.addresses.end());
-        duplicate_seed_addresses += event.addresses.size() - (seeds.size() - old_size);
+        for (const Address address : event.addresses) {
+            const bool memory_range_anchor = std::ranges::any_of(
+                event.memory_ranges, [address](const AddressRange& range) { return range.start == address; });
+            if (memory_range_anchor && !is_preserved_metadata_seed(address)) {
+                // Range starts announce newly mapped blocks; they are not entry seeds unless PE metadata also names
+                // that exact address. Other addresses in a coalesced event remain explicit point seeds.
+                continue;
+            }
+            const auto old_size = seeds.size();
+            seeds.insert(address);
+            duplicate_seed_addresses += seeds.size() == old_size ? 1U : 0U;
+        }
     }
     placeholder_candidates.insert(seeds.begin(), seeds.end());
     const auto has_single_byte_function_body = [](const Function& function) {

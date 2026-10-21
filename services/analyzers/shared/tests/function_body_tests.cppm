@@ -76,19 +76,20 @@ private:
     std::filesystem::path path_;
 };
 
-/// Emits one reference during the preferred phase and records callback order for one-way-boundary assertions.
+/// Emits one reference during selected callbacks and records the selected phase before ordinary fixture work.
 class CachePreferredFixtureAnalyzer final : public Analyzer {
 public:
     /// Creates the preferred analyzer with an output order sink and deterministic fixture relation.
     /// @param order Shared sequence populated by preferred and ordinary fixture callbacks.
     /// @param source First endpoint of the synthetic reference emitted on initial memory discovery.
-    explicit CachePreferredFixtureAnalyzer(std::vector<std::string>& order, Address source)
-        : order_(order), source_(source) {}
+    /// @param priority Scheduling priority varied to prove the selected phase overrides legacy queue ordering.
+    explicit CachePreferredFixtureAnalyzer(std::vector<std::string>& order, Address source, std::int32_t priority)
+        : order_(order), source_(source), priority_(priority) {}
 
     /// Declares memory and reference events so the ordinary-phase relation can reschedule this analyzer after boundary.
     /// @return Stable scheduler name selected by the phase-cache environment.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"Cache Preferred Fixture", 200,
+        return {"Cache Preferred Fixture", priority_,
                 {EventKind::memory_added, EventKind::reference_added}, {}};
     }
 
@@ -113,23 +114,26 @@ private:
     std::vector<std::string>& order_;
     /// Source endpoint used for the first unique synthetic reference.
     Address source_{};
+    /// Legacy scheduler priority varied by the fixture while cache mode keeps this callback in its preferred phase.
+    std::int32_t priority_{};
     /// Prevents repeated memory batches from inventing duplicate relations in one callback family.
     bool initial_relation_emitted_{};
 };
 
-/// Emits a second relation after the cache boundary to prove selected analyzers are no longer reprioritized.
+/// Emits a second relation from ordinary work to exercise selected callbacks after the checkpoint boundary.
 class CacheDeferredFixtureAnalyzer final : public Analyzer {
 public:
     /// Creates the ordinary analyzer with an output sequence sink and a disjoint fixture relation.
     /// @param order Shared sequence populated by preferred and ordinary fixture callbacks.
     /// @param source First endpoint of the synthetic relation created after the selected queue drains.
-    explicit CacheDeferredFixtureAnalyzer(std::vector<std::string>& order, Address source)
-        : order_(order), source_(source) {}
+    /// @param priority Scheduling priority varied to prove ordinary work waits for the selected phase to drain.
+    explicit CacheDeferredFixtureAnalyzer(std::vector<std::string>& order, Address source, std::int32_t priority)
+        : order_(order), source_(source), priority_(priority) {}
 
     /// Declares only initial memory discovery so this callback remains in the ordinary queue at the boundary.
     /// @return Stable scheduler name not selected by the phase-cache environment.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"Cache Deferred Fixture", 1, {EventKind::memory_added}, {}};
+        return {"Cache Deferred Fixture", priority_, {EventKind::memory_added}, {}};
     }
 
     /// Adds one distinct reference whose event schedules a cache-selected analyzer after the one-way transition.
@@ -148,7 +152,36 @@ private:
     std::vector<std::string>& order_;
     /// Source endpoint kept disjoint from the preferred analyzer's reference.
     Address source_{};
+    /// Legacy scheduler priority varied by the fixture to prove cache mode can run this callback after selected work.
+    std::int32_t priority_{};
 };
+
+/// Models a disabled no-op callback that can be explicitly included to extend an equivalent cache prefix.
+class CacheDisabledFixtureAnalyzer final : public Analyzer {
+public:
+    /// Creates the disabled callback fixture with an invocation counter for cold and warm comparisons.
+    /// @param invocation_count Counter incremented whenever the disabled descriptor is actually invoked.
+    explicit CacheDisabledFixtureAnalyzer(std::size_t& invocation_count) : invocation_count_(invocation_count) {}
+
+    /// Uses the known no-return descriptor so the manager can verify explicit caching of an option-disabled callback.
+    /// @return Stable runtime label whose option gate is false in the test context.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Non-Returning Functions - Known", 97, {EventKind::memory_added}, {}};
+    }
+
+    /// Records execution without mutating the context, matching an analyzer callback whose feature is disabled.
+    /// @param context Mutable context left unchanged because the known no-return option is disabled.
+    /// @param events Initial memory events accepted by the descriptor contract.
+    /// @param cancellation Cooperative cancellation token unused by this bounded no-op fixture.
+    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override {
+        ++invocation_count_;
+    }
+
+private:
+    /// Test-owned count used to prove warm restore skips only the saved disabled no-op call.
+    std::size_t& invocation_count_;
+};
+
 /// Captures coalesced event addresses so scheduler tests can verify their order and duplicate policy.
 class EventAddressCaptureAnalyzer final : public Analyzer {
 public:
@@ -3193,8 +3226,8 @@ TEST(AnalysisContextDataOverlapTest, IndexesDirectInstructionOverlapsForDataChec
     EXPECT_EQ(context.instruction_overlap_query_count(), 3U);
 }
 
-/// Checks that a warm checkpoint skips the preferred prefix while preserving the ordinary callback's late event.
-TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsInOrdinaryPhase) {
+/// Checks that the selected phase overrides ordinary priorities and cold/warm results match uncached analysis.
+TEST(AnalyzerPhaseCacheTest, StoresSelectedPhaseAndRestoresEquivalentContext) {
     /// Captures the entity totals and relation identities that must remain equivalent across scheduler modes.
     struct RunSnapshot final {
         /// Whether all scheduled callbacks completed without an analysis error.
@@ -3205,6 +3238,10 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
         bool cache_restored{};
         /// Number of preferred callbacks represented by the checkpoint or warm restore.
         std::size_t cacheable_invocations{};
+        /// Largest live cache count reported before or after the checkpoint boundary.
+        std::size_t maximum_reported_cacheable_invocations{};
+        /// Calls to the explicitly registered disabled no-op fixture analyzer.
+        std::size_t disabled_callback_invocations{};
         /// Final number of retained instructions in the fixture context.
         std::size_t instructions{};
         /// Final number of selected functions in the fixture context.
@@ -3225,11 +3262,18 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
     ScopedEnvironmentValue directory{"RECODE_ANALYZER_PHASE_CACHE_DIRECTORY", cache_root.path().string()};
     ScopedEnvironmentValue analyzers{"RECODE_ANALYZER_PHASE_CACHE_ANALYZERS", std::string{"Cache Preferred Fixture"}};
 
-    const auto run_once = [&](bool enable_cache) {
+    const auto run_once = [&](bool enable_cache, std::int32_t preferred_priority,
+                              std::int32_t deferred_priority, std::string_view configuration_identity,
+                              bool register_disabled_fixture) {
         enabled.set(enable_cache ? std::optional<std::string>{"1"} : std::optional<std::string>{"0"});
+        analyzers.set(register_disabled_fixture
+                          ? std::optional<std::string>{"*"}
+                          : std::optional<std::string>{"Cache Preferred Fixture"});
         auto context = load_shared_fixture("function_body");
         context.options().seed_provider_functions = false;
-        context.set_analyzer_cache_configuration_identity("analyzer-phase-cache-fixture-v1");
+        context.options().non_returning_functions = false;
+        context.options().known_non_returning_functions = false;
+        context.set_analyzer_cache_configuration_identity(std::string{configuration_identity});
 
         const auto executable = std::ranges::find_if(context.image().memory_regions(),
                                                      [](const pe::MemoryRegion& region) {
@@ -3241,9 +3285,21 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
         const Address preferred_source = executable->start + 0x100U;
         const Address deferred_source = executable->start + 0x120U;
         std::vector<std::string> callback_order;
+        std::size_t disabled_callback_invocations{};
         AutoAnalysisManager manager{context};
-        manager.register_analyzer(std::make_unique<CachePreferredFixtureAnalyzer>(callback_order, preferred_source));
-        manager.register_analyzer(std::make_unique<CacheDeferredFixtureAnalyzer>(callback_order, deferred_source));
+        if (register_disabled_fixture) {
+            manager.register_analyzer(std::make_unique<CacheDisabledFixtureAnalyzer>(disabled_callback_invocations));
+        }
+        manager.register_analyzer(std::make_unique<CachePreferredFixtureAnalyzer>(
+            callback_order, preferred_source, preferred_priority));
+        manager.register_analyzer(std::make_unique<CacheDeferredFixtureAnalyzer>(
+            callback_order, deferred_source, deferred_priority));
+        std::size_t maximum_reported_cacheable_invocations{};
+        /// Retains the greatest cache-call count exposed by scheduler progress for the parity assertions below.
+        manager.set_progress_handler([&](const AnalysisProgressSnapshot& progress) {
+            maximum_reported_cacheable_invocations =
+                std::max(maximum_reported_cacheable_invocations, progress.phase_cache_invocation_count);
+        });
         const AnalysisResult result = manager.analyze();
 
         RunSnapshot snapshot;
@@ -3251,6 +3307,8 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
         snapshot.cache_stored = result.cache_stored;
         snapshot.cache_restored = result.cache_restored;
         snapshot.cacheable_invocations = result.cacheable_invocations;
+        snapshot.maximum_reported_cacheable_invocations = maximum_reported_cacheable_invocations;
+        snapshot.disabled_callback_invocations = disabled_callback_invocations;
         snapshot.instructions = context.instructions().size();
         snapshot.functions = context.functions().size();
         snapshot.references = context.references().size();
@@ -3269,21 +3327,23 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
         return snapshot;
     };
 
-    const RunSnapshot uncached = run_once(false);
+    // The selected callback naturally precedes ordinary work here and emits another selected event before the
+    // checkpoint. Later ordinary work emits a fresh event that must run the selected callback after the boundary.
+    const RunSnapshot uncached = run_once(false, 1, 200, "cache-safe-priority-fixture-v1", false);
     ASSERT_TRUE(uncached.completed) << uncached.errors;
     ASSERT_FALSE(uncached.callback_order.empty());
-    EXPECT_EQ(uncached.callback_order.front(), "deferred")
-        << "With the cache gate disabled, legacy descriptor priorities must decide callback order.";
+    EXPECT_EQ(uncached.callback_order.front(), "preferred");
 
-    const RunSnapshot cold = run_once(true);
+    const RunSnapshot cold = run_once(true, 1, 200, "cache-safe-priority-fixture-v1", false);
     ASSERT_TRUE(cold.completed) << cold.errors;
     EXPECT_TRUE(cold.cache_stored);
     EXPECT_FALSE(cold.cache_restored);
     EXPECT_GE(cold.cacheable_invocations, 2U)
         << "The initial memory callback and its emitted reference callback must both run before the boundary.";
+    EXPECT_EQ(cold.maximum_reported_cacheable_invocations, cold.cacheable_invocations);
     ASSERT_FALSE(cold.callback_order.empty());
     EXPECT_EQ(cold.callback_order.front(), "preferred")
-        << "Cache-selected callbacks must drain before a lower-priority ordinary callback.";
+        << "Selected work starts the checkpoint phase before ordinary callbacks.";
     const auto ordinary_position = std::ranges::find(cold.callback_order, "deferred");
     ASSERT_NE(ordinary_position, cold.callback_order.end());
     EXPECT_TRUE(std::ranges::all_of(cold.callback_order.begin(), ordinary_position,
@@ -3291,11 +3351,12 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
     EXPECT_EQ(cold.callback_order.back(), "preferred")
         << "A reference emitted by the deferred analyzer must schedule the preferred analyzer in ordinary phase.";
 
-    const RunSnapshot warm = run_once(true);
+    const RunSnapshot warm = run_once(true, 1, 200, "cache-safe-priority-fixture-v1", false);
     ASSERT_TRUE(warm.completed) << warm.errors;
     EXPECT_FALSE(warm.cache_stored);
     EXPECT_TRUE(warm.cache_restored);
     EXPECT_EQ(warm.cacheable_invocations, cold.cacheable_invocations);
+    EXPECT_EQ(warm.maximum_reported_cacheable_invocations, warm.cacheable_invocations);
     EXPECT_EQ(warm.callback_order, (std::vector<std::string>{"deferred", "preferred"}));
     EXPECT_EQ(cold.instructions, uncached.instructions);
     EXPECT_EQ(cold.functions, uncached.functions);
@@ -3305,6 +3366,57 @@ TEST(AnalyzerPhaseCacheTest, RestoresPreferredPrefixAndKeepsLatePreferredEventsI
     EXPECT_EQ(warm.functions, uncached.functions);
     EXPECT_EQ(warm.references, uncached.references);
     EXPECT_EQ(warm.reference_identities, uncached.reference_identities);
+
+    // The selected callback has a numerically later legacy priority, but cache mode must still finish its phase first.
+    // The later ordinary event then schedules a normal, uncached selected callback after the checkpoint.
+    const RunSnapshot inverted_uncached = run_once(false, 200, 1, "cache-inverted-priority-fixture-v1", false);
+    const RunSnapshot inverted_cold = run_once(true, 200, 1, "cache-inverted-priority-fixture-v1", false);
+    const RunSnapshot inverted_warm = run_once(true, 200, 1, "cache-inverted-priority-fixture-v1", false);
+    ASSERT_TRUE(inverted_uncached.completed) << inverted_uncached.errors;
+    ASSERT_TRUE(inverted_cold.completed) << inverted_cold.errors;
+    ASSERT_TRUE(inverted_warm.completed) << inverted_warm.errors;
+    EXPECT_EQ(inverted_uncached.callback_order,
+              (std::vector<std::string>{"deferred", "preferred", "preferred"}));
+    EXPECT_TRUE(inverted_cold.cache_stored);
+    EXPECT_FALSE(inverted_cold.cache_restored);
+    EXPECT_FALSE(inverted_warm.cache_stored);
+    EXPECT_TRUE(inverted_warm.cache_restored);
+    EXPECT_GE(inverted_cold.cacheable_invocations, 2U)
+        << "The selected memory callback and the reference callback it emits must both be checkpointed.";
+    EXPECT_EQ(inverted_cold.maximum_reported_cacheable_invocations, inverted_cold.cacheable_invocations);
+    EXPECT_EQ(inverted_warm.cacheable_invocations, inverted_cold.cacheable_invocations);
+    EXPECT_EQ(inverted_warm.maximum_reported_cacheable_invocations, inverted_warm.cacheable_invocations);
+    EXPECT_EQ(inverted_cold.callback_order,
+              (std::vector<std::string>{"preferred", "preferred", "deferred", "preferred"}));
+    EXPECT_EQ(inverted_warm.callback_order, (std::vector<std::string>{"deferred", "preferred"}));
+    EXPECT_EQ(inverted_cold.reference_identities, inverted_uncached.reference_identities);
+    EXPECT_EQ(inverted_warm.reference_identities, inverted_uncached.reference_identities);
+    EXPECT_EQ(inverted_cold.instructions, inverted_uncached.instructions);
+    EXPECT_EQ(inverted_cold.functions, inverted_uncached.functions);
+    EXPECT_EQ(inverted_warm.instructions, inverted_uncached.instructions);
+    EXPECT_EQ(inverted_warm.functions, inverted_uncached.functions);
+
+    // Wildcard phase selection also contains the registered option-disabled known-function callback. Its analyzer
+    // gate makes the callback a no-op, so skipping it on a warm restore preserves both the call's contract and output.
+    const RunSnapshot disabled_uncached = run_once(
+        false, 200, 400, "cache-explicit-disabled-priority-fixture-v1", true);
+    const RunSnapshot disabled_cold = run_once(
+        true, 200, 400, "cache-explicit-disabled-priority-fixture-v1", true);
+    const RunSnapshot disabled_warm = run_once(
+        true, 200, 400, "cache-explicit-disabled-priority-fixture-v1", true);
+    ASSERT_TRUE(disabled_uncached.completed) << disabled_uncached.errors;
+    ASSERT_TRUE(disabled_cold.completed) << disabled_cold.errors;
+    ASSERT_TRUE(disabled_warm.completed) << disabled_warm.errors;
+    EXPECT_EQ(disabled_uncached.disabled_callback_invocations, 1U);
+    EXPECT_EQ(disabled_cold.disabled_callback_invocations, 1U);
+    EXPECT_EQ(disabled_warm.disabled_callback_invocations, 0U);
+    EXPECT_TRUE(disabled_cold.cache_stored);
+    EXPECT_TRUE(disabled_warm.cache_restored);
+    EXPECT_GT(disabled_cold.cacheable_invocations, 0U);
+    EXPECT_EQ(disabled_cold.maximum_reported_cacheable_invocations, disabled_cold.cacheable_invocations);
+    EXPECT_EQ(disabled_warm.maximum_reported_cacheable_invocations, disabled_warm.cacheable_invocations);
+    EXPECT_EQ(disabled_cold.reference_identities, disabled_uncached.reference_identities);
+    EXPECT_EQ(disabled_warm.reference_identities, disabled_uncached.reference_identities);
 }
 
 } // namespace

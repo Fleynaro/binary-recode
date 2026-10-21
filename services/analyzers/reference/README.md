@@ -74,6 +74,15 @@ three zero padding bytes to pin that contract against Ghidra's default Reference
 incrementally and in one batch against the original analyzer. Run the focused suite with
 `build.bat reference --test --gtest_filter=ReferenceAnalyzerTest.*:AnalyzerPipelineTest.MaterializesMemoryReferences:AnalyzerPipelineTest.ReAnalyzeAllIsIdempotentForExistingListing`.
 
+The [`reference_shared_return` fixture](tests/data/reference_shared_return.cpp) adds a cross-analyzer case: its mixed
+pointer table reveals an otherwise hidden `JMP`, and the six-analyzer Ghidra run ultimately changes that flow to
+`CALL_RETURN` while producing two local functions. The native regression registers Reference and Shared Return Calls
+together, so callback effects are checked through `AutoAnalysisManager` rather than by invoking either analyzer alone.
+Its [`reference_shared_return_gap` companion](tests/data/reference_shared_return_gap.cpp) removes the target's export,
+unwind row, and recognizable prologue; both engines leave the decoded jump unchanged and do not create a target
+function. Together, the fixtures show that Reference's inline native decode and Ghidra's deferred command can still
+produce equal final SRA results in both seeded and unseeded cases.
+
 The relocation-backed [`reference_pointer_cell.cpp`](tests/data/reference_pointer_cell.cpp) fixture compares native and
 Ghidra pointer CodeUnit creation from one prelisted instruction. It checks the pointer's exact eight-byte extent,
 automatic DATA relation, bounded destination disassembly without function creation, and preservation of undefined bytes
@@ -86,6 +95,13 @@ after the cell. Its probe is [`run_ghidra_pointer_cell.py`](tests/data/run_ghidr
 - [`tests/data/`](tests/data/README.md) contains native PE fixtures and PyGhidra evidence. The
   [mixed pointer table fixture](tests/data/reference_table_code_target.cpp) and its
   [Ghidra runner](tests/data/run_ghidra_table_code_target.py) cover code-target discovery and same-start string extents.
+- [`tests/data/reference_shared_return.cpp`](tests/data/reference_shared_return.cpp), its MASM companion and builder,
+  and [`tests/data/run_ghidra_shared_return.py`](tests/data/run_ghidra_shared_return.py) capture a six-analyzer
+  Reference-to-Shared-Return flow transition. [`AppliesSharedReturnToReferenceDiscoveredTailJump`](tests/reference_tests.cppm)
+  asserts that native also preserves the `JMP` original kind and applies the `CALL_RETURN` override.
+- [`tests/data/reference_shared_return_gap.cpp`](tests/data/reference_shared_return_gap.cpp) and its MASM companion
+  exercise an unknown target without export or unwind metadata; [`KeepsReferenceOnlyUnknownJumpTargetUnpromoted`](tests/reference_tests.cppm)
+  checks that the manager leaves the jump and target function state aligned with Ghidra.
 - [`tests/data/run_ghidra_incremental_reference_callbacks.py`](tests/data/run_ghidra_incremental_reference_callbacks.py)
   contrasts the exact Java `Reference` result when the fixture's base and interior reads arrive incrementally or batched.
 - [`tests/data/reference_pdata_code_target.cpp`](tests/data/reference_pdata_code_target.cpp), its builder, and
@@ -97,7 +113,7 @@ after the cell. Its probe is [`run_ghidra_pointer_cell.py`](tests/data/run_ghidr
   first table discovers a code reader and the later table points to its string. Reference replays the intervening
   code-added sources before probing the later table, matching the separate Java `codeDefined(tableRange)` callbacks.
 - [`CMakeLists.txt`](CMakeLists.txt) declares the native module and focused test dependencies, including ASCII Strings
-  for the cross-analyzer listing transition.
+  for listing transitions and Shared Return Calls for the paired tail-jump scheduling tests.
 - [`../shared/`](../shared/README.md) supplies analyzer contracts, PE-backed state, and listing mutations; the parent
   [`../README.md`](../README.md) describes analyzer scheduling and neighboring modules.
 - The root [`build.bat`](../../../build.bat) supports the focused `reference` mode and its tests.

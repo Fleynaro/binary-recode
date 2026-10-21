@@ -2,28 +2,28 @@
 Shared Return Calls
 
 ## Purpose
-Exercise a tail jump to an existing function, contiguous-target guards, and an unconditional candidate that shares its destination with a conditional incoming edge.
+Exercise tail jumps to existing functions, contiguous-target guards, disjoint body ownership, and stateful function-boundary caching when a seed target also has conditional incoming flow.
 
 ## Original Ghidra Implementation
 `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/SharedReturnAnalyzer.java`, `SharedReturnJumpAnalyzer.java`, and `SharedReturnAnalysisCmd.java`.
 
 ## Test Scenario
-The script seeds the known destination, source functions, and scan boundaries, narrows each source body to its local range, and invokes Ghidra's `SharedReturnAnalysisCmd` for the selected set. One candidate target follows sixteen executable NOP bytes, one is a return at a separate executable block's start, one is a one-instruction unconditional JMP thunk in a separate object, and one is a non-terminal target with both unconditional and conditional incoming jumps. Ghidra's `considerConditionalBranches=false` option filters conditional jump sources; the contiguous pass still processes a separate unconditional source to that destination. The script runs queued project analysis afterward, so it records final membership without assigning provenance based on membership alone.
+The script seeds the known destination, source functions, and scan boundaries, narrows each source body to its local range, and invokes Ghidra's `SharedReturnAnalysisCmd` for the selected set. One candidate target follows sixteen executable NOP bytes, one is a return at a separate executable block's start, and one is a one-instruction unconditional JMP thunk in a separate object. The cache-history executable adds an unconditional seed jump whose target also has a conditional incoming jump, an intervening forward jump, and a final backward candidate. It verifies that the unconditional seed still advances Ghidra's cached previous boundary and the later target remains absent after queued work drains. A separate instruction-callback probe invokes Ghidra's `SharedReturnJumpAnalyzer.added()` on an exported jump to an existing boundary; its command must discover a different unseeded jump target in that boundary's neighboring range.
 
 ## Why This C++ Code Was Chosen
-Optimized no-inline forwarding functions give MSVC a legitimate opportunity to emit unconditional tail jumps. MASM supplies stable code bytes for the predecessor-NOP case, terminal target, and independent conditional branch. The Java command rejects the fallthrough and terminal candidates under its default settings. Native tests cover the unconditional candidate with a conditional sibling edge while keeping the conditional source itself ineligible.
+Optimized no-inline forwarding functions give MSVC a legitimate opportunity to emit unconditional tail jumps. MASM supplies stable code bytes for the predecessor-NOP case, terminal target, independent conditional branch, and cache-history sequence. The Java command rejects fallthrough and terminal destinations under its default settings. A conditional incoming reference does not by itself disqualify an unconditional contiguous candidate; the option filters conditional source jumps during known-target processing.
 
 ## Required Compiler Options
 MSVC x64 optimization and linker retention options from `build.bat`.
 
 ## Required Auxiliary Files
-`test_shared_return_calls.cpp`, `shared_return_gap_prefix.asm`, `shared_return_conditional.asm`, and `shared_return_conditional_target.asm` build the executable. The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no external database is used.
+`test_shared_return_calls.cpp`, `shared_return_gap_prefix.asm`, `shared_return_instruction_trigger.asm`, `shared_return_conditional.asm`, and `shared_return_conditional_target.asm` build the main executable. `shared_return_cache_history.asm` builds the second PE used to verify Java's stateful boundary-cache behavior. The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no external database is used.
 
 ## Ghidra Analysis Options
 Enable `Shared Return Calls` and its Java-default `Assume Contiguous Functions Only` option. Keep `Allow Conditional Jumps` disabled. The script also directly runs `SharedReturnAnalysisCmd` with those same option values and an address set containing the known target, sources, and boundary entries.
 
 ## Expected Results
-The targeted Java command leaves the fallthrough and terminal candidates unqueued as new functions, and can queue the non-terminal unconditional candidate even when a conditional edge also reaches it. It applies `CALL_RETURN` only to eligible jumps targeting existing functions. The report captures final Ghidra inventory after queued analysis without inferring analyzer provenance from final membership alone.
+The targeted Java command leaves fallthrough and terminal candidates unqueued as new functions. Function creation is deferred, so an entry absent immediately after `SharedReturnAnalysisCmd` may still have been queued by that command. The cache-history case checks a separate final target that stays absent because its cached boundary does not cross. Shared Return applies `CALL_RETURN` only to eligible jumps targeting existing functions. The report captures command-time and final states separately and does not infer analyzer provenance from final inventory alone.
 
 ## Generated Markdown
 `test_shared_return_calls.md` is generated by `run_ghidra.py` from flow state.
@@ -40,12 +40,13 @@ The report lists function and flow changes in final program state. Since `projec
 ## Notes / Limitations
 Tail-call lowering is compiler dependent. The gap-source function body is intentionally constrained to a single local range after seeding because its raw tail flow otherwise claims the remote target as a second body range before the analyzer runs. This isolates the Java boundary scan and preserves the source/body relationship under test.
 
-This MSVC x64 PE fixture exercises `Shared Return Calls`: a jump to an existing
-function, contiguous discovery across a selected boundary, and an unconditional
-candidate that shares its target with a conditional jump. The default option
-filters the conditional source but does not veto the unconditional candidate.
-The report captures final program state after queued analysis and does not infer
-analyzer provenance from final membership alone.
+The MSVC x64 fixtures exercise `Shared Return Calls`: a jump to an existing
+function, contiguous discovery across a selected boundary, and a cache-history
+sequence whose earlier unconditional candidate shares a target with a
+conditional jump. The default option ignores the conditional source as a
+candidate while still allowing the unconditional source to advance boundary
+state. The report captures final program state after queued analysis and does
+not infer analyzer provenance from final membership alone.
 
 ## Navigation
 
@@ -55,6 +56,49 @@ analyzer provenance from final membership alone.
 - [`run_ghidra.py`](run_ghidra.py) reopens with `project.openProgram(...)`, seeds disassembly and selected functions, runs the Java command with an explicit boundary scope, and extracts function/flow deltas.
 - [`test_shared_return_calls.exe`](test_shared_return_calls.exe) and [`test_shared_return_calls.md`](test_shared_return_calls.md) are generated artifacts when the toolchain and Ghidra environment are available.
 - [`../../README.md`](../../README.md) describes the fixture collection boundary.
+
+## Late Reference source batch
+
+[`test_reference_late_shared_return.exe`](test_reference_late_shared_return.exe) combines a pointer-table-discovered jump
+to a known function with a later-address jump back to unowned code. It checks whether Shared Return Calls can promote
+that earlier target when both source instructions arrive together in a late code event batch. The matched six-analyzer
+Ghidra and native CLI runs both produced five functions and twenty instructions with zero function discrepancies; this
+case does not reproduce the remaining GTA5-only Shared Return differences.
+
+- [`reference_late_shared_return.cpp`](reference_late_shared_return.cpp) keeps both hidden source pointers in a mixed relocation table.
+- [`reference_late_shared_return.asm`](reference_late_shared_return.asm) defines the ordered boundaries, candidate target, and jump sources.
+- [`build_reference_late_shared_return.bat`](build_reference_late_shared_return.bat) builds the deterministic CRT-free PE.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks the late two-source batch against the discovered target behavior.
+- The generated oracle and CLI artifacts live under `build/analyzer_cli_results/shared_return_late_jump_fixture/` during local validation.
+
+## Separate Reference table callbacks
+
+[`test_reference_split_tables_shared_return.exe`](test_reference_split_tables_shared_return.exe) preserves the same two hidden jump sources in two independent relocation-backed pointer tables. Table A reveals a source that jumps to an existing function; table B reveals a later source that jumps backward to unowned code. Ghidra defers each table's disassembly command until after Reference analysis, and its Shared Return callback has already scanned the selected function interval before the second source appears. The expected Ghidra result is four functions and twenty-two Listing instructions, with the second jump left as `UNCONDITIONAL_JUMP` and its destination left without a function.
+
+- [`reference_split_tables_shared_return.cpp`](reference_split_tables_shared_return.cpp) defines the independent table sections and retains both through an unreachable entry-point read.
+- [`reference_late_shared_return.asm`](reference_late_shared_return.asm) supplies the shared function-boundary layout and both hidden jump sources.
+- [`build_reference_split_tables_shared_return.bat`](build_reference_split_tables_shared_return.bat) builds the deterministic PE fixture.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks that the six-analyzer native manager preserves Ghidra's separate callback scopes.
+- The matched Ghidra oracle, native differential dossier, Java callback log excerpt, and native Tempo trace summary are generated under `build/analyzer_cli_results/shared_return_split_tables_fixture/` during local validation.
+
+## Backward jump into a disjoint owner body
+
+[`test_shared_return_calls.exe`](test_shared_return_calls.exe) also includes a
+backward `JMP` whose destination is already claimed by an earlier, disjoint
+range in the source function body. The fixture places the target in an earlier
+code section and the owner in a later section; the owner body is seeded with
+both ranges before Shared Return analysis. The targeted native callback and
+Ghidra's `SharedReturnAnalysisCmd` produce the same final function/body state
+after queued work drains. The Ghidra report separately records whether the
+target and owner-body change are visible immediately after the direct command,
+because its function-creation work can be deferred. This reproduces the shape
+of the GTA5 candidate without reproducing its different final analyzer schedule.
+
+- [`shared_return_backward_body.asm`](shared_return_backward_body.asm) supplies the earlier target and later owner jump.
+- [`build.bat`](build.bat) assembles and links the additional code section into the fixture executable.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) verifies native function creation, body carving, and the resulting `CALL_RETURN` function event.
+- [`run_ghidra.py`](run_ghidra.py) seeds the owner's two disjoint body ranges, invokes the Java command, and checks that Ghidra makes the same targeted transition.
+- The generated Ghidra report appends the initial and final ownership state to [`test_shared_return_calls.md`](test_shared_return_calls.md).
 
 ## Java contract
 
@@ -68,10 +112,119 @@ sources by default, and applies `CALL_RETURN` flow overrides only when the jump 
 inside the destination function. Its contiguous pass scans the interval generated by
 `checkAboveFunction()` and `checkBelowFunction()`; an above interval can reintroduce
 a preceding single-range body. When `considerConditionalBranches` is false, the
-contiguous pass filters candidates by their own flow type; another conditional
-incoming edge does not suppress an unconditional candidate. The script marks the existing destination,
-source, and boundary as setup. It records final function and flow changes after
-queued work without assigning analyzer provenance based only on inventory deltas.
+contiguous pass filters conditional sources. A separate conditional flow to the
+same destination does not suppress an unconditional candidate or its
+boundary-cache effect. The script marks the existing destination, source, and
+boundary as setup. It records final function and flow changes after queued
+work without assigning analyzer provenance based only on inventory deltas.
+
+## Code callback scope after a body update
+
+`run_ghidra.py` invokes the instruction analyzer on an existing source after a
+body-only edit and verifies that it still does not create a function at an
+unknown jump destination. The function analyzer has a separate body-change
+contract: Ghidra's `AutoAnalysisManager.handleFunctionAddedOrBodyChanged()`
+routes both `FUNCTION_ADDED` and `FUNCTION_BODY_CHANGED` records through
+`functionDefined(entry)`. The native regression
+`ProcessesFunctionBodyChangedCallbackForContiguousTargetDiscovery` verifies
+that this function-scope callback can rescan an updated multi-range body.
+
+## Instruction analyzer callback neighborhood scan
+
+`shared_return_instruction_trigger.asm` contains an exported code-added jump to
+`shared_return_gap_jump_boundary`, which is already a function. Its neighboring
+scan interval contains `shared_return_gap_jump_source`, which jumps to an
+unseeded destination. The Ghidra runner invokes
+`SharedReturnJumpAnalyzer.added()` with only the trigger instruction, confirms
+the destination remains absent while `CreateFunctionCmd` is queued, then
+disables boolean analyzers and drains the queue. The destination must appear
+from that callback path alone.
+
+The native counterpart is [`ScansContiguousRangesForNewJumpDestinations`](../shared_return_calls_tests.cppm). It verifies that a code-added jump to an existing function selects the same neighboring scan interval and discovers its unseeded jump destination. This fixture checks the callback algorithm; GTA5 still needs matching runtime-scope evidence for why its Java run did not submit a scan covering several late decoded candidates.
+## Late incoming reference callback visibility
+
+The fixture exports `shared_return_late_reference_source`, an indirect jump with no statically known destination.
+The Ghidra runner invokes the instruction analyzer first on a separate source that already jumps to a known function,
+drains that command, and only then adds a computed reference from the indirect jump to the same function. The late
+instruction's flow override must remain `NONE`: the earlier Java command queried the reference manager before this
+edge existed and is not scheduled again by a reference-only event. The native counterpart
+`IgnoresIncomingReferenceAddedAfterSelectedTargetCallback` stages the same edge sequence and checks callback-time
+reference visibility.
+
+The related old-callback selection case runs the Java instruction analyzer on the unresolved indirect jump before
+publishing a computed reference to an existing boundary function. That boundary's adjacent range contains an
+independent jump to an unowned target. Ghidra leaves the neighboring target absent because the completed code callback
+did not select the boundary, and adding a reference alone does not schedule the instruction analyzer again. The native
+counterpart `LateJumpReferenceDoesNotSelectAnOldInstructionCallbackTarget` checks the same callback boundary and
+prevents a late relation from widening its selected-target scan range.
+
+- [`shared_return_late_reference.asm`](shared_return_late_reference.asm) defines the unresolved `jmp rax` source.
+- [`build.bat`](build.bat) assembles and exports the source as a stable fixture symbol.
+- [`run_ghidra.py`](run_ghidra.py) records the early and late flow-override states from the real Java analyzer.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) contains the native sequence regression.
+
+## Function callback batching and newly created boundaries
+
+[`test_shared_return_callback_batch.exe`](test_shared_return_callback_batch.exe) stages a boundary that Shared Return
+creates from an earlier function callback, then places a backward jump into another function's disjoint body range
+inside the new boundary's one-range body. The native regression compares a merged callback containing the new
+boundary, its successor, and a code trigger against separate callbacks where the successor is processed before the
+new boundary exists. This models the suspected GTA5 ordering difference around `0x1407C79E1`; the fixture is useful
+only if the matching Java callback sequence confirms the same split-versus-merged outcome.
+
+Ghidra's `CreateFunctionCmd` initially follows the backward edge and gives the new boundary an extra range containing
+the owner's target. Since Java's `checkBelowFunction()` deliberately retains multi-range bodies in its scan set, the
+runner crops the new boundary back to the same one-range body used by the native unit test before comparing callback
+orders. The early-thunk companion pass is disabled for the full-profile comparison because native has no matching
+`Create Thunks Early` analyzer pass.
+
+- [`shared_return_callback_batch.asm`](shared_return_callback_batch.asm) provides ordered functions, jump sources, and
+  the disjoint body target for the callback sequence.
+- [`build.bat`](build.bat) builds the standalone fixture executable.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks the native merged and split event
+  histories.
+- [`run_ghidra.py`](run_ghidra.py) invokes the Java function and instruction analyzers for the split and merged callback histories and appends both final outcomes to the generated report.
+
+## Forward disjoint body ownership
+
+[`test_shared_return_forward_body_overlap.exe`](test_shared_return_forward_body_overlap.exe) puts a conditional
+candidate below an existing owner whose direct jump reaches a disjoint target above the owner's entry. The Ghidra
+runner creates the owner first and then the lower candidate, recording both final bodies in
+[`test_shared_return_calls.md`](test_shared_return_calls.md). The native counterpart
+`CreatesLowerCandidateWithoutStealingHigherOwnersForwardDisjointBody` creates functions in the same order and checks
+that the higher owner keeps the target range. This fixture isolates the direction of body overlap seen in the GTA5
+pair at `0x140A60584` / `0x14141976C`; it does not yet reproduce the full analyzer event sequence.
+
+- [`shared_return_forward_body_overlap.asm`](shared_return_forward_body_overlap.asm) defines the lower candidate, higher owner, and forward target.
+- [`build.bat`](build.bat) assembles and exports the standalone comparison fixture.
+- [`run_ghidra.py`](run_ghidra.py) applies Ghidra `CreateFunctionCmd` in owner-then-candidate order.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks native ownership after the same ordered creation.
+
+## Backward target body during thunk placeholder repair
+
+[`shared_return_thunk_backward_body_repair.asm`](shared_return_thunk_backward_body_repair.asm)
+places a one-byte target-only RET below an exported wrapper. The wrapper jumps
+forward to an unseeded target whose conditional branch jumps back to that lower
+RET. The wrapper uses MASM `PROC FRAME` metadata, causing the PE import to seed
+it as a one-byte `IMPORTED` function, matching the provider-placeholder state
+seen in the GTA5 run. This gives the Java body follower a backward range below
+the wrapper before thunk resolution begins.
+
+The Ghidra runner records `CreateFunctionCmd.getFunctionBody(..., false, ...)`
+before calling `fixupFunctionBody()` and reuses the imported placeholder rather
+than constructing a duplicate. It reports candidate ranges
+`0x140001000-0x140001000`, `0x140001009-0x14000100D`, and
+`0x140001016-0x14000101C`; after repair, Ghidra assigns only the wrapper
+instruction range to the thunk and keeps the lower range on the target
+function. `RepairsThunkPlaceholderWithBackwardTargetBodyRange` asserts the same
+native bodies. The full six-analyzer profile also ran with provider seeding
+enabled: native and Ghidra both ended with two exact functions and no oracle
+errors. This backward-flow shape alone does not reproduce the remaining GTA5
+body mismatch; the larger entry-point event history is still needed.
+
+- [`build.bat`](build.bat) builds `test_shared_return_thunk_backward_body_repair.exe`.
+- [`run_ghidra.py`](run_ghidra.py) captures Ghidra's candidate body before repair and the final thunk/target bodies.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) compares the native ranges with that Java outcome.
 
 ## Reproduction
 

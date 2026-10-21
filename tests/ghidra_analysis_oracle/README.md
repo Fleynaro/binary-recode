@@ -62,6 +62,48 @@ The input must exist and have the `.exe` extension. `--report-name` accepts one
 valid Windows folder name, without a path. If neither destination option is
 provided, the script uses `data/report/analyzers_integration`.
 
+## Probe Listing state for Shared Return Calls
+
+Use `--listing-probe-addresses` with `--analysis-only` to inspect exact
+instructions, references, containing functions, and the fall-through evidence
+that Ghidra checks before creating a candidate function. The probe exports the
+target instruction's `getFallFrom()` address, the predecessor instruction and
+its fall-through destination, and a `java_guard_could_fall_through` value that
+reproduces `SharedReturnAnalysisCmd.checkIfCouldHaveFallThruTo()`.
+
+For a Windows command, put the comma-separated probe list in a response file so
+`cmd.exe` does not split the argument while forwarding it through the wrapper:
+
+```powershell
+$argsFile = 'build\listing-probe.args'
+[System.IO.File]::WriteAllLines($argsFile, [string[]]@(
+  '--input', 'services\analyzers\shared_return_calls\tests\data\test_shared_return_calls.exe',
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Reference,Create Address Tables,Shared Return Calls',
+  '--analysis-only',
+  '--listing-probe-addresses', '0x140009000,0x140007000',
+  '--listing-probes-json', 'build\listing-probes.json',
+  '--shared-return-trace-source', '0x14000100E',
+  '--shared-return-trace-target', '0x140002010',
+  '--differential-trace', 'build\shared-return-trace.jsonl'
+), [System.Text.UTF8Encoding]::new($false))
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$argsFile"
+```
+
+The JSON distinguishes a missing instruction from an address in the middle of
+another instruction. `java_guard_could_fall_through` is diagnostic evidence
+after analysis; it does not claim which analyzer originally created a function.
+
+The `--shared-return-trace-owner`, `--shared-return-trace-source`, and
+`--shared-return-trace-target` flags set the corresponding properties read by
+the instrumented Java analyzers. Their `[RECODE_SHARED_RETURN_TRACE]` log
+records show callback-set membership, command scan-set membership, candidate
+boundary decisions, and function-creation guard results for the selected
+addresses. Ghidra writes these lines to
+`%APPDATA%\ghidra\<version>\application.log`. `--differential-trace` writes
+an additional structured JSONL stream containing analyzer lifecycle and
+filtered function mutation events; use `--differential-address-filter` with a
+small functions inventory when tracing a large executable.
+
 ## Export from an already-open Ghidra MCP program
 
 Use this path when the executable is already open and analyzed in the Ghidra

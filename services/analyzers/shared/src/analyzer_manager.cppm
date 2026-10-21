@@ -430,6 +430,15 @@ public:
             std::string name;
             std::uint64_t sequence{};
         };
+        /// Holds one delayed command emitted by an analyzer until its configured phase priority is reached.
+        struct PendingDisassemblyCommand final {
+            /// Queue priority copied from the analyzer's requested Ghidra command boundary.
+            std::int32_t priority{};
+            /// Stable insertion order used when two delayed commands share the same priority.
+            std::uint64_t sequence{};
+            /// Compound command targets retained in their original callback scope.
+            std::vector<Address> targets;
+        };
         struct TaskOrder {
             /// Places the numerically lowest analysis priority at the queue front.
             bool operator()(const PendingTask& left, const PendingTask& right) const {
@@ -438,6 +447,15 @@ public:
                 }
                 if (left.name != right.name) {
                     return left.name > right.name;
+                }
+                return left.sequence > right.sequence;
+            }
+        };
+        struct DisassemblyCommandOrder {
+            /// Places the lowest-priority-number command at the queue front, then preserves insertion order.
+            bool operator()(const PendingDisassemblyCommand& left, const PendingDisassemblyCommand& right) const {
+                if (left.priority != right.priority) {
+                    return left.priority > right.priority;
                 }
                 return left.sequence > right.sequence;
             }
@@ -617,9 +635,16 @@ public:
                 }
             }
             for (std::size_t index = 0; index < descriptors.size(); ++index) {
-                const bool selected = (include_every_analyzer || included_names.contains(descriptors[index].name)) &&
-                                      !excluded_names.contains(descriptors[index].name) &&
-                                      analyzer_enabled(context_.options(), descriptors[index].name).value_or(true);
+                const bool explicitly_named = included_names.contains(descriptors[index].name);
+                const auto enabled = analyzer_enabled(context_.options(), descriptors[index].name);
+                // An explicit selection may include a disabled descriptor, and wildcard phase selection includes
+                // disabled no-op callbacks so they cannot block the first real cacheable task by legacy priority.
+                const bool selected_while_enabled =
+                    (include_every_analyzer || explicitly_named) && enabled.value_or(true);
+                const bool selected_while_disabled =
+                    (explicitly_named || include_every_analyzer) && enabled.has_value() && !*enabled;
+                const bool selected = !excluded_names.contains(descriptors[index].name) &&
+                                      (selected_while_enabled || selected_while_disabled);
                 analyzer_cache_preferred[index] = selected;
             }
 
@@ -659,7 +684,7 @@ public:
             if (image_path.empty()) {
                 throw std::runtime_error("Analyzer phase caching requires an executable file-backed PE image.");
             }
-            mix_text("analysis-context-cache-schema-1");
+            mix_text("analysis-context-cache-schema-3");
             mix_text(context_.analyzer_cache_configuration_identity_);
             mix_file(image_path, true);
             const std::filesystem::path shared_source_directory =
@@ -693,6 +718,7 @@ public:
             result.cache_key = phase_cache_key;
             result.cache_directory = phase_cache_directory.string();
             analysis_span.attribute("recode.analysis.phase_cache.enabled", true);
+            analysis_span.attribute("recode.analysis.phase_cache.scheduling_policy", "selected_group_first");
             analysis_span.attribute("recode.analysis.phase_cache.cacheable_analyzer_count",
                                     static_cast<std::int64_t>(std::ranges::count(analyzer_cache_preferred, true)));
             analysis_span.attribute("recode.analysis.phase_cache.key", phase_cache_key);
@@ -722,20 +748,17 @@ public:
         std::set<std::string> completed_analyzers;
         std::optional<std::string> last_completed_analyzer;
         bool progress_observer_available = static_cast<bool>(progress_handler_);
+        std::size_t cache_phase_invocation_count = 0;
         const auto publish_progress =
             [&](AnalysisProgressPhase phase, std::string stage, std::string message,
                 std::optional<std::string> active_analyzer = std::nullopt) {
                 if (!progress_observer_available)
                     return;
-                std::size_t phase_cache_invocation_count = result.cacheable_invocations;
-                if (phase_cache_enabled && !result.cache_restored && !result.cache_stored) {
-                    phase_cache_invocation_count = 0U;
-                    for (std::size_t index = 0; index < analyzer_progress.size(); ++index) {
-                        if (analyzer_cache_preferred[index]) {
-                            phase_cache_invocation_count += analyzer_progress[index].invocation_count;
-                        }
-                    }
-                }
+                // Count callbacks actually popped from the preferred queue; selected callbacks that run after the
+                // one-way boundary are ordinary work and must not look reusable in live progress.
+                const std::size_t phase_cache_invocation_count =
+                    (result.cache_restored || result.cache_stored) ? result.cacheable_invocations
+                                                                  : cache_phase_invocation_count;
                 const AnalysisProgressSnapshot snapshot{
                     .phase = phase,
                     .stage = std::move(stage),
@@ -777,6 +800,8 @@ public:
                          "The analyzer pipeline is ready to process the executable");
         std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> queue;
         std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> cache_queue;
+        std::priority_queue<PendingDisassemblyCommand, std::vector<PendingDisassemblyCommand>,
+                            DisassemblyCommandOrder> disassembly_command_queue;
         bool cache_phase_open = phase_cache_enabled;
         const auto cache_phase_started = std::chrono::steady_clock::now();
         std::map<std::size_t, std::vector<AnalysisEvent>> pending;
@@ -789,6 +814,7 @@ public:
         std::size_t dispatched_events = 0;
         std::size_t triggered_dispatches = 0;
         std::size_t coalesced_events = 0;
+        std::size_t priority_suppressed_dispatches = 0;
         std::size_t scheduled_analyzers = 0;
         std::size_t maximum_queue_depth = 0;
         bool event_limit_reached = false;
@@ -845,6 +871,10 @@ public:
                 }
                 for (const std::size_t index : analyzers_by_event_kind[event_kind_index]) {
                     const auto& descriptor = descriptors[index];
+                    if (descriptor.priority < accepted_event.minimum_analyzer_priority) {
+                        priority_suppressed_dispatches += accepted_source_events;
+                        continue;
+                    }
                     triggered_dispatches += accepted_source_events;
                     auto& target = pending[index];
                     auto existing = std::find_if(target.begin(), target.end(), [&](const AnalysisEvent& queued) {
@@ -974,6 +1004,15 @@ public:
                 }
             }
         };
+        /// Transfers analyzer-requested commands to the manager queue after the analyzer's mutation batch closes.
+        auto collect_disassembly_commands = [&] {
+            for (auto& request : context_.take_pending_disassembly_commands()) {
+                disassembly_command_queue.push(PendingDisassemblyCommand{
+                    request.priority, schedule_sequence++, std::move(request.targets)});
+            }
+            maximum_queue_depth = std::max(maximum_queue_depth,
+                                           queue.size() + cache_queue.size() + disassembly_command_queue.size());
+        };
         const auto task_from_checkpoint = [&](const AnalyzerPhaseCacheTask& saved_task) {
             const auto descriptor = std::ranges::find(descriptors, saved_task.name, &AnalyzerDescriptor::name);
             if (descriptor == descriptors.end() || descriptor->priority != saved_task.priority) {
@@ -998,6 +1037,10 @@ public:
                     addresses.insert(event.addresses.begin(), event.addresses.end());
                 }
                 queue.push(task);
+            }
+            for (const auto& saved_command : snapshot.deferred_disassembly_commands) {
+                disassembly_command_queue.push(PendingDisassemblyCommand{
+                    saved_command.priority, saved_command.sequence, saved_command.targets});
             }
         };
         const auto cache_manifest_matches = [&]() {
@@ -1026,6 +1069,7 @@ public:
             dispatched_events = snapshot.dispatched_events;
             triggered_dispatches = snapshot.triggered_dispatches;
             coalesced_events = snapshot.coalesced_events;
+            priority_suppressed_dispatches = snapshot.priority_suppressed_dispatches;
             scheduled_analyzers = snapshot.scheduled_analyzers;
             maximum_queue_depth = snapshot.maximum_queue_depth;
             result.cache_phase_milliseconds = snapshot.cache_phase_milliseconds;
@@ -1077,6 +1121,7 @@ public:
             snapshot.dispatched_events = dispatched_events;
             snapshot.triggered_dispatches = triggered_dispatches;
             snapshot.coalesced_events = coalesced_events;
+            snapshot.priority_suppressed_dispatches = priority_suppressed_dispatches;
             snapshot.scheduled_analyzers = scheduled_analyzers;
             snapshot.maximum_queue_depth = maximum_queue_depth;
             snapshot.cache_phase_milliseconds = static_cast<std::uint64_t>(
@@ -1098,6 +1143,24 @@ public:
                     result.cacheable_invocations += progress_entry->invocation_count;
                 }
             }
+            if (result.cacheable_invocations == 0U) {
+                // A zero-call checkpoint only serializes the imported executable and cannot save future work.
+                telemetry::Span cache_boundary_span{"analysis.analyzer_cache.boundary",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "analyzer"};
+                cache_boundary_span.attribute("recode.analysis.phase_cache.cached_invocation_count",
+                                              static_cast<std::int64_t>(0));
+                cache_boundary_span.attribute("recode.analysis.phase_cache.boundary_reason",
+                                              "selected_phase_quiesced_without_callback");
+                cache_boundary_span.result("checkpoint_skipped");
+                result.cache_phase_milliseconds = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                          cache_phase_started)
+                        .count());
+                publish_progress(AnalysisProgressPhase::running, "analyzer_cache_skipped",
+                                 "No selected analyzer callback ran; continuing with the ordinary work queue");
+                return;
+            }
             auto deferred_queue = queue;
             while (!deferred_queue.empty()) {
                 const PendingTask task = deferred_queue.top();
@@ -1110,12 +1173,21 @@ public:
                 snapshot.deferred_tasks.push_back(
                     AnalyzerPhaseCacheTask{task.name, task.priority, task.sequence, events->second});
             }
+            auto deferred_commands = disassembly_command_queue;
+            while (!deferred_commands.empty()) {
+                const PendingDisassemblyCommand command = deferred_commands.top();
+                deferred_commands.pop();
+                snapshot.deferred_disassembly_commands.push_back(AnalyzerPhaseCacheDisassembly{
+                    command.priority, command.sequence, command.targets});
+            }
 
             telemetry::Span cache_write_span{"analysis.analyzer_cache.store", telemetry::current_operation_id(),
                                              telemetry::SpanKind::internal, "analyzer"};
             cache_write_span.attribute("recode.analysis.phase_cache.key", phase_cache_key);
             cache_write_span.attribute("recode.analysis.phase_cache.deferred_task_count",
                                        static_cast<std::int64_t>(snapshot.deferred_tasks.size()));
+            cache_write_span.attribute("recode.analysis.phase_cache.deferred_disassembly_command_count",
+                                       static_cast<std::int64_t>(snapshot.deferred_disassembly_commands.size()));
             publish_progress(AnalysisProgressPhase::running, "writing_analyzer_cache",
                              "Serializing the drained preferred phase before deferred analyzers start");
             const auto write_started = std::chrono::steady_clock::now();
@@ -1173,7 +1245,7 @@ public:
             }
             dispatch(context_.take_pending_events());
         }
-        while (!queue.empty() || !cache_queue.empty()) {
+        while (!queue.empty() || !cache_queue.empty() || !disassembly_command_queue.empty()) {
             if (++processed_events > context_.options().maximum_events) {
                 result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
                 event_limit_reached = true;
@@ -1183,6 +1255,9 @@ public:
                 result.cancelled = true;
                 break;
             }
+            // Cache mode deliberately overrides priorities between groups while preserving each group's internal
+            // order. Once the checkpoint closes, newly generated events for selected analyzers enter the ordinary
+            // queue and run again there, because those callbacks were not part of the saved context.
             const bool cache_preferred_task = cache_phase_open && !cache_queue.empty();
             auto& active_queue = cache_preferred_task ? cache_queue : queue;
             if (phase_cache_enabled && cache_phase_open && cache_queue.empty()) {
@@ -1190,8 +1265,84 @@ public:
                 store_cache_phase();
                 continue;
             }
+            const bool disassembly_command_ready =
+                !cache_preferred_task && !disassembly_command_queue.empty() &&
+                (queue.empty() || disassembly_command_queue.top().priority <= queue.top().priority);
+            if (disassembly_command_ready) {
+                PendingDisassemblyCommand command = disassembly_command_queue.top();
+                disassembly_command_queue.pop();
+                const auto command_started = std::chrono::steady_clock::now();
+                const auto artifacts_before_command = artifact_counts(context_);
+                telemetry::Span command_span{"analysis.deferred_disassembly_command",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "analyzer"};
+                command_span.attribute("recode.analysis.command.priority",
+                                       static_cast<std::int64_t>(command.priority));
+                command_span.attribute("recode.analysis.command.target_count",
+                                       static_cast<std::int64_t>(command.targets.size()));
+                std::size_t decoded_instruction_count{};
+                std::size_t completed_target_count{};
+                bool command_failed{};
+                try {
+                    for (const Address target : command.targets) {
+                        if (cancellation_.is_cancelled()) {
+                            result.cancelled = true;
+                            break;
+                        }
+                        ++completed_target_count;
+                        if (context_.instructions().contains(target)) {
+                            continue;
+                        }
+                        const DisassemblyFlowProgressHandler report_command_progress =
+                            [&](const DisassemblyFlowProgress& progress) {
+                                context_.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                                    .analyzer = "Reference",
+                                    .phase = "executing deferred operand disassembly",
+                                    .completed = completed_target_count,
+                                    .total = command.targets.size(),
+                                    .instructions_examined = decoded_instruction_count + progress.instructions_decoded,
+                                    .functions_examined = context_.functions().size(),
+                                });
+                            };
+                        decoded_instruction_count += context_.disassemble_flow_at_priority(
+                            target, command.priority, &cancellation_, report_command_progress);
+                    }
+                } catch (const std::exception& error) {
+                    command_failed = true;
+                    result.errors.push_back(std::string{"Reference deferred disassembly: "} + error.what());
+                    command_span.fail("Deferred disassembly command failed");
+                    command_span.exception("std.exception", "Deferred disassembly failure details are in the result");
+                } catch (...) {
+                    command_failed = true;
+                    result.errors.push_back("Reference deferred disassembly: unknown exception");
+                    command_span.fail("Deferred disassembly command failed with an unknown exception");
+                    command_span.exception("unknown", "Unknown deferred disassembly failure");
+                }
+                const auto command_events = context_.take_pending_events();
+                const auto artifacts_after_command = artifact_counts(context_);
+                if (const auto reference_progress_entry = std::ranges::find(
+                        analyzer_progress, "Reference", &AnalyzerProgressEntry::id);
+                    reference_progress_entry != analyzer_progress.end()) {
+                    record_progress_metrics(*reference_progress_entry,
+                                            std::chrono::steady_clock::now() - command_started, 0U, 0U,
+                                            command_events, artifacts_before_command, artifacts_after_command);
+                }
+                command_span.attribute("recode.analysis.command.instructions_decoded",
+                                       static_cast<std::int64_t>(decoded_instruction_count));
+                command_span.attribute("recode.analysis.command.output_event_count",
+                                       static_cast<std::int64_t>(command_events.size()));
+                command_span.attribute("recode.analysis.command.cancelled", result.cancelled);
+                if (!command_failed) {
+                    command_span.result(result.cancelled ? "cancelled" : "completed");
+                }
+                dispatch(command_events);
+                continue;
+            }
             const PendingTask task = active_queue.top();
             active_queue.pop();
+            if (cache_preferred_task) {
+                ++cache_phase_invocation_count;
+            }
             scheduled.erase(task.index);
             auto events = std::move(pending[task.index]);
             pending.erase(task.index);
@@ -1313,6 +1464,7 @@ public:
                 if (!removed.empty()) {
                     registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
                 }
+                collect_disassembly_commands();
                 const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
                 result.executed_analyzers.push_back(task.name);
                 if (progress_entry != analyzer_progress.end() &&
@@ -1528,6 +1680,8 @@ public:
         analysis_span.attribute("recode.analysis.error_count", static_cast<std::int64_t>(result.errors.size()));
         analysis_span.attribute("recode.analysis.dispatched_event_count", static_cast<std::int64_t>(dispatched_events));
         analysis_span.attribute("recode.analysis.triggered_dispatch_count", static_cast<std::int64_t>(triggered_dispatches));
+        analysis_span.attribute("recode.analysis.priority_suppressed_dispatch_count",
+                                static_cast<std::int64_t>(priority_suppressed_dispatches));
         analysis_span.attribute("recode.analysis.coalesced_event_count", static_cast<std::int64_t>(coalesced_events));
         analysis_span.attribute("recode.analysis.scheduled_analyzer_count", static_cast<std::int64_t>(scheduled_analyzers));
         analysis_span.attribute("recode.analysis.processed_task_count", static_cast<std::int64_t>(processed_events));

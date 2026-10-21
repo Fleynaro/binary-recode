@@ -304,7 +304,7 @@ private:
     /// Pointer-bearing indexes and observers are excluded because restore rebuilds or preserves them from live context.
     struct CacheSnapshot final {
         /// Schema marker that rejects snapshots from incompatible state layouts.
-        std::uint32_t schema_version{1U};
+        std::uint32_t schema_version{3U};
         /// Flow traversal generation used to keep visit stamps unique across resumed work.
         std::uint64_t flow_visit_generation{};
         /// Function-body traversal generation used to keep body-walk stamps unique across resumed work.
@@ -2082,7 +2082,7 @@ private:
     void emit(EventKind kind, Address address, bool removed = false,
               std::optional<AddressRange> memory_range = std::nullopt) {
         const AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
-        const auto key = std::pair{kind, removed};
+        const auto key = std::tuple{kind, removed, pending_event_priority_floor_};
         if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
             auto& batch = pending_events_[pending->second];
             const auto address_index = batch.addresses.size();
@@ -2113,6 +2113,7 @@ private:
         } else {
             const auto index = pending_events_.size();
             AnalysisEvent batch{kind, {address}, mutation.sequence, removed};
+            batch.minimum_analyzer_priority = pending_event_priority_floor_;
             if (kind == EventKind::address_table_added || kind == EventKind::code_added) {
                 // The first entry starts a source-callback slice; later adjacent code mutations extend it above.
                 batch.address_batches.push_back(
@@ -2170,6 +2171,15 @@ private:
         std::vector<AnalysisEvent>{}.swap(pending_events_);
         pending_event_index_.clear();
         last_pending_event_key_.reset();
+    }
+
+    /// Transfers queued commands to AutoAnalysisManager after one analyzer callback completes.
+    /// @return Requests in the order they were scheduled, preserving each compound callback boundary.
+    /// @sideeffects Replaces the transient command vector with an empty one without changing analysis facts.
+    [[nodiscard]] std::vector<AnalysisDeferredDisassembly> take_pending_disassembly_commands() {
+        std::vector<AnalysisDeferredDisassembly> commands;
+        commands.swap(pending_disassembly_commands_);
+        return commands;
     }
 
     /// Seeds provisional functions from PE exception/unwind metadata.
@@ -2365,10 +2375,14 @@ private:
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
     std::vector<AnalysisEvent> pending_events_;
+    /// Commands deferred by analyzers until the manager reaches their requested analysis priority.
+    std::vector<AnalysisDeferredDisassembly> pending_disassembly_commands_;
     /// Maps each event family to its batch while preserving first-seen family order in `pending_events_`.
-    std::map<std::pair<EventKind, bool>, std::size_t> pending_event_index_;
+    std::map<std::tuple<EventKind, bool, std::int32_t>, std::size_t> pending_event_index_;
     /// Tracks adjacent event families so code additions can retain callback runs without per-instruction sequences.
-    std::optional<std::pair<EventKind, bool>> last_pending_event_key_;
+    std::optional<std::tuple<EventKind, bool, std::int32_t>> last_pending_event_key_;
+    /// Minimum manager priority applied only while a delayed operation commits its Listing mutations.
+    std::int32_t pending_event_priority_floor_{};
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
 
@@ -2617,6 +2631,8 @@ private:
         pending_events_.clear();
         pending_event_index_.clear();
         last_pending_event_key_.reset();
+        pending_disassembly_commands_.clear();
+        pending_event_priority_floor_ = 0;
         active_analyzer_name_.clear();
     }
 
@@ -2641,6 +2657,53 @@ private:
     friend class AutoAnalysisManager;
 
 public:
+    /// Queues one compound disassembly request for manager execution at a later priority boundary.
+    /// @param targets Instruction addresses that should seed the deferred flow disassembly; an empty range is ignored.
+    /// @param priority Manager priority that must be reached before the requested decode may mutate the Listing.
+    /// @return No direct value; AutoAnalysisManager drains this request after the current analyzer callback returns.
+    /// @sideeffects Adds an owning copy of the requested targets to a transient scheduler queue.
+    void schedule_disassembly(std::span<const Address> targets, std::int32_t priority) {
+        if (targets.empty()) {
+            return;
+        }
+        if (active_analyzer_name_.empty()) {
+            // Direct analyzer unit calls have no manager queue to honor the requested phase boundary, so preserve
+            // their historical observable contract by decoding the accepted targets before returning to the caller.
+            for (const Address target : targets) {
+                static_cast<void>(disassemble_flow_at_priority(target, priority));
+            }
+            return;
+        }
+        pending_disassembly_commands_.push_back(
+            AnalysisDeferredDisassembly{priority, std::vector<Address>{targets.begin(), targets.end()}});
+    }
+
+    /// Decodes one flow seed while tagging its mutations for analyzers at or after a requested phase priority.
+    /// @param seed Address at which flow disassembly begins.
+    /// @param minimum_analyzer_priority Lowest descriptor priority allowed to consume the resulting events.
+    /// @param cancellation Optional cooperative cancellation signal checked by the flow walk.
+    /// @param progress_handler Optional bounded observer for long flow walks.
+    /// @param instruction_handler Optional observer for each instruction committed by this seed.
+    /// @return Number of instructions newly decoded by the flow walk.
+    /// @sideeffects Commits Listing facts and emits scheduler events carrying the requested priority floor.
+    /// @remarks The previous floor is restored even when decoding throws, so unrelated later mutations keep their
+    /// ordinary dispatch behavior.
+    [[nodiscard]] std::size_t disassemble_flow_at_priority(
+        Address seed, std::int32_t minimum_analyzer_priority, CancellationToken* cancellation = nullptr,
+        const DisassemblyFlowProgressHandler& progress_handler = {},
+        const DisassemblyFlowInstructionHandler& instruction_handler = {}) {
+        const std::int32_t previous_priority_floor = pending_event_priority_floor_;
+        pending_event_priority_floor_ = std::max(previous_priority_floor, minimum_analyzer_priority);
+        try {
+            const std::size_t decoded = disassemble_flow(seed, cancellation, progress_handler, instruction_handler);
+            pending_event_priority_floor_ = previous_priority_floor;
+            return decoded;
+        } catch (...) {
+            pending_event_priority_floor_ = previous_priority_floor;
+            throw;
+        }
+    }
+
     /// Returns the sequence number assigned to the most recently committed context mutation.
     /// @return A monotonically increasing mutation revision, or zero before the first emitted mutation.
     /// @remarks Whole-context analyzers use this to recognize scheduler callbacks caused only by events they already
@@ -3269,6 +3332,9 @@ public:
         if (instruction_overlap_index_built_) {
             add_instruction_range_to_overlap_index(address, instruction_end_address);
         }
+        // Shared Return callbacks can be queued behind a later synchronous Reference decode. Retaining the code
+        // mutation sequence lets event-scoped scans reconstruct the Listing that existed when their callback fired.
+        inserted_instruction->second.code_added_sequence = next_event_sequence_;
         // Instructions are never erased from the listing, so this counter remains exact without rescanning the map.
         instruction_byte_count_ += inserted_instruction->second.instruction.bytes.size();
         if (const auto pending = pending_reference_indices_by_source_.find(address);
@@ -4342,6 +4408,9 @@ public:
             return false;
         }
         const Address source = reference.source;
+        // A decoded source can receive a new reference in a later analyzer callback, so preserve edge visibility
+        // separately from the source instruction's code-added sequence for historical callback queries.
+        reference.reference_added_sequence = next_event_sequence_;
         const auto index = references_.size();
         const bool is_stronger_source = !reference.analysis_source;
         references_.push_back(std::move(reference));

@@ -925,13 +925,13 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t pointer_relocation_entries_indexed{};
     std::uint64_t pointer_relocation_index_build_microseconds{};
     std::size_t subroutine_candidates{};
+    std::size_t subroutine_targets_scheduled{};
     std::size_t subroutine_proofs_attempted{};
     std::size_t subroutine_proofs_rejected{};
     std::size_t subroutine_data_access_rejections{};
     std::size_t subroutine_calculation_rejections{};
     std::size_t subroutine_existing_code_rejections{};
     std::size_t subroutine_instructions_proven{};
-    std::size_t subroutine_instructions_disassembled{};
     std::size_t indexed_constant_facts{};
     std::uint64_t constant_fact_index_build_microseconds{};
     bool broad_rescan = events.empty();
@@ -1301,9 +1301,11 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     };
 
     std::size_t subroutine_targets_examined{};
+    std::size_t subroutine_instructions_disassembled{};
     std::set<Address> completed_subroutine_targets;
+    std::set<Address> targets_reaching_existing_function;
     const auto validate_and_disassemble_targets = [&](const std::set<Address>& targets,
-                                                     bool revisit_new_instruction_sources) {
+                                                       bool preserve_table_callback_order) {
         std::set<Address> validated_targets;
         std::size_t targets_examined{};
         for (const Address target : targets) {
@@ -1351,51 +1353,76 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             ++subroutine_proofs_attempted;
             if (proof.valid) {
                 validated_targets.insert(target);
+                if (proof.reached_existing_function) {
+                    targets_reaching_existing_function.insert(target);
+                }
             } else {
                 ++subroutine_proofs_rejected;
             }
         }
 
-        // OperandReferenceAnalyzer schedules validated targets without creating functions; normal code-added
-        // consumers decide whether the resulting Listing instructions establish function bodies.
-        std::size_t validated_target_index{};
-        std::vector<Address> newly_decoded_starts;
-        for (const Address target : validated_targets) {
-            if (cancellation.is_cancelled()) {
-                cancelled = true;
-                break;
+        // Ghidra's OperandReferenceAnalyzer queues one compound disassembly command at
+        // REFERENCE_ANALYSIS.after().after(). CTA callback order still requires each table's decoded Listing to be
+        // visible before Reference probes the next table, so table callbacks decode synchronously and defer only
+        // their analyzer notifications to that command priority.
+        constexpr std::int32_t delayed_disassembly_priority = 602;
+        if (!cancelled && !validated_targets.empty()) {
+            std::vector<Address> scheduled_targets(validated_targets.begin(), validated_targets.end());
+            if (preserve_table_callback_order) {
+                std::vector<Address> newly_decoded_starts;
+                newly_decoded_starts.reserve(scheduled_targets.size());
+                std::size_t target_index{};
+                for (const Address target : scheduled_targets) {
+                    if (cancellation.is_cancelled()) {
+                        cancelled = true;
+                        break;
+                    }
+                    ++target_index;
+                    const std::size_t decoded_before_target = subroutine_instructions_disassembled;
+                    const DisassemblyFlowProgressHandler report_target_progress =
+                        [&](const DisassemblyFlowProgress& progress) {
+                            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                                .analyzer = "Reference",
+                                .phase = "decoding one CTA table before the next callback",
+                                .completed = target_index,
+                                .total = scheduled_targets.size(),
+                                .instructions_examined = decoded_before_target + progress.instructions_decoded,
+                                .references_examined = references_attempted,
+                                .functions_examined = context.functions().size(),
+                            });
+                        };
+                    // Paired Java fixtures show that a callback reaching a known function can still trigger Shared
+                    // Return analysis, while an unowned gap target discovered after that phase must not reopen it.
+                    constexpr std::int32_t all_analyzer_priorities = 0;
+                    const std::int32_t callback_priority_floor = targets_reaching_existing_function.contains(target)
+                                                                     ? all_analyzer_priorities
+                                                                     : delayed_disassembly_priority;
+                    subroutine_instructions_disassembled += context.disassemble_flow_at_priority(
+                        target, callback_priority_floor, &cancellation, report_target_progress,
+                        [&](Address address, std::uint32_t) { newly_decoded_starts.push_back(address); });
+                }
+                if (!cancelled && !newly_decoded_starts.empty()) {
+                    // Revisit each new source before the next CTA table so its read references participate in the
+                    // subsequent table's string-overlap decision, as in Ghidra's separate codeDefined callbacks.
+                    std::ranges::sort(newly_decoded_starts);
+                    newly_decoded_starts.erase(std::unique(newly_decoded_starts.begin(), newly_decoded_starts.end()),
+                                               newly_decoded_starts.end());
+                    const std::array callback_events{
+                        AnalysisEvent{EventKind::code_added, std::move(newly_decoded_starts), 0U, false}};
+                    analyze(context, callback_events, cancellation);
+                }
+            } else {
+                context.schedule_disassembly(scheduled_targets, delayed_disassembly_priority);
+                subroutine_targets_scheduled += scheduled_targets.size();
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Reference",
+                    .phase = "scheduled validated operand code targets",
+                    .completed = subroutine_targets_scheduled,
+                    .total = subroutine_targets_examined,
+                    .references_examined = references_attempted,
+                    .functions_examined = context.functions().size(),
+                });
             }
-            ++validated_target_index;
-            if (context.instructions().contains(target)) {
-                continue;
-            }
-            const std::size_t previously_disassembled = subroutine_instructions_disassembled;
-            const DisassemblyFlowProgressHandler report_target_progress =
-                [&](const DisassemblyFlowProgress& progress) {
-                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                        .analyzer = "Reference",
-                        .phase = "disassembling validated operand code targets",
-                        .completed = validated_target_index,
-                        .total = validated_targets.size(),
-                        .instructions_examined = previously_disassembled + progress.instructions_decoded,
-                        .references_examined = references_attempted,
-                        .functions_examined = context.functions().size(),
-                    });
-                };
-            subroutine_instructions_disassembled += context.disassemble_flow(
-                target, &cancellation, report_target_progress,
-                [&](Address address, std::uint32_t) { newly_decoded_starts.push_back(address); });
-        }
-
-        if (revisit_new_instruction_sources && !cancelled && !newly_decoded_starts.empty()) {
-            // Ghidra queues a codeDefined callback for each CTA table before its disassembly task. Replay the
-            // resulting code-added sources here so their reads are visible to the next table's Reference callback.
-            std::ranges::sort(newly_decoded_starts);
-            newly_decoded_starts.erase(std::unique(newly_decoded_starts.begin(), newly_decoded_starts.end()),
-                                       newly_decoded_starts.end());
-            const std::array callback_events{
-                AnalysisEvent{EventKind::code_added, std::move(newly_decoded_starts), 0U, false}};
-            analyze(context, callback_events, cancellation);
         }
     };
 
@@ -1645,6 +1672,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     span.attribute("recode.analyzer.unicode_string_candidates", static_cast<std::int64_t>(unicode_string_candidates));
     span.attribute("recode.analyzer.reference_strings_added", static_cast<std::int64_t>(reference_strings_added));
     span.attribute("recode.analyzer.subroutine_candidates", static_cast<std::int64_t>(subroutine_candidates));
+    span.attribute("recode.analyzer.subroutine_targets_scheduled",
+                   static_cast<std::int64_t>(subroutine_targets_scheduled));
+    span.attribute("recode.analyzer.subroutine_instructions_disassembled",
+                   static_cast<std::int64_t>(subroutine_instructions_disassembled));
     span.attribute("recode.analyzer.subroutine_proofs_attempted",
                    static_cast<std::int64_t>(subroutine_proofs_attempted));
     span.attribute("recode.analyzer.subroutine_proofs_rejected",
@@ -1657,14 +1688,17 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                    static_cast<std::int64_t>(subroutine_existing_code_rejections));
     span.attribute("recode.analyzer.subroutine_instructions_proven",
                    static_cast<std::int64_t>(subroutine_instructions_proven));
-    span.attribute("recode.analyzer.subroutine_instructions_disassembled",
-                   static_cast<std::int64_t>(subroutine_instructions_disassembled));
     span.attribute("recode.analyzer.cancelled", cancelled);
-    const auto outcome = cancelled ? "cancelled"
-                                   : references_added != 0U || subroutine_instructions_disassembled != 0U ||
-                                             reference_pointer_data_added != 0U
-                                         ? "references_or_subroutine_code_added"
-                                         : "no_reference_changes";
+    const char* outcome = "no_reference_changes";
+    if (cancelled) {
+        outcome = "cancelled";
+    } else if (references_added != 0U || subroutine_targets_scheduled != 0U ||
+               subroutine_instructions_disassembled != 0U || reference_pointer_data_added != 0U) {
+        // Keep queued and synchronously decoded CTA paths distinct in traces so a callback-order regression is
+        // visible without inferring whether Reference mutated the Listing during its own invocation.
+        outcome = subroutine_targets_scheduled != 0U ? "references_or_subroutine_code_scheduled"
+                                                     : "references_or_subroutine_code_added";
+    }
     span.result(outcome);
     telemetry::log(cancelled ? telemetry::Severity::warning
                              : references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
@@ -1708,6 +1742,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(subroutine_candidates)},
                               telemetry::Field{"recode.analyzer.subroutine_proofs_attempted",
                                                static_cast<std::int64_t>(subroutine_proofs_attempted)},
+                              telemetry::Field{"recode.analyzer.subroutine_targets_scheduled",
+                                               static_cast<std::int64_t>(subroutine_targets_scheduled)},
                               telemetry::Field{"recode.analyzer.subroutine_instructions_disassembled",
                                                static_cast<std::int64_t>(subroutine_instructions_disassembled)},
                               telemetry::Field{"recode.analyzer.pcode_resolution_failures",

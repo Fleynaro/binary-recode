@@ -26,6 +26,9 @@ import recode.runtime.project.state;
 import recode.runtime.project.loading.primary_binary_loader;
 import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
+// Make the native engine dependency explicit so MSVC's module scanner builds its interface partitions before the
+// project session consumes the decompiler service's private engine imports.
+import recode.decompiler;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
 

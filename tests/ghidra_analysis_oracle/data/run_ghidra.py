@@ -176,6 +176,151 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
     }
 
 
+def listing_probe_addresses(value: str) -> list[str]:
+    """Normalize a comma-separated list of addresses used for listing diagnostics.
+
+    @param value Comma-separated addresses written as hexadecimal, with or without a `0x` prefix.
+    @return Unique uppercase hexadecimal addresses in their original order.
+    @raises argparse.ArgumentTypeError when an item is empty, malformed, or negative.
+    """
+    normalized = []
+    seen = set()
+    for item in value.split(","):
+        text = item.strip()
+        try:
+            address = int(text, 0) if text.lower().startswith("0x") else int(text, 16)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(f"Invalid listing probe address: {text!r}") from error
+        if address < 0:
+            raise argparse.ArgumentTypeError(f"Listing probe addresses must be non-negative: {text!r}")
+        rendered = f"0x{address:X}"
+        if rendered not in seen:
+            normalized.append(rendered)
+            seen.add(rendered)
+    if not normalized:
+        raise argparse.ArgumentTypeError("At least one listing probe address is required")
+    return normalized
+
+
+def inspect_listing_address(program: object, value: str) -> dict[str, object]:
+    """Capture Listing facts used by SharedReturnAnalysisCmd's destination guard.
+
+    @param program Ghidra program after the selected analyzers have finished.
+    @param value Normalized hexadecimal address produced by `listing_probe_addresses`.
+    @return JSON-ready evidence distinguishing exact instructions from interior addresses and reproducing Java's
+        `checkIfCouldHaveFallThruTo` inputs, together with references, memory, and function ownership.
+    @raises ValueError when the address cannot be represented in the program address space.
+    """
+    offset = int(value, 16)
+    address_space = program.getAddressFactory().getDefaultAddressSpace()
+    try:
+        address = address_space.getAddress(offset)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"Listing probe address is outside the default address space: {value}") from error
+
+    listing = program.getListing()
+    instruction_at = listing.getInstructionAt(address)
+    instruction_containing = listing.getInstructionContaining(address)
+    # An address can be a branch into the middle of an instruction; preserve the actual containing instruction and
+    # query its references from the instruction start so the report does not imply the target is a decoded boundary.
+    selected_instruction = instruction_at if instruction_at is not None else instruction_containing
+    reference_source = selected_instruction.getAddress() if selected_instruction is not None else address
+    reference_manager = program.getReferenceManager()
+    function_manager = program.getFunctionManager()
+    exact_function = function_manager.getFunctionAt(address)
+    containing_function = function_manager.getFunctionContaining(address)
+    memory_block = program.getMemory().getBlock(address)
+
+    instruction = None
+    fall_from_evidence = None
+    if selected_instruction is not None:
+        fall_from = selected_instruction.getFallFrom()
+        fall_from_instruction = listing.getInstructionContaining(fall_from) if fall_from is not None else None
+        fall_from_fall_through = (
+            fall_from_instruction.getFallThrough() if fall_from_instruction is not None else None
+        )
+        # This mirrors the two positive branches in SharedReturnAnalysisCmd.checkIfCouldHaveFallThruTo so a probe
+        # can distinguish Ghidra's incoming fall-through metadata from the native adjacent-instruction heuristic.
+        java_guard_could_fall_through = (
+            instruction_at is None
+            or (
+                fall_from_instruction is not None
+                and fall_from_fall_through is not None
+                and address == fall_from_fall_through
+            )
+            or str(selected_instruction.getFlowType()) == "TERMINATOR"
+        )
+        fall_from_evidence = {
+            "address": address_text(fall_from) if fall_from is not None else None,
+            "instruction_address": address_text(fall_from_instruction.getAddress())
+            if fall_from_instruction is not None
+            else None,
+            "instruction_text": str(fall_from_instruction) if fall_from_instruction is not None else None,
+            "instruction_fall_through": address_text(fall_from_fall_through)
+            if fall_from_fall_through is not None
+            else None,
+            "fall_through_reaches_probe": fall_from_fall_through == address,
+            "java_guard_could_fall_through": java_guard_could_fall_through,
+        }
+        instruction = {
+            "address": address_text(selected_instruction.getAddress()),
+            "text": str(selected_instruction),
+            "flow_type": str(selected_instruction.getFlowType()),
+            "fall_through": address_text(selected_instruction.getFallThrough())
+            if selected_instruction.getFallThrough() is not None
+            else None,
+            "flows": [address_text(flow) for flow in selected_instruction.getFlows()],
+        }
+
+    outgoing_references = [
+        {
+            "from": address_text(reference.getFromAddress()),
+            "to": address_text(reference.getToAddress()),
+            "type": str(reference.getReferenceType()),
+            "operand_index": int(reference.getOperandIndex()),
+            "source": str(reference.getSource()),
+        }
+        for reference in reference_manager.getReferencesFrom(reference_source)
+    ]
+    incoming_references = [
+        {
+            "from": address_text(reference.getFromAddress()),
+            "to": address_text(reference.getToAddress()),
+            "type": str(reference.getReferenceType()),
+            "operand_index": int(reference.getOperandIndex()),
+            "source": str(reference.getSource()),
+        }
+        for reference in reference_manager.getReferencesTo(address)
+    ]
+
+    return {
+        "address": address_text(address),
+        "instruction_at_address": instruction_at is not None,
+        "instruction_containing_address": instruction_containing is not None,
+        "instruction": instruction,
+        "fall_from_evidence": fall_from_evidence,
+        "java_guard_could_fall_through": (
+            fall_from_evidence["java_guard_could_fall_through"] if fall_from_evidence is not None else True
+        ),
+        "function_at_address": address_text(exact_function.getEntryPoint()) if exact_function is not None else None,
+        "function_containing_address": address_text(containing_function.getEntryPoint())
+        if containing_function is not None
+        else None,
+        "external_entry_point": bool(program.getSymbolTable().isExternalEntryPoint(address)),
+        "memory_block": {
+            "name": str(memory_block.getName()),
+            "start": address_text(memory_block.getStart()),
+            "end": address_text(memory_block.getEnd()),
+            "initialized": bool(memory_block.isInitialized()),
+            "executable": bool(memory_block.isExecute()),
+        }
+        if memory_block is not None
+        else None,
+        "outgoing_references": outgoing_references,
+        "incoming_references": incoming_references,
+    }
+
+
 def markdown_cell(value: object) -> str:
     """Escape arbitrary metadata for a single Markdown table cell.
 
@@ -1174,9 +1319,9 @@ def render_summary(
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse executable, report destination, and function selection controls.
+    """Parse executable, report destinations, and function or listing probe controls.
 
-    @return Parsed input path, report destination controls, and output settings.
+    @return Parsed input path, report destinations, and analyzer or listing inspection settings.
     @raises SystemExit when an option is malformed or conflicts with another.
     """
     script_dir = Path(__file__).resolve().parent
@@ -1248,6 +1393,28 @@ def parse_arguments() -> argparse.Namespace:
         help="Inspect one exact function entry immediately after import and exit before configuring or running analyzers.",
     )
     parser.add_argument(
+        "--listing-probe-addresses",
+        type=listing_probe_addresses,
+        help="Comma-separated addresses whose decoded instruction, reference, memory, and function evidence should be exported after analysis.",
+    )
+    parser.add_argument(
+        "--listing-probes-json",
+        type=Path,
+        help="Write --listing-probe-addresses evidence to this JSON file; without it, print the evidence to stdout.",
+    )
+    parser.add_argument(
+        "--shared-return-trace-owner",
+        help="Enable the installed Shared Return Calls runtime trace for one owning function entry.",
+    )
+    parser.add_argument(
+        "--shared-return-trace-source",
+        help="Enable the installed Shared Return Calls runtime trace for one jump source address.",
+    )
+    parser.add_argument(
+        "--shared-return-trace-target",
+        help="Enable the installed Shared Return Calls runtime trace for one destination address.",
+    )
+    parser.add_argument(
         "--skip-function-reports",
         action="store_true",
         help="Skip per-function Markdown and decompilation while still writing the complete functions.json inventory.",
@@ -1262,11 +1429,14 @@ def parse_arguments() -> argparse.Namespace:
         type=Path,
         help="functions.json whose entries filter noisy function-start and call-target decision events.",
     )
-    return parser.parse_args()
+    arguments = parser.parse_args()
+    if arguments.listing_probes_json is not None and arguments.listing_probe_addresses is None:
+        parser.error("--listing-probes-json requires --listing-probe-addresses")
+    return arguments
 
 
 def main() -> int:
-    """Import the executable, run analysis, and optionally write function reports.
+    """Import the executable, run analysis, and optionally write reports or address-scoped diagnostics.
 
     @return Zero after completing analysis and any requested exports; non-zero
         for invalid input or a failed Ghidra project/decompiler lifecycle.
@@ -1322,6 +1492,19 @@ def main() -> int:
     import pyghidra
 
     pyghidra.start()
+    shared_return_trace_values = {
+        "owner": arguments.shared_return_trace_owner,
+        "source": arguments.shared_return_trace_source,
+        "target": arguments.shared_return_trace_target,
+    }
+    if any(value is not None for value in shared_return_trace_values.values()):
+        # The optional Java instrumentation reads these properties when its analyzer callbacks begin; keeping the
+        # filter address-scoped prevents its detailed candidate logs from flooding ordinary oracle runs.
+        from java.lang import System
+
+        for role, value in shared_return_trace_values.items():
+            if value is not None:
+                System.setProperty(f"recode.sharedreturn.trace.{role}", value)
     differential_telemetry = None
     if arguments.differential_trace is not None:
         from ghidra.app.plugin.core.analysis import AnalyzerTelemetry
@@ -1456,6 +1639,27 @@ def main() -> int:
                 print(str(error), file=sys.stderr)
                 return 2
             print("[+] Function probe: " + json.dumps(probe, sort_keys=True))
+
+        if arguments.listing_probe_addresses is not None:
+            try:
+                probes = [inspect_listing_address(program, value) for value in arguments.listing_probe_addresses]
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+            probe_document = {
+                "input": str(input_path),
+                "enabled_analyzers": enabled,
+                "probes": probes,
+            }
+            rendered_probes = json.dumps(probe_document, indent=2, sort_keys=True)
+            if arguments.listing_probes_json is None:
+                # Stdout keeps the option useful in redirected CLI investigations; a JSON file is better for larger probe sets.
+                print("[+] Listing probes: " + rendered_probes)
+            else:
+                probes_path = arguments.listing_probes_json.resolve()
+                probes_path.parent.mkdir(parents=True, exist_ok=True)
+                probes_path.write_text(rendered_probes + "\n", encoding="utf-8", newline="\n")
+                print(f"[+] Wrote {probes_path}")
 
         if arguments.analysis_only:
             # This mode exercises the same import, analyzer configuration, and

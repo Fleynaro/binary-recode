@@ -65,6 +65,32 @@ callback grouping alone explains the 15 GTA5 string deltas: the full GTA5 Ghidra
 phase state, but does not timestamp each Java `addedCore()` callback. Keep the batch-vs-incremental cause as a supported
 investigation hypothesis until the real GTA5 scheduler trace confirms the source ordering.
 
+### Reference-to-Shared-Return fixture evidence (2026-10-20)
+
+The new [`test_reference_shared_return.exe`](tests/data/test_reference_shared_return.exe) fixture starts with no decoded
+instructions or local functions. A mixed CTA table points to an assembly `JMP` source with no unwind row and to a
+separate string; the jump target is a normal exported function. The Ghidra 12.1.3 runner
+[`run_ghidra_shared_return.py`](tests/data/run_ghidra_shared_return.py) runs Create Address Tables, Disassemble Entry
+Points, Function Start Search, Reference, Subroutine References, and Shared Return Calls. It decodes the source only
+after Reference schedules its `CompoundBackgroundCommand` at `REFERENCE_ANALYSIS.after().after()` and ends with the
+source relation converted to `UNCONDITIONAL_CALL` plus `CALL_RETURN`; the target function is present and there are two
+local functions. The native regression [`AppliesSharedReturnToReferenceDiscoveredTailJump`](tests/reference_tests.cppm)
+exercises the same table and target through the native manager with Create Address Tables, Disassemble Entry Points,
+Reference, and Shared Return Calls enabled.
+
+This fixture confirms that the final flow override can match even though Java defers the decode and native Reference
+currently performs it inline. Therefore the scheduling difference alone is not evidence that the six GTA5 native-only
+functions are caused by this path. Their remaining cause must be established from the address-specific scan scope,
+function ownership, and target-creation decision; no fix is justified by this fixture alone.
+
+The companion [`test_reference_shared_return_gap.exe`](tests/data/test_reference_shared_return_gap.exe) removes the
+target export, `.pdata` row, and recognizable entry prologue. With the same six-analyzer Ghidra profile, it leaves the
+decoded source as `UNCONDITIONAL_JUMP`, keeps the destination as Listing code, and creates no target function. The
+native [`KeepsReferenceOnlyUnknownJumpTargetUnpromoted`](tests/reference_tests.cppm) manager-level test asserts the
+same state with Create Address Tables, Disassemble Entry Points, Reference, and Shared Return Calls enabled. The two
+fixtures together rule out a simple rule that every Reference-discovered jump must be deferred or promoted; the
+remaining GTA5 difference likely depends on the exact callback scan set or body owner, which still needs runtime proof.
+
 ## Validation
 
 `build.bat analyzer --test --gtest_filter=ReferenceAnalyzerTest.*:AnalyzerPipelineTest.MaterializesMemoryReferences:AnalyzerPipelineTest.ReAnalyzeAllIsIdempotentForExistingListing` builds the analyzer targets and runs the focused contracts. The callback-order cases can be run directly with `build\services\analyzers\reference\analyzer_reference_tests.exe --gtest_filter=ReferenceAnalyzerTest.KeepsStringCreatedBeforeLaterInteriorReadCallback:ReferenceAnalyzerTest.BatchedCallbackRejectsBaseWithKnownInteriorRead`. PyGhidra fixture generation must use the repository wrapper [`../../../scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat); the original string fixture runs Create Address Tables and Reference after explicit disassembly, while `run_ghidra_table_code_target.py` runs only Create Address Tables, Reference, and ASCII Strings on an initially undecoded mixed table and records the discovered code path.

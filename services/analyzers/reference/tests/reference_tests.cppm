@@ -9,6 +9,7 @@ import analyzer_constant_propagation;
 import analyzer_create_address_tables;
 import analyzer_disassemble_entry_points;
 import analyzer_reference;
+import analyzer_shared_return_calls;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -565,6 +566,120 @@ TEST(ReferenceAnalyzerTest, DiscoversCodeFromCreateAddressTablePointerCell) {
     EXPECT_EQ(reference_string->value, "reference-table-code-target!");
     EXPECT_EQ(reference_string->size, 29U)
         << "Reference's default end-alignment option is false, so its extent ends at the terminator";
+}
+
+/// Verifies a Reference-discovered tail jump receives the same CALL_RETURN override as Ghidra's six-analyzer run.
+/// The source has no function metadata and is reachable only through a mixed pointer table, so this checks the
+/// cross-analyzer event path that a direct Shared Return Calls unit test cannot exercise.
+TEST(ReferenceAnalyzerTest, AppliesSharedReturnToReferenceDiscoveredTailJump) {
+    auto context = load_fixture("reference", "test_reference_shared_return.exe");
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto table_symbol = find_export("reference_shared_return_mixed_table");
+    const auto target_symbol = find_export("reference_shared_return_target");
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(target_symbol, context.image().exported_symbols().end());
+    const auto pointer_bytes = context.image().read_memory_window(table_symbol->address_va, sizeof(Address));
+    ASSERT_TRUE(pointer_bytes);
+    ASSERT_EQ(pointer_bytes->size(), sizeof(Address));
+    Address source{};
+    for (std::size_t index = 0U; index < pointer_bytes->size(); ++index) {
+        source |= static_cast<Address>((*pointer_bytes)[index]) << (index * 8U);
+    }
+    ASSERT_FALSE(context.instructions().contains(source))
+        << "The fixture source must remain undecoded until Reference handles the mixed table";
+
+    auto& options = context.options();
+    options.create_address_tables = true;
+    options.disassemble_entry_points = true;
+    options.reference = true;
+    options.shared_return_calls = true;
+    options.data_reference = false;
+    options.constant_propagation = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.address_table_minimum_entries = 2U;
+    options.address_table_alignment = 4U;
+    options.address_table_pointer_alignment = 1U;
+    options.address_table_relocation_guide = true;
+    options.shared_return_assume_contiguous_functions_only = true;
+    options.shared_return_allow_conditional_jumps = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    ASSERT_TRUE(context.instructions().contains(source))
+        << "Reference must decode the code target discovered through the mixed pointer table";
+    const auto jump = std::find_if(context.references().begin(), context.references().end(),
+                                   [source](const Reference& reference) { return reference.source == source; });
+    ASSERT_NE(jump, context.references().end());
+    EXPECT_EQ(jump->target, target_symbol->address_va);
+    EXPECT_EQ(jump->kind, ReferenceKind::unconditional_call);
+    EXPECT_EQ(jump->flow_original_kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(jump->flow_override, FlowOverride::call_return)
+        << "The Ghidra fixture converts this Reference-decoded JMP to CALL_RETURN after the target callback";
+}
+
+/// Verifies Reference alone does not turn an unseeded jump destination into a function when Ghidra leaves it unknown.
+/// This complementary fixture removes the target export and unwind row so the callback cannot use a prior function
+/// addition as a reason to scan the hidden source as part of a contiguous function range.
+TEST(ReferenceAnalyzerTest, KeepsReferenceOnlyUnknownJumpTargetUnpromoted) {
+    auto context = load_fixture("reference", "test_reference_shared_return_gap.exe");
+    const auto table_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "reference_shared_return_gap_table"; });
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    const auto pointer_bytes = context.image().read_memory_window(table_symbol->address_va, sizeof(Address));
+    ASSERT_TRUE(pointer_bytes);
+    ASSERT_EQ(pointer_bytes->size(), sizeof(Address));
+    Address source{};
+    for (std::size_t index = 0U; index < pointer_bytes->size(); ++index) {
+        source |= static_cast<Address>((*pointer_bytes)[index]) << (index * 8U);
+    }
+
+    auto& options = context.options();
+    options.create_address_tables = true;
+    options.disassemble_entry_points = true;
+    options.reference = true;
+    options.shared_return_calls = true;
+    options.data_reference = false;
+    options.constant_propagation = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.address_table_minimum_entries = 2U;
+    options.address_table_alignment = 4U;
+    options.address_table_pointer_alignment = 1U;
+    options.address_table_relocation_guide = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto jump = std::find_if(context.references().begin(), context.references().end(),
+                                   [source](const Reference& reference) { return reference.source == source; });
+    ASSERT_NE(jump, context.references().end())
+        << "Reference must decode the hidden source from its mixed table pointer";
+    ASSERT_TRUE(context.instructions().contains(jump->target))
+        << "The flow walk must decode the unknown destination bytes even though they are not a function";
+    EXPECT_EQ(jump->kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(jump->flow_override, FlowOverride::none);
+    EXPECT_EQ(context.function_at(jump->target), nullptr)
+        << "Ghidra leaves this no-metadata destination as Listing code without promoting it to a function";
 }
 
 /// Verifies Reference honors Ghidra's per-table callback boundary before probing a later table's string target.

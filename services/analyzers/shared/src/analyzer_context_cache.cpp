@@ -111,7 +111,7 @@ void AnalysisContext::read_cache_checkpoint(const std::filesystem::path& path) {
         throw std::runtime_error("Unable to read analyzer cache checkpoint: " +
                                  glz::format_error(read_error, buffer));
     }
-    if (snapshot.schema_version != 1U) {
+    if (snapshot.schema_version != 3U) {
         throw std::runtime_error("Analyzer cache checkpoint uses an unsupported context schema.");
     }
     restore_cache_snapshot(std::move(snapshot));
