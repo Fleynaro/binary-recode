@@ -3,6 +3,7 @@ find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(nlohmann_json CONFIG REQUIRED)
 
 add_subdirectory(workers)
 
@@ -67,6 +68,7 @@ target_link_libraries(recode_runtime PUBLIC
     zstd::libzstd
     ZLIB::ZLIB
     OpenSSL::Crypto
+    nlohmann_json::nlohmann_json
 )
 target_compile_features(recode_runtime PUBLIC cxx_std_23)
 

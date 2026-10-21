@@ -1,5 +1,9 @@
 // Module purpose: This module persists event identities, searchable history metadata, checkpoints, and materialized
 // software-model rows in SQLite so current projection state can be queried and rebuilt from the authoritative event log.
+module;
+
+#include <nlohmann/json.hpp>
+
 export module recode.runtime.storage.projection;
 
 import std;
@@ -249,6 +253,16 @@ public:
             "fts5(name,global_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS analysis_runs(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, sequence INTEGER "
             "NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS migration_imports(project_id TEXT NOT NULL,event_id TEXT PRIMARY KEY,"
+            "format_id TEXT NOT NULL,source_name TEXT NOT NULL,source_path TEXT NOT NULL,source_snapshot_id TEXT NOT NULL,"
+            "object_namespace TEXT NOT NULL,object_sha256 TEXT NOT NULL,object_schema_version INTEGER NOT NULL,"
+            "object_byte_length TEXT NOT NULL,entity_counts_json TEXT NOT NULL,source_metadata_json TEXT NOT NULL,"
+            "sequence INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS migration_imports_by_sequence ON migration_imports(project_id,sequence DESC);"
+            "CREATE TABLE IF NOT EXISTS migration_entities(project_id TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "kind TEXT NOT NULL,source_id TEXT NOT NULL,payload_json TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,event_id,kind,source_id));"
+            "CREATE INDEX IF NOT EXISTS migration_entities_by_kind ON migration_entities(project_id,kind,source_id);"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address TEXT NOT NULL, start_key TEXT NOT NULL, end_address TEXT NOT NULL, end_key TEXT NOT NULL, "
             "type_state INTEGER NOT NULL, type TEXT NOT NULL, display TEXT NOT NULL, value_state INTEGER NOT NULL, "
@@ -1599,6 +1613,150 @@ private:
                                               selected->second.provenance, sequence);
     }
 
+    /// Materializes the normalized entity rows referenced by one completed migration event.
+    /// @param event Committed migration event whose immutable snapshot identity is authoritative.
+    /// @param fields Decoded event fields containing the snapshot object reference and source metadata.
+    /// @param object_schema Positive object schema version decoded from the event.
+    /// @param object_length Exact normalized NDJSON byte length declared by the object reference.
+    /// @return Success after every record and the completion marker match the event manifest.
+    /// @pre The caller owns the SQLite event transaction and `object_store_` is open.
+    [[nodiscard]] core::Result<void> persist_migration_snapshot(
+        const core::events::EventEnvelope& event, const std::map<std::string, std::string>& fields,
+        std::uint64_t object_schema, std::uint64_t object_length) {
+        if (object_length == 0U || object_schema == 0U || !object_store_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration snapshot object is not available for projection"));
+        const storage_objects::ObjectReference reference{
+            storage_objects::ObjectId{fields.at("object_sha256")}, fields.at("object_namespace"),
+            static_cast<std::uint32_t>(object_schema), object_length};
+        nlohmann::json expected_counts;
+        nlohmann::json source_metadata;
+        try {
+            expected_counts = nlohmann::json::parse(fields.at("entity_counts_json"));
+            source_metadata = nlohmann::json::parse(fields.at("source_metadata_json"));
+        } catch (const nlohmann::json::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration event metadata is not valid JSON"));
+        }
+        if (!expected_counts.is_object() || !source_metadata.is_object())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration event metadata must contain JSON objects"));
+
+        constexpr std::uint64_t chunk_size = 1024U * 1024U;
+        constexpr std::size_t maximum_record_bytes = 16U * 1024U * 1024U;
+        std::map<std::string, std::uint64_t> observed_counts;
+        std::string pending_line;
+        std::uint64_t offset{};
+        std::uint64_t entity_count{};
+        std::uint64_t declared_count{};
+        bool completion_seen{};
+        const auto persist_line = [&](std::string_view line) -> core::Result<void> {
+            if (line.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains an empty record"));
+            nlohmann::json record;
+            try {
+                record = nlohmann::json::parse(line);
+            } catch (const nlohmann::json::exception&) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains malformed JSON"));
+            }
+            if (!record.is_object() || !record.contains("record") || !record["record"].is_string() ||
+                !record.contains("schema_version") || !record["schema_version"].is_number_unsigned() ||
+                record["schema_version"].get<std::uint64_t>() != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot record schema is unsupported"));
+            const auto record_kind = record["record"].get<std::string>();
+            if (record_kind == "complete") {
+                if (completion_seen || !record.contains("entity_count") ||
+                    !record["entity_count"].is_number_unsigned())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Migration snapshot completion marker is malformed"));
+                declared_count = record["entity_count"].get<std::uint64_t>();
+                completion_seen = true;
+                return {};
+            }
+            if (record_kind != "entity" || completion_seen || !record.contains("kind") ||
+                !record.contains("source_id") || !record.contains("payload") || !record["kind"].is_string() ||
+                !record["source_id"].is_string() || !record["payload"].is_object())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot entity envelope is incomplete"));
+            const auto& kind = record["kind"].get_ref<const std::string&>();
+            const auto& source_id = record["source_id"].get_ref<const std::string&>();
+            if (kind.empty() || kind.size() > 128U || source_id.empty() || source_id.size() > 1024U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot entity identity exceeds its limits"));
+            const auto payload = record["payload"].dump();
+            const std::vector<SqliteParameter> entity_values{
+                project_->value(), event.event_id.value(), kind, source_id, payload};
+            const auto inserted = connection_->execute_cached(
+                "INSERT INTO migration_entities(project_id,event_id,kind,source_id,payload_json) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(project_id,event_id,kind,source_id) DO UPDATE SET payload_json=excluded.payload_json;",
+                entity_values);
+            if (!inserted)
+                return std::unexpected(inserted.error());
+            ++observed_counts[kind];
+            ++entity_count;
+            return {};
+        };
+        while (offset < object_length) {
+            const auto length = std::min(chunk_size, object_length - offset);
+            const auto bytes = object_store_->read_range(reference, offset, length);
+            if (!bytes)
+                return std::unexpected(bytes.error());
+            pending_line.append(*bytes);
+            std::size_t line_start{};
+            while (true) {
+                const auto newline = pending_line.find('\n', line_start);
+                if (newline == std::string::npos) {
+                    pending_line.erase(0U, line_start);
+                    break;
+                }
+                auto line_end = newline;
+                if (line_end > line_start && pending_line[line_end - 1U] == '\r')
+                    --line_end;
+                if (line_end - line_start > maximum_record_bytes)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Migration snapshot record exceeds its safe size limit"));
+                if (completion_seen)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Migration snapshot contains data after its completion marker"));
+                if (const auto persisted = persist_line(std::string_view{pending_line}.substr(
+                        line_start, line_end - line_start)); !persisted)
+                    return persisted;
+                line_start = newline + 1U;
+            }
+            if (pending_line.size() > maximum_record_bytes)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot record exceeds its safe size limit"));
+            offset += length;
+        }
+        if (!pending_line.empty()) {
+            if (completion_seen)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains data after its completion marker"));
+            if (const auto persisted = persist_line(pending_line); !persisted)
+                return persisted;
+        }
+        std::uint64_t expected_entity_count{};
+        for (auto iterator = expected_counts.begin(); iterator != expected_counts.end(); ++iterator) {
+            if (!iterator.value().is_number_unsigned())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration entity count manifest contains a nonnumeric value"));
+            const auto expected = iterator.value().get<std::uint64_t>();
+            const auto observed = observed_counts.find(iterator.key());
+            if (observed == observed_counts.end() || observed->second != expected)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot entity counts do not match its event"));
+            expected_entity_count += expected;
+        }
+        if (!completion_seen || declared_count != entity_count || expected_entity_count != entity_count ||
+            expected_counts.size() != observed_counts.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration snapshot is incomplete or its entity totals disagree"));
+        return {};
+    }
+
     /// Writes one event's projection rows while the caller owns the enclosing SQLite transaction.
     /// @param event Committed event envelope whose shared history and reducer rows are written within its batch.
     /// @return Success after its rows are staged, or the first encoding or SQLite statement error.
@@ -1870,6 +2028,46 @@ private:
                 "INSERT INTO analysis_runs(run_id,status,sequence) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
                 "status=excluded.status,sequence=excluded.sequence;",
                 values);
+        } else if (event.event_type == "ProjectMigrationImported") {
+            const auto migration_fields = core::events::decode_fields(event.payload);
+            if (event.aggregate_kind != "migration" || event.source_service != "project_migrator" ||
+                !core::events::has_supported_project_migration_import_fields_v1(migration_fields))
+                return fail(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Project migration event has an unsupported payload or producer"));
+            std::uint64_t object_schema{};
+            std::uint64_t object_length{};
+            const auto schema_text = migration_fields.at("object_schema_version");
+            const auto length_text = migration_fields.at("object_byte_length");
+            const auto [schema_end, schema_error] = std::from_chars(
+                schema_text.data(), schema_text.data() + schema_text.size(), object_schema);
+            const auto [length_end, length_error] = std::from_chars(
+                length_text.data(), length_text.data() + length_text.size(), object_length);
+            if (schema_error != std::errc{} || schema_end != schema_text.data() + schema_text.size() ||
+                length_error != std::errc{} || length_end != length_text.data() + length_text.size() ||
+                object_schema > std::numeric_limits<std::uint32_t>::max())
+                return fail(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Project migration snapshot reference is malformed"));
+            const std::vector<SqliteParameter> import_values{
+                project_->value(), event_id, migration_fields.at("format_id"), migration_fields.at("source_name"),
+                migration_fields.at("source_path"), migration_fields.at("source_snapshot_id"),
+                migration_fields.at("object_namespace"), migration_fields.at("object_sha256"),
+                sqlite_integer_or_text(std::to_string(object_schema)),
+                sqlite_integer_or_text(std::to_string(object_length)), migration_fields.at("entity_counts_json"),
+                migration_fields.at("source_metadata_json"),
+                sqlite_integer_or_text(std::to_string(event.global_sequence))};
+            entity_result = execute_entity(
+                "INSERT INTO migration_imports(project_id,event_id,format_id,source_name,source_path,source_snapshot_id,"
+                "object_namespace,object_sha256,object_schema_version,object_byte_length,entity_counts_json,"
+                "source_metadata_json,sequence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET "
+                "format_id=excluded.format_id,source_name=excluded.source_name,source_path=excluded.source_path,"
+                "source_snapshot_id=excluded.source_snapshot_id,object_namespace=excluded.object_namespace,"
+                "object_sha256=excluded.object_sha256,object_schema_version=excluded.object_schema_version,"
+                "object_byte_length=excluded.object_byte_length,entity_counts_json=excluded.entity_counts_json,"
+                "source_metadata_json=excluded.source_metadata_json,sequence=excluded.sequence;",
+                import_values);
+            if (entity_result)
+                entity_result = persist_migration_snapshot(event, migration_fields, object_schema, object_length);
         }
         if (!entity_result)
             return fail(entity_result.error());
@@ -1883,6 +2081,9 @@ private:
     /// @param event Current-state event whose reducer already updated its SQLite materialization in this transaction.
     /// @return Success after the exact event pointer is indexed, or a validation/SQLite diagnostic.
     [[nodiscard]] core::Result<void> update_current_query_indices(const core::events::EventEnvelope& event) {
+        // The import snapshot owns its own typed projection table and does not masquerade as native per-entity events.
+        if (event.event_type == "ProjectMigrationImported")
+            return {};
         const auto fields = core::events::decode_fields(event.payload);
         const auto field = [&fields](std::string_view name) -> std::string {
             const auto found = fields.find(std::string{name});
@@ -2599,11 +2800,12 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 32> derived_tables{
+        static constexpr std::array<std::string_view, 34> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
-            "symbol_search_fts", "analysis_runs", "data_object_string_search_fts", "data_objects", "data_types",
+            "symbol_search_fts", "analysis_runs", "migration_imports", "migration_entities",
+            "data_object_string_search_fts", "data_objects", "data_types",
             "data_type_files",
             "data_type_search_documents", "data_type_search_fts", "reference_scope_heads",
             "reference_set_parts", "references_projection",
@@ -2834,7 +3036,7 @@ private:
             "AnalyzerReferenceSetManifest",
             "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
-            "AnalysisRunStateChanged"};
+            "ProjectMigrationImported"};
         return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
                event_type == core::events::analyzer_reference_set_part_event_type ||
                event_type == core::events::analyzer_reference_set_manifest_event_type ||
@@ -2936,6 +3138,7 @@ private:
         static constexpr std::array allowed{
             "name", "old_name", "new_name", "symbol", "namespace", "kind", "type", "status", "state",
             "mnemonic", "assembly", "reason", "message", "relative_path", "scope", "operation", "producer",
+            "format_id", "source_name",
             "producer version", "reference count"};
         return std::ranges::find(allowed, name) != allowed.end();
     }
@@ -2995,7 +3198,8 @@ private:
             {"TypeFileStateChanged", "Update type file"},
             {"TypeRemoved", "Remove data type"},
             {"TypeFileRemoved", "Remove type file"},
-            {"AnalysisRunStateChanged", "Update analysis run"}};
+            {"AnalysisRunStateChanged", "Update analysis run"},
+            {"ProjectMigrationImported", "Import external project"}};
         const auto title = titles.find(event.event_type);
         std::string readable_title = event.event_type == core::events::analyzer_reference_set_state_changed_event_type
                                          ? "Update analyzer references"
@@ -3032,6 +3236,8 @@ private:
                           std::string{rows} + " rows)";
         } else if (event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
             summary = std::string{field("reference count")} + " analyzer references published";
+        } else if (event.event_type == "ProjectMigrationImported") {
+            summary = std::string{field("source_name")} + " · " + std::string{field("format_id")};
         }
         if (summary.size() > 180U)
             summary.resize(180U);
@@ -3621,6 +3827,15 @@ private:
         } else if (event.event_type == "TypeFileRemoved") {
             description = "Removed a generated type-file binding from the project. "
                            "Its historical event remains in the project log.";
+        } else if (event.event_type == "ProjectMigrationImported") {
+            const auto source_name = readable_field("source_name");
+            const auto format_id = readable_field("format_id");
+            description = "Imported a validated project snapshot";
+            if (!source_name.empty())
+                description += " from \"" + source_name + "\"";
+            if (!format_id.empty())
+                description += " using " + format_id;
+            description += ". Normalized entities remain available in the migration projection and immutable snapshot.";
         } else if (event.event_type == "AnalysisRunStateChanged") {
             const auto status = readable_field("status");
             description = "Recorded the analysis run status";

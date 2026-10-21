@@ -75,6 +75,126 @@ public:
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
 
+    /// Reads a stable page of provider-neutral records from the latest committed migration snapshot.
+    /// @param kind Normalized entity family selected by the caller.
+    /// @param offset Zero-based row position in stable source-identity order.
+    /// @param limit Requested row count, bounded by the project-model page contract.
+    /// @return Import metadata and a complete bounded page, or an argument, integrity, or storage error.
+    [[nodiscard]] core::Result<contracts::MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || kind.empty() || kind.size() > 128U || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity page is outside its supported bounds");
+            span.fail(error, "validate_migration_page");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> project_values{project_.value()};
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            project_values);
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            // The projection file is project-local; an unfiltered identity read distinguishes an empty import from
+            // a stale or misbound reader without returning another project's normalized records.
+            const auto latest_import = connection_->query_text_rows_without_span(
+                "SELECT project_id,format_id FROM migration_imports ORDER BY sequence DESC LIMIT 1;", {});
+            if (!latest_import) {
+                span.fail(latest_import.error(), "inspect_unmatched_migration_identity");
+                return std::unexpected(latest_import.error());
+            }
+            if (!latest_import->empty() && latest_import->front().size() == 2U &&
+                latest_import->front()[0] != project_.value()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Migration import project identity does not match its query reader (reader=" + project_.value() +
+                        ", import=" + latest_import->front()[0] + ").");
+                span.fail(error, "validate_unmatched_migration_identity");
+                return std::unexpected(error);
+            }
+            if (offset != 0U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migration entity offset exceeds the empty import collection");
+                span.fail(error, "validate_empty_migration_page");
+                return std::unexpected(error);
+            }
+            span.result("no_migration_import");
+            return contracts::MigrationEntityPage{{}, {}, std::string{kind}, 0U, 0U, {}};
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto& import_id = imports->front()[0];
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND event_id=? AND kind=?;",
+            std::array<std::string, 3>{project_.value(), import_id, std::string{kind}});
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_migration_entities");
+            return std::unexpected(count_rows.error());
+        }
+        std::size_t total{};
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Migration entity count query returned an invalid row shape");
+            span.fail(error, "validate_migration_entity_count");
+            return std::unexpected(error);
+        }
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] = std::from_chars(
+            count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() || offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity count or requested offset is invalid");
+            span.fail(error, "validate_migration_entity_offset");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "ORDER BY source_id LIMIT ? OFFSET ?;",
+            std::array<std::string, 5>{project_.value(), import_id, std::string{kind}, std::to_string(limit),
+                                       std::to_string(offset)});
+        if (!rows) {
+            span.fail(rows.error(), "read_migration_entities");
+            return std::unexpected(rows.error());
+        }
+        const auto expected = std::min(limit, total - offset);
+        if (rows->size() != expected) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration entity page does not cover its declared count");
+            span.fail(error, "validate_migration_entity_page");
+            return std::unexpected(error);
+        }
+        contracts::MigrationEntityPage result{import_id, imports->front()[1], std::string{kind}, offset, total, {}};
+        result.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration entity projection contains an invalid record row");
+                span.fail(error, "validate_migration_entity_row");
+                return std::unexpected(error);
+            }
+            result.entities.push_back({result.kind, row[0], row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.entities.size()));
+        span.result("migration_entities_loaded");
+        return result;
+    }
+
     /// Returns one deterministic page of current function, instruction, symbol, region, type, or type-file events.
     /// @param kind Collection family whose current entity rows are requested.
     /// @param offset Zero-based row position in the family order.

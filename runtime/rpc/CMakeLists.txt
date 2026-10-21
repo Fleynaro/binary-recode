@@ -60,6 +60,7 @@ target_sources(recode_runtime_rpc PUBLIC
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
+    ghidra_gzf_migrator
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
     ReCode::TtdRecorder

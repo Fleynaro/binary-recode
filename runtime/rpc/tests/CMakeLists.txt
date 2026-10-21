@@ -70,6 +70,7 @@ target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration_core.exe"
     RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
+    RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/tests/data/test_analyzers_integration.exe.gzf"
     RECODE_RUNTIME_RPC_SNAPSHOT_GOLDEN_DIR="${CMAKE_SOURCE_DIR}/services/test_snapshots/tests/integration/snapshots"
     RECODE_RUNTIME_RPC_SNAPSHOT_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/snapshots/rpc"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"

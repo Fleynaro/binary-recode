@@ -84,6 +84,24 @@ public:
         return session_->query();
     }
 
+    /// Commits a normalized source snapshot through the project's immutable-object, event, and projection path.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable source-format identity registered by a migration provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical source file or folder selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object with exact normalized entity family counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained with the event.
+    /// @return Durable revision and measured project storage totals, or a persistence diagnostic.
+    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
+                                                   std::move(source_path), std::move(source_snapshot_id),
+                                                   std::move(entity_counts_json), std::move(source_metadata_json));
+    }
+
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>

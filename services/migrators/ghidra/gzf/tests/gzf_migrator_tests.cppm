@@ -1,0 +1,408 @@
+// Module purpose: This module verifies that GZF source selection rejects malformed containers before invoking Ghidra
+// and accepts the checked-in packed Program used by migration integration coverage.
+module;
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+export module recode.services.migrators.ghidra.gzf.tests;
+
+import recode.services.migrators.ghidra.gzf.archive_reader;
+import recode.services.migrators.ghidra.gzf.database_reader;
+import recode.services.migrators.ghidra.gzf.entity_extractor;
+import recode.services.migrators.ghidra.gzf.packed_item_reader;
+import recode.core.contracts.migration;
+import std;
+
+namespace recode::services::migrators::ghidra::gzf::tests {
+
+namespace gzf = recode::services::migrators::ghidra::gzf;
+
+/// Extracts a single decoded schema field for test-side checks of Ghidra's stored-record joins.
+/// @param fields_json JSON array emitted by the native record reader for one source row.
+/// @param field_name Persisted field name as defined by the row's MasterTable schema.
+/// @return Scalar field value, null for a sparse value, or an empty JSON value when the field is absent.
+[[nodiscard]] nlohmann::json field_value(std::string_view fields_json, std::string_view field_name) {
+    const auto fields = nlohmann::json::parse(fields_json, nullptr, false);
+    if (!fields.is_array())
+        return nullptr;
+    for (const auto& field : fields) {
+        if (field.value("name", std::string{}) != field_name)
+            continue;
+        const auto value = field.value("value", nlohmann::json{});
+        return value.is_array() && !value.empty() ? value.front() : value;
+    }
+    return nullptr;
+}
+
+/// Owns isolated temporary GZF fixtures so malformed-input checks never edit the checked-in archive.
+class GzfArchiveReaderTest : public ::testing::Test {
+protected:
+    /// Owns one unique output file and removes it even when a fatal test assertion exits early.
+    class TemporaryFile final {
+    public:
+        /// Retains a new test-owned output path.
+        /// @param path Unique path that this test may create and remove.
+        explicit TemporaryFile(std::filesystem::path path) : path_(std::move(path)) {}
+
+        /// Removes only this fixture's output so test failures do not leave temporary database files behind.
+        ~TemporaryFile() {
+            std::error_code error;
+            std::filesystem::remove(path_, error);
+        }
+
+        /// Returns the owned path passed to native GZF extraction.
+        /// @return Unique temporary `.gbf` destination.
+        [[nodiscard]] const std::filesystem::path& path() const noexcept {
+            return path_;
+        }
+
+    private:
+        /// Unique test-created path removed at fixture scope exit.
+        std::filesystem::path path_;
+    };
+
+    /// Creates a unique test-owned file path under the operating-system temporary directory.
+    /// @param suffix Filename suffix that selects the intended format-validation branch.
+    /// @return A path that does not exist yet and is owned by this fixture.
+    [[nodiscard]] std::filesystem::path temporary_path(std::string_view suffix) const {
+        const auto id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        return std::filesystem::temp_directory_path() / ("recode-gzf-" + id + std::string{suffix});
+    }
+};
+
+/// Verifies native decompression, DBHandle parameters, and MasterTable schemas against the real GZF payload.
+TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
+    const TemporaryFile output{temporary_path(".gbf")};
+    const auto extracted = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
+    ASSERT_TRUE(extracted.has_value()) << (extracted ? "" : extracted.error().message);
+    EXPECT_EQ(extracted->file_size_bytes, 0x00650000ULL);
+    EXPECT_GT(extracted->file_id, 0U);
+    EXPECT_GE(extracted->block_size, 128U);
+    EXPECT_GT(extracted->buffer_count, 0U);
+    EXPECT_LE(extracted->parameter_count, 16U);
+    EXPECT_EQ(std::filesystem::file_size(output.path()), extracted->file_size_bytes);
+    const auto database_parameters = gzf::GzfPackedItemReader::read_database_parameters(output.path());
+    ASSERT_TRUE(database_parameters.has_value())
+        << (database_parameters ? "" : database_parameters.error().message);
+    EXPECT_GE(database_parameters->master_table_root_buffer_id, 0);
+    const auto table_catalog = gzf::GzfDatabaseReader::read_table_catalog(output.path());
+    ASSERT_TRUE(table_catalog.has_value()) << (table_catalog ? "" : table_catalog.error().message);
+    EXPECT_GT(table_catalog->size(), 10U);
+    EXPECT_TRUE(std::ranges::any_of(*table_catalog, [](const auto& table) {
+        return table.name.find("Program") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::all_of(*table_catalog, [&](const auto& table) {
+        return table.schema_version >= 0 &&
+               (table.root_buffer_id < 0 || static_cast<std::uint64_t>(table.root_buffer_id) < extracted->buffer_count) &&
+               table.field_names.size() == static_cast<std::size_t>(table.field_count) + 1U;
+    }));
+
+    // Resolve persisted symbol IDs to function records before comparing the saved count with Ghidra's public API.
+    const auto read_primary_table = [&](std::string_view table_name) {
+        const auto descriptor = std::ranges::find_if(*table_catalog, [&](const auto& table) {
+            return table.name == table_name && table.indexed_column == -1;
+        });
+        EXPECT_NE(descriptor, table_catalog->end()) << table_name;
+        if (descriptor == table_catalog->end())
+            return std::vector<gzf::GzfDatabaseRecord>{};
+        const auto rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *descriptor);
+        EXPECT_TRUE(rows.has_value()) << table_name << ": " << (rows ? "" : rows.error().message);
+        return rows ? std::move(*rows) : std::vector<gzf::GzfDatabaseRecord>{};
+    };
+    const auto symbols = read_primary_table("Symbols");
+    const auto function_data = read_primary_table("Function Data");
+    std::map<std::string, std::string> function_symbol_ids;
+    std::size_t user_named_function_symbols{};
+    for (const auto& symbol : symbols) {
+        if (field_value(symbol.fields_json, "Symbol Type") == 5) {
+            function_symbol_ids.emplace(symbol.key, field_value(symbol.fields_json, "Name").get<std::string>());
+            const auto flags = field_value(symbol.fields_json, "Flags").get<std::uint8_t>();
+            user_named_function_symbols += (flags & 0x03U) == 0x03U ? 1U : 0U;
+        }
+    }
+    std::size_t valid_function_rows{};
+    for (const auto& function : function_data)
+        valid_function_rows += function_symbol_ids.contains(function.key) ? 1U : 0U;
+    EXPECT_EQ(function_data.size(), 408U);
+    EXPECT_EQ(function_symbol_ids.size(), 408U);
+    EXPECT_EQ(valid_function_rows, 408U);
+    EXPECT_EQ(user_named_function_symbols, 408U);
+    EXPECT_TRUE(std::ranges::any_of(function_symbol_ids, [](const auto& entry) {
+        return entry.second == "recursive_score";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(function_symbol_ids, [](const auto& entry) {
+        return entry.second == "mutual_alpha";
+    }));
+
+    // Match each defined-data type ID against Ghidra's built-in String/Unicode data-type records.
+    const auto built_in_types = read_primary_table("Built-in datatypes");
+    const auto defined_data = read_primary_table("Data");
+    std::set<std::string> string_type_ids;
+    for (const auto& type : built_in_types) {
+        const auto class_name = field_value(type.fields_json, "Class Name");
+        if (class_name.is_string() &&
+            (class_name.get<std::string>().find("String") != std::string::npos ||
+             class_name.get<std::string>().find("Unicode") != std::string::npos))
+            string_type_ids.insert(type.key);
+    }
+    std::size_t typed_strings{};
+    for (const auto& data : defined_data) {
+        const auto type_id = field_value(data.fields_json, "Data Type ID");
+        if (!type_id.is_number_integer())
+            continue;
+        typed_strings += string_type_ids.contains(std::to_string(type_id.get<std::int64_t>())) ? 1U : 0U;
+    }
+    EXPECT_EQ(string_type_ids.size(), 4U);
+    EXPECT_EQ(typed_strings, 775U);
+
+    std::uint64_t decoded_primary_rows{};
+    for (const auto& table : *table_catalog) {
+        if (table.indexed_column != -1 || table.key_type > 4U)
+            continue;
+        const auto records = gzf::GzfDatabaseReader::read_table_records(output.path(), table);
+        ASSERT_TRUE(records.has_value()) << table.name << ": "
+                                         << (records ? "" : records.error().message);
+        ASSERT_EQ(records->size(), table.record_count) << table.name;
+        decoded_primary_rows += records->size();
+        for (const auto& record : *records) {
+            const auto fields = nlohmann::json::parse(record.fields_json, nullptr, false);
+            ASSERT_TRUE(fields.is_array()) << table.name << " key=" << record.key;
+            ASSERT_EQ(fields.size(), table.field_count) << table.name << " key=" << record.key;
+            for (std::size_t field_index = 0; field_index < fields.size(); ++field_index) {
+                EXPECT_EQ(fields[field_index].value("name", std::string{}), table.field_names[field_index + 1U]);
+                EXPECT_TRUE(fields[field_index].contains("type"));
+                EXPECT_TRUE(fields[field_index].contains("value"));
+            }
+        }
+    }
+    EXPECT_GT(decoded_primary_rows, 30000U);
+    const auto calling_conventions = read_primary_table("Calling Conventions");
+    ASSERT_EQ(calling_conventions.size(), 5U);
+    EXPECT_TRUE(std::ranges::any_of(calling_conventions, [](const auto& record) {
+        return field_value(record.fields_json, "Name") == "__stdcall";
+    }));
+}
+
+/// Verifies native ProgramDB extraction emits named functions and manager records without requiring a Ghidra install.
+TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
+    const TemporaryFile output{temporary_path("-entities.gbf")};
+    const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
+    ASSERT_TRUE(unpacked.has_value()) << (unpacked ? "" : unpacked.error().message);
+    const auto archive = gzf::GzfArchiveReader::inspect(GZF_TEST_FIXTURE_PATH);
+    ASSERT_TRUE(archive.has_value()) << (archive ? "" : archive.error().message);
+
+    recode::core::contracts::MigrationSourceInspection inspection;
+    inspection.format = recode::core::contracts::MigrationFormat{
+        "ghidra.gzf", "Ghidra (GZF)",
+        {recode::core::contracts::MigrationSourceKind::file}, {".gzf"}};
+    inspection.path = std::filesystem::canonical(GZF_TEST_FIXTURE_PATH);
+    inspection.source_kind = recode::core::contracts::MigrationSourceKind::file;
+    inspection.source_name = archive->item_name;
+    inspection.source_size_bytes = archive->source_size_bytes;
+    inspection.metadata_json = "{}";
+
+    std::vector<recode::core::contracts::MigrationEntity> entities;
+    std::vector<recode::core::contracts::MigrationProgressSnapshot> progress;
+    // The callback retains each entity and returns a successful project-sink result for this extraction-only test.
+    const recode::core::contracts::MigrationEntityHandler accept =
+        [&](recode::core::contracts::MigrationEntity entity) -> recode::core::Result<void> {
+            entities.push_back(std::move(entity));
+            return {};
+        };
+    const recode::core::contracts::MigrationProgressHandler report =
+        [&](const auto& snapshot) { progress.push_back(snapshot); };
+    const auto manifest =
+        gzf::GzfEntityExtractor::extract(output.path(), inspection, accept, report);
+    ASSERT_TRUE(manifest.has_value()) << (manifest ? "" : manifest.error().message);
+
+    std::map<std::string, std::size_t> counts;
+    std::set<std::string> function_names;
+    std::size_t named_function_count{};
+    std::size_t decoded_instruction_count{};
+    std::size_t decoded_string_count{};
+    bool known_fixture_string_found{};
+    std::string known_string_record{"No string entity had the Ghidra address 0x14000c290"};
+    bool image_header_bytes_found{};
+    bool source_file_header_bytes_found{};
+    std::string program_payload;
+    for (const auto& entity : entities) {
+        ++counts[entity.kind];
+        if (entity.kind == "function") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            const auto name = payload.value("name", std::string{});
+            EXPECT_FALSE(name.empty()) << entity.source_id;
+            ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("body_ranges").is_array()) << entity.source_id;
+            for (const auto& range : payload.at("body_ranges")) {
+                ASSERT_TRUE(range.is_object()) << entity.source_id << ": " << range.dump();
+                ASSERT_TRUE(range.at("start").is_string()) << entity.source_id << ": " << range.dump();
+                ASSERT_TRUE(range.at("end").is_string()) << entity.source_id << ": " << range.dump();
+            }
+            named_function_count += !name.empty() ? 1U : 0U;
+            function_names.insert(name);
+        } else if (entity.kind == "symbol") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.at("name").is_string()) << entity.source_id;
+            EXPECT_FALSE(payload.at("name").get<std::string>().empty()) << entity.source_id;
+            ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("symbol_type").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("source").is_string()) << entity.source_id;
+            EXPECT_TRUE(payload.at("name_status") == "source_name" ||
+                        payload.at("name_status") == "source_name_missing") << entity.source_id;
+        } else if (entity.kind == "program") {
+            program_payload = entity.payload_json;
+        } else if (entity.kind == "instruction") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.at("address").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("length").is_number_unsigned() || payload.at("length").is_number_integer())
+                << entity.source_id;
+            EXPECT_GT(payload.at("length").get<std::size_t>(), 0U) << entity.source_id;
+            EXPECT_LE(payload.at("length").get<std::size_t>(), 16U) << entity.source_id;
+            ASSERT_TRUE(payload.at("bytes_hex").is_string()) << entity.source_id;
+            EXPECT_EQ(payload.at("bytes_hex").get<std::string>().size(),
+                      payload.at("length").get<std::size_t>() * 2U) << entity.source_id;
+            ASSERT_TRUE(payload.at("mnemonic").is_string()) << entity.source_id;
+            EXPECT_FALSE(payload.at("mnemonic").get<std::string>().empty()) << entity.source_id;
+            ASSERT_TRUE(payload.at("operands").is_array()) << entity.source_id;
+            ASSERT_TRUE(payload.at("flow_type").is_string()) << entity.source_id;
+            if (payload.at("decode_status") == "decoded")
+                ++decoded_instruction_count;
+        } else if (entity.kind == "string") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            if (payload.value("address", std::string{}) == "0x14000c290")
+                known_string_record = payload.dump();
+            ASSERT_TRUE(payload.at("string_value_status").is_string()) << entity.source_id;
+            const auto status = payload.at("string_value_status").get<std::string>();
+            EXPECT_TRUE(status == "decoded_from_saved_memory" || status == "memory_bytes_unavailable")
+                << entity.source_id;
+            if (status == "decoded_from_saved_memory") {
+                ASSERT_TRUE(payload.at("string_value").is_string()) << entity.source_id;
+                ++decoded_string_count;
+                known_fixture_string_found |= payload.value("address", std::string{}) == "0x14000c290" &&
+                    payload.at("string_value") == "GTA-like native analysis integration fixture";
+            }
+        } else if (entity.kind == "memory_bytes") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.at("address").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("length").is_number_unsigned() || payload.at("length").is_number_integer())
+                << entity.source_id;
+            ASSERT_TRUE(payload.at("bytes_hex").is_string()) << entity.source_id;
+            EXPECT_EQ(payload.at("bytes_hex").get<std::string>().size(),
+                      payload.at("length").get<std::size_t>() * 2U) << entity.source_id;
+            image_header_bytes_found |= payload.at("address") == "0x140000000" &&
+                payload.at("bytes_hex").get<std::string>().starts_with("4d5a90000300000004000000ffff0000");
+        } else if (entity.kind == "memory_file_bytes") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            ASSERT_TRUE(payload.at("original_bytes_hex").is_string()) << entity.source_id;
+            ASSERT_TRUE(payload.at("modified_bytes_hex").is_string()) << entity.source_id;
+            source_file_header_bytes_found =
+                payload.at("original_bytes_hex").get<std::string>().starts_with("4d5a90000300000004000000ffff0000");
+        }
+    }
+
+    EXPECT_EQ(manifest->format_id, "ghidra.gzf");
+    EXPECT_EQ(counts["program"], 1U);
+    EXPECT_EQ(counts["function"], 408U);
+    EXPECT_EQ(counts["symbol"], 4'828U);
+    EXPECT_EQ(counts["data_type"], 4'837U);
+    EXPECT_EQ(counts["defined_data"], 3'179U);
+    EXPECT_EQ(counts["string"], 800U);
+    EXPECT_GT(decoded_string_count, 0U);
+    EXPECT_TRUE(known_fixture_string_found) << known_string_record;
+    EXPECT_EQ(counts["instruction"], 11'178U);
+    EXPECT_GT(decoded_instruction_count, 0U);
+    EXPECT_EQ(counts["bookmark"], 19U);
+    EXPECT_EQ(counts["comment"], 940U);
+    EXPECT_EQ(counts["memory_block"], 10U);
+    EXPECT_EQ(counts["memory_sub_block"], 11U);
+    EXPECT_EQ(counts["memory_file_bytes"], 1U);
+    EXPECT_GT(counts["memory_bytes"], 0U);
+    EXPECT_TRUE(image_header_bytes_found);
+    EXPECT_TRUE(source_file_header_bytes_found);
+    EXPECT_TRUE(function_names.contains("recursive_score"));
+    EXPECT_TRUE(function_names.contains("mutual_alpha"));
+    EXPECT_EQ(named_function_count, 408U);
+    EXPECT_GE(function_names.size(), 356U);
+    ASSERT_FALSE(program_payload.empty());
+    const auto program = nlohmann::json::parse(program_payload);
+    EXPECT_EQ(program.at("image_base"), "0x140000000");
+    EXPECT_EQ(program.at("language_id"), "x86:LE:64:default");
+
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().phase, "complete");
+    EXPECT_EQ(progress.back().completed_work, progress.back().total_work);
+    EXPECT_TRUE(std::ranges::all_of(progress.back().entities, [](const auto& family) {
+        return family.complete && family.completed == family.total;
+    }));
+    const auto manifest_total = std::accumulate(
+        manifest->entities.begin(), manifest->entities.end(), std::uint64_t{},
+        [](std::uint64_t total, const auto& family) { return total + family.completed; });
+    EXPECT_EQ(manifest_total, entities.size());
+}
+
+/// Verifies native unpacking rejects a corrupt streamed ZIP descriptor and removes its partial database output.
+TEST_F(GzfArchiveReaderTest, RejectsCorruptDataDescriptor) {
+    const TemporaryFile damaged{temporary_path("-damaged.gzf")};
+    const TemporaryFile output{temporary_path("-damaged.gbf")};
+    std::ifstream input{GZF_TEST_FIXTURE_PATH, std::ios::binary};
+    ASSERT_TRUE(input);
+    std::vector<char> bytes(std::filesystem::file_size(GZF_TEST_FIXTURE_PATH));
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_EQ(input.gcount(), static_cast<std::streamsize>(bytes.size()));
+    bytes.back() ^= 0x01;
+    {
+        std::ofstream corrupted{damaged.path(), std::ios::binary};
+        ASSERT_TRUE(corrupted);
+        corrupted.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(corrupted);
+    }
+
+    const auto extracted = gzf::GzfPackedItemReader::extract_database_file(damaged.path(), output.path());
+    ASSERT_FALSE(extracted.has_value());
+    EXPECT_NE(extracted.error().message.find("data descriptor"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output.path()));
+}
+
+/// Verifies the checked-in source uses the expected Ghidra Program container and retains its declared expansion size.
+TEST_F(GzfArchiveReaderTest, AcceptsPackedProgramHeader) {
+    const auto inspected = gzf::GzfArchiveReader::inspect(GZF_TEST_FIXTURE_PATH);
+    ASSERT_TRUE(inspected.has_value()) << (inspected ? "" : inspected.error().message);
+    EXPECT_EQ(inspected->content_type, "Program");
+    EXPECT_EQ(inspected->item_name, "test_analyzers_integration.exe");
+        EXPECT_EQ(inspected->uncompressed_size_bytes, 0x00650000ULL);
+    EXPECT_GT(inspected->zip_offset, 0U);
+    EXPECT_EQ(inspected->source_size_bytes, 1396560U);
+}
+
+/// Verifies a misleading `.gzf` suffix cannot bypass the Java stream and packed-item signature checks.
+TEST_F(GzfArchiveReaderTest, RejectsWrongPackedItemMagic) {
+    const auto path = temporary_path(".gzf");
+    {
+        std::ofstream output(path, std::ios::binary);
+        ASSERT_TRUE(output);
+        std::array<char, 96U> bytes{};
+        bytes.fill('x');
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    const auto inspected = gzf::GzfArchiveReader::inspect(path);
+    std::error_code cleanup_error;
+    std::filesystem::remove(path, cleanup_error);
+    ASSERT_FALSE(inspected.has_value());
+    EXPECT_NE(inspected.error().message.find("ObjectStream header"), std::string::npos);
+}
+
+/// Verifies the GZF provider accepts only one file and does not mistake a folder for an archive source.
+TEST_F(GzfArchiveReaderTest, RejectsDirectorySources) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("recode-gzf-folder-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code filesystem_error;
+    ASSERT_TRUE(std::filesystem::create_directory(path, filesystem_error));
+    const auto inspected = gzf::GzfArchiveReader::inspect(path);
+    std::filesystem::remove(path, filesystem_error);
+    ASSERT_FALSE(inspected.has_value());
+    EXPECT_NE(inspected.error().message.find("regular file"), std::string::npos);
+}
+
+} // namespace recode::services::migrators::ghidra::gzf::tests

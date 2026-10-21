@@ -47,6 +47,8 @@ inline constexpr std::uint32_t type_removed{1U};
 inline constexpr std::uint32_t type_file_removed{1U};
 /// Active schema for analysis run lifecycle events.
 inline constexpr std::uint32_t analysis_run_state_changed{1U};
+/// Active schema for one completed project migration and immutable snapshot reference.
+inline constexpr std::uint32_t project_migration_imported{1U};
 } // namespace event_schema_versions
 
 /// Associates one exact durable event spelling with its only active payload schema.
@@ -78,6 +80,7 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"TypeRemoved", event_schema_versions::type_removed},
     ActiveEventSchema{"TypeFileRemoved", event_schema_versions::type_file_removed},
     ActiveEventSchema{"AnalysisRunStateChanged", event_schema_versions::analysis_run_state_changed},
+    ActiveEventSchema{"ProjectMigrationImported", event_schema_versions::project_migration_imported},
 };
 
 /// Returns the sole schema version accepted for one event type.

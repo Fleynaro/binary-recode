@@ -743,6 +743,19 @@ public:
         return page;
     }
 
+    /// Reads one bounded page from the latest migration snapshot using the provider-neutral entity envelope.
+    /// @param kind Stable normalized entity family recorded by the migration provider.
+    /// @param offset Zero-based source-identity position requested from the pinned project revision.
+    /// @param limit Maximum records requested, bounded by the common project-model page size.
+    /// @return Import identity and normalized entities, or a query, bounds, or projection-integrity error.
+    [[nodiscard]] core::Result<core::contracts::MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->migration_entity_page(kind, offset, limit);
+    }
+
     /// Reads a bounded substring-search page from the pinned SQLite function-name projection.
     /// @param request Literal name query, optional last-modified/entity cursor, and result limit.
     /// @return Stable total match count and newest-first decoded snapshots, or an index/storage diagnostic.
@@ -2299,6 +2312,13 @@ private:
                                       "Projection event is missing numeric field " + std::string{name}));
             return number(name);
         };
+        if (event.event_type == "ProjectMigrationImported") {
+            if (event.aggregate_kind != "migration" || event.source_service != "project_migrator" ||
+                !core::events::has_supported_project_migration_import_fields_v1(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Project migration event has an invalid producer, aggregate, or snapshot reference"));
+        }
         if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
             event.event_type == core::events::analyzer_reference_set_part_event_type ||
             event.event_type == core::events::analyzer_reference_set_manifest_event_type) {

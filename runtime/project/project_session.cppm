@@ -50,6 +50,24 @@ inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32
 /// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
 inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 
+/// Reports the durable files and immutable snapshot size produced by one project migration commit.
+struct ProjectMigrationCommitSummary final {
+    /// Revision assigned to the compact migration event after projection application.
+    core::Revision revision;
+    /// Canonical NDJSON snapshot length stored in the immutable object store.
+    std::uint64_t snapshot_bytes{};
+    /// Physical bytes used by the content-addressed immutable snapshot pack.
+    std::uint64_t snapshot_stored_bytes{};
+    /// Current size of the authoritative append-only event log.
+    std::uint64_t events_log_bytes{};
+    /// Current SQLite projection database size including active WAL/SHM sidecars.
+    std::uint64_t projection_bytes{};
+    /// Total immutable object-store file size.
+    std::uint64_t object_store_bytes{};
+    /// Total `.recode` directory size, including metadata, event log, projections, and immutable objects.
+    std::uint64_t project_bytes{};
+};
+
 
 
 
@@ -245,6 +263,121 @@ public:
     /// Returns the current revision-stamped project query.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const noexcept {
         return projection_;
+    }
+
+    /// Stores one normalized migration snapshot and commits a compact event that makes it replayable.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable migration format identity registered by a provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical file or folder path selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object mapping normalized entity families to exact counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained for future readers.
+    /// @return Durable revision and measured project storage totals, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        std::scoped_lock lock{mutex_};
+        if (state_.status == ProjectStatus::closed || !object_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::project_closed, "Project migration requires an open project session"));
+        telemetry::Span span{"project.migration.commit_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.migration.format_id", format_id);
+        std::ifstream snapshot(snapshot_path, std::ios::binary);
+        if (!snapshot)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
+                "Verify temporary-file access and retry the migration."));
+        const auto stored = object_store_->write_stream("project-migration", 1U, snapshot);
+        if (!stored) {
+            span.fail(stored.error(), "write_snapshot_object");
+            return std::unexpected(stored.error());
+        }
+        span.attribute("recode.migration.snapshot_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->reference.byte_length, std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.migration.snapshot_stored_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->stored_byte_length, std::numeric_limits<std::int64_t>::max())));
+        const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
+        const auto event = core::events::project_migration_imported(
+            config_.id, std::move(format_id), std::move(source_name), std::move(source_path),
+            std::move(source_snapshot_id), stored->reference.object_namespace, stored->reference.object_id.value(),
+            stored->reference.schema_version, stored->reference.byte_length, std::move(entity_counts_json),
+            std::move(source_metadata_json), correlation);
+        const auto committed = commit(std::span{&event, 1U}, std::nullopt);
+        if (!committed) {
+            span.fail(committed.error(), "commit_migration_event");
+            return std::unexpected(committed.error());
+        }
+
+        std::error_code error;
+        const auto file_size = [&error](const std::filesystem::path& path) -> core::Result<std::uint64_t> {
+            if (!std::filesystem::exists(path, error)) {
+                if (error)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure, "Unable to inspect a project migration output file"));
+                return 0U;
+            }
+            const auto size = std::filesystem::file_size(path, error);
+            if (error)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to measure a project migration output file"));
+            return size;
+        };
+        std::uint64_t projection_bytes{};
+        for (const auto suffix : {"projection.sqlite", "projection.sqlite-wal", "projection.sqlite-shm"}) {
+            const auto size = file_size(config_.directory / suffix);
+            if (!size)
+                return std::unexpected(size.error());
+            projection_bytes += *size;
+        }
+        std::uint64_t object_store_bytes{};
+        for (std::filesystem::recursive_directory_iterator iterator{config_.directory / "objects", error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    object_store_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure the immutable migration object store");
+            span.fail(failure, "measure_object_store");
+            return std::unexpected(failure);
+        }
+        const auto log_bytes = file_size(config_.directory / "events.log");
+        if (!log_bytes)
+            return std::unexpected(log_bytes.error());
+        std::uint64_t project_bytes{};
+        const auto metadata_root = config_.directory.parent_path();
+        for (std::filesystem::recursive_directory_iterator iterator{metadata_root, error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    project_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure completed project migration storage");
+            span.fail(failure, "measure_project_size");
+            return std::unexpected(failure);
+        }
+        span.attribute("recode.project.migration.revision", static_cast<std::int64_t>(state_.revision.value));
+        span.attribute("recode.project.migration.events_log_bytes", static_cast<std::int64_t>(*log_bytes));
+        span.attribute("recode.project.migration.projection_bytes", static_cast<std::int64_t>(projection_bytes));
+        span.attribute("recode.project.migration.object_store_bytes", static_cast<std::int64_t>(object_store_bytes));
+        span.attribute("recode.project.migration.project_bytes", static_cast<std::int64_t>(project_bytes));
+        span.result("snapshot_committed");
+        return ProjectMigrationCommitSummary{state_.revision, stored->reference.byte_length,
+                                             stored->stored_byte_length, *log_bytes, projection_bytes,
+                                             object_store_bytes, project_bytes};
     }
 
 private:
