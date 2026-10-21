@@ -3274,6 +3274,139 @@ TEST(GlobalDfgServiceBodyResidency, EffectiveInputBoundaryResolverReloadDoesNotH
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies stack-slot mapping forwards its lock handoff while resolving an earlier CALL's stack-pointer effect.
+/// The stack argument depends on the CALL immediately before the consumer; its cold callee body must be reconstructed
+/// without keeping the service publication lock, even when another thread publishes a new graph during that read.
+TEST(GlobalDfgServiceBodyResidency, StackArgumentCalleeReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-stack-argument-call-lock-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x82d00U;
+    constexpr std::uint64_t writer_entry = 0x82e00U;
+    constexpr std::uint64_t consumer_entry = 0x82f00U;
+    constexpr std::uint64_t unrelated_entry = 0x83000U;
+    const auto rsp = storage("register", 0x20U, 8U);
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "stack_argument_call_reload_profile";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = rsp;
+    profile.convention_is_established = true;
+    profile.preserved_storage.push_back(rsp);
+
+    const auto writer = function_input(
+        "cold_stack_argument_call_writer", "ram", writer_entry,
+        {one_operation_instruction("cold_stack_argument_call_writer", "ram", writer_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x90U, 8U),
+                                             {storage("const", 0x12345678U, 8U)})),
+         one_operation_instruction("cold_stack_argument_call_writer", "ram", writer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    const auto consumer = function_input(
+        "cold_stack_argument_call_consumer", "ram", consumer_entry,
+        {one_operation_instruction("cold_stack_argument_call_consumer", "ram", consumer_entry,
+                                   operation(PcodeOpcode::copy, storage("register", 0U, 8U),
+                                             {storage("stack", 0x28U, 8U)})),
+         one_operation_instruction("cold_stack_argument_call_consumer", "ram", consumer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    const auto caller = function_input(
+        "cold_stack_argument_call_caller", "ram", caller_entry,
+        {one_operation_instruction("cold_stack_argument_call_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", writer_entry, 8U)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("cold_stack_argument_call_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", consumer_entry, 8U)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, consumer_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("cold_stack_argument_call_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())},
+        profile);
+    const std::array<GlobalDfgFunctionInput, 3U> inputs{caller, writer, consumer};
+    auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    ASSERT_EQ(published->size(), inputs.size());
+    const auto caller_graph = std::ranges::find_if(*published, [&](const auto& graph) {
+        return graph->function == caller.function.key;
+    });
+    ASSERT_NE(caller_graph, published->end());
+    auto caller_pin = std::move(*caller_graph);
+    const auto consumer_call = std::ranges::find_if(caller_pin->call_boundaries, [&](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target == consumer_entry;
+    });
+    ASSERT_NE(consumer_call, caller_pin->call_boundaries.end());
+    const std::string consumer_call_site = consumer_call->id;
+    published->clear();
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto unrelated = function_input(
+        "stack_argument_call_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("stack_argument_call_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x68U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_input(consumer_call_site,
+                                          GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}});
+    });
+    const bool writer_read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!writer_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = query.get();
+        EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
+        FAIL() << "Stack-pointer resolution did not reload the earlier call's callee body.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(unrelated);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_writer_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto resolved = query.get();
+    const auto newly_published = publisher.get();
+    ASSERT_TRUE(newly_published) << (newly_published ? std::string{} : newly_published.error().message);
+    EXPECT_TRUE(publication_finished_before_writer_release)
+        << "Stack-argument frame resolution must release the service lock while loading the prior call's stack effect.";
+    ASSERT_FALSE(resolved)
+        << "The query must reject the stack proof when publication changes the target epoch during body reload.";
+    EXPECT_EQ(resolved.error().code, DiagnosticCode::conflict);
+
+    const auto writer_identity = writer.function.key.entity.value() + "@ram:" + std::to_string(writer_entry);
+    EXPECT_TRUE(std::ranges::contains(blocking_store->read_function_identities(), writer_identity))
+        << "The blocked and completed cold reads must belong to the earlier call's callee.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "The nested stack-effect reload must report that the query snapshot lock was released.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
 TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
     telemetry::SpanCaptureScope spans;

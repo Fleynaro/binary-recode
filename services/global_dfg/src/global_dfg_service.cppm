@@ -11201,7 +11201,7 @@ private:
                     std::size_t additional_states = result.visited_states;
                     stack_write_offset = stack_expression_delta_locked(
                         graph, operation.inputs[1], *graph.effect_profile->stack_pointer, active_values, policy,
-                        active_calls, call_depth, additional_states);
+                        active_calls, call_depth, additional_states, query_lock);
                     if (additional_states > policy.maximum_visited_states) {
                         result.visited_states = policy.maximum_visited_states;
                         result.has_unresolved_remainder = true;
@@ -11442,12 +11442,13 @@ private:
     /// @param active_calls Call boundaries already expanded by the containing query.
     /// @param call_depth Current explicit interprocedural depth.
     /// @param additional_states Bounded work spent resolving pre-call values for preserved call effects.
+    /// @param query_lock Optional active service lock released around exact cold-body reloads.
     /// @return Exact signed byte displacement when the expression has one stack base and all PHI inputs agree.
     [[nodiscard]] std::optional<std::int64_t> stack_expression_delta_locked(
         const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, const StorageLocation& stack_pointer,
         std::set<GlobalDfgId>& active_values, const GlobalDfgQueryPolicy& policy,
         std::set<std::string>& active_calls, std::size_t call_depth,
-        std::size_t& additional_states) const {
+        std::size_t& additional_states, std::shared_lock<std::shared_mutex>* query_lock = nullptr) const {
         if (!active_values.insert(value_id).second)
             return std::nullopt;
         const auto value = find_value(graph, value_id);
@@ -11464,7 +11465,8 @@ private:
             std::optional<std::int64_t> common_delta;
             for (const auto input : value->inputs) {
                 const auto input_delta = stack_expression_delta_locked(
-                    graph, input, stack_pointer, active_values, policy, active_calls, call_depth, additional_states);
+                    graph, input, stack_pointer, active_values, policy, active_calls, call_depth, additional_states,
+                    query_lock);
                 if (!input_delta || (common_delta && *common_delta != *input_delta)) {
                     active_values.erase(value_id);
                     return std::nullopt;
@@ -11498,7 +11500,8 @@ private:
             const auto before_call = resolve_local_locked(
                 graph, GlobalDfgProgramPoint{boundary->operation, GlobalDfgPointPosition::before,
                                              graph.graph_version},
-                GlobalDfgLocation{*value->storage, false, {}}, nested_policy, nested_calls, call_depth);
+                GlobalDfgLocation{*value->storage, false, {}}, nested_policy, nested_calls, call_depth,
+                query_lock);
             if (!before_call || before_call->has_unresolved_remainder || before_call->alternatives.empty() ||
                 before_call->visited_states > nested_policy.maximum_visited_states) {
                 active_values.erase(value_id);
@@ -11514,7 +11517,7 @@ private:
                 } else if (alternative.value.value_id) {
                     delta = stack_expression_delta_locked(
                         graph, *alternative.value.value_id, stack_pointer, active_values, policy, active_calls,
-                        call_depth, additional_states);
+                        call_depth, additional_states, query_lock);
                 }
                 if (!delta || (common_delta && *common_delta != *delta)) {
                     active_values.erase(value_id);
@@ -11535,7 +11538,7 @@ private:
         if (operation != graph.operations.end() && operation->low_pcode.opcode == PcodeOpcode::copy &&
             operation->inputs.size() == 1U) {
             result = stack_expression_delta_locked(graph, operation->inputs.front(), stack_pointer, active_values,
-                                                   policy, active_calls, call_depth, additional_states);
+                                                   policy, active_calls, call_depth, additional_states, query_lock);
         } else if (operation != graph.operations.end() &&
                    (operation->low_pcode.opcode == PcodeOpcode::int_add ||
                     operation->low_pcode.opcode == PcodeOpcode::int_sub) &&
@@ -11548,7 +11551,7 @@ private:
                 if (right_constant) {
                     const auto base_delta = stack_expression_delta_locked(
                         graph, left->id, stack_pointer, active_values, policy, active_calls, call_depth,
-                        additional_states);
+                        additional_states, query_lock);
                     if (base_delta) {
                         result = operation->low_pcode.opcode == PcodeOpcode::int_add
                                      ? checked_stack_add(*base_delta, *right_constant)
@@ -11558,7 +11561,7 @@ private:
                 if (!result && operation->low_pcode.opcode == PcodeOpcode::int_add && left_constant) {
                     const auto base_delta = stack_expression_delta_locked(
                         graph, right->id, stack_pointer, active_values, policy, active_calls, call_depth,
-                        additional_states);
+                        additional_states, query_lock);
                     if (base_delta)
                         result = checked_stack_add(*base_delta, *left_constant);
                 }
@@ -11573,10 +11576,12 @@ private:
     /// @param policy State, call-depth, and alias limits inherited from the public query.
     /// @param active_calls Call boundaries already active on the resolution path.
     /// @param call_depth Number of nested call links already composed.
+    /// @param query_lock Optional active service lock released around exact cold-body reloads.
     /// @return Exact offset from entry SP, or no result when control, calls, or arithmetic make it ambiguous.
     [[nodiscard]] std::optional<std::int64_t> current_stack_delta_locked(
         const LocatedCall& call, const GlobalDfgQueryPolicy& policy, std::set<std::string>& active_calls,
-        std::size_t call_depth, std::size_t& stack_resolution_states) const {
+        std::size_t call_depth, std::size_t& stack_resolution_states,
+        std::shared_lock<std::shared_mutex>* query_lock = nullptr) const {
         if (!call.graph || !call.boundary || !call.graph->effect_profile ||
             !call.graph->effect_profile->stack_pointer)
             return std::nullopt;
@@ -11585,7 +11590,7 @@ private:
                                           GlobalDfgProgramPoint{call.boundary->operation,
                                                                GlobalDfgPointPosition::before},
                                           GlobalDfgLocation{stack_pointer, false, {}}, policy, active_calls,
-                                          call_depth);
+                                          call_depth, query_lock);
         if (state)
             stack_resolution_states += state->visited_states;
         if (!state || state->has_unresolved_remainder || state->alternatives.empty())
@@ -11603,7 +11608,7 @@ private:
                 std::set<GlobalDfgId> active_values;
                 delta = stack_expression_delta_locked(*call.graph, *alternative.value.value_id, stack_pointer,
                                                       active_values, policy, active_calls, call_depth,
-                                                      stack_resolution_states);
+                                                      stack_resolution_states, query_lock);
             }
             if (!delta || (common_delta && *common_delta != *delta))
                 return std::nullopt;
@@ -11671,7 +11676,7 @@ private:
                 return unknown;
             }
             const auto delta = current_stack_delta_locked(call, policy, active_calls, call_depth,
-                                                          stack_resolution_states);
+                                                          stack_resolution_states, query_lock);
             if (!delta) {
                 GlobalDfgResolutionResult unknown;
                 unknown.visited_states = stack_resolution_states;
@@ -17071,7 +17076,7 @@ private:
                 std::size_t stack_resolution_states = result.visited_states;
                 const auto entry_offset = stack_expression_delta_locked(
                     graph, *access.address_value, *graph.effect_profile->stack_pointer, active_values, policy,
-                    active_stack_calls, 0U, stack_resolution_states);
+                    active_stack_calls, 0U, stack_resolution_states, query_lock);
                 if (stack_resolution_states > policy.maximum_visited_states) {
                     result.visited_states = policy.maximum_visited_states;
                     result.incomplete = true;

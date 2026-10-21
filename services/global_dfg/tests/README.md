@@ -193,6 +193,11 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.EffectiveInputBoundaryResolverReloadDoesNotHoldQueryLock` uses consecutive calls where
   the second boundary reads the first callee's RAX return. Its cold return-body read must release the service lock,
   allow unrelated publication to finish, and trigger a coherent effective-summary retry.
+- `GlobalDfgServiceBodyResidency.StackArgumentCalleeReloadDoesNotHoldQueryLock` resolves a consumer's fifth stack
+  argument after an earlier direct call. The established caller profile marks RSP preserved, so affine frame
+  evaluation follows the earlier call effect and reloads its cold callee; concurrent publication must complete while
+  that read is blocked, the query must reject the changed target epoch, and the reload span must report an unlocked
+  service state.
 - `GlobalDfgServiceBodyResidency.SliceRootReloadDoesNotHoldQueryLock` blocks a cold slice-root body acquisition,
   verifies a concurrent graph publication completes, and requires the old traversal to stop with an explicit stale
   snapshot frontier. A fresh slice then proves the exact entry-to-copy edge remains available, and a zero-cache

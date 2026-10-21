@@ -69,6 +69,9 @@ slice's lock-releasing body acquisition path for its root, cross-function values
 a publication during reload discards that result with `stale_target_snapshot`. Nested memory-resolution helpers called
 by `resolve_value_at`, `resolve_call_input`, and `resolve_call_output` propagate the same exact-revision lock
 handoff through recursive memory-preservation summaries, callee memory effects, return relays, and exit-state queries.
+Stack-frame affine evaluation also forwards that handoff while resolving pre-CALL stack-pointer values; a cold earlier
+callee reload during stack-argument mapping can therefore proceed alongside publication and is rejected if its target
+snapshot changes.
 Transparent value-flow also propagates the handoff through its nested slice resolvers and reverse caller LOAD memory
 resolution. If publication changes the target epoch during a body read, these public queries reject partial work
 instead of mixing snapshots. Public tail-stack `resolve_call_input` also reloads cold incoming caller bodies outside
