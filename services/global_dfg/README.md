@@ -53,6 +53,10 @@ or by whole-program consumers.
  portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers. It
   also exposes checksummed, canonical per-function input encode/decode helpers so a future body repository can
   reload one body without parsing a whole-program snapshot.
+- [src/global_dfg_function_body_store.cppm](src/global_dfg_function_body_store.cppm) implements the injected
+  filesystem artifact capability for immutable per-function records, with bounded I/O, idempotent publication,
+  conflict detection, and repository lifecycle spans. The service has not yet switched its installed graph catalog to
+  this backing store; that eviction/reload integration remains an open P2 gate.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.

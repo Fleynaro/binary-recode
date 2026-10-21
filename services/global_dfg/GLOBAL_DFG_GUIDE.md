@@ -657,6 +657,12 @@ They intentionally contain no call-target overlay or program image inventory. Th
 primitive for per-function repository reload; whole-program graph-body eviction is still a separate service
 capability.
 
+`FileGlobalDfgFunctionBodyStore` is the filesystem implementation of the `IGlobalDfgFunctionBodyStore` capability.
+It requires a caller-selected directory, accepts only SHA-256-shaped locators, writes immutable records through a
+same-directory temporary file and rename, rejects locator/content conflicts, and caps each read or write at 128 MiB.
+Use the codec after reading to validate the record checksum and source facts. The current service has not yet
+connected this store to installed-function publication or body eviction.
+
 ### Telemetry
 
 Build, service publication, target updates, and public query boundaries emit OpenTelemetry spans and structured logs.

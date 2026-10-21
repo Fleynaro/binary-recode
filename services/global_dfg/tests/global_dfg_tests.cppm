@@ -25,6 +25,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.global_dfg;
+import recode.service.global_dfg.function_body_store;
 import recode.service.global_dfg.snapshot_codec;
 import global_dfg.report_generator;
 import global_dfg.test_support;
@@ -34,6 +35,61 @@ namespace recode::services::global_dfg::tests {
 using namespace recode::core;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Verifies immutable function-body artifacts survive store recreation and reject path traversal or locator reuse.
+/// The file repository is deliberately tested independently of the graph cache so persistence errors are isolated
+/// from graph-building semantics and cannot be hidden by an already-resident body.
+TEST(GlobalDfgBodyStore, PersistsImmutableBoundedRecords) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-body-store-test-" + sequence);
+    const std::string locator(64U, 'a');
+    const std::string encoded_record{"{\"schemaVersion\":7,\"function\":{},\"functionDigest\":\"test\"}"};
+
+    {
+        FileGlobalDfgFunctionBodyStore store{root};
+        const auto written = store.write_function_body_record(locator, encoded_record);
+        ASSERT_TRUE(written) << written.error().message;
+        const auto repeated = store.write_function_body_record(locator, encoded_record);
+        ASSERT_TRUE(repeated) << repeated.error().message;
+        const auto loaded = store.read_function_body_record(locator);
+        ASSERT_TRUE(loaded) << loaded.error().message;
+        EXPECT_EQ(*loaded, encoded_record);
+
+        const auto conflicting = store.write_function_body_record(locator, "different bytes");
+        ASSERT_FALSE(conflicting);
+        EXPECT_EQ(conflicting.error().code, DiagnosticCode::conflict);
+
+        const auto invalid_locator = store.read_function_body_record("../escape");
+        ASSERT_FALSE(invalid_locator);
+        EXPECT_EQ(invalid_locator.error().code, DiagnosticCode::invalid_argument);
+    }
+
+    // A new store object proves the record is backed by the selected repository, not a process-local map.
+    {
+        FileGlobalDfgFunctionBodyStore restored_store{root};
+        const auto restored = restored_store.read_function_body_record(locator);
+        ASSERT_TRUE(restored) << restored.error().message;
+        EXPECT_EQ(*restored, encoded_record);
+        ASSERT_TRUE(restored_store.erase_function_body_record(locator));
+        EXPECT_FALSE(restored_store.read_function_body_record(locator));
+    }
+    std::error_code cleanup_error;
+    std::filesystem::remove(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.body_store.write" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.body_record.reused" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "Idempotent body publication should expose a bounded reusable-record outcome.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+    })) << "Repository reloads should be visible without logging locator or body contents.";
+}
 
 /// Captures exact decoded source bytes as digest-only provenance and reports incomplete byte coverage truthfully.
 /// The two complete bodies share function-relative coordinates but use different process bases; the incomplete body

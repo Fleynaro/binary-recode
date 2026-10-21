@@ -8,6 +8,7 @@ target_sources(recode_global_dfg
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src
         FILES
             src/global_dfg_builder.cppm
+            src/global_dfg_function_body_store.cppm
             src/global_dfg_snapshot_codec.cppm
             src/global_dfg_service.cppm
 )

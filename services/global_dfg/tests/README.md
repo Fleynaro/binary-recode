@@ -8,6 +8,8 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
 `GlobalDfgSnapshot.EncodesIndependentFunctionBodyRecords` verifies a deterministic, bounded, checksummed per-function
 source-input record can reload one graph revision and source-byte manifest without a whole-program snapshot or raw
 instruction bytes, and rejects checksum corruption before rebuilding.
+`GlobalDfgBodyStore.PersistsImmutableBoundedRecords` verifies filesystem persistence across store instances,
+idempotent writes, locator conflict rejection, path-safe locators, idempotent erasure, and bounded repository spans.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.

@@ -1462,6 +1462,8 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 2026-10-21 continuation: paged function-metadata copying now polls caller cancellation every 256 rows and before continuing from a shorter page. The `class_recovery.read_function_inventory` span reports pages and rows scanned and the exact cancellation stage. `InventoryMetadataCancellationIsPolledWithinPage` installs 257 small functions, cancels at row 256, re-enters the inventory API from the callback, and proves the prior semantic snapshot remains unchanged. This improves cancellation latency and lock-boundary coverage; it does not close graph-body residency.
 
+2026-10-21 continuation: the core Global DFG contract now defines an immutable function-body record-store capability, and `FileGlobalDfgFunctionBodyStore` implements bounded per-record file I/O, idempotent same-locator writes, conflict rejection, path-safe locator validation, and lifecycle spans. Schema-v7 standalone function records are checksummed and the store test verifies reload after store recreation. This is the source-record persistence substrate only: Global DFG publication does not yet use it, installed graph bodies remain resident, and PSM `FunctionWork` still pins graphs. P2 and whole-program bounded residency remain open.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.

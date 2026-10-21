@@ -84,6 +84,10 @@ pointer-port mappings stay absent and leave the route incomplete.
   annotations without raw instruction bytes; the decoder also accepts schema-v1/v2/v3/v4/v5/v6 snapshots, defaults
   their untagged routes to normal and missing atomic facts to false, and leaves
   their unavailable source-byte provenance explicitly absent.
+- [global_dfg_function_body_store.cppm](global_dfg_function_body_store.cppm) implements the injected filesystem
+  store for immutable checksummed per-function records. It requires an explicit root path, validates locator shape,
+  bounds reads/writes, publishes through same-directory rename, and exposes lifecycle spans. Installed graph publication
+  and eviction do not yet use this store; that integration remains a P2 requirement.
 - [global_dfg_service.cppm](global_dfg_service.cppm) keeps each exact callsite guard attached to a current-memory
   discriminator STORE alternative. Its discriminator-query span reports the aggregate number of retained invocation
   guards without exposing callsite IDs or predicate text.

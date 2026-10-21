@@ -264,6 +264,38 @@ struct GlobalDfgFunctionInput final {
     std::optional<GlobalDfgSourceBodyManifest> source_body_manifest;
 };
 
+/// Stores checksummed canonical function-input records independently of the resident graph cache and PSM generation.
+/// Implementations must be safe for concurrent readers and writers. A locator is immutable: writing the same bytes
+/// again is idempotent, while reusing it for different bytes must report a conflict. The codec remains responsible
+/// for record validation and digest checking after a read.
+class IGlobalDfgFunctionBodyStore {
+public:
+    /// Destroys the body-store capability through its owning implementation.
+    virtual ~IGlobalDfgFunctionBodyStore() = default;
+
+    /// Persists one bounded encoded function-input record under a caller-generated content locator.
+    /// @param locator Stable, filesystem-safe identity for the encoded function revision.
+    /// @param encoded_record Checksummed canonical JSON returned by the Global DFG snapshot codec.
+    /// @return Success when this exact immutable record is present after the call.
+    /// @errors Returns invalid_argument for invalid locators or record sizes, unavailable for storage failures, and
+    ///         conflict when a locator already names different bytes.
+    [[nodiscard]] virtual Result<void> write_function_body_record(std::string_view locator,
+                                                                  std::string_view encoded_record) = 0;
+
+    /// Reads one canonical function-input record for revision-checked graph reconstruction.
+    /// @param locator Stable locator previously accepted by write_function_body_record.
+    /// @return Encoded record bytes; callers must decode and validate its checksum before use.
+    /// @errors Returns unavailable when no record exists or storage cannot be read, and invalid_argument when the
+    ///         stored record exceeds the service's bounded record size.
+    [[nodiscard]] virtual Result<std::string> read_function_body_record(std::string_view locator) const = 0;
+
+    /// Removes one immutable function-body record after its owning function revision is retired.
+    /// @param locator Stable locator of the record to remove; deleting a missing locator is idempotent.
+    /// @return Success after the record is absent.
+    /// @errors Returns invalid_argument for an invalid locator and unavailable when the storage operation fails.
+    [[nodiscard]] virtual Result<void> erase_function_body_record(std::string_view locator) = 0;
+};
+
 /// Configures optional service-wide defaults while allowing an individual function input to override them.
 struct GlobalDfgServiceOptions final {
     /// Default resolved ABI profile applied only to functions without a per-function profile.
