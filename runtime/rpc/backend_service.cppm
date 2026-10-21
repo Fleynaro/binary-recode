@@ -2752,8 +2752,10 @@ private:
                     }
 
                     if (std::ranges::all_of(runtime_bytes, [](std::uint8_t value) { return value == 0U; })) {
-                        // Undefined VM memory reads as zero, so retain the analyzed PE decode for this row and tag its source.
+                        // Undefined VM memory reads as zero, so keep the PE decode but mark it session-owned; the UI
+                        // only replaces static rows with runtimeOverlay entries and uses the fallback flag for tinting.
                         entry.object()["zeroMemoryFallback"] = true;
+                        entry.object()["runtimeOverlay"] = true;
                         ++zero_memory_fallback_rows;
                         continue;
                     }

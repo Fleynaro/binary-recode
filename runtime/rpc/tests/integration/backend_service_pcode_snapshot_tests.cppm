@@ -105,6 +105,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesAndStart
     ASSERT_EQ(runtime_page.at("entries").array().size(), 1U) << runtime_page.stringify();
     const auto& zero_memory_instruction = runtime_page.at("entries").array().front();
     EXPECT_TRUE(zero_memory_instruction.at("zeroMemoryFallback").boolean()) << zero_memory_instruction.stringify();
+    EXPECT_TRUE(zero_memory_instruction.at("runtimeOverlay").boolean()) << zero_memory_instruction.stringify();
     EXPECT_EQ(zero_memory_instruction.at("bytes").string(), offline_instruction.at("bytes").string());
     EXPECT_EQ(zero_memory_instruction.at("mnemonic").string(), offline_instruction.at("mnemonic").string());
     EXPECT_EQ(zero_memory_instruction.at("operands").string(), offline_instruction.at("operands").string());
