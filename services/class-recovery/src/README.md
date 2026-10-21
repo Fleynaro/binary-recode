@@ -155,6 +155,9 @@ semantic model.
 - Semantic use-role extraction polls the caller cancellation callback every 256 operation, field, and relation rows.
   The `class_recovery.derive_use_observations` span reports bounded scan counts and the cancellation stage; a cancelled
   pass returns a typed error and cannot publish the partial staging model.
+- Validated asynchronous callback work records retain dense function indexes plus call-site, operation, and entry-value
+  IDs, then re-resolve graph-local rows at the consuming stage. This removes cross-stage pointers into graph vectors;
+  `FunctionWork` still retains shared graph handles, so this prerequisite does not yet bound whole-build body residency.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

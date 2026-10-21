@@ -77,25 +77,29 @@ struct FunctionWork final {
     std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
 };
 
-/// Pins the exact function-local work records selected by one validated opaque-callback contract.
-/// These pointers are staging-only and remain valid because the work inventory is immutable after sorting.
+/// Pins dense function indexes and stable local IDs selected by one validated opaque-callback contract.
+/// Stable coordinates avoid retaining pointers into either the function-work vector or graph-owned vectors.
 struct ExternalCallbackRelationWork final {
     /// Provider contract whose exact registration, dispatch, and ABI entry mapping was validated.
     const SemanticExternalCallbackRelationContract* contract{};
-    /// Graph containing the selected opaque registration call.
-    FunctionWork* registration_owner{};
-    /// Direct external call boundary where the callback and its context are registered.
-    const GlobalDfgCallBoundary* registration_boundary{};
-    /// Graph containing the selected opaque event-dispatch call.
-    FunctionWork* dispatch_owner{};
-    /// Direct external call boundary that may invoke the registered callback later.
-    const GlobalDfgCallBoundary* dispatch_boundary{};
-    /// Graph containing the explicitly selected callback implementation.
-    FunctionWork* callback_owner{};
-    /// Callback local-entry value that receives the captured context pointer.
-    const GlobalDfgValue* callback_context_entry{};
-    /// Callback local-entry value that receives the dispatched event argument.
-    const GlobalDfgValue* callback_event_entry{};
+    /// Dense source-function position containing the selected opaque registration call.
+    std::uint32_t registration_function_index{};
+    /// Direct external call operation whose boundary is re-resolved from the pinned owner when needed.
+    GlobalDfgId registration_operation{};
+    /// Stable identity of the opaque registration call boundary.
+    GlobalDfgCallSiteId registration_call_site;
+    /// Dense source-function position containing the selected opaque event-dispatch call.
+    std::uint32_t dispatch_function_index{};
+    /// Direct external call operation whose boundary is re-resolved from the pinned owner when needed.
+    GlobalDfgId dispatch_operation{};
+    /// Stable identity of the opaque event-dispatch call boundary.
+    GlobalDfgCallSiteId dispatch_call_site;
+    /// Dense source-function position containing the selected callback implementation.
+    std::uint32_t callback_function_index{};
+    /// Stable callback local-entry value receiving the captured context pointer.
+    GlobalDfgId callback_context_entry{};
+    /// Stable callback local-entry value receiving the dispatched event argument.
+    GlobalDfgId callback_event_entry{};
 };
 
 /// Names one exact source-memory subrange observed after composing operations over a memory-backed value.
@@ -6841,12 +6845,15 @@ public:
             return std::tie(left.function_anchor, left.content_id) <
                    std::tie(right.function_anchor, right.content_id);
         });
+        // Freeze dense positions before cross-stage callback descriptors refer to owners by index.
+        for (std::size_t index = 0U; index < work.size(); ++index)
+            work[index].function_index = static_cast<std::uint32_t>(index);
         std::map<std::string, FunctionWork*, std::less<>> work_by_anchor;
         for (auto& item : work)
             work_by_anchor.emplace(item.function_anchor, &item);
         auto initial_analysis_call_targets = policy.initial_analysis_call_targets;
         canonicalize_analysis_call_target_facts(initial_analysis_call_targets);
-        std::map<std::string, const GlobalDfgCallBoundary*, std::less<>> indirect_calls_by_id;
+        std::set<std::string, std::less<>> indirect_calls_by_id;
         using FunctionIdentity = std::tuple<std::string, std::uint64_t, std::string>;
         std::set<FunctionIdentity> installed_functions;
         for (const auto& item : work) {
@@ -6854,7 +6861,7 @@ public:
                                          item.graph->function.entity.value());
             for (const auto& call : item.graph->call_boundaries)
                 if (call.kind == GlobalDfgCallKind::indirect)
-                    indirect_calls_by_id.emplace(call.id, &call);
+                    indirect_calls_by_id.insert(call.id);
         }
         for (auto& fact : initial_analysis_call_targets) {
             const auto call = indirect_calls_by_id.find(fact.call_site);
@@ -7002,8 +7009,10 @@ public:
                 return std::unexpected(error);
             }
             external_callback_work.push_back(ExternalCallbackRelationWork{
-                contract, registration_owner, registration_boundary, dispatch_owner, dispatch_boundary,
-                callback_owner, callback_context_entry, callback_event_entry});
+                contract, registration_owner->function_index, registration_boundary->operation,
+                registration_boundary->id, dispatch_owner->function_index, dispatch_boundary->operation,
+                dispatch_boundary->id, callback_owner->function_index,
+                callback_context_entry->id, callback_event_entry->id});
         }
 
         auto model = std::make_shared<ProgramSemanticModel>();
@@ -11054,11 +11063,14 @@ public:
                                                           SemanticRelationKind relation_kind,
                                                           std::uint32_t boundary_occurrence,
                                                           std::uint64_t& binding_count) {
-            const GlobalDfgNodeRef formal_ref{relation_work.callback_owner->graph->function,
-                                               relation_work.callback_owner->graph->graph_version,
+            const auto& registration_owner = work[relation_work.registration_function_index];
+            const auto& dispatch_owner = work[relation_work.dispatch_function_index];
+            const auto& callback_owner = work[relation_work.callback_function_index];
+            const GlobalDfgNodeRef formal_ref{callback_owner.graph->function,
+                                               callback_owner.graph->graph_version,
                                                relation_kind == SemanticRelationKind::external_callback_capture
-                                                   ? relation_work.callback_context_entry->id
-                                                   : relation_work.callback_event_entry->id,
+                                                   ? relation_work.callback_context_entry
+                                                   : relation_work.callback_event_entry,
                                                false};
             const auto formal_occurrence = find_occurrence(formal_ref);
             if (!formal_occurrence)
@@ -11102,8 +11114,8 @@ public:
                         relation_work.contract->contract_id});
             }
             const auto formal_value = std::ranges::find(
-                relation_work.callback_owner->graph->values, formal_ref.id, &GlobalDfgValue::id);
-            if (formal_value == relation_work.callback_owner->graph->values.end())
+                callback_owner.graph->values, formal_ref.id, &GlobalDfgValue::id);
+            if (formal_value == callback_owner.graph->values.end())
                 return;
             const auto destination_bits = full_bit_range(formal_value->storage);
             bool emitted_binding{};
@@ -11129,10 +11141,10 @@ public:
                             relation_work.contract->contract_id});
                     continue;
                 }
-                const auto registration_occurrence = relation_work.registration_owner->operation_occurrences.at(
-                    relation_work.registration_boundary->operation);
-                const auto dispatch_occurrence = relation_work.dispatch_owner->operation_occurrences.at(
-                    relation_work.dispatch_boundary->operation);
+                const auto registration_occurrence = registration_owner.operation_occurrences.at(
+                    relation_work.registration_operation);
+                const auto dispatch_occurrence = dispatch_owner.operation_occurrences.at(
+                    relation_work.dispatch_operation);
                 SemanticRelationFact relation{
                     relation_kind, source_occurrence, *formal_occurrence, source_bits, destination_bits,
                     boundary_occurrence, std::numeric_limits<std::uint32_t>::max(),
@@ -11203,11 +11215,39 @@ public:
         };
         for (const auto& relation_work : external_callback_work) {
             const auto& contract = *relation_work.contract;
+            const auto& registration_owner = work[relation_work.registration_function_index];
+            const auto& dispatch_owner = work[relation_work.dispatch_function_index];
+            const auto& callback_owner = work[relation_work.callback_function_index];
+            const auto* registration_boundary = find_boundary(registration_owner,
+                                                              relation_work.registration_operation);
+            const auto* dispatch_boundary = find_boundary(dispatch_owner,
+                                                          relation_work.dispatch_operation);
+            const auto callback_context_entry = std::ranges::find(
+                callback_owner.graph->values, relation_work.callback_context_entry,
+                &GlobalDfgValue::id);
+            const auto callback_event_entry = std::ranges::find(
+                callback_owner.graph->values, relation_work.callback_event_entry,
+                &GlobalDfgValue::id);
+            if (!registration_boundary || !dispatch_boundary ||
+                registration_boundary->id != relation_work.registration_call_site ||
+                dispatch_boundary->id != relation_work.dispatch_call_site ||
+                callback_context_entry == callback_owner.graph->values.end() ||
+                callback_event_entry == callback_owner.graph->values.end()) {
+                // These immutable rows were validated before staging; losing one means the descriptor no longer
+                // matches its content-pinned owner, so fail closed instead of attaching evidence to a wrong node.
+                const auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    "A validated callback relation no longer resolves to its graph-local source records");
+                span.fail(error, "resolve_external_callback_records");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "resolve_external_callback_records", error);
+                return std::unexpected(error);
+            }
             auto query_policy = policy.query;
-            bind_query_environment(query_policy, relation_work.registration_owner->graph->graph_version,
+            bind_query_environment(query_policy, registration_owner.graph->graph_version,
                                    query_environment);
             const auto registered_target = global_dfg.resolve_call_input(
-                relation_work.registration_boundary->id,
+                relation_work.registration_call_site,
                 GlobalDfgLocation{contract.callback_argument_storage, false, {}}, query_policy);
             ++model->statistics.call_input_queries;
             const bool selected_target_supported = registered_target &&
@@ -11215,9 +11255,9 @@ public:
                     return callback_target_constant(alternative) == contract.callback_function.entry.offset;
                 });
             const auto context_entry_ref = GlobalDfgNodeRef{
-                relation_work.callback_owner->graph->function,
-                relation_work.callback_owner->graph->graph_version,
-                relation_work.callback_context_entry->id, false};
+                callback_owner.graph->function,
+                callback_owner.graph->graph_version,
+                relation_work.callback_context_entry, false};
             const auto context_entry_occurrence = find_occurrence(context_entry_ref);
             if (!selected_target_supported) {
                 model->complete = false;
@@ -11236,19 +11276,19 @@ public:
                     "The registered callback pointer retains additional unresolved alternatives: " +
                         contract.contract_id});
             }
-            const auto registration_occurrence = relation_work.registration_owner->operation_occurrences.at(
-                relation_work.registration_boundary->operation);
-            const auto dispatch_occurrence = relation_work.dispatch_owner->operation_occurrences.at(
-                relation_work.dispatch_boundary->operation);
+            const auto registration_occurrence = registration_owner.operation_occurrences.at(
+                relation_work.registration_operation);
+            const auto dispatch_occurrence = dispatch_owner.operation_occurrences.at(
+                relation_work.dispatch_operation);
             append_external_callback_binding(
-                relation_work, *relation_work.registration_owner, *relation_work.registration_boundary,
+                relation_work, work[relation_work.registration_function_index], *registration_boundary,
                 contract.captured_context_argument_storage, contract.callback_context_entry_storage,
                 SemanticRelationKind::external_callback_capture, registration_occurrence,
                 external_callback_context_binding_count);
             // Keep the later event transfer independent from the registration capture so registration is never
             // represented as an ordinary synchronous CALL to the callback implementation.
             append_external_callback_binding(
-                relation_work, *relation_work.dispatch_owner, *relation_work.dispatch_boundary,
+                relation_work, work[relation_work.dispatch_function_index], *dispatch_boundary,
                 contract.dispatch_event_argument_storage, contract.callback_event_entry_storage,
                 SemanticRelationKind::external_callback_event, dispatch_occurrence,
                 external_callback_event_binding_count);

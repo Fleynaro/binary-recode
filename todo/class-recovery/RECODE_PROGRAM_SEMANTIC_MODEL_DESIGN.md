@@ -1458,6 +1458,8 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 2026-10-21 continuation: semantic use-role extraction now polls cancellation every 256 operation, field, and relation rows and reports scan counts plus the exact cancellation stage on its dedicated span. `LargeFunctionCancellationIsPolledInsideValueUseScan` computes a deterministic callback checkpoint from the graph's identity-scan size, cancels at the first use-role operation batch, re-enters the paged inventory API, and proves the prior semantic snapshot is unchanged. It does not close bounded graph residency: `FunctionWork` still retains source graph handles across stages, and repository body eviction/reacquisition remains required for the P2 gate.
 
+2026-10-21 continuation: opaque callback work descriptors now retain dense source-function indexes and stable call-site, operation, and local-entry IDs instead of raw pointers into graph-owned boundary/value vectors. The consuming stage re-resolves and validates those local records before emitting relations. This removes one cross-stage pointer family as a prerequisite for body release, but `FunctionWork` still pins every source graph and Global DFG still owns every installed body; bounded body residency remains open.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.
