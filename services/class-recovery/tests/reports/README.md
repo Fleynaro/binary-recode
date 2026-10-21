@@ -21,6 +21,11 @@ Markdown golden snapshot comparison.
   shows two guarded caller/callee byte compositions and their distinct reconstructed dword values. A Mermaid diagram
   visualizes which byte ranges come from the caller seed and which come from each mutually exclusive callee STORE;
   the paired raw graph report includes caller and callee CFGs plus data traversals.
+- [Unknown-pointer callee-write report](semantic_model/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md)
+  shows a caller seed of 10 at `p+0x20`, a direct callee STORE through a separate unresolved pointer `q`, and a later
+  read through `p`. The semantic current-memory fact retains 10 only as MAY evidence with its source STORE, while an
+  unknown call-memory frontier prevents a must-current claim. The paired [raw Global DFG report](global_dfg/memory/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md)
+  shows the direct call and both local graphs.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.

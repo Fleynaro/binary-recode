@@ -668,12 +668,12 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
     });
 }
 
-/// Creates the explicit ABI control-transfer fact for a machine-level structure-return call.
+/// Creates the explicit ABI control-transfer fact for a direct machine-level call.
 /// @param function_name Stable caller identity retained by the instruction snapshot.
 /// @param code_address Address of the CALL instruction in the caller body.
 /// @param callee_entry Entry address encoded by both the P-code target operand and decoded flow.
 /// @return One direct-call instruction with an ordinary continuation after the call.
-[[nodiscard]] recode::core::Instruction sret_call_instruction(
+[[nodiscard]] recode::core::Instruction direct_call_instruction(
     std::string_view function_name, std::uint64_t code_address, std::uint64_t callee_entry) {
     FlowInfo flow;
     flow.kind = FlowKind::call;
@@ -682,6 +682,16 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
     return one_operation_instruction(
         function_name, "ram", code_address,
         operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}), std::move(flow));
+}
+
+/// Names the direct-call helper used by hidden-result fixtures without duplicating its machine transfer encoding.
+/// @param function_name Stable caller identity retained by the instruction snapshot.
+/// @param code_address Address of the structure-return CALL in the caller body.
+/// @param callee_entry Entry address encoded by both the P-code target operand and decoded flow.
+/// @return One direct-call instruction with an ordinary continuation after the structure-return call.
+[[nodiscard]] recode::core::Instruction sret_call_instruction(
+    std::string_view function_name, std::uint64_t code_address, std::uint64_t callee_entry) {
+    return direct_call_instruction(function_name, code_address, callee_entry);
 }
 
 /// Creates an established Win64 stack-effect profile for local structure-return storage.
@@ -5963,6 +5973,198 @@ TEST(ClassRecoveryStress, ConditionalAliasRetainsCompetingTagStoreAlternatives) 
         {"The q.store is assumed disjoint from p without proof.",
          "The conditional q=p route is flattened into unconditional SameObject evidence.",
          "Either competing tag value is presented as the unique must-current state."});
+}
+
+/// Verifies a direct callee's unknown pointer STORE keeps a caller's previous field value only as MAY evidence.
+/// The paired Global DFG resolution and semantic memory fact must both expose the unresolved alias route.
+TEST(ClassRecoveryStress, InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState) {
+    constexpr std::uint64_t writer_entry = 0xA20D00U;
+    constexpr std::uint64_t caller_entry = 0xA20E00U;
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto second_argument = storage("register", 0x10U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto saved_receiver = storage("unique", caller_entry + 0x100U, 8U);
+    const auto initial_field_address = storage("unique", caller_entry + 0x108U, 8U);
+    const auto queried_field_address = storage("unique", caller_entry + 0x110U, 8U);
+    const auto field_value = storage("unique", caller_entry + 0x118U, 4U);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    const std::string writer_name{"interprocedural_may_alias_writer"};
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_add, writer_address,
+                      {receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U), writer_address, storage("const", 42U, 4U)}, memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    writer.calling_convention_profile = **profile_result;
+    writer.memory_big_endian = false;
+
+    const std::string caller_name{"interprocedural_unknown_alias_caller"};
+    // Keep p in a unique SSA value so RCX can be replaced with the independent q argument at the callsite.
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, saved_receiver, {receiver})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::int_add, initial_field_address,
+                      {saved_receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U), initial_field_address,
+                       storage("const", 10U, 4U)}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::copy, receiver, {second_argument})),
+        direct_call_instruction(caller_name, caller_entry + 4U, writer_entry),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::int_add, queried_field_address,
+                      {saved_receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U), queried_field_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+            operation(PcodeOpcode::copy, rax, {field_value})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.calling_convention_profile = **profile_result;
+    caller.memory_big_endian = false;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto writer_graph = *writer_graph_result;
+    const auto caller_graph = *caller_graph_result;
+    ASSERT_FALSE(writer_graph->cfg_incomplete);
+    ASSERT_FALSE(caller_graph->cfg_incomplete);
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto call = caller_graph->call_boundaries.begin();
+    ASSERT_NE(call, caller_graph->call_boundaries.end());
+    ASSERT_TRUE(global_dfg->update_call_targets(call->id, {writer.function.key}, false));
+    const auto field_load = std::ranges::find_if(caller_graph->memory_accesses, [](const GlobalDfgMemoryAccess& access) {
+        return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{0x20} &&
+               access.size_bytes == 4U;
+    });
+    ASSERT_NE(field_load, caller_graph->memory_accesses.end());
+    ASSERT_TRUE(field_load->normalized_base);
+    const GlobalDfgLocation memory_location{
+        storage("unique", 0U, field_load->size_bytes), true, field_load->memory_space,
+        field_load->normalized_base, field_load->normalized_offset};
+    const auto raw_state = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{field_load->operation, GlobalDfgPointPosition::before, caller_graph->graph_version},
+        memory_location);
+    ASSERT_TRUE(raw_state) << raw_state.error().message;
+    EXPECT_TRUE(raw_state->has_unresolved_remainder)
+        << "The direct callee may write the queried caller field through its unresolved entry pointer.";
+    // Raw alternatives keep route-local proof while the result remainder carries the query-wide alias uncertainty.
+    std::string raw_state_summary = std::format(
+        "reason={} unresolved={} alternatives={}; ", raw_state->incomplete_reason,
+        raw_state->has_unresolved_remainder, raw_state->alternatives.size());
+    for (const auto& alternative : raw_state->alternatives)
+        raw_state_summary += std::format("kind={} constant={} certainty={} detail={}; ",
+            static_cast<unsigned>(alternative.value.kind),
+            alternative.value.constant_value ? std::to_string(*alternative.value.constant_value) : "unknown",
+            static_cast<unsigned>(alternative.certainty), alternative.value.detail);
+    EXPECT_TRUE(std::ranges::any_of(raw_state->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{10U};
+    })) << "The initial caller STORE remains a listed source, while the result-level unresolved remainder prevents "
+        "it from being treated as the complete current value. "
+        << raw_state_summary;
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "p4-interprocedural-may-alias-memory-state";
+    manifest.abi_profile_id = (**profile_result).id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{writer.function.key, Address{AddressSpaceId{"ram"}, writer_entry + 1U}, 0U},
+            4U, true, 0x20, 0U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 2U}, 0U},
+            4U, true, 0x20, std::nullopt, false, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 6U}, 0U},
+            4U, false, 0x20, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 4U}, 0U},
+            GlobalDfgCallKind::direct, writer_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_graphs{
+        {writer.function.key, writer_graph}, {caller.function.key, caller_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, raw_graphs));
+
+    telemetry::SpanCaptureScope spans;
+    const auto model_result = semantic_service->build(*global_dfg, "p4-interprocedural-may-alias-memory-state-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    // One local LOAD can have several context-expanded occurrences, so attach the fact through its own durable key.
+    const auto semantic_state = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            if (fact.access_operation_occurrence >= model.occurrences.size())
+                return false;
+            const auto& access = model.occurrences[fact.access_operation_occurrence];
+            return access.kind == SemanticNodeKind::operation && access.local_id == field_load->operation &&
+                   access.function_index < model.functions.size() &&
+                   model.functions[access.function_index].function == caller.function.key;
+        });
+    ASSERT_NE(semantic_state, model.memory_state_facts.end());
+    EXPECT_FALSE(semantic_state->complete);
+    EXPECT_EQ(semantic_state->strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::any_of(semantic_state->alternatives, [](const auto& alternative) {
+        return alternative.constant_value == std::optional<std::uint64_t>{10U} &&
+               alternative.strength == SemanticEvidenceStrength::may && !alternative.sources.empty();
+    })) << "Class Recovery must keep the original STORE provenance without presenting it as the current value.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.object_group == semantic_state->owner_group &&
+               (frontier.reason == "unknown_store_aliases" || frontier.reason == "may_alias_write" ||
+                frontier.reason == "unknown_call_or_memory_history");
+    })) << "The unmodeled alias possibility must remain an explicit frontier for this field owner.";
+    const auto memory_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.memory_state_projection";
+    });
+    ASSERT_NE(memory_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(memory_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.memory_state_unresolved_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) >= 1;
+    })) << "The build span counts the unresolved memory state without emitting per-STORE telemetry.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {writer, writer_graph,
+         "void interprocedural_may_alias_writer(uint32_t *object) {\n"
+         "    *(uint32_t *)((char *)object + 0x20) = 42;\n"
+         "}"},
+        {caller, caller_graph,
+         "uint32_t interprocedural_unknown_alias_caller(uint32_t *p, uint32_t *q) {\n"
+         "    p[8] = 10;\n"
+         "    interprocedural_may_alias_writer(q);\n"
+         "    return p[8];\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState",
+        "A direct writer stores 42 through its RCX pointer at +0x20. Its caller initializes p+0x20 to 10, passes a "
+        "different unresolved pointer q, and reads p+0x20 after the call. Global DFG and Class Recovery must retain "
+        "the historical 10 only as a MAY route beside an explicit unknown-store frontier.",
+        report_functions, model,
+        {"The callee STORE is a real four-byte Low P-code write through RCX+0x20.",
+         "The caller's prior value 10 remains available only as a MAY alternative with STORE provenance.",
+         "An unresolved callee pointer prevents a complete current-memory claim."},
+        {"The original caller STORE is not discarded when a possible alias write is reported."},
+        {"The direct call is treated as a must-alias write to the field.",
+         "The old value is reported as the complete current state after the call.",
+         "An unresolved pointer is treated as disjoint from the queried field."});
 }
 
 /// Verifies a small transfer-depth budget stops pointer-view propagation and leaves an actionable frontier.

@@ -105,6 +105,12 @@ documentation-only oracles and are never passed to the analyzer.
   forward slices start at the caller LOAD and callee discriminator condition; the semantic report adds a Mermaid
   byte-composition graph for both results. See [the semantic report](reports/semantic_model/InterproceduralBranchingPartialWritesRetainAlternatives.md)
   and [the raw Global DFG report](reports/global_dfg/control_flow/InterproceduralBranchingPartialWritesRetainAlternatives.md).
+  `ClassRecoveryStress.InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState` seeds `p+0x20` with 10, passes
+  a separate unresolved pointer `q` to a direct callee that writes `q+0x20`, then reads through `p`. Global DFG
+  preserves the known seed alongside an unresolved call-memory remainder; the semantic fact downgrades 10 to MAY,
+  retains the caller STORE provenance, and publishes the alias frontier. Aggregate memory-state telemetry is checked.
+  See the [semantic report](reports/semantic_model/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md)
+  and [raw DFG report](reports/global_dfg/memory/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md).
   `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
   absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
   unrelated incoming pointer roots remain unresolved instead of being declared disjoint. The query emits a bounded
