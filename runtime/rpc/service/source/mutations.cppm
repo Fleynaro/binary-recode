@@ -196,7 +196,7 @@ public:
                         continue;
                     std::optional<core::FunctionSignature> recovered_signature = function.signature;
                     if (!recovered_signature) {
-                        const auto decompiled = context.facade->decompile(function.key).get();
+                        const auto decompiled = context.facade->decompile(function).get();
                         if (!decompiled || decompiled->c_source.empty())
                             throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
                         recovered_signature = context.function_signature_for_source(function, decompiled->c_source);
@@ -556,7 +556,7 @@ public:
                     continue;
                 auto signature = function.signature;
                 if (!signature) {
-                    const auto decompiled = context.facade->decompile(function.key).get();
+                    const auto decompiled = context.facade->decompile(function).get();
                     if (decompiled && !decompiled->c_source.empty())
                         signature = context.function_signature_for_source(function, decompiled->c_source);
                 }

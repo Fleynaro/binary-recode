@@ -26,4 +26,6 @@ no external-reference mode: newly loaded projects always capture a portable copy
 
 Queue limits, worker-pool ownership, and retry behavior remain in project and analysis modules rather than in core domain values. Project integration coverage lives in [`tests/README.md`](tests/README.md), with target registration in [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
 
+Migration-specific initialized memory uses the provider-neutral `ProjectMemoryOverlaySegment` from [`project_config.cppm`](project_config.cppm). [`project_session.cppm`](project_session.cppm) layers those saved bytes over the reconstructed PE image while restoring native services; [`../api/project_facade.cppm`](../api/project_facade.cppm) exposes that lifecycle to RPC. Coverage is in [`tests/project_tests.cppm`](tests/project_tests.cppm) and [`../rpc/tests/integration/backend_service_project_tests.cppm`](../rpc/tests/integration/backend_service_project_tests.cppm).
+
 The parent runtime and build workflow are documented in [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat). Markdown contract reports use the shared policy in [`../../tests/README.md`](../../tests/README.md).

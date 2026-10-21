@@ -88,9 +88,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         -32602, "fixtureProfile");
 }
 
-/// Imports the real Ghidra archive and proves every exported family is durable in the event-backed entity projection.
-/// The exact counts guard against dropping named functions or secondary program managers while keeping the event log
-/// compact; opening the migration-only tables verifies that the progress manifest reflects committed rows.
+/// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
+/// Exact counts guard against dropping named functions or secondary program managers; search assertions also verify
+/// that the compact migration projection feeds the ordinary function search experience.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -147,12 +147,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     initial_progress.clear();
     std::filesystem::remove_all(occupied_destination);
 
-    const auto imported = migration_service.handle(
-        "project/migrate", object({{"formatId", "ghidra.gzf"},
-                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
-                                   {"destinationPath", project_root.string()},
-                                   {"projectName", "GZF migration integration"}}));
+    // Keep import-stage exceptions distinguishable from malformed response assertions below.
+    const auto imported = [&] {
+        try {
+            return migration_service.handle(
+                "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                           {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                           {"destinationPath", project_root.string()},
+                                           {"projectName", "GZF migration integration"}}));
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string{"GZF project import: "} + error.what());
+        }
+    }();
     ASSERT_EQ(imported.at("project").at("name").string(), "GZF migration integration");
+    ASSERT_FALSE(initial_progress.empty());
+    // Only the terminal notification may mark the whole operation complete; extraction is followed by projection.
+    for (std::size_t index{}; index + 1U < initial_progress.size(); ++index)
+        EXPECT_NE(initial_progress[index].at("phase").string(), "complete")
+            << "nonterminal notification " << index << " ended the migration dialog early";
+    const auto& final_progress = initial_progress.back();
+    EXPECT_EQ(final_progress.at("phase").string(), "complete");
+    EXPECT_EQ(final_progress.at("message").string(), "Project migration completed");
+    EXPECT_EQ(final_progress.at("percent").integer(), 100);
+    EXPECT_EQ(final_progress.at("completedWork").integer(), final_progress.at("totalWork").integer());
     EXPECT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     EXPECT_EQ(imported.at("manifest").at("sourceName").string(), "test_analyzers_integration.exe");
     const auto& counts = imported.at("manifest").at("entityCounts");
@@ -275,6 +292,41 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_FALSE(function.at("name").string().empty()) << function.stringify();
         EXPECT_FALSE(function.at("entry").string().empty()) << function.stringify();
     }
+    // Tag new RPC calls with their stage so a native exception identifies whether search, first-use decompilation,
+    // or durable reopen broke the migration workflow instead of surfacing only as an anonymous test-body exception.
+    const auto checked_migration_rpc = [&](std::string_view stage, std::string_view method,
+                                           const JsonValue& params) -> JsonValue {
+        try {
+            return migration_service.handle(method, params);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string{stage} + ": " + error.what());
+        }
+    };
+    // Compact imports have no one-event-per-function index rows, so the standard empty and ID queries must use their
+    // already-materialized snapshot records while preserving the same paging and entity-name response contract.
+    const auto searchable_functions = checked_migration_rpc("empty function search",
+        "search/global", object({{"query", ""}, {"filter", "functions"}, {"categoryFilter", "all"},
+                                 {"limit", std::int64_t{5}}, {"requestId", "migration-function-search"}}));
+    ASSERT_EQ(searchable_functions.at("totalCount").integer(), 408);
+    ASSERT_EQ(searchable_functions.at("results").array().size(), 5U);
+    const auto& first_function_result = searchable_functions.at("results").array().front();
+    ASSERT_FALSE(first_function_result.at("name").string().empty());
+    const auto matching_function = checked_migration_rpc("function ID search",
+        "search/global", object({{"query", first_function_result.at("id").string()}, {"filter", "functions"},
+                                 {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
+                                 {"requestId", "migration-function-search-by-id"}}));
+    ASSERT_GT(matching_function.at("totalCount").integer(), 0);
+    EXPECT_TRUE(std::ranges::any_of(matching_function.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == first_function_result.at("id").string() &&
+               result.at("name").string() == first_function_result.at("name").string();
+    }));
+    // The imported function must enter the native decompiler with its migration snapshot and restored PE memory.
+    const auto decompiled_function = checked_migration_rpc("initial function decompilation",
+        "decompiler/get", object({{"functionId", first_function_result.at("id").string()}}));
+    ASSERT_TRUE(decompiled_function.at("source").is_string()) << decompiled_function.stringify();
+    EXPECT_FALSE(decompiled_function.at("source").string().empty());
+    EXPECT_NE(decompiled_function.at("source").string().find(first_function_result.at("name").string()),
+              std::string::npos);
     const auto committed_imports =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_imports WHERE project_id = ?", project_id);
     ASSERT_TRUE(committed_imports.has_value()) << (committed_imports ? "" : committed_imports.error().message);
@@ -310,6 +362,34 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::ranges::any_of(migration_spans.spans(), [](const auto& span) {
         return span.name == "rpc.project.migrate" && span.outcome == "error";
     }));
+
+    // The separately opened project window must restore PE/Sleigh context from durable migration entities.
+    std::ifstream descriptor_input(project_root / ".recode" / "project.json", std::ios::binary);
+    ASSERT_TRUE(descriptor_input.good());
+    const std::string descriptor_text{std::istreambuf_iterator<char>{descriptor_input},
+                                      std::istreambuf_iterator<char>{}};
+    JsonValue project_descriptor;
+    ASSERT_NO_THROW(project_descriptor = JsonValue::parse(descriptor_text));
+    ASSERT_TRUE(migration_service.handle("project/close", object({})).at("state").string() == "closed");
+    BackendService reopened_service;
+    const auto reopened_project = reopened_service.handle("project/create", object({{"project", project_descriptor}}));
+    ASSERT_EQ(reopened_project.at("state").string(), "open");
+    // Tag native failures from the reopened instance without treating an RPC error object as a source payload.
+    const auto reopened_decompilation = [&] {
+        try {
+            return reopened_service.handle("decompiler/get",
+                                           object({{"functionId", first_function_result.at("id").string()}}));
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string{"reopened function decompilation: "} + error.what());
+        }
+    }();
+    const auto* reopened_source = reopened_decompilation.find("source");
+    ASSERT_NE(reopened_source, nullptr) << reopened_decompilation.stringify();
+    ASSERT_TRUE(reopened_source->is_string()) << reopened_decompilation.stringify();
+    EXPECT_NE(reopened_source->string().find(first_function_result.at("name").string()),
+              std::string::npos);
+    const auto reopened_close = reopened_service.handle("project/close", object({}));
+    EXPECT_EQ(reopened_close.at("state").string(), "closed");
 }
 
 /// Verifies the empty-service readiness snapshot and rejects lifecycle operations that require an open project.

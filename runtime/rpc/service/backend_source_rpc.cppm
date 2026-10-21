@@ -457,7 +457,7 @@ public:
                     if (pending_keys.empty())
                         return;
                     const auto completed = context_.project_state.facade->decompile_batch(
-                        pending_keys,
+                        pending_functions,
                         [this, &pending_functions](std::size_t offset, std::span<const core::Decompilation> results) {
                             if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
                                 return core::Result<void>{
@@ -601,7 +601,7 @@ public:
                     const auto function_index = offset + index;
                     try {
                         tasks.emplace_back(function_index,
-                                           facade->decompile(functions[function_index].key,
+                                           facade->decompile(functions[function_index],
                                                              core::contracts::WorkPriority::background));
                     } catch (const std::exception& error) {
                         std::unique_lock lock{context_.state_mutex};
@@ -1259,7 +1259,7 @@ public:
         if (!result || requires_native_local_type_overrides) {
             // Batch callers do not yet carry per-function source overlays, so an edited local gets one request-local
             // native pass instead of reusing output that predates its type lock.
-            auto task = context_.project_state.facade->decompile(function.key, core::contracts::WorkPriority::interactive, false,
+            auto task = context_.project_state.facade->decompile(function, core::contracts::WorkPriority::interactive, false,
                                                           std::move(local_variable_overrides),
                                                           std::move(local_type_signature_override));
             if (!task.valid())

@@ -31,6 +31,16 @@ public:
         return session_->load_primary_binary();
     }
 
+    /// Installs native decoder and decompiler services over an imported project image without emitting model events.
+    /// @param executable_path Project-local executable reconstructed from the common migration source-byte entity.
+    /// @param overlays Saved initialized memory slices that replace bytes from the original executable image.
+    /// @return Preferred image base for presentation, or the underlying PE, architecture, or Sleigh diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
+        const std::filesystem::path& executable_path,
+        std::vector<project::ProjectMemoryOverlaySegment> overlays = {}) {
+        return session_->initialize_migration_decompiler(executable_path, std::move(overlays));
+    }
+
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
@@ -178,13 +188,30 @@ public:
                                    std::move(local_variable_overrides), std::move(signature_override));
     }
 
-    /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.
+    /// Queues native decompilation from an immutable project or migration function snapshot.
+    /// @param function Function snapshot selected by the current project model.
+    /// @param priority Scheduling class; interactive work can outrank source-tree generation.
+    /// @param wait_for_capacity Whether submission waits for worker-queue capacity.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this request.
+    /// @param signature_override Optional ABI snapshot that preserves an inferred prototype during local type edits.
+    /// @return A queued decompilation task, or a failed task when the native context is unavailable.
+    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionSnapshot function,
+              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+        return session_->decompile(std::move(function), priority, wait_for_capacity,
+                                   std::move(local_variable_overrides), std::move(signature_override));
+    }
+
+    /// Decompiles function snapshots in bounded waves and consumes each result span before releasing its storage.
     ///
     /// `functions` retain input ordering; the consumer receives a non-retainable span and its first input index.
     /// It returns an error if a function fails or the consumer rejects a completed wave.
-    /// @param functions Function identities or snapshots to decompile as one batch.
+    /// @param functions Immutable function snapshots to decompile as one batch.
     /// @param consume_wave Callback that consumes one coalesced trigger wave.
-    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionSnapshot> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         return session_->decompile_batch(functions, consume_wave);
     }

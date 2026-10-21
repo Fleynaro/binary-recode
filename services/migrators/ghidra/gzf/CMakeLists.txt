@@ -1,5 +1,6 @@
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
 
 add_library(ghidra_gzf_migrator STATIC)
 target_sources(ghidra_gzf_migrator PUBLIC
@@ -13,7 +14,7 @@ target_sources(ghidra_gzf_migrator PUBLIC
         gzf_entity_extractor.cppm
         gzf_project_migrator.cppm
 )
-target_link_libraries(ghidra_gzf_migrator PUBLIC ReCode::Core ReCode::Std ReCode::SleighRuntime nlohmann_json::nlohmann_json PRIVATE ZLIB::ZLIB)
+target_link_libraries(ghidra_gzf_migrator PUBLIC ReCode::Core ReCode::Std ReCode::SleighRuntime nlohmann_json::nlohmann_json PRIVATE ZLIB::ZLIB unofficial::sqlite3::sqlite3)
 target_compile_features(ghidra_gzf_migrator PUBLIC cxx_std_23)
 
 if(BUILD_TESTING)

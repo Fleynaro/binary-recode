@@ -7,6 +7,15 @@ import recode.core;
 
 export namespace recode::runtime::project {
 
+/// Carries one imported initialized-memory slice from a provider-neutral migration entity into native services.
+/// The address is a virtual `ram` address and the byte vector owns its immutable contents for the session lifetime.
+struct ProjectMemoryOverlaySegment final {
+    /// Preferred virtual address where the imported bytes begin; the `ram` space is required.
+    core::Address start;
+    /// Exact initialized bytes from the provider-neutral migration memory entity.
+    std::vector<core::Byte> bytes;
+};
+
 /// Stores durable project-open options and the primary input identity.
 struct ProjectConfig {
     /// Stable identity of the project represented by this value.

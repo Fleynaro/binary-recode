@@ -338,23 +338,44 @@ public:
             auto selected = query_view->project_model_function_text_search_page(request);
             if (selected) {
                 const auto total = static_cast<std::int64_t>(selected->total_count);
-                category_counts[std::string{function_bucket}] += total;
-                for (const auto& match : selected->rows) {
-                    const auto& function = match.function;
-                    const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                    // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
-                    add_result(object(
-                                   {{"id", function.key.entity.value()},
-                                    {"kind", "functions"},
-                                    {"entityKind", "functions"},
-                                    {"category", "internal"},
-                                    {"name", name},
-                                    {"detail", "native function"},
-                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                                    {"navigation", object({{"kind", "listing"},
-                                                           {"imageId", context_.image_id},
-                                                           {"address", context_.address_string(function.key.entry)}})}}),
-                               {}, {}, false);
+                // Compact imports keep function payloads in the migration projection, outside SQLite's native-event search index.
+                if (total == 0 && !context_.functions.empty()) {
+                    for (const auto& function : context_.functions) {
+                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                        if (!query_matches(name + " " + function.key.entity.value()))
+                            continue;
+                        const auto last_modified = entity_last_modified(function.key.entity.value());
+                        // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
+                        add_result(object({{"id", function.key.entity.value()},
+                                           {"kind", "functions"},
+                                           {"entityKind", "functions"},
+                                           {"category", "internal"},
+                                           {"name", name},
+                                           {"detail", "native function"},
+                                           {"lastModified", static_cast<std::int64_t>(last_modified)},
+                                           {"navigation", object({{"kind", "listing"},
+                                                                  {"imageId", context_.image_id},
+                                                                  {"address", context_.address_string(function.key.entry)}})}}));
+                    }
+                } else {
+                    category_counts[std::string{function_bucket}] += total;
+                    for (const auto& match : selected->rows) {
+                        const auto& function = match.function;
+                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                        // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                        add_result(object(
+                                       {{"id", function.key.entity.value()},
+                                        {"kind", "functions"},
+                                        {"entityKind", "functions"},
+                                        {"category", "internal"},
+                                        {"name", name},
+                                        {"detail", "native function"},
+                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                        {"navigation", object({{"kind", "listing"},
+                                                               {"imageId", context_.image_id},
+                                                               {"address", context_.address_string(function.key.entry)}})}}),
+                                   {}, {}, false);
+                    }
                 }
             } else {
                 throw RpcError{-32001, "Global function search failed: " + selected.error().message};

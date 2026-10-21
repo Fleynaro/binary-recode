@@ -564,14 +564,14 @@ public:
         auto previous_signature = function.signature;
         std::vector<std::string> native_source_parameter_names;
         if (!previous_signature && context_.facade) {
-            const auto decompiled = context_.facade->decompile(function.key).get();
+            const auto decompiled = context_.facade->decompile(function).get();
             if (decompiled && !decompiled->c_source.empty()) {
                 previous_signature = context_.recover_signature(function, decompiled->c_source);
                 native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
             }
         } else if (context_.facade) {
             // The analyzed signature can use PDB names while the body still uses the decompiler's `param_N` names.
-            const auto decompiled = context_.facade->decompile(function.key).get();
+            const auto decompiled = context_.facade->decompile(function).get();
             if (decompiled && !decompiled->c_source.empty())
                 native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
         }

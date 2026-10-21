@@ -4,6 +4,7 @@
 module;
 
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
 export module recode.services.migrators.ghidra.gzf.entity_extractor;
 
@@ -60,11 +61,11 @@ struct GzfStringType final {
     std::size_t length_prefix_bytes{};
 };
 
-/// Associates an initialized address range with its decoded saved bytes for string extraction.
+/// Holds one initialized address range loaded from the disk-backed byte cache for string extraction.
 struct GzfMemoryByteSegment final {
-    /// Inclusive starting default-space address for the byte vector.
+    /// Inclusive starting default-space address for this decoded range.
     std::uint64_t start_address{};
-    /// Exact initialized bytes mapped to that address range.
+    /// Exact initialized bytes mapped to the range, owned only for the current string lookup.
     std::vector<std::uint8_t> bytes;
 };
 
@@ -261,129 +262,153 @@ public:
         const auto catalog = GzfDatabaseReader::read_table_catalog(database_path);
         if (!catalog)
             return std::unexpected(catalog.error());
-        std::map<std::string, std::vector<GzfDatabaseRecord>> rows_by_table;
+        auto source_index_result = SourceRecordIndex::create();
+        if (!source_index_result)
+            return std::unexpected(source_index_result.error());
+        auto source_index = std::move(*source_index_result);
+        // Join rows are staged on disk once; subsequent entity passes scan or look up one row at a time.
+        const std::set<std::string> dependency_tables{
+            "Program", "Metadata", "Memory Blocks", "Sub Memory Blocks", "File Bytes", "ADDRESS MAP",
+            "Symbols", "Function Data", "Built-in datatypes", "Typedefs", "Arrays", "Prototypes",
+            "Range Map - SCOPE ADDRESSES", "Composite Data Types", "Function Definitions",
+            "Enumeration Data Types"};
         for (const auto& table : *catalog) {
-            if (table.indexed_column != -1)
+            if (table.indexed_column != -1 || !dependency_tables.contains(table.name))
                 continue;
-            const auto rows = GzfDatabaseReader::read_table_records(database_path, table);
-            if (!rows)
-                return std::unexpected(rows.error());
-            rows_by_table.emplace(table.name, std::move(*rows));
+            const auto staged = GzfDatabaseReader::for_each_table_record(
+                database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                    if (const auto inserted = source_index.insert_record(table.name, row); !inserted)
+                        return inserted;
+                    if (table.name != "Range Map - SCOPE ADDRESSES")
+                        return {};
+                    const auto owner = unsigned_value(field_value(row.fields_json, "Value"));
+                    const auto end = unsigned_value(field_value(row.fields_json, "To"));
+                    if (!parse_signed_key(row.key) || !owner || !end)
+                        return std::unexpected(record_error(
+                            "A GZF namespace body range has an invalid address or owner", table.name, row.key));
+                    return source_index.insert_function_body_range(
+                        std::to_string(*owner), row.key, std::to_string(*end));
+                });
+            if (!staged)
+                return std::unexpected(staged.error());
         }
+        if (const auto committed = source_index.finish_writes(); !committed)
+            return std::unexpected(committed.error());
 
-        const auto empty_rows = std::vector<GzfDatabaseRecord>{};
-        const auto& program_rows = table_rows(rows_by_table, "Program", empty_rows);
-        const auto& metadata_rows = table_rows(rows_by_table, "Metadata", empty_rows);
-        const auto& memory_block_rows = table_rows(rows_by_table, "Memory Blocks", empty_rows);
-        const auto& memory_sub_block_rows = table_rows(rows_by_table, "Sub Memory Blocks", empty_rows);
-        const auto& file_bytes_rows = table_rows(rows_by_table, "File Bytes", empty_rows);
-        const auto& address_rows = table_rows(rows_by_table, "ADDRESS MAP", empty_rows);
-        const auto& symbol_rows = table_rows(rows_by_table, "Symbols", empty_rows);
-        const auto& function_rows = table_rows(rows_by_table, "Function Data", empty_rows);
+        auto program_rows_result = read_source_table(source_index, "Program");
+        auto metadata_rows_result = read_source_table(source_index, "Metadata");
+        auto address_rows_result = read_source_table(source_index, "ADDRESS MAP");
+        if (!program_rows_result || !metadata_rows_result || !address_rows_result)
+            return std::unexpected(!program_rows_result ? program_rows_result.error() :
+                                   !metadata_rows_result ? metadata_rows_result.error() :
+                                   address_rows_result.error());
+        auto& program_rows = *program_rows_result;
+        auto& metadata_rows = *metadata_rows_result;
+        auto& address_rows = *address_rows_result;
         const auto address_decoder = GzfProgramAddressDecoder::create(program_rows, address_rows);
         if (!address_decoder)
             return std::unexpected(address_decoder.error());
+        const auto program_entity_result = build_program_entity(
+            inspection, program_rows, metadata_rows, *address_decoder);
+        if (!program_entity_result)
+            return std::unexpected(program_entity_result.error());
+        auto program_entity = std::move(*program_entity_result);
+        // The decoder owns the compact address-base map; release source metadata rows before entity-heavy passes.
+        std::vector<GzfDatabaseRecord>{}.swap(program_rows);
+        std::vector<GzfDatabaseRecord>{}.swap(metadata_rows);
+        std::vector<GzfDatabaseRecord>{}.swap(address_rows);
 
-        const auto string_type_widths = collect_string_type_widths(rows_by_table);
-        std::set<std::string> string_type_ids;
-        for (const auto& [type_id, width] : string_type_widths) {
-            static_cast<void>(width);
-            string_type_ids.insert(type_id);
+        StringTypeResolver string_types{source_index};
+        std::uint64_t string_record_count{};
+        for (const auto& table : *catalog) {
+            if (table.indexed_column != -1 || table.name != "Data")
+                continue;
+            const auto counted = GzfDatabaseReader::for_each_table_record(
+                database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                    const auto is_string = is_string_data(row, string_types);
+                    if (!is_string)
+                        return std::unexpected(is_string.error());
+                    if (*is_string)
+                        ++string_record_count;
+                    return core::Result<void>{};
+                });
+            if (!counted)
+                return std::unexpected(counted.error());
         }
-        ProgressTracker progress{report, progress_totals(*catalog, rows_by_table, string_type_ids)};
-        const auto file_bytes = collect_file_bytes(database_path, file_bytes_rows);
-        if (!file_bytes)
-            return std::unexpected(file_bytes.error());
-        const auto program = build_program_entity(inspection, program_rows, metadata_rows, *address_decoder);
-        if (!program)
-            return std::unexpected(program.error());
-        const auto program_result = emit(*program, accept, progress);
+        const auto initialized_memory_count = count_initialized_memory_entities(source_index);
+        if (!initialized_memory_count)
+            return std::unexpected(initialized_memory_count.error());
+        ProgressTracker progress{report, progress_totals(*catalog, *initialized_memory_count, string_record_count)};
+        const auto cached_file_bytes = stage_file_bytes(database_path, source_index);
+        if (!cached_file_bytes)
+            return std::unexpected(cached_file_bytes.error());
+        const auto program_result = emit(program_entity, accept, progress);
         if (!program_result)
             return std::unexpected(program_result.error());
-        const auto program_payload = Json::parse(program->payload_json);
+        const auto program_payload = Json::parse(program_entity.payload_json);
         const auto instruction_decoder = create_instruction_decoder(
             program_payload.value("language_id", std::string{}));
 
-        std::map<std::string, const GzfDatabaseRecord*> symbols_by_id;
-        for (const auto& symbol : symbol_rows)
-            symbols_by_id.emplace(symbol.key, &symbol);
-        const auto namespace_paths = collect_namespace_paths(symbol_rows);
-        const auto function_bodies = collect_function_bodies(rows_by_table, *address_decoder);
-        if (!function_bodies)
-            return std::unexpected(function_bodies.error());
-        std::map<std::string, std::string> data_type_names = collect_data_type_names(rows_by_table);
-        std::map<std::string, const GzfDatabaseRecord*> prototypes_by_id;
-        if (const auto prototypes = rows_by_table.find("Prototypes"); prototypes != rows_by_table.end()) {
-            for (const auto& prototype : prototypes->second)
-                prototypes_by_id.emplace(prototype.key, &prototype);
-        }
-
-        const auto memory_block_addresses = collect_memory_block_addresses(memory_block_rows, *address_decoder);
-        if (!memory_block_addresses)
-            return std::unexpected(memory_block_addresses.error());
-        std::vector<GzfMemoryByteSegment> memory_segments;
-        const auto memory_entities = collect_memory_byte_entities(
-            database_path, memory_sub_block_rows, *memory_block_addresses, *file_bytes);
-        if (!memory_entities)
-            return std::unexpected(memory_entities.error());
-        for (const auto& entity : *memory_entities) {
-            const auto payload = Json::parse(entity.payload_json);
-            const auto start = parse_default_space_address(payload.value("address", std::string{}));
-            const auto bytes = binary_field_bytes(
-                Json{{"encoding", "hex"}, {"data", payload.value("bytes_hex", std::string{})}});
-            if (start && bytes)
-                memory_segments.push_back(GzfMemoryByteSegment{*start, *bytes});
-        }
+        const auto emitted_memory = stream_memory_byte_entities(
+            database_path, source_index, *address_decoder, accept, progress);
+        if (!emitted_memory)
+            return std::unexpected(emitted_memory.error());
 
         for (const auto& table : *catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
                 continue;
-            const auto found_rows = rows_by_table.find(table.name);
-            if (found_rows == rows_by_table.end())
-                continue;
 
             if (table.name == "Function Data") {
-                for (const auto& function : function_rows) {
-                    const auto symbol = symbols_by_id.find(function.key);
-                    if (symbol == symbols_by_id.end())
+                const auto functions = source_index.for_each_record(
+                    table.name, [&](const GzfDatabaseRecord& function) -> core::Result<void> {
+                    const auto symbol = source_index.find_record("Symbols", function.key);
+                    if (!symbol)
+                        return std::unexpected(symbol.error());
+                    if (!*symbol)
                         return std::unexpected(record_error(
                             "A GZF Function Data row has no matching Symbols record", table.name, function.key));
-                    const auto entity = build_function_entity(function, *symbol->second, *address_decoder,
-                                                              namespace_paths, *function_bodies);
+                    const auto entity = build_function_entity(function, **symbol, *address_decoder, source_index);
                     if (!entity)
                         return std::unexpected(entity.error());
                     const auto result = emit(*entity, accept, progress);
                     if (!result)
-                        return std::unexpected(result.error());
-                }
+                        return result;
+                    return {};
+                });
+                if (!functions)
+                    return std::unexpected(functions.error());
                 continue;
             }
 
-            for (const auto& row : found_rows->second) {
+            const auto process_row = [&](const GzfDatabaseRecord& row) -> core::Result<void> {
                 const auto kind = entity_kind(table.name);
-                const auto payload = build_record_payload(table, row, *address_decoder, data_type_names,
-                                                          prototypes_by_id, instruction_decoder, namespace_paths);
+                const auto payload = build_record_payload(
+                    table, row, *address_decoder, source_index, instruction_decoder);
                 if (!payload)
                     return std::unexpected(payload.error());
                 auto record_payload = *payload;
                 if (table.name == "File Bytes") {
-                    const auto bytes = file_bytes->find(row.key);
-                    if (bytes == file_bytes->end())
-                        return std::unexpected(record_error(
-                            "A GZF File Bytes row could not be reconstructed", table.name, row.key));
-                    record_payload["original_bytes_hex"] = hexadecimal_bytes(bytes->second.original);
-                    record_payload["modified_bytes_hex"] = hexadecimal_bytes(bytes->second.modified);
+                    const auto bytes = source_index.file_bytes_contents(row.key);
+                    if (!bytes)
+                        return std::unexpected(bytes.error());
+                    record_payload["original_bytes_hex"] = hexadecimal_bytes(bytes->original);
+                    record_payload["modified_bytes_hex"] = hexadecimal_bytes(bytes->modified);
                 }
                 const auto result = emit(MigrationEntity{kind, source_id(table.name, row.key),
                                                          record_payload.dump()}, accept, progress);
                 if (!result)
                     return std::unexpected(result.error());
 
-                if (table.name == "Data" && is_string_data(row, string_type_ids)) {
+                const auto is_string = table.name == "Data"
+                                           ? is_string_data(row, string_types)
+                                           : core::Result<bool>{false};
+                if (!is_string)
+                    return std::unexpected(is_string.error());
+                if (*is_string) {
                     auto string_payload = record_payload;
                     string_payload["source_table"] = "Data";
                     const auto literal = read_string_literal(
-                        row, *address_decoder, memory_segments, string_type_widths,
+                        row, *address_decoder, source_index, string_types,
                         program_payload.value("language_id", std::string{}).find(":BE:") == std::string::npos);
                     if (!literal)
                         return std::unexpected(literal.error());
@@ -399,13 +424,19 @@ public:
                     if (!string_result)
                         return std::unexpected(string_result.error());
                 }
-            }
-        }
+                return {};
+            };
 
-        for (const auto& entity : *memory_entities) {
-            const auto result = emit(entity, accept, progress);
-            if (!result)
-                return std::unexpected(result.error());
+            if (dependency_tables.contains(table.name)) {
+                const auto streamed = source_index.for_each_record(table.name, process_row);
+                if (!streamed)
+                    return std::unexpected(streamed.error());
+            } else {
+                const auto streamed = GzfDatabaseReader::for_each_table_record(
+                    database_path, table, [&](GzfDatabaseRecord row) { return process_row(row); });
+                if (!streamed)
+                    return std::unexpected(streamed.error());
+            }
         }
 
         const auto totals_match = progress.validate();
@@ -423,6 +454,804 @@ public:
     }
 
 private:
+    /// Caps relationship chains whose depth would otherwise let malformed input grow call-local state without bound.
+    static constexpr std::size_t maximum_relationship_depth{256U};
+
+    /// Stages source rows and derived joins in a private disk-backed SQLite index so entity counts do not dictate RAM use.
+    /// The index is scoped to one synchronous extraction and removes its unique temporary directory at teardown.
+    class SourceRecordIndex final {
+    public:
+        /// Creates a unique temporary SQLite database and initializes bounded-cache staging tables.
+        /// @return Owned row index or a diagnostic when temporary storage cannot be created.
+        [[nodiscard]] static core::Result<SourceRecordIndex> create() {
+            std::error_code filesystem_error;
+            const auto temp_root = std::filesystem::temp_directory_path(filesystem_error);
+            if (filesystem_error)
+                return std::unexpected(storage_error("Unable to locate temporary storage for GZF extraction"));
+
+            static std::atomic<std::uint64_t> sequence{};
+            for (std::size_t attempt{}; attempt < 32U; ++attempt) {
+                const auto token = static_cast<std::uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+                const auto directory = temp_root / ("recode-gzf-index-" + std::to_string(token) + "-" +
+                                                     std::to_string(sequence.fetch_add(1U)));
+                if (!std::filesystem::create_directory(directory, filesystem_error)) {
+                    if (filesystem_error && filesystem_error != std::errc::file_exists)
+                        return std::unexpected(storage_error("Unable to reserve temporary GZF extraction storage"));
+                    filesystem_error.clear();
+                    continue;
+                }
+
+                const auto database_path = directory / "source-rows.sqlite";
+                sqlite3* database{};
+                const auto open_result = sqlite3_open_v2(
+                    database_path.string().c_str(), &database,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+                if (open_result != SQLITE_OK) {
+                    const auto error = storage_error("Unable to open temporary GZF extraction storage", database);
+                    if (database != nullptr)
+                        static_cast<void>(sqlite3_close_v2(database));
+                    std::filesystem::remove_all(directory, filesystem_error);
+                    return std::unexpected(error);
+                }
+
+                SourceRecordIndex index{directory, database};
+                const auto initialized = index.initialize();
+                if (!initialized)
+                    return std::unexpected(initialized.error());
+                return index;
+            }
+            return std::unexpected(storage_error("Unable to reserve a unique temporary GZF extraction directory"));
+        }
+
+        /// Closes and removes the private staging directory after extraction or failure.
+        ~SourceRecordIndex() {
+            finalize_statements();
+            if (database_ != nullptr)
+                static_cast<void>(sqlite3_close_v2(database_));
+            if (!directory_.empty()) {
+                std::error_code ignored;
+                std::filesystem::remove_all(directory_, ignored);
+            }
+        }
+
+        /// Transfers sole ownership of the SQLite handle and its cleanup directory.
+        /// @param other Index whose resources are moved into this value.
+        SourceRecordIndex(SourceRecordIndex&& other) noexcept
+            : directory_(std::move(other.directory_)), database_(std::exchange(other.database_, nullptr)),
+              write_transaction_open_(std::exchange(other.write_transaction_open_, false)),
+              source_row_insert_(std::exchange(other.source_row_insert_, nullptr)),
+              function_range_insert_(std::exchange(other.function_range_insert_, nullptr)),
+              source_scan_(std::exchange(other.source_scan_, nullptr)),
+              source_lookup_(std::exchange(other.source_lookup_, nullptr)),
+              function_range_scan_(std::exchange(other.function_range_scan_, nullptr)),
+              file_bytes_insert_(std::exchange(other.file_bytes_insert_, nullptr)),
+              file_bytes_lookup_(std::exchange(other.file_bytes_lookup_, nullptr)),
+              file_bytes_slice_(std::exchange(other.file_bytes_slice_, nullptr)),
+              memory_range_insert_(std::exchange(other.memory_range_insert_, nullptr)),
+              memory_range_lookup_(std::exchange(other.memory_range_lookup_, nullptr)) {
+            other.directory_.clear();
+        }
+
+        /// Prevents copied owners from closing or deleting the same temporary index.
+        SourceRecordIndex(const SourceRecordIndex&) = delete;
+
+        /// Prevents copied owners from closing or deleting the same temporary index.
+        SourceRecordIndex& operator=(const SourceRecordIndex&) = delete;
+
+        /// Prevents assigning over an open index whose transaction and cleanup ownership must stay explicit.
+        SourceRecordIndex& operator=(SourceRecordIndex&&) = delete;
+
+        /// Inserts one decoded source row while preserving its table traversal order on disk.
+        /// @param table_name Persisted primary-table name from the validated MasterTable catalog.
+        /// @param row One callback-delivered source row; its fields are copied into the disk index.
+        /// @return Success after the row is staged, or a validation, SQLite, or disk-space diagnostic.
+        [[nodiscard]] core::Result<void> insert_record(
+            std::string_view table_name, const GzfDatabaseRecord& row) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF source row index is no longer writable"));
+            constexpr std::string_view sql{
+                "INSERT INTO source_rows(table_name,source_key,fields_json) VALUES(?,?,?);"};
+            if (!prepare_cached(source_row_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF source row write", database_));
+            reset_statement(source_row_insert_);
+            const auto bound = bind_text(source_row_insert_, 1, table_name) &&
+                               bind_text(source_row_insert_, 2, row.key) &&
+                               bind_text(source_row_insert_, 3, row.fields_json);
+            const auto step = bound ? sqlite3_step(source_row_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to stage a GZF source row", database_);
+                reset_statement(source_row_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(source_row_insert_);
+            return {};
+        }
+
+        /// Adds one decoded function body interval to the owner-keyed scratch index.
+        /// @param owner_id Namespace/function Symbol ID stored in the range map's Value field.
+        /// @param start_key Original signed address key from the range map's primary key.
+        /// @param end_key Original unsigned end address from the range map's To field.
+        /// @return Success after insertion, or a SQLite or disk-space diagnostic.
+        [[nodiscard]] core::Result<void> insert_function_body_range(
+            std::string_view owner_id, std::string_view start_key, std::string_view end_key) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF function range index is no longer writable"));
+            constexpr std::string_view sql{
+                "INSERT INTO function_body_ranges(owner_id,start_key,end_key) VALUES(?,?,?);"};
+            if (!prepare_cached(function_range_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF function range write", database_));
+            reset_statement(function_range_insert_);
+            const auto bound = bind_text(function_range_insert_, 1, owner_id) &&
+                               bind_text(function_range_insert_, 2, start_key) &&
+                               bind_text(function_range_insert_, 3, end_key);
+            const auto step = bound ? sqlite3_step(function_range_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to stage a GZF function body range", database_);
+                reset_statement(function_range_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(function_range_insert_);
+            return {};
+        }
+
+        /// Commits all staged source rows before lookup and ordered traversal begin.
+        /// @return Success after the staging transaction commits, or a SQLite/disk diagnostic.
+        [[nodiscard]] core::Result<void> finish_writes() {
+            if (!write_transaction_open_)
+                return {};
+            const auto committed = execute("COMMIT;");
+            if (!committed)
+                return committed;
+            write_transaction_open_ = false;
+            return {};
+        }
+
+        /// Starts a bounded-cache transaction for reconstructed file and initialized-memory byte blobs.
+        /// @return Success when SQLite begins the cache write transaction, or a disk/index diagnostic.
+        [[nodiscard]] core::Result<void> begin_artifact_writes() {
+            if (write_transaction_open_)
+                return std::unexpected(storage_error("A GZF source index write transaction is already active"));
+            const auto started = execute("BEGIN IMMEDIATE;");
+            if (!started)
+                return started;
+            write_transaction_open_ = true;
+            return {};
+        }
+
+        /// Stores one reconstructed FileBytes original/current view on disk instead of retaining all files in RAM.
+        /// @param source_key Source FileBytes table primary key.
+        /// @param original Original unmodified chain contents.
+        /// @param modified Current layered contents used by initialized memory blocks.
+        /// @return Success after SQLite stages both blobs, or a resource/storage diagnostic.
+        [[nodiscard]] core::Result<void> insert_file_bytes(
+            std::string_view source_key, std::span<const std::uint8_t> original,
+            std::span<const std::uint8_t> modified) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF artifact cache is no longer writable"));
+            constexpr std::string_view sql{
+                "INSERT INTO file_bytes_content(source_key,original_bytes,modified_bytes) VALUES(?,?,?);"};
+            if (!prepare_cached(file_bytes_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF File Bytes cache write", database_));
+            reset_statement(file_bytes_insert_);
+            const auto bound = bind_text(file_bytes_insert_, 1, source_key) &&
+                               bind_blob(file_bytes_insert_, 2, original) && bind_blob(file_bytes_insert_, 3, modified);
+            const auto step = bound ? sqlite3_step(file_bytes_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to cache reconstructed GZF File Bytes", database_);
+                reset_statement(file_bytes_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(file_bytes_insert_);
+            return {};
+        }
+
+        /// Loads one FileBytes object for its single lossless migration entity.
+        /// @param source_key Source FileBytes table primary key.
+        /// @return Original and current byte vectors for that row, or a missing/corrupt-cache diagnostic.
+        [[nodiscard]] core::Result<GzfFileBytesContents> file_bytes_contents(std::string_view source_key) {
+            constexpr std::string_view sql{
+                "SELECT original_bytes,modified_bytes FROM file_bytes_content WHERE source_key=?;"};
+            if (!prepare_cached(file_bytes_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF File Bytes cache lookup", database_));
+            reset_statement(file_bytes_lookup_);
+            if (!bind_text(file_bytes_lookup_, 1, source_key)) {
+                reset_statement(file_bytes_lookup_);
+                return std::unexpected(storage_error("A GZF File Bytes ID exceeds SQLite's supported size"));
+            }
+            const auto step = sqlite3_step(file_bytes_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(file_bytes_lookup_);
+                return std::unexpected(storage_error("A staged GZF File Bytes payload is missing"));
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a staged GZF File Bytes payload", database_);
+                reset_statement(file_bytes_lookup_);
+                return std::unexpected(error);
+            }
+            const auto original = column_blob(file_bytes_lookup_, 0);
+            const auto modified = column_blob(file_bytes_lookup_, 1);
+            reset_statement(file_bytes_lookup_);
+            if (!original || !modified)
+                return std::unexpected(storage_error("A staged GZF File Bytes payload contains a null blob"));
+            return GzfFileBytesContents{*original, *modified};
+        }
+
+        /// Reads only the requested portion of one current FileBytes view for an initialized sub-block.
+        /// @param source_key Source FileBytes table primary key.
+        /// @param offset Byte offset within the current layered FileBytes view.
+        /// @param length Number of bytes needed by the sub-block and its emitted memory entity.
+        /// @return A bounded slice, or a missing, out-of-range, or unsupported-size diagnostic.
+        [[nodiscard]] core::Result<std::vector<std::uint8_t>> read_file_bytes_range(
+            std::string_view source_key, std::uint64_t offset, std::uint64_t length) {
+            if (offset >= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+                length > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+                return std::unexpected(storage_error("A GZF memory sub-block exceeds the supported File Bytes slice"));
+            constexpr std::string_view sql{
+                "SELECT substr(modified_bytes,?,?) FROM file_bytes_content WHERE source_key=?;"};
+            if (!prepare_cached(file_bytes_slice_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF memory source slice", database_));
+            reset_statement(file_bytes_slice_);
+            const auto bound = sqlite3_bind_int(file_bytes_slice_, 1, static_cast<int>(offset + 1U)) == SQLITE_OK &&
+                               sqlite3_bind_int(file_bytes_slice_, 2, static_cast<int>(length)) == SQLITE_OK &&
+                               bind_text(file_bytes_slice_, 3, source_key);
+            if (!bound) {
+                reset_statement(file_bytes_slice_);
+                return std::unexpected(storage_error("Unable to bind a GZF memory source slice", database_));
+            }
+            const auto step = sqlite3_step(file_bytes_slice_);
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("A GZF memory sub-block references missing File Bytes", database_);
+                reset_statement(file_bytes_slice_);
+                return std::unexpected(error);
+            }
+            const auto bytes = column_blob(file_bytes_slice_, 0);
+            reset_statement(file_bytes_slice_);
+            if (!bytes || bytes->size() != length)
+                return std::unexpected(storage_error("A GZF memory sub-block exceeds its saved File Bytes range"));
+            return *bytes;
+        }
+
+        /// Stores one initialized byte range for later string decoding without keeping every range in RAM.
+        /// @param start_address Inclusive decoded default-space address.
+        /// @param bytes Exact initialized source bytes for this sub-block.
+        /// @return Success after the range is staged, or a resource/storage diagnostic.
+        [[nodiscard]] core::Result<void> insert_memory_byte_range(
+            std::uint64_t start_address, std::span<const std::uint8_t> bytes) {
+            if (!write_transaction_open_ || bytes.empty() ||
+                bytes.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+                return std::unexpected(storage_error("An initialized GZF memory range cannot be cached"));
+            constexpr std::string_view sql{
+                "INSERT INTO memory_byte_ranges(start_address,byte_count,bytes) VALUES(?,?,?);"};
+            if (!prepare_cached(memory_range_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare an initialized GZF memory cache write", database_));
+            reset_statement(memory_range_insert_);
+            const auto encoded_address = encode_address(start_address);
+            const auto bound = bind_blob(memory_range_insert_, 1, encoded_address) &&
+                               sqlite3_bind_int64(memory_range_insert_, 2,
+                                                 static_cast<sqlite3_int64>(bytes.size())) == SQLITE_OK &&
+                               bind_blob(memory_range_insert_, 3, bytes);
+            const auto step = bound ? sqlite3_step(memory_range_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to cache an initialized GZF memory range", database_);
+                reset_statement(memory_range_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(memory_range_insert_);
+            return {};
+        }
+
+        /// Looks up the initialized range containing one address and loads only that range for string decoding.
+        /// Ghidra's MemoryDB forbids overlapping initialized blocks, so the nearest preceding start is sufficient.
+        /// @param address Decoded default-space address referenced by a saved Data record.
+        /// @return Matching range, no value when bytes are unavailable, or a disk-index diagnostic.
+        [[nodiscard]] core::Result<std::optional<GzfMemoryByteSegment>> memory_byte_range_at(std::uint64_t address) {
+            constexpr std::string_view sql{
+                "SELECT start_address,byte_count,bytes FROM memory_byte_ranges "
+                "WHERE start_address<=? ORDER BY start_address DESC,row_id DESC LIMIT 1;"};
+            if (!prepare_cached(memory_range_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare an initialized GZF memory lookup", database_));
+            reset_statement(memory_range_lookup_);
+            const auto encoded_address = encode_address(address);
+            if (!bind_blob(memory_range_lookup_, 1, encoded_address)) {
+                reset_statement(memory_range_lookup_);
+                return std::unexpected(storage_error("Unable to bind an initialized GZF memory lookup", database_));
+            }
+            const auto step = sqlite3_step(memory_range_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(memory_range_lookup_);
+                return std::optional<GzfMemoryByteSegment>{};
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read initialized GZF memory ranges", database_);
+                reset_statement(memory_range_lookup_);
+                return std::unexpected(error);
+            }
+            const auto start = column_blob(memory_range_lookup_, 0);
+            const auto byte_count = sqlite3_column_int64(memory_range_lookup_, 1);
+            const auto bytes = column_blob(memory_range_lookup_, 2);
+            reset_statement(memory_range_lookup_);
+            if (!start || start->size() != 8U || byte_count <= 0 || !bytes ||
+                static_cast<std::uint64_t>(byte_count) != bytes->size())
+                return std::unexpected(storage_error("A staged GZF memory range is malformed"));
+            const auto start_address = decode_address(*start);
+            if (address < start_address || address - start_address >= static_cast<std::uint64_t>(byte_count))
+                return std::optional<GzfMemoryByteSegment>{};
+            return std::optional<GzfMemoryByteSegment>{
+                GzfMemoryByteSegment{start_address, *bytes}};
+        }
+
+        /// Reads and owns one source row while a table scan is active; nested lookups use separate cached statements.
+        /// @param table_name Persisted source table name to scan.
+        /// @param accept Synchronous row receiver; returning an error stops this scan.
+        /// @return Success after the selected table is exhausted, or the first SQLite/callback error.
+        [[nodiscard]] core::Result<void> for_each_record(
+            std::string_view table_name,
+            const std::function<core::Result<void>(const GzfDatabaseRecord&)>& accept) {
+            if (!accept)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "A GZF row index scan requires a record receiver"));
+            constexpr std::string_view sql{
+                "SELECT source_key,fields_json FROM source_rows WHERE table_name=? ORDER BY row_id;"};
+            if (!prepare_cached(source_scan_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF source row scan", database_));
+            reset_statement(source_scan_);
+            if (!bind_text(source_scan_, 1, table_name)) {
+                reset_statement(source_scan_);
+                return std::unexpected(storage_error("A GZF source table name exceeds SQLite's supported size"));
+            }
+            int step{};
+            while ((step = sqlite3_step(source_scan_)) == SQLITE_ROW) {
+                const auto key = column_text(source_scan_, 0);
+                const auto fields = column_text(source_scan_, 1);
+                if (!key || !fields) {
+                    reset_statement(source_scan_);
+                    return std::unexpected(storage_error("A staged GZF source row contains a null column"));
+                }
+                const GzfDatabaseRecord row{*key, *fields};
+                const auto accepted = accept(row);
+                if (!accepted) {
+                    reset_statement(source_scan_);
+                    return accepted;
+                }
+            }
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to read staged GZF source rows", database_);
+                reset_statement(source_scan_);
+                return std::unexpected(error);
+            }
+            reset_statement(source_scan_);
+            return {};
+        }
+
+        /// Looks up one source record by its table name and primary key without loading the table.
+        /// @param table_name Persisted source table name.
+        /// @param source_key Exact primary-key text produced by the B-tree reader.
+        /// @return The matching row, an empty optional when absent, or a SQLite diagnostic.
+        [[nodiscard]] core::Result<std::optional<GzfDatabaseRecord>> find_record(
+            std::string_view table_name, std::string_view source_key) {
+            constexpr std::string_view sql{
+                "SELECT source_key,fields_json FROM source_rows WHERE table_name=? AND source_key=?;"};
+            if (!prepare_cached(source_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF source row lookup", database_));
+            reset_statement(source_lookup_);
+            if (!bind_text(source_lookup_, 1, table_name) || !bind_text(source_lookup_, 2, source_key)) {
+                reset_statement(source_lookup_);
+                return std::unexpected(storage_error("A GZF source lookup key exceeds SQLite's supported size"));
+            }
+            const auto step = sqlite3_step(source_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(source_lookup_);
+                return std::optional<GzfDatabaseRecord>{};
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a staged GZF source row", database_);
+                reset_statement(source_lookup_);
+                return std::unexpected(error);
+            }
+            const auto key = column_text(source_lookup_, 0);
+            const auto fields = column_text(source_lookup_, 1);
+            reset_statement(source_lookup_);
+            if (!key || !fields)
+                return std::unexpected(storage_error("A staged GZF source row contains a null column"));
+            return std::optional<GzfDatabaseRecord>{GzfDatabaseRecord{*key, *fields}};
+        }
+
+        /// Visits all body ranges owned by one function in their original source order.
+        /// @param owner_id Decimal Symbol ID identifying the owning function namespace.
+        /// @param accept Receiver for source start/end keys; string views remain valid only during the callback.
+        /// @return Success after all ranges are consumed, or the first SQLite/callback error.
+        [[nodiscard]] core::Result<void> for_each_function_body_range(
+            std::string_view owner_id,
+            const std::function<core::Result<void>(std::string_view, std::string_view)>& accept) {
+            constexpr std::string_view sql{
+                "SELECT start_key,end_key FROM function_body_ranges WHERE owner_id=? ORDER BY row_id;"};
+            if (!prepare_cached(function_range_scan_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF function range scan", database_));
+            reset_statement(function_range_scan_);
+            if (!bind_text(function_range_scan_, 1, owner_id)) {
+                reset_statement(function_range_scan_);
+                return std::unexpected(storage_error("A GZF function ID exceeds SQLite's supported size"));
+            }
+            int step{};
+            while ((step = sqlite3_step(function_range_scan_)) == SQLITE_ROW) {
+                const auto start = column_text(function_range_scan_, 0);
+                const auto end = column_text(function_range_scan_, 1);
+                if (!start || !end) {
+                    reset_statement(function_range_scan_);
+                    return std::unexpected(storage_error("A staged GZF function range contains a null column"));
+                }
+                const auto accepted = accept(*start, *end);
+                if (!accepted) {
+                    reset_statement(function_range_scan_);
+                    return accepted;
+                }
+            }
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to read staged GZF function ranges", database_);
+                reset_statement(function_range_scan_);
+                return std::unexpected(error);
+            }
+            reset_statement(function_range_scan_);
+            return {};
+        }
+
+    private:
+        /// Opens the bounded write transaction and creates the source row and function-range lookup tables.
+        /// @return Success after schema creation, or a SQLite/disk-space diagnostic.
+        [[nodiscard]] core::Result<void> initialize() {
+            constexpr std::string_view setup{
+                "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048; "
+                "PRAGMA mmap_size=0; PRAGMA temp_store=FILE; "
+                "CREATE TABLE source_rows(row_id INTEGER PRIMARY KEY,table_name TEXT NOT NULL,source_key TEXT NOT NULL,"
+                "fields_json TEXT NOT NULL,UNIQUE(table_name,source_key)); "
+                "CREATE INDEX source_rows_by_table ON source_rows(table_name,row_id); "
+                "CREATE TABLE function_body_ranges(row_id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,"
+                "start_key TEXT NOT NULL,end_key TEXT NOT NULL); "
+                "CREATE INDEX function_body_ranges_by_owner ON function_body_ranges(owner_id,row_id); "
+                "CREATE TABLE file_bytes_content(row_id INTEGER PRIMARY KEY,source_key TEXT NOT NULL UNIQUE,"
+                "original_bytes BLOB NOT NULL,modified_bytes BLOB NOT NULL); "
+                "CREATE TABLE memory_byte_ranges(row_id INTEGER PRIMARY KEY,start_address BLOB NOT NULL,"
+                "byte_count INTEGER NOT NULL,bytes BLOB NOT NULL); "
+                "CREATE INDEX memory_byte_ranges_by_start ON memory_byte_ranges(start_address,row_id); "
+                "BEGIN IMMEDIATE;"};
+            auto result = execute(setup);
+            if (!result)
+                return result;
+            write_transaction_open_ = true;
+            return {};
+        }
+
+        /// Prepares a reusable SQLite statement once and leaves it owned until this index is destroyed.
+        /// @param statement Statement cache slot for the operation.
+        /// @param sql Fixed internal SQL for that operation.
+        /// @return True when a cached or newly prepared statement is available.
+        [[nodiscard]] bool prepare_cached(sqlite3_stmt*& statement, std::string_view sql) {
+            if (statement != nullptr)
+                return true;
+            return sqlite3_prepare_v2(database_, sql.data(), static_cast<int>(sql.size()), &statement, nullptr) ==
+                   SQLITE_OK;
+        }
+
+        /// Resets one reusable statement and clears transient bindings between rows.
+        /// @param statement Cached SQLite statement, if the operation has already been prepared.
+        static void reset_statement(sqlite3_stmt* statement) {
+            if (statement == nullptr)
+                return;
+            static_cast<void>(sqlite3_reset(statement));
+            static_cast<void>(sqlite3_clear_bindings(statement));
+        }
+
+        /// Finalizes all prepared statements before the connection is closed.
+        void finalize_statements() {
+            for (auto* statement : {source_row_insert_, function_range_insert_, source_scan_, source_lookup_,
+                                     function_range_scan_, file_bytes_insert_, file_bytes_lookup_, file_bytes_slice_,
+                                     memory_range_insert_, memory_range_lookup_}) {
+                if (statement != nullptr)
+                    static_cast<void>(sqlite3_finalize(statement));
+            }
+        }
+
+        /// Executes fixed internal SQL and converts SQLite failures to a storage diagnostic.
+        /// @param sql Trusted schema or transaction statement owned by this class.
+        /// @return Success when SQLite completed the statement.
+        [[nodiscard]] core::Result<void> execute(std::string_view sql) {
+            char* message{};
+            const auto status = sqlite3_exec(database_, std::string{sql}.c_str(), nullptr, nullptr, &message);
+            if (status == SQLITE_OK)
+                return {};
+            const auto error = storage_error(
+                message == nullptr ? "Unable to initialize temporary GZF source indexing" : message, database_);
+            sqlite3_free(message);
+            return std::unexpected(error);
+        }
+
+        /// Binds a transient text value after checking SQLite's signed length boundary.
+        /// @param statement Prepared statement receiving the parameter.
+        /// @param position One-based parameter index.
+        /// @param value UTF-8 table, key, or JSON text copied by SQLite for this step.
+        /// @return True when SQLite accepted the parameter.
+        [[nodiscard]] static bool bind_text(sqlite3_stmt* statement, int position, std::string_view value) {
+            if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                return false;
+            return sqlite3_bind_text(statement, position, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) ==
+                   SQLITE_OK;
+        }
+
+        /// Copies one non-null SQLite text column while the current row remains active.
+        /// @param statement Stepped query statement owning the column storage.
+        /// @param column Zero-based text column index.
+        /// @return Exact UTF-8 column contents, or no value for a null/invalid column.
+        [[nodiscard]] static std::optional<std::string> column_text(sqlite3_stmt* statement, int column) {
+            const auto* value = sqlite3_column_text(statement, column);
+            const auto size = sqlite3_column_bytes(statement, column);
+            if (value == nullptr || size < 0)
+                return std::nullopt;
+            return std::string{reinterpret_cast<const char*>(value), static_cast<std::size_t>(size)};
+        }
+
+        /// Copies one non-null SQLite blob column while the current row remains active.
+        /// @param statement Stepped query statement owning the blob storage.
+        /// @param column Zero-based blob column index.
+        /// @return Exact blob contents, including a valid empty blob, or no value for SQL NULL.
+        [[nodiscard]] static std::optional<std::vector<std::uint8_t>> column_blob(sqlite3_stmt* statement, int column) {
+            const auto* value = static_cast<const std::uint8_t*>(sqlite3_column_blob(statement, column));
+            const auto size = sqlite3_column_bytes(statement, column);
+            if (size < 0 || (size > 0 && value == nullptr))
+                return std::nullopt;
+            if (size == 0 && sqlite3_column_type(statement, column) == SQLITE_NULL)
+                return std::nullopt;
+            if (size == 0)
+                return std::vector<std::uint8_t>{};
+            return std::vector<std::uint8_t>{value, value + size};
+        }
+
+        /// Binds one transient binary range, preserving empty blobs as non-null SQL values.
+        /// @param statement Prepared statement receiving the value.
+        /// @param position One-based parameter index.
+        /// @param value Source bytes copied by SQLite for the current statement step.
+        /// @return True when SQLite accepted the binary value.
+        [[nodiscard]] static bool bind_blob(
+            sqlite3_stmt* statement, int position, std::span<const std::uint8_t> value) {
+            if (value.empty())
+                return sqlite3_bind_zeroblob64(statement, position, 0U) == SQLITE_OK;
+            return sqlite3_bind_blob64(statement, position, value.data(),
+                                       static_cast<sqlite3_uint64>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+        }
+
+        /// Encodes unsigned addresses as big-endian eight-byte blobs so SQLite's byte order stays unsigned.
+        /// @param address Full-width default-space address.
+        /// @return Lexicographically sortable fixed-width key.
+        [[nodiscard]] static std::array<std::uint8_t, 8> encode_address(std::uint64_t address) {
+            std::array<std::uint8_t, 8> encoded{};
+            for (std::size_t index{}; index < encoded.size(); ++index)
+                encoded[index] = static_cast<std::uint8_t>(address >> ((encoded.size() - index - 1U) * 8U));
+            return encoded;
+        }
+
+        /// Decodes a validated fixed-width big-endian address key from the range index.
+        /// @param encoded Eight-byte SQLite BLOB previously produced by encode_address.
+        /// @return Original unsigned default-space address.
+        [[nodiscard]] static std::uint64_t decode_address(std::span<const std::uint8_t> encoded) {
+            std::uint64_t address{};
+            for (const auto byte : encoded)
+                address = (address << 8U) | byte;
+            return address;
+        }
+
+        /// Creates a user-facing diagnostic without exposing temporary paths or source payload contents.
+        /// @param detail Bounded operation or SQLite error text.
+        /// @param database SQLite handle supplying a more specific error when available.
+        /// @return Storage failure with temporary-disk remediation guidance.
+        [[nodiscard]] static core::Error storage_error(std::string detail, sqlite3* database = nullptr) {
+            if (database != nullptr && sqlite3_errmsg(database) != nullptr)
+                detail += ": " + std::string{sqlite3_errmsg(database)};
+            return core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to stage GZF source data: " + detail,
+                "Check that the system temporary directory has enough free disk space, then retry the migration.");
+        }
+
+        /// Unique private temporary directory removed when this extraction-scoped index is destroyed.
+        std::filesystem::path directory_;
+        /// SQLite connection with a small page cache and memory mapping disabled.
+        sqlite3* database_{};
+        /// Whether a bulk-load or artifact-cache transaction is open.
+        bool write_transaction_open_{};
+        /// Reused insert statement for staged source rows; avoids preparing once per entity.
+        sqlite3_stmt* source_row_insert_{};
+        /// Reused insert statement for function body intervals.
+        sqlite3_stmt* function_range_insert_{};
+        /// Reused ordered scan statement for one source table at a time.
+        sqlite3_stmt* source_scan_{};
+        /// Reused indexed source-table primary-key lookup for entity joins.
+        sqlite3_stmt* source_lookup_{};
+        /// Reused ordered scan statement for one function's ranges.
+        sqlite3_stmt* function_range_scan_{};
+        /// Reused insert statement for reconstructed original/current FileBytes blobs.
+        sqlite3_stmt* file_bytes_insert_{};
+        /// Reused lookup statement for one FileBytes entity.
+        sqlite3_stmt* file_bytes_lookup_{};
+        /// Reused lookup statement for one initialized FileBytes slice.
+        sqlite3_stmt* file_bytes_slice_{};
+        /// Reused insert statement for one initialized memory range.
+        sqlite3_stmt* memory_range_insert_{};
+        /// Reused indexed lookup statement for the range containing one string address.
+        sqlite3_stmt* memory_range_lookup_{};
+
+        /// Adopts the unique staging directory and its already-open SQLite connection.
+        /// @param directory Newly created extraction-owned temporary directory.
+        /// @param database Open connection whose lifetime is owned by this index.
+        SourceRecordIndex(std::filesystem::path directory, sqlite3* database)
+            : directory_(std::move(directory)), database_(database) {}
+    };    /// Resolves only datatype IDs encountered in Data rows, keeping string metadata proportional to actual use.
+    class StringTypeResolver final {
+    public:
+        /// Borrows the extraction's disk-backed source index for on-demand datatype lookups.
+        /// @param source_index Index containing Built-in datatypes, Arrays, and Typedefs rows.
+        explicit StringTypeResolver(SourceRecordIndex& source_index) : source_index_(source_index) {}
+
+        /// Resolves the saved text encoding for one referenced datatype ID.
+        /// @param type_id Unsigned Ghidra datatype ID stored by the Data manager.
+        /// @return String layout when the type is a supported string, or an empty optional for other types.
+        [[nodiscard]] core::Result<std::optional<GzfStringType>> resolve(std::uint64_t type_id) {
+            std::set<std::string> active;
+            return resolve_string(std::to_string(type_id), active);
+        }
+
+    private:
+        /// Finds a datatype row while preserving Ghidra's signed-key/unsigned-reference ID encoding.
+        /// @param table_name Datatype manager table to query.
+        /// @param type_id Unsigned ID extracted from a Data or datatype field.
+        /// @return Matching row, no row when absent, or a disk-index diagnostic.
+        [[nodiscard]] core::Result<std::optional<GzfDatabaseRecord>> find_type_record(
+            std::string_view table_name, std::uint64_t type_id) {
+            auto row = source_index_.find_record(table_name, std::to_string(type_id));
+            if (!row || *row)
+                return row;
+            const auto signed_id = std::bit_cast<std::int64_t>(type_id);
+            if (signed_id >= 0)
+                return row;
+            return source_index_.find_record(table_name, std::to_string(signed_id));
+        }
+
+        /// Resolves direct string types, character arrays, and typedef aliases through indexed lookups.
+        /// @param type_key Canonical decimal datatype ID used for cycle detection and positive caching.
+        /// @param active IDs on the current alias-resolution path; this set is bounded by type nesting depth.
+        /// @return String encoding when supported, an empty optional for other/cyclic types, or a lookup error.
+        [[nodiscard]] core::Result<std::optional<GzfStringType>> resolve_string(
+            const std::string& type_key, std::set<std::string>& active) {
+            if (const auto cached = string_cache_.find(type_key); cached != string_cache_.end())
+                return cached->second;
+            if (active.size() >= maximum_relationship_depth && !active.contains(type_key))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "A GZF string datatype alias chain exceeds the supported depth",
+                    "Simplify the source datatype aliases in Ghidra and retry the migration."));
+            if (!active.insert(type_key).second)
+                return std::optional<GzfStringType>{};
+
+            auto resolved = [&]() -> core::Result<std::optional<GzfStringType>> {
+                std::uint64_t type_id{};
+                const auto [end, parse_error] =
+                    std::from_chars(type_key.data(), type_key.data() + type_key.size(), type_id);
+                if (parse_error != std::errc{} || end != type_key.data() + type_key.size())
+                    return std::optional<GzfStringType>{};
+
+                const auto builtin = find_type_record("Built-in datatypes", type_id);
+                if (!builtin)
+                    return std::unexpected(builtin.error());
+                if (*builtin) {
+                    const auto class_name = field_value((**builtin).fields_json, "Class Name");
+                    if (class_name.is_string()) {
+                        const auto& name = class_name.get_ref<const std::string&>();
+                        if (name.find("PascalUnicode") != std::string::npos)
+                            return std::optional<GzfStringType>{GzfStringType{2U, 2U}};
+                        if (name.find("Unicode") != std::string::npos)
+                            return std::optional<GzfStringType>{GzfStringType{2U, 0U}};
+                        if (name.find("String") != std::string::npos)
+                            return std::optional<GzfStringType>{GzfStringType{1U, 0U}};
+                    }
+                }
+
+                const auto array = find_type_record("Arrays", type_id);
+                if (!array)
+                    return std::unexpected(array.error());
+                if (*array) {
+                    const auto element_id = unsigned_value(field_value((**array).fields_json, "Data Type ID"));
+                    if (element_id) {
+                        std::set<std::string> active_elements;
+                        const auto width = resolve_character_width(std::to_string(*element_id), active_elements);
+                        if (!width)
+                            return std::unexpected(width.error());
+                        if (*width)
+                            return std::optional<GzfStringType>{GzfStringType{**width, 0U}};
+                    }
+                }
+
+                const auto alias = find_type_record("Typedefs", type_id);
+                if (!alias)
+                    return std::unexpected(alias.error());
+                if (*alias) {
+                    const auto target_id = unsigned_value(field_value((**alias).fields_json, "Data Type ID"));
+                    if (target_id)
+                        return resolve_string(std::to_string(*target_id), active);
+                }
+                return std::optional<GzfStringType>{};
+            }();
+
+            active.erase(type_key);
+            if (!resolved)
+                return std::unexpected(resolved.error());
+            if (*resolved && string_cache_.size() < maximum_relationship_depth)
+                string_cache_.emplace(type_key, **resolved);
+            return resolved;
+        }
+
+        /// Resolves one character primitive or typedef used as a string array's element type.
+        /// @param type_key Canonical decimal datatype ID.
+        /// @param active IDs on the current recursive typedef path.
+        /// @return Character width in bytes, empty for non-character types, or an index diagnostic.
+        [[nodiscard]] core::Result<std::optional<std::size_t>> resolve_character_width(
+            const std::string& type_key, std::set<std::string>& active) {
+            if (const auto cached = character_cache_.find(type_key); cached != character_cache_.end())
+                return cached->second;
+            if (active.size() >= maximum_relationship_depth && !active.contains(type_key))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "A GZF character datatype alias chain exceeds the supported depth",
+                    "Simplify the source datatype aliases in Ghidra and retry the migration."));
+            if (!active.insert(type_key).second)
+                return std::optional<std::size_t>{};
+
+            auto resolved = [&]() -> core::Result<std::optional<std::size_t>> {
+                std::uint64_t type_id{};
+                const auto [end, parse_error] =
+                    std::from_chars(type_key.data(), type_key.data() + type_key.size(), type_id);
+                if (parse_error != std::errc{} || end != type_key.data() + type_key.size())
+                    return std::optional<std::size_t>{};
+                const auto builtin = find_type_record("Built-in datatypes", type_id);
+                if (!builtin)
+                    return std::unexpected(builtin.error());
+                if (*builtin) {
+                    const auto class_name = field_value((**builtin).fields_json, "Class Name");
+                    if (class_name.is_string()) {
+                        const auto& name = class_name.get_ref<const std::string&>();
+                        if (name.find("WideChar32") != std::string::npos)
+                            return std::optional<std::size_t>{4U};
+                        if (name.find("WideChar16") != std::string::npos ||
+                            name.find("WideCharDataType") != std::string::npos)
+                            return std::optional<std::size_t>{2U};
+                        if (name.find("CharDataType") != std::string::npos)
+                            return std::optional<std::size_t>{1U};
+                    }
+                }
+                const auto alias = find_type_record("Typedefs", type_id);
+                if (!alias)
+                    return std::unexpected(alias.error());
+                if (*alias) {
+                    const auto target_id = unsigned_value(field_value((**alias).fields_json, "Data Type ID"));
+                    if (target_id)
+                        return resolve_character_width(std::to_string(*target_id), active);
+                }
+                return std::optional<std::size_t>{};
+            }();
+
+            active.erase(type_key);
+            if (!resolved)
+                return std::unexpected(resolved.error());
+            if (*resolved && character_cache_.size() < maximum_relationship_depth)
+                character_cache_.emplace(type_key, **resolved);
+            return resolved;
+        }
+
+        /// Source table index borrowed for this extractor pass; it outlives the resolver.
+        SourceRecordIndex& source_index_;
+        /// Positive string-type resolutions reused by later Data rows.
+        std::map<std::string, GzfStringType> string_cache_;
+        /// Positive character-width resolutions reused by later array/typedef lookups.
+        std::map<std::string, std::size_t> character_cache_;
+    };
+
     /// Tracks exact per-family totals and throttles progress notifications to avoid per-record RPC overhead.
     class ProgressTracker final {
     public:
@@ -457,7 +1286,8 @@ private:
                     family.complete = family.completed == expected->second;
             }
             completed_work_ = total_work();
-            publish("complete", "Ghidra database entities extracted", {});
+            // Extraction can reach its own denominator while the destination still needs to commit and project it.
+            publish("extraction", "Ghidra database entities extracted", {});
         }
 
         /// Verifies the number of accepted entities matches every denominator announced from the MasterTable.
@@ -558,16 +1388,20 @@ private:
         std::uint64_t completed_work_{};
     };
 
-    /// Looks up a named primary-table row vector, returning a shared empty list when a manager table is absent.
-    /// @param tables All native primary table rows keyed by their persisted table name.
-    /// @param name Ghidra table name to retrieve.
-    /// @param empty Stable empty vector used for optional tables.
-    /// @return Existing rows or the supplied empty vector.
-    [[nodiscard]] static const std::vector<GzfDatabaseRecord>& table_rows(
-        const std::map<std::string, std::vector<GzfDatabaseRecord>>& tables,
-        std::string_view name, const std::vector<GzfDatabaseRecord>& empty) {
-        const auto found = tables.find(std::string{name});
-        return found == tables.end() ? empty : found->second;
+    /// Materializes a deliberately small metadata table from the disk-backed source index.
+    /// @param index Extraction-scoped SQLite index containing callback-staged source rows.
+    /// @param table_name Ghidra table whose complete contents are required for compact structural metadata.
+    /// @return Ordered rows or the first SQLite read diagnostic.
+    [[nodiscard]] static core::Result<std::vector<GzfDatabaseRecord>> read_source_table(
+        SourceRecordIndex& index, std::string_view table_name) {
+        std::vector<GzfDatabaseRecord> rows;
+        const auto read = index.for_each_record(table_name, [&](const GzfDatabaseRecord& row) {
+            rows.push_back(row);
+            return core::Result<void>{};
+        });
+        if (!read)
+            return std::unexpected(read.error());
+        return rows;
     }
 
     /// Classifies source manager tables into stable migration families while retaining unknown tables losslessly.
@@ -623,66 +1457,35 @@ private:
 
     /// Computes progress denominators from primary tables, including one combined Program entity and typed strings.
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
-    /// @param rows Read primary records used to identify typed string data.
-    /// @param string_type_ids Built-in string and Unicode datatype keys.
+    /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
+    /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
-        const std::map<std::string, std::vector<GzfDatabaseRecord>>& rows,
-        const std::set<std::string>& string_type_ids) {
+        std::uint64_t initialized_memory_count,
+        std::uint64_t string_record_count) {
         std::map<std::string, std::uint64_t> totals{{"program", 1U}};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
                 continue;
             totals[entity_kind(table.name)] += table.record_count;
         }
-        const auto data_rows = rows.find("Data");
-        if (data_rows != rows.end()) {
-            for (const auto& row : data_rows->second) {
-                if (is_string_data(row, string_type_ids))
-                    ++totals["string"];
-            }
-        }
-        const auto memory_sub_blocks = rows.find("Sub Memory Blocks");
-        if (memory_sub_blocks != rows.end()) {
-            totals["memory_bytes"] = static_cast<std::uint64_t>(std::ranges::count_if(
-                memory_sub_blocks->second, [](const auto& row) {
-                    const auto type = field_value(row.fields_json, "Type");
-                    return type.is_number_integer() && (type.get<std::int64_t>() == 2 ||
-                                                        type.get<std::int64_t>() == 4);
-                }));
-        }
+        totals["string"] = string_record_count;
+        totals["memory_bytes"] = initialized_memory_count;
         return totals;
     }
 
-    /// Builds a data-type ID-to-name index without changing the original typed table records.
-    /// @param rows All source primary records keyed by their manager table names.
-    /// @return Names keyed by decimal Ghidra datatype ID for records whose schema has a Name field.
-    [[nodiscard]] static std::map<std::string, std::string> collect_data_type_names(
-        const std::map<std::string, std::vector<GzfDatabaseRecord>>& rows) {
-        std::map<std::string, std::string> result;
-        for (const auto& table_name : {"Built-in datatypes", "Typedefs", "Composite Data Types",
-                                       "Function Definitions", "Enumeration Data Types"}) {
-            const auto found = rows.find(table_name);
-            if (found == rows.end())
-                continue;
-            for (const auto& row : found->second) {
-                const auto name = field_value(row.fields_json, "Name");
-                if (name.is_string())
-                    result.emplace(row.key, name.get<std::string>());
-            }
-        }
-        return result;
-    }
-
-    /// Reconstructs the original and layered FileBytes chains named by Ghidra's coded integer arrays.
-    /// @param database_path Expanded LocalBufferFile containing all ChainedBuffer nodes.
-    /// @param rows Saved File Bytes primary records.
-    /// @return FileBytes IDs mapped to their exact original and current byte vectors.
-    [[nodiscard]] static core::Result<std::map<std::string, GzfFileBytesContents>> collect_file_bytes(
-        const std::filesystem::path& database_path, const std::vector<GzfDatabaseRecord>& rows) {
-        std::map<std::string, GzfFileBytesContents> result;
-        for (const auto& row : rows) {
+    /// Reconstructs FileBytes one row at a time and writes each result to temporary disk-backed storage.
+    /// @param database_path Expanded LocalBufferFile containing ChainedBuffer nodes.
+    /// @param source_index Disk-backed primary rows and byte cache owned by this extraction.
+    /// @return Success after all FileBytes rows are cached, or the first source/storage diagnostic.
+    [[nodiscard]] static core::Result<void> stage_file_bytes(
+        const std::filesystem::path& database_path, SourceRecordIndex& source_index) {
+        const auto started = source_index.begin_artifact_writes();
+        if (!started)
+            return started;
+        const auto scanned = source_index.for_each_record(
+            "File Bytes", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
             const auto size = unsigned_value(field_value(row.fields_json, "Size"));
             const auto original_ids = coded_int_array(field_value(row.fields_json, "Chain Buffer IDs"));
             const auto layered_ids = coded_int_array(field_value(row.fields_json, "Layered Chain Buffer IDs"));
@@ -711,9 +1514,11 @@ private:
             if (contents.original.size() != *size || contents.modified.size() != *size)
                 return std::unexpected(record_error(
                     "The reconstructed GZF File Bytes length disagrees with its saved size", "File Bytes", row.key));
-            result.emplace(row.key, std::move(contents));
-        }
-        return result;
+            return source_index.insert_file_bytes(row.key, contents.original, contents.modified);
+        });
+        if (!scanned)
+            return std::unexpected(scanned.error());
+        return source_index.finish_writes();
     }
 
     /// Decodes BinaryCodedField INT_ARRAY values used by FileBytesAdapterV0 for ChainedBuffer IDs.
@@ -744,39 +1549,43 @@ private:
         return result;
     }
 
-    /// Resolves each saved memory-block ID to its decoded starting address.
-    /// @param rows Persisted Memory Blocks table records.
-    /// @param address_decoder AddressMapDB decoder created from the saved Program tables.
-    /// @return Block primary IDs mapped to source-space address strings.
-    [[nodiscard]] static core::Result<std::map<std::string, std::string>> collect_memory_block_addresses(
-        const std::vector<GzfDatabaseRecord>& rows, const GzfProgramAddressDecoder& address_decoder) {
-        std::map<std::string, std::string> result;
-        for (const auto& row : rows) {
-            const auto start = unsigned_value(field_value(row.fields_json, "Start Address"));
-            if (!start)
-                return std::unexpected(record_error(
-                    "A GZF memory block has no encoded starting address", "Memory Blocks", row.key));
-            result.emplace(row.key, address_decoder.decode(*start));
-        }
-        return result;
+    /// Counts initialized sub-blocks without constructing a resident list of memory entities.
+    /// @param source_index Disk-backed GZF source row index containing Sub Memory Blocks.
+    /// @return Exact byte-entity count announced to progress, or an index diagnostic.
+    [[nodiscard]] static core::Result<std::uint64_t> count_initialized_memory_entities(
+        SourceRecordIndex& source_index) {
+        std::uint64_t count{};
+        const auto scanned = source_index.for_each_record(
+            "Sub Memory Blocks", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto type = unsigned_value(field_value(row.fields_json, "Type"));
+                if (type && (*type == 2U || *type == 4U))
+                    ++count;
+                return {};
+            });
+        if (!scanned)
+            return std::unexpected(scanned.error());
+        return count;
     }
 
-    /// Projects initialized buffer-backed sub-blocks into self-contained common memory byte entities.
+    /// Projects initialized sub-blocks one at a time and sends each entity directly to the migration sink.
     /// @param database_path Expanded LocalBufferFile used by direct Buffer sub-blocks.
-    /// @param rows Saved Sub Memory Blocks primary records.
-    /// @param block_addresses Decoded starting addresses keyed by parent Memory Blocks IDs.
-    /// @param file_bytes Reconstructed original and modified FileBytes content keyed by FileBytes ID.
-    /// @param address_decoder AddressMapDB decoder for memory block base addresses.
-    /// @return One address-bearing byte entity for every initialized Buffer or FileBytes sub-block.
-    [[nodiscard]] static core::Result<std::vector<MigrationEntity>> collect_memory_byte_entities(
-        const std::filesystem::path& database_path, const std::vector<GzfDatabaseRecord>& rows,
-        const std::map<std::string, std::string>& block_addresses,
-        const std::map<std::string, GzfFileBytesContents>& file_bytes) {
-        std::vector<MigrationEntity> result;
-        for (const auto& row : rows) {
+    /// @param source_index Disk-backed source rows, FileBytes cache, and temporary string-byte ranges.
+    /// @param address_decoder AddressMapDB decoder for parent block and sub-block addresses.
+    /// @param accept Caller-owned sink that writes one normalized memory entity at a time.
+    /// @param progress Aggregate counters used to publish entity-family progress.
+    /// @return Success after all initialized byte ranges are emitted and indexed, or the first source/sink error.
+    [[nodiscard]] static core::Result<void> stream_memory_byte_entities(
+        const std::filesystem::path& database_path, SourceRecordIndex& source_index,
+        const GzfProgramAddressDecoder& address_decoder, const MigrationEntityHandler& accept,
+        ProgressTracker& progress) {
+        const auto started = source_index.begin_artifact_writes();
+        if (!started)
+            return started;
+        const auto streamed = source_index.for_each_record(
+            "Sub Memory Blocks", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
             const auto type = unsigned_value(field_value(row.fields_json, "Type"));
             if (!type || (*type != 2U && *type != 4U))
-                continue;
+                return {};
             const auto parent_id = unsigned_value(field_value(row.fields_json, "Parent ID"));
             const auto length = unsigned_value(field_value(row.fields_json, "Length"));
             const auto block_offset = unsigned_value(field_value(row.fields_json, "Starting Offset"));
@@ -787,17 +1596,23 @@ private:
                 return std::unexpected(record_error(
                     "An initialized GZF memory sub-block has invalid source or range metadata",
                     "Sub Memory Blocks", row.key));
-            const auto parent = block_addresses.find(std::to_string(*parent_id));
-            if (parent == block_addresses.end())
+            const auto parent = source_index.find_record("Memory Blocks", std::to_string(*parent_id));
+            if (!parent)
+                return std::unexpected(parent.error());
+            if (!*parent)
                 return std::unexpected(record_error(
                     "An initialized GZF memory sub-block has no parent block", "Sub Memory Blocks", row.key));
-            const auto address = add_address_offset(parent->second, *block_offset);
+            const auto parent_start = unsigned_value(field_value((**parent).fields_json, "Start Address"));
+            if (!parent_start)
+                return std::unexpected(record_error(
+                    "A GZF parent memory block has no encoded starting address", "Memory Blocks",
+                    std::to_string(*parent_id)));
+            const auto address = add_address_offset(address_decoder.decode(*parent_start), *block_offset);
             if (!address)
                 return std::unexpected(record_error(
                     "An initialized GZF memory sub-block address cannot be represented", "Sub Memory Blocks", row.key));
 
-            std::span<const std::uint8_t> source_bytes;
-            std::vector<std::uint8_t> owned_buffer_bytes;
+            std::vector<std::uint8_t> owned_source_bytes;
             if (*type == 2U) {
                 if (*source_offset != 0U)
                     return std::unexpected(record_error(
@@ -810,186 +1625,98 @@ private:
                     database_path, static_cast<std::int32_t>(*source_id_value), static_cast<std::size_t>(*length));
                 if (!buffer)
                     return std::unexpected(buffer.error());
-                owned_buffer_bytes = std::move(*buffer);
-                source_bytes = owned_buffer_bytes;
+                owned_source_bytes = std::move(*buffer);
             } else {
-                const auto file = file_bytes.find(std::to_string(*source_id_value));
-                if (file == file_bytes.end())
-                    return std::unexpected(record_error(
-                        "A GZF memory sub-block references a missing File Bytes row", "Sub Memory Blocks", row.key));
-                source_bytes = file->second.modified;
+                const auto file_slice = source_index.read_file_bytes_range(
+                    std::to_string(*source_id_value), *source_offset, *length);
+                if (!file_slice)
+                    return std::unexpected(file_slice.error());
+                owned_source_bytes = std::move(*file_slice);
             }
-            if (*source_offset > source_bytes.size() || *length > source_bytes.size() - *source_offset)
+            if (*type == 2U && (*source_offset > owned_source_bytes.size() ||
+                                *length > owned_source_bytes.size() - *source_offset))
                 return std::unexpected(record_error(
                     "An initialized GZF memory sub-block exceeds its source byte buffer",
                     "Sub Memory Blocks", row.key));
-            const auto bytes = source_bytes.subspan(static_cast<std::size_t>(*source_offset),
-                                                    static_cast<std::size_t>(*length));
+            if (owned_source_bytes.size() != *length)
+                return std::unexpected(record_error(
+                    "An initialized GZF memory sub-block did not reconstruct its full byte range",
+                    "Sub Memory Blocks", row.key));
+            const auto bytes = std::span<const std::uint8_t>{owned_source_bytes};
             Json payload{{"schema_version", 1}, {"address", *address}, {"length", *length},
                          {"bytes_hex", hexadecimal_bytes(bytes)},
                          {"parent_memory_block_id", std::to_string(*parent_id)},
                          {"source_sub_block_id", row.key},
                          {"source_file_bytes_id", *type == 4U ? std::to_string(*source_id_value) : std::string{}},
                          {"source_kind", *type == 4U ? "file_bytes" : "database_buffer"}};
-            result.push_back(MigrationEntity{"memory_bytes", source_id("memory_bytes", row.key), payload.dump()});
-        }
-        return result;
+            if (const auto numeric_address = parse_default_space_address(*address)) {
+                const auto cached = source_index.insert_memory_byte_range(*numeric_address, bytes);
+                if (!cached)
+                    return cached;
+            }
+            return emit(MigrationEntity{"memory_bytes", source_id("memory_bytes", row.key), payload.dump()},
+                        accept, progress);
+        });
+        if (!streamed)
+            return std::unexpected(streamed.error());
+        return source_index.finish_writes();
     }
 
-    /// Resolves string datatypes and character-array element types from Ghidra datatype manager tables.
-    /// @param rows All primary manager records keyed by their source table name.
-    /// @return Persisted datatype ID mapped to its string encoding width and optional Pascal prefix.
-    [[nodiscard]] static std::map<std::string, GzfStringType> collect_string_type_widths(
-        const std::map<std::string, std::vector<GzfDatabaseRecord>>& rows) {
-        std::map<std::string, GzfStringType> result;
-        std::map<std::string, std::size_t> array_element_widths;
-        const auto found = rows.find("Built-in datatypes");
-        if (found != rows.end()) {
-            for (const auto& row : found->second) {
-                const auto class_name = field_value(row.fields_json, "Class Name");
-                if (!class_name.is_string())
-                    continue;
-                const auto signed_id = parse_signed_key(row.key);
-                const auto type_id = signed_id ? std::to_string(static_cast<std::uint64_t>(*signed_id)) : row.key;
-                const auto& name = class_name.get_ref<const std::string&>();
-                if (name.find("PascalUnicode") != std::string::npos)
-                    result.emplace(type_id, GzfStringType{2U, 2U});
-                else if (name.find("Unicode") != std::string::npos)
-                    result.emplace(type_id, GzfStringType{2U, 0U});
-                else if (name.find("String") != std::string::npos)
-                    result.emplace(type_id, GzfStringType{1U, 0U});
-
-                // Ghidra's ArrayStringable recognizes the char-family element types, but does not treat
-                // scalar character data as a complete string value.
-                if (name.find("WideChar32") != std::string::npos)
-                    array_element_widths.emplace(type_id, 4U);
-                else if (name.find("WideChar16") != std::string::npos ||
-                         name.find("WideCharDataType") != std::string::npos)
-                    array_element_widths.emplace(type_id, 2U);
-                else if (name.find("CharDataType") != std::string::npos)
-                    array_element_widths.emplace(type_id, 1U);
-            }
-        }
-
-        const auto typedefs = rows.find("Typedefs");
-        if (typedefs != rows.end()) {
-            // Typedef chains are normally shallow; the bounded pass also resolves aliases used as array elements.
-            for (std::size_t pass{}; pass <= typedefs->second.size(); ++pass) {
-                bool changed{};
-                for (const auto& row : typedefs->second) {
-                    const auto target = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-                    const auto signed_id = parse_signed_key(row.key);
-                    if (!target || !signed_id)
-                        continue;
-                    const auto type_id = std::to_string(static_cast<std::uint64_t>(*signed_id));
-                    const auto target_id = std::to_string(*target);
-                    if (const auto width = array_element_widths.find(target_id);
-                        width != array_element_widths.end() && !array_element_widths.contains(type_id)) {
-                        array_element_widths.emplace(type_id, width->second);
-                        changed = true;
-                    }
-                    if (const auto string_type = result.find(target_id);
-                        string_type != result.end() && !result.contains(type_id)) {
-                        result.emplace(type_id, string_type->second);
-                        changed = true;
-                    }
-                }
-                if (!changed)
-                    break;
-            }
-        }
-
-        const auto arrays = rows.find("Arrays");
-        if (arrays != rows.end()) {
-            for (const auto& row : arrays->second) {
-                const auto element_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-                const auto signed_id = parse_signed_key(row.key);
-                if (!element_id || !signed_id)
-                    continue;
-                const auto element = array_element_widths.find(std::to_string(*element_id));
-                if (element != array_element_widths.end())
-                    result.emplace(std::to_string(static_cast<std::uint64_t>(*signed_id)),
-                                   GzfStringType{element->second, 0U});
-            }
-        }
-
-        if (typedefs != rows.end()) {
-            // A typedef that wraps an ArrayDataType becomes a string only after that array was resolved above.
-            for (std::size_t pass{}; pass <= typedefs->second.size(); ++pass) {
-                bool changed{};
-                for (const auto& row : typedefs->second) {
-                    const auto target = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-                    const auto signed_id = parse_signed_key(row.key);
-                    if (!target || !signed_id)
-                        continue;
-                    const auto type_id = std::to_string(static_cast<std::uint64_t>(*signed_id));
-                    const auto target_id = std::to_string(*target);
-                    if (const auto string_type = result.find(target_id);
-                        string_type != result.end() && !result.contains(type_id)) {
-                        result.emplace(type_id, string_type->second);
-                        changed = true;
-                    }
-                }
-                if (!changed)
-                    break;
-            }
-        }
-        return result;
-    }
-
-    /// Decodes one saved String or Unicode Data item from the initialized memory ranges captured above.
+    /// Decodes one saved String or Unicode Data item from an indexed initialized memory range.
     /// @param row Data table entry keyed by its Ghidra AddressMapDB key.
     /// @param address_decoder Decoder for source memory addresses.
-    /// @param segments FileBytes or Buffer sub-blocks reconstructed as address-bearing byte ranges.
-    /// @param string_types Ghidra string datatype widths and Pascal prefix metadata.
+    /// @param source_index Disk-backed cache that loads only the range containing this string.
+    /// @param string_types On-demand resolver for referenced Ghidra string datatypes.
     /// @param little_endian Whether the source program decodes multibyte characters least-significant byte first.
     /// @return Decoded UTF-8 text when its complete memory range is available, or an empty optional otherwise.
     [[nodiscard]] static core::Result<std::optional<std::string>> read_string_literal(
         const GzfDatabaseRecord& row, const GzfProgramAddressDecoder& address_decoder,
-        const std::vector<GzfMemoryByteSegment>& segments,
-        const std::map<std::string, GzfStringType>& string_types, bool little_endian) {
+        SourceRecordIndex& source_index, StringTypeResolver& string_types, bool little_endian) {
         const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
         if (!type_id)
             return std::optional<std::string>{};
-        const auto string_type = string_types.find(std::to_string(*type_id));
+        const auto string_type = string_types.resolve(*type_id);
+        if (!string_type)
+            return std::unexpected(string_type.error());
         const auto address_key = parse_signed_key(row.key);
-        if (string_type == string_types.end() || !address_key)
+        if (!*string_type || !address_key)
             return std::optional<std::string>{};
+        const auto& layout = **string_type;
         const auto address = parse_default_space_address(
             address_decoder.decode(static_cast<std::uint64_t>(*address_key)));
         if (!address)
             return std::optional<std::string>{};
-        const auto segment = std::ranges::find_if(segments, [&](const auto& candidate) {
-            return *address >= candidate.start_address &&
-                   *address - candidate.start_address < candidate.bytes.size();
-        });
-        if (segment == segments.end())
+        const auto segment_result = source_index.memory_byte_range_at(*address);
+        if (!segment_result)
+            return std::unexpected(segment_result.error());
+        if (!*segment_result)
             return std::optional<std::string>{};
-        const auto begin = static_cast<std::size_t>(*address - segment->start_address);
-        auto available = std::span{segment->bytes}.subspan(begin);
+        auto segment = std::move(**segment_result);
+        const auto begin = static_cast<std::size_t>(*address - segment.start_address);
+        auto available = std::span{segment.bytes}.subspan(begin);
         std::size_t unit_count = std::numeric_limits<std::size_t>::max();
-        if (string_type->second.length_prefix_bytes > 0U) {
-            if (available.size() < string_type->second.length_prefix_bytes)
+        if (layout.length_prefix_bytes > 0U) {
+            if (available.size() < layout.length_prefix_bytes)
                 return std::optional<std::string>{};
             std::uint32_t prefix_length{};
-            for (std::size_t index{}; index < string_type->second.length_prefix_bytes; ++index) {
-                const auto byte_index = little_endian ? index : string_type->second.length_prefix_bytes - index - 1U;
+            for (std::size_t index{}; index < layout.length_prefix_bytes; ++index) {
+                const auto byte_index = little_endian ? index : layout.length_prefix_bytes - index - 1U;
                 prefix_length |= static_cast<std::uint32_t>(available[index]) << (byte_index * 8U);
             }
-            available = available.subspan(string_type->second.length_prefix_bytes);
+            available = available.subspan(layout.length_prefix_bytes);
             unit_count = prefix_length;
-            if (unit_count > available.size() / string_type->second.code_unit_width)
+            if (unit_count > available.size() / layout.code_unit_width)
                 return std::optional<std::string>{};
         }
         std::string text;
         std::vector<std::uint16_t> code_units;
-        if (string_type->second.code_unit_width == 1U) {
+        if (layout.code_unit_width == 1U) {
             for (const auto byte : available) {
                 if (byte == 0U)
                     break;
                 append_utf8(text, byte);
             }
-        } else if (string_type->second.code_unit_width == 2U) {
+        } else if (layout.code_unit_width == 2U) {
             for (std::size_t offset{}; offset + 1U < available.size() && code_units.size() < unit_count;
                  offset += 2U) {
                 const auto unit = little_endian
@@ -1013,7 +1740,7 @@ private:
                 }
                 append_utf8(text, code_point);
             }
-        } else if (string_type->second.code_unit_width == 4U) {
+        } else if (layout.code_unit_width == 4U) {
             std::size_t decoded_units{};
             for (std::size_t offset{}; offset + 3U < available.size(); offset += 4U) {
                 if (decoded_units >= unit_count)
@@ -1058,14 +1785,19 @@ private:
         }
     }
 
-    /// Checks whether one Data row references a persisted built-in string or Unicode datatype.
+    /// Checks whether one Data row references a persisted string type using indexed on-demand lookup.
     /// @param row Data table row with its address key and datatype reference.
-    /// @param string_type_ids Decimal IDs collected from the Built-in datatypes manager table.
-    /// @return True when the saved Data row is typed with a recognized string-family datatype.
-    [[nodiscard]] static bool is_string_data(const GzfDatabaseRecord& row,
-                                             const std::set<std::string>& string_type_ids) {
+    /// @param string_types Resolver that follows only the referenced datatype and alias chain.
+    /// @return True when the row uses a recognized string-family datatype, or a lookup diagnostic.
+    [[nodiscard]] static core::Result<bool> is_string_data(
+        const GzfDatabaseRecord& row, StringTypeResolver& string_types) {
         const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-        return type_id && string_type_ids.contains(std::to_string(*type_id));
+        if (!type_id)
+            return false;
+        const auto resolved = string_types.resolve(*type_id);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        return resolved->has_value();
     }
 
     /// Builds the single common Program entity from Program properties and Ghidra's user-visible Metadata table.
@@ -1105,18 +1837,16 @@ private:
         return MigrationEntity{"program", "program:" + source_name, payload.dump()};
     }
 
-    /// Builds one common function by joining its Function Data, Symbol, namespace path, and saved body ranges.
+    /// Builds one common function from one streamed Function Data row and bounded indexed lookups.
     /// @param function Saved Function Data row keyed by the primary function symbol ID.
     /// @param symbol Matched Symbols row that supplies the function's source name and entry address.
     /// @param address_decoder Decoder for AddressMapDB relative and absolute encodings.
-    /// @param namespace_paths Full namespace paths keyed by persisted Ghidra namespace Symbol ID.
-    /// @param body_ranges Ranges painted for the function's namespace ID in SCOPE ADDRESSES.
+    /// @param source_index Disk-backed source and function-range index used to resolve only this function's joins.
     /// @return Versioned common function payload with the source records and workspace fields.
     [[nodiscard]] static core::Result<MigrationEntity> build_function_entity(
         const GzfDatabaseRecord& function, const GzfDatabaseRecord& symbol,
         const GzfProgramAddressDecoder& address_decoder,
-        const std::map<std::string, std::string>& namespace_paths,
-        const std::map<std::string, std::vector<Json>>& body_ranges) {
+        SourceRecordIndex& source_index) {
         const auto name = field_value(symbol.fields_json, "Name");
         const auto address = unsigned_value(field_value(symbol.fields_json, "Address"));
         if (!name.is_string() || name.get<std::string>().empty() || !address)
@@ -1130,20 +1860,37 @@ private:
             return std::unexpected(symbol_fields.error());
         const auto entry = address_decoder.decode(*address);
         const auto namespace_id = unsigned_value(field_value(symbol.fields_json, "Namespace"));
-        const auto function_namespace = namespace_id ? namespace_paths.find(std::to_string(*namespace_id))
-                                                      : namespace_paths.end();
-        const auto ranges = body_ranges.find(function.key);
+        const auto function_namespace = namespace_id
+                                            ? resolve_namespace_path(source_index, std::to_string(*namespace_id))
+                                            : core::Result<std::string>{std::string{}};
+        if (!function_namespace)
+            return std::unexpected(function_namespace.error());
         const auto function_flags = unsigned_value(field_value(function.fields_json, "Flags")).value_or(0U);
-        // Build the JSON array element by element so nlohmann does not wrap the vector in an extra singleton array.
+        // Keep only this function's ranges resident; all other ranges remain in the scratch index.
         Json range_values = Json::array();
-        if (ranges != body_ranges.end())
-            for (const auto& range : ranges->second)
-                range_values.push_back(range);
+        const auto read_ranges = source_index.for_each_function_body_range(
+            function.key, [&](std::string_view start_key, std::string_view end_key) -> core::Result<void> {
+                const auto start = parse_signed_key(start_key);
+                std::uint64_t end{};
+                const auto [end_position, end_error] =
+                    std::from_chars(end_key.data(), end_key.data() + end_key.size(), end);
+                if (!start || end_error != std::errc{} || end_position != end_key.data() + end_key.size())
+                    return std::unexpected(record_error(
+                        "A staged GZF function body range contains an invalid address", "Range Map - SCOPE ADDRESSES",
+                        std::string{start_key}));
+                range_values.push_back(Json{
+                    {"start", address_decoder.decode(static_cast<std::uint64_t>(*start))},
+                    {"end", address_decoder.decode(end)},
+                });
+                return {};
+            });
+        if (!read_ranges)
+            return std::unexpected(read_ranges.error());
         Json payload{
             {"schema_version", 1},
             {"name", name},
             {"entry", entry},
-            {"namespace", function_namespace == namespace_paths.end() ? std::string{} : function_namespace->second},
+            {"namespace", *function_namespace},
             {"body_ranges", std::move(range_values)},
             {"external", !entry.starts_with("0x")},
             {"no_return", (function_flags & 0x04U) != 0U},
@@ -1154,95 +1901,56 @@ private:
         return MigrationEntity{"function", "function:" + entry + ":" + function.key, payload.dump()};
     }
 
-    /// Builds full namespace paths for persisted namespace and class Symbol IDs.
-    /// @param symbols All Ghidra Symbols rows, including namespace and class Symbol records.
-    /// @return Map from namespace Symbol IDs to the `::`-joined names used by FunctionSnapshot.
-    [[nodiscard]] static std::map<std::string, std::string> collect_namespace_paths(
-        const std::vector<GzfDatabaseRecord>& symbols) {
-        std::map<std::string, const GzfDatabaseRecord*> by_id;
-        for (const auto& symbol : symbols)
-            by_id.emplace(symbol.key, &symbol);
-        std::map<std::string, std::string> resolved;
-        std::set<std::string> active;
-        const auto resolve = [&](const auto& self, std::string_view id) -> std::string {
-            if (id == "0")
-                return {};
-            if (const auto cached = resolved.find(std::string{id}); cached != resolved.end())
-                return cached->second;
-            if (!active.insert(std::string{id}).second)
-                return {};
-            const auto found = by_id.find(std::string{id});
-            if (found == by_id.end()) {
-                active.erase(std::string{id});
-                return {};
-            }
-            const auto type = field_value(found->second->fields_json, "Symbol Type");
-            if (!type.is_number_integer() || (type.get<std::int64_t>() != 3 && type.get<std::int64_t>() != 4)) {
-                active.erase(std::string{id});
-                return {};
-            }
-            const auto name = field_value(found->second->fields_json, "Name");
-            const auto parent_id = unsigned_value(field_value(found->second->fields_json, "Namespace"));
-            if (!name.is_string() || name.get<std::string>().empty() || !parent_id) {
-                active.erase(std::string{id});
-                return {};
-            }
-            const auto parent = self(self, std::to_string(*parent_id));
-            auto path = parent.empty() ? name.get<std::string>() : parent + "::" + name.get<std::string>();
-            active.erase(std::string{id});
-            resolved.emplace(std::string{id}, path);
-            return path;
-        };
-        for (const auto& symbol : symbols) {
-            const auto type = field_value(symbol.fields_json, "Symbol Type");
-            if (type.is_number_integer() &&
-                (type.get<std::int64_t>() == 3 || type.get<std::int64_t>() == 4))
-                static_cast<void>(resolve(resolve, symbol.key));
+    /// Resolves one namespace chain through primary-key lookups instead of an in-memory symbol-to-path map.
+    /// @param source_index Disk-backed row index containing the Symbols manager table.
+    /// @param namespace_id Decimal Ghidra Symbol ID naming the parent namespace, or zero for the global namespace.
+    /// @return `::`-joined namespace path, empty for global/missing/non-namespace parents, or an index diagnostic.
+    [[nodiscard]] static core::Result<std::string> resolve_namespace_path(
+        SourceRecordIndex& source_index, std::string_view namespace_id) {
+        std::vector<std::string> components;
+        std::set<std::string> visited;
+        std::string current{namespace_id};
+        while (current != "0") {
+            if (visited.size() >= maximum_relationship_depth)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "A GZF namespace parent chain exceeds the supported depth",
+                    "Flatten unusually deep source namespaces in Ghidra and retry the migration."));
+            if (!visited.insert(current).second)
+                return std::string{};
+            const auto row = source_index.find_record("Symbols", current);
+            if (!row)
+                return std::unexpected(row.error());
+            if (!*row)
+                return std::string{};
+            const auto type = field_value((**row).fields_json, "Symbol Type");
+            const auto name = field_value((**row).fields_json, "Name");
+            const auto parent_id = unsigned_value(field_value((**row).fields_json, "Namespace"));
+            if (!type.is_number_integer() || (type.get<std::int64_t>() != 3 && type.get<std::int64_t>() != 4) ||
+                !name.is_string() || name.get<std::string>().empty() || !parent_id)
+                return std::string{};
+            components.push_back(name.get<std::string>());
+            current = std::to_string(*parent_id);
         }
-        return resolved;
-    }
-
-    /// Reconstructs function bodies from Ghidra's address-range map, whose value column stores namespace IDs.
-    /// @param rows All primary manager rows, including `Range Map - SCOPE ADDRESSES` when it exists.
-    /// @param address_decoder AddressMapDB decoder for the range map's encoded start and end keys.
-    /// @return Inclusive start/end ranges keyed by function Symbol ID, or a malformed range diagnostic.
-    [[nodiscard]] static core::Result<std::map<std::string, std::vector<Json>>> collect_function_bodies(
-        const std::map<std::string, std::vector<GzfDatabaseRecord>>& rows,
-        const GzfProgramAddressDecoder& address_decoder) {
-        std::map<std::string, std::vector<Json>> result;
-        const auto found = rows.find("Range Map - SCOPE ADDRESSES");
-        if (found == rows.end())
-            return result;
-        for (const auto& row : found->second) {
-            const auto start = parse_signed_key(row.key);
-            const auto end = unsigned_value(field_value(row.fields_json, "To"));
-            const auto namespace_id = unsigned_value(field_value(row.fields_json, "Value"));
-            if (!start || !end || !namespace_id)
-                return std::unexpected(record_error(
-                    "A GZF namespace body range has an invalid address or owner", "Range Map - SCOPE ADDRESSES",
-                    row.key));
-            result[std::to_string(*namespace_id)].push_back(Json{
-                {"start", address_decoder.decode(static_cast<std::uint64_t>(*start))},
-                {"end", address_decoder.decode(*end)},
-            });
+        std::string path;
+        for (auto component = components.rbegin(); component != components.rend(); ++component) {
+            if (!path.empty())
+                path += "::";
+            path += *component;
         }
-        return result;
+        return path;
     }
 
     /// Builds a source-row payload with its versioned schema fields and a decoded manager address when applicable.
     /// @param table MasterTable schema descriptor for the row.
     /// @param row Serialized row from the native DB reader.
     /// @param address_decoder Saved Program address map decoder.
-    /// @param data_type_names Type-name map used to annotate defined-data rows when possible.
-    /// @param prototypes Instruction prototype rows keyed by their MasterTable IDs.
+    /// @param source_index Disk-backed primary-key index for datatype, prototype, and namespace joins.
     /// @return Common payload object with lossless typed source columns, or a malformed-field diagnostic.
     [[nodiscard]] static core::Result<Json> build_record_payload(
         const GzfTableDescriptor& table, const GzfDatabaseRecord& row,
         const GzfProgramAddressDecoder& address_decoder,
-        const std::map<std::string, std::string>& data_type_names,
-        const std::map<std::string, const GzfDatabaseRecord*>& prototypes,
-        const GzfInstructionDecoder& instruction_decoder,
-        const std::map<std::string, std::string>& namespace_paths) {
+        SourceRecordIndex& source_index, const GzfInstructionDecoder& instruction_decoder) {
         const auto fields = parsed_fields(row);
         if (!fields)
             return std::unexpected(fields.error());
@@ -1274,9 +1982,18 @@ private:
         if (table.name == "Data") {
             const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
             if (type_id) {
-                const auto type_name = data_type_names.find(std::to_string(*type_id));
-                if (type_name != data_type_names.end())
-                    payload["data_type_name"] = type_name->second;
+                for (const auto type_table : {"Built-in datatypes", "Typedefs", "Composite Data Types",
+                                               "Function Definitions", "Enumeration Data Types"}) {
+                    const auto type_row = source_index.find_record(type_table, std::to_string(*type_id));
+                    if (!type_row)
+                        return std::unexpected(type_row.error());
+                    if (!*type_row)
+                        continue;
+                    const auto type_name = field_value((**type_row).fields_json, "Name");
+                    if (type_name.is_string())
+                        payload["data_type_name"] = type_name;
+                    break;
+                }
             }
         }
         if (table.name == "Symbols") {
@@ -1287,7 +2004,9 @@ private:
             if (!symbol_type_id || !namespace_id || !flags)
                 return std::unexpected(record_error(
                     "A GZF symbol is missing its type, namespace, or source flags", table.name, row.key));
-            const auto namespace_path = namespace_paths.find(std::to_string(*namespace_id));
+            const auto namespace_path = resolve_namespace_path(source_index, std::to_string(*namespace_id));
+            if (!namespace_path)
+                return std::unexpected(namespace_path.error());
             const auto primary = field_value(row.fields_json, "Primary");
             const auto address = payload.find("address");
             const auto type_name = ghidra_symbol_type_name(*symbol_type_id);
@@ -1298,7 +2017,7 @@ private:
             else
                 payload["name"] = "<unnamed symbol " + row.key + ">";
             payload["name_status"] = has_source_name ? "source_name" : "source_name_missing";
-            payload["namespace"] = namespace_path == namespace_paths.end() ? std::string{} : namespace_path->second;
+            payload["namespace"] = *namespace_path;
             payload["symbol_type"] = type_name;
             payload["source"] = ghidra_symbol_source_name(*flags);
             payload["primary"] = !primary.is_null();
@@ -1310,15 +2029,18 @@ private:
             if (!prototype_id.is_number_integer())
                 return std::unexpected(record_error(
                     "A saved Ghidra instruction has no prototype ID", table.name, row.key));
-            const auto prototype = prototypes.find(std::to_string(prototype_id.get<std::int64_t>()));
-            if (prototype == prototypes.end())
+            const auto prototype = source_index.find_record(
+                "Prototypes", std::to_string(prototype_id.get<std::int64_t>()));
+            if (!prototype)
+                return std::unexpected(prototype.error());
+            if (!*prototype)
                 return std::unexpected(record_error(
                     "A saved Ghidra instruction references a missing prototype", table.name, row.key));
-            const auto prototype_fields = parsed_fields(*prototype->second);
+            const auto prototype_fields = parsed_fields(**prototype);
             if (!prototype_fields)
                 return std::unexpected(prototype_fields.error());
             payload["prototype_fields"] = *prototype_fields;
-            const auto prototype_bytes = binary_field_bytes(field_value(prototype->second->fields_json, "Bytes"));
+            const auto prototype_bytes = binary_field_bytes(field_value((**prototype).fields_json, "Bytes"));
             if (!prototype_bytes || prototype_bytes->empty() || prototype_bytes->size() > 16U)
                 return std::unexpected(record_error(
                     "A saved Ghidra instruction prototype has invalid instruction bytes", table.name, row.key));

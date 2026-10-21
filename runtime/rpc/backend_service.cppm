@@ -921,6 +921,37 @@ private:
         return core::Address{core::AddressSpaceId{"ram"}, result};
     }
 
+    /// Decodes a compact hexadecimal migration byte field with a hard allocation bound.
+    /// @param encoded Even-length hexadecimal text from one normalized migration entity.
+    /// @return Owned bytes, or a malformed/oversized source diagnostic.
+    [[nodiscard]] static core::Result<std::vector<core::Byte>> decode_migration_hex(std::string_view encoded) {
+        constexpr std::size_t maximum_migration_image_bytes{512U * 1024U * 1024U};
+        if (encoded.size() % 2U != 0U || encoded.size() / 2U > maximum_migration_image_bytes)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                     "A migrated byte field is malformed or exceeds the image limit"));
+        // ASCII-only decoding keeps imported payloads independent of the machine locale.
+        const auto digit_value = [](char value) -> int {
+            if (value >= '0' && value <= '9')
+                return value - '0';
+            if (value >= 'a' && value <= 'f')
+                return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F')
+                return value - 'A' + 10;
+            return -1;
+        };
+        std::vector<core::Byte> bytes;
+        bytes.reserve(encoded.size() / 2U);
+        for (std::size_t offset{}; offset < encoded.size(); offset += 2U) {
+            const int high = digit_value(encoded[offset]);
+            const int low = digit_value(encoded[offset + 1U]);
+            if (high < 0 || low < 0)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                         "A migrated byte field contains non-hexadecimal text"));
+            bytes.push_back(static_cast<core::Byte>((high << 4) | low));
+        }
+        return bytes;
+    }
+
     /// Serializes raw bytes as lowercase hexadecimal for instruction DTOs.
     /// @param bytes Instruction bytes to serialize as hexadecimal text.
     [[nodiscard]] static std::string bytes_string(std::span<const std::uint8_t> bytes) {
@@ -1536,6 +1567,190 @@ private:
         }
     }
 
+    /// Loads initialized memory entities as validated immutable overlays for native decompilation.
+    /// @param query Revision-pinned project query that owns the compact migration entity snapshot.
+    /// @return Saved memory ranges, or a page, address, byte-content, or resource diagnostic.
+    [[nodiscard]] core::Result<std::vector<project::ProjectMemoryOverlaySegment>>
+    migrated_memory_overlay_segments(const core::contracts::IProjectQuery& query) const {
+        constexpr std::size_t maximum_total_overlay_bytes{512U * 1024U * 1024U};
+        std::vector<project::ProjectMemoryOverlaySegment> result;
+        std::size_t total_bytes{};
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            // Pin the declared family size so an interrupted projection page cannot be mistaken for a complete image.
+            const auto page = query.migration_entity_page(
+                "memory_bytes", offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->kind != "memory_bytes" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure,
+                    "The migrated memory page disagrees with the pinned source entity manifest"));
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity contains invalid JSON"));
+                }
+                const auto* address = payload.find("address");
+                const auto* length = payload.find("length");
+                const auto* bytes_hex = payload.find("bytes_hex");
+                if (!payload.is_object() || address == nullptr || !address->is_string() || length == nullptr ||
+                    !length->is_integer() || length->integer() <= 0 || bytes_hex == nullptr || !bytes_hex->is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity is missing its byte range"));
+                auto bytes = decode_migration_hex(bytes_hex->string());
+                if (!bytes)
+                    return std::unexpected(bytes.error());
+                if (static_cast<std::uint64_t>(length->integer()) != bytes->size() ||
+                    bytes->size() > maximum_total_overlay_bytes - total_bytes)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Migrated initialized memory exceeds its supported decompilation limit"));
+                total_bytes += bytes->size();
+                try {
+                    result.push_back(project::ProjectMemoryOverlaySegment{parse_address(address->string()),
+                                                                          std::move(*bytes)});
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity has an invalid address"));
+                }
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page ended before its declared total"));
+            }
+            if (page->entities.size() > *expected_total - offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page exceeds its declared total"));
+            offset += page->entities.size();
+        }
+        return result;
+    }
+
+    /// Reconstructs a durable PE input and native decompiler context from common migration entities.
+    /// Projects without one embedded PE File Bytes record remain open and usable, but cannot decompile natively.
+    /// @return Image base when native x86 PE decompilation is ready, or a source/storage/architecture diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migrated_decompiler() {
+        telemetry::Span span{"rpc.migration.decompiler_context", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "migration"};
+        span.attribute("recode.migration.format_id", project_state_.descriptor.migrationFormat);
+        if (!project_state_.facade) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "No migrated project is open");
+            span.fail(error, "project_closed");
+            return std::unexpected(error);
+        }
+        const auto pinned = project_state_.facade->query()->pinned_snapshot();
+        if (!pinned) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migration projection could not be pinned");
+            span.fail(error, "pin_migration_projection");
+            return std::unexpected(error);
+        }
+        const auto file_page = pinned->migration_entity_page("memory_file_bytes", 0U, 1U);
+        if (!file_page) {
+            span.fail(file_page.error(), "read_migration_file_bytes");
+            return std::unexpected(file_page.error());
+        }
+        if (file_page->kind != "memory_file_bytes" ||
+            file_page->format_id != project_state_.descriptor.migrationFormat || file_page->offset != 0U ||
+            file_page->total_count != 1U || file_page->entities.size() != 1U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "The migration source does not contain exactly one embedded executable image",
+                "Use a migration source that preserves its original executable File Bytes entity.");
+            span.fail(error, "validate_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        JsonValue file_payload;
+        try {
+            file_payload = JsonValue::parse(file_page->entities.front().payload_json);
+        } catch (const std::exception&) {
+            const auto error = core::Error::make(core::DiagnosticCode::parse_failure,
+                                                 "The migrated executable entity contains invalid JSON");
+            span.fail(error, "parse_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        const auto* original_hex = file_payload.find("original_bytes_hex");
+        if (original_hex == nullptr || !original_hex->is_string()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::parse_failure,
+                "The migrated executable entity has no original file contents",
+                "Use an archive that preserves the original Ghidra File Bytes record.");
+            span.fail(error, "validate_migration_file_contents");
+            return std::unexpected(error);
+        }
+        auto executable_bytes = decode_migration_hex(original_hex->string());
+        if (!executable_bytes || executable_bytes->empty()) {
+            const auto error = executable_bytes
+                                   ? core::Error::make(core::DiagnosticCode::parse_failure,
+                                                       "The migrated executable image is empty")
+                                   : executable_bytes.error();
+            span.fail(error, "decode_migration_file_contents");
+            return std::unexpected(error);
+        }
+        std::error_code filesystem_error;
+        const auto runtime_directory = std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime";
+        std::filesystem::create_directories(runtime_directory, filesystem_error);
+        if (filesystem_error) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to create storage for the migrated executable",
+                                                 "Choose a writable project folder with enough free disk space.");
+            span.fail(error, "create_migration_image_directory");
+            return std::unexpected(error);
+        }
+        const auto executable_path = runtime_directory / "migration-primary.exe";
+        if (executable_bytes->size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migrated executable exceeds the supported file size");
+            span.fail(error, "validate_migration_file_size");
+            return std::unexpected(error);
+        }
+        std::ofstream executable_output(executable_path, std::ios::binary | std::ios::trunc);
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to materialize the migrated executable",
+                                                 "Verify that the project folder is writable and has enough free space.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        executable_output.write(reinterpret_cast<const char*>(executable_bytes->data()),
+                                 static_cast<std::streamsize>(executable_bytes->size()));
+        executable_output.flush();
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "The migrated executable could not be written completely",
+                                                 "Check the project folder and available disk space, then reopen the project.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        auto overlays = migrated_memory_overlay_segments(*pinned);
+        if (!overlays) {
+            span.fail(overlays.error(), "read_migration_memory_overlays");
+            return std::unexpected(overlays.error());
+        }
+        const auto overlay_count = overlays->size();
+        auto initialized = project_state_.facade->initialize_migration_decompiler(executable_path, std::move(*overlays));
+        if (!initialized) {
+            span.fail(initialized.error(), "initialize_native_services");
+            return std::unexpected(initialized.error());
+        }
+        query_state_.preferred_image_base = *initialized;
+        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlay_count));
+        span.attribute("recode.migration.executable_bytes", static_cast<std::int64_t>(executable_bytes->size()));
+        span.result("ready");
+        return *initialized;
+    }
+
     /// Converts normalized imported function records into the existing workspace function summary model.
     /// @param query Revision-pinned query that owns the migration import projection.
     /// @return Every imported function with its stable identity, name, entry, and body ranges.
@@ -2100,6 +2315,14 @@ private:
         // A first-time migration descriptor has no ProjectMigrationImported event until the next step commits it.
         if (!defer_model_refresh)
             refresh_model();
+        // Reopened migrated projects need native context reconstructed before Listing or source requests arrive.
+        if (migrated_project && !defer_model_refresh) {
+            const auto initialized = initialize_migrated_decompiler();
+            if (!initialized)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migrated project opened without native decompiler services",
+                                          initialized.error());
+        }
         write_descriptor();
         if (project_state_.descriptor.analysisComplete && !migrated_project)
             run_native_analysis();
@@ -2601,6 +2824,23 @@ private:
             project_state_.descriptor.analysisComplete = true;
             write_descriptor();
             refresh_model();
+            // Native context is derived state; keep the imported snapshot open even if this PE cannot be decompiled.
+            const auto native_context = initialize_migrated_decompiler();
+            if (!native_context)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migration completed without native decompiler services",
+                                          native_context.error());
+            std::uint64_t native_image_bytes{};
+            if (native_context) {
+                // Include the project-local executable materialization in the user-visible project size.
+                std::error_code image_size_error;
+                native_image_bytes = std::filesystem::file_size(
+                    std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime" /
+                        "migration-primary.exe",
+                    image_size_error);
+                if (image_size_error)
+                    native_image_bytes = 0U;
+            }
             auto completed_progress = last_progress;
             completed_progress.phase = "complete";
             completed_progress.message = "Project migration completed";
@@ -2615,6 +2855,11 @@ private:
                            bounded_json_integer(persisted->events_log_bytes).integer());
             span.attribute("recode.project.migration.projection_bytes",
                            bounded_json_integer(persisted->projection_bytes).integer());
+            const auto reported_project_bytes =
+                native_image_bytes > std::numeric_limits<std::uint64_t>::max() - persisted->project_bytes
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : persisted->project_bytes + native_image_bytes;
+            span.attribute("recode.project.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer());
             span.result("completed");
             telemetry::log(
                 telemetry::Severity::info, "migration", "Project migration completed",
@@ -2623,6 +2868,7 @@ private:
                            telemetry::Field{"recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer()},
                            telemetry::Field{"recode.migration.events_log_bytes", bounded_json_integer(persisted->events_log_bytes).integer()},
                            telemetry::Field{"recode.migration.projection_bytes", bounded_json_integer(persisted->projection_bytes).integer()},
+                           telemetry::Field{"recode.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer()},
                            telemetry::Field{"recode.migration.result", std::string{"completed"}}});
             const auto status = ProjectRpcService::status(ProjectStatusSnapshot{
                 .open = true, .analyzed = true, .id = project_state_.descriptor.id,
@@ -2642,7 +2888,7 @@ private:
                                                          {"eventsLogBytes", bounded_json_integer(persisted->events_log_bytes)},
                                                          {"projectionBytes", bounded_json_integer(persisted->projection_bytes)},
                                                          {"objectStoreBytes", bounded_json_integer(persisted->object_store_bytes)},
-                                                         {"projectBytes", bounded_json_integer(persisted->project_bytes)}})}});
+                                                         {"projectBytes", bounded_json_integer(reported_project_bytes)}})}});
             outcome.stage = "complete";
             outcome.completed = true;
             return response;

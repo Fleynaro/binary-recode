@@ -1,6 +1,6 @@
 // Module purpose: This module ports the read-only DBHandle MasterTable path from Ghidra's DB framework. It reads
-// logical buffers from the checked LocalBufferFile image, walks long-key B-tree nodes, and decodes each table's
-// persisted schema descriptor and table records so ProgramDB manager state can be interpreted without launching Java.
+// logical buffers from the checked LocalBufferFile image, walks B-tree nodes, and decodes persisted records one row
+// at a time so large ProgramDB tables do not need to be copied into memory before migration can consume them.
 module;
 
 #include <nlohmann/json.hpp>
@@ -52,6 +52,10 @@ struct GzfDatabaseRecord final {
     std::string fields_json;
 };
 
+/// Receives one decoded Ghidra record without retaining the table's completed rows; streaming traversal retains only
+/// bounded buffers on the active B-tree path and validates key ranges to reject cycles and repeated child subtrees.
+using GzfDatabaseRecordHandler = std::function<core::Result<void>(GzfDatabaseRecord)>;
+
 /// Reads the DBHandle MasterTable catalog from an expanded Ghidra LocalBufferFile.
 ///
 /// This initial storage-engine layer supports the long-key interior and variable-record leaf nodes used by
@@ -101,6 +105,29 @@ public:
     /// @return Ordered rows with typed fields decoded according to the persisted DB Schema.
     [[nodiscard]] static core::Result<std::vector<GzfDatabaseRecord>> read_table_records(
         const std::filesystem::path& path, const GzfTableDescriptor& table) {
+        std::vector<GzfDatabaseRecord> result;
+        const auto streamed = for_each_table_record(path, table, [&](GzfDatabaseRecord record) {
+            result.push_back(std::move(record));
+            return core::Result<void>{};
+        });
+        if (!streamed)
+            return std::unexpected(streamed.error());
+        return result;
+    }
+
+    /// Visits a primary table in key order without materializing the table's records in memory.
+    /// @param path Expanded, validated LocalBufferFile database image.
+    /// @param table Primary table descriptor returned by read_table_catalog; secondary indexes are rejected.
+    /// @param accept Synchronous receiver for each decoded row; an error stops the traversal immediately.
+    /// @return Success after exactly the declared row count or a format, corruption, callback, or I/O diagnostic.
+    [[nodiscard]] static core::Result<void> for_each_table_record(
+        const std::filesystem::path& path, const GzfTableDescriptor& table,
+        const GzfDatabaseRecordHandler& accept) {
+        if (!accept)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A GZF table traversal requires a record receiver",
+                "Provide a callback that consumes each decoded source row."));
         if (table.indexed_column != -1)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
@@ -109,7 +136,7 @@ public:
         if (table.root_buffer_id < 0) {
             if (table.record_count != 0U)
                 return std::unexpected(invalid_database("An empty GZF table declares a nonzero record count"));
-            return std::vector<GzfDatabaseRecord>{};
+            return {};
         }
         if (table.key_type != 0U && table.key_type != 1U && table.key_type != 2U && table.key_type != 3U &&
             table.key_type != 4U)
@@ -125,22 +152,20 @@ public:
         if (!input)
             return std::unexpected(io_error("Unable to open the GZF database for table-record traversal"));
         Traversal traversal{input, *metadata};
-        const auto raw_records = traversal.read_table(table.root_buffer_id, table);
-        if (!raw_records)
-            return std::unexpected(raw_records.error());
-        if (raw_records->size() != table.record_count)
-            return std::unexpected(invalid_database("The GZF table record count disagrees with its MasterTable descriptor"));
-
-        std::vector<GzfDatabaseRecord> result;
-        result.reserve(raw_records->size());
-        for (const auto& record : *raw_records) {
+        std::size_t record_count{};
+        const auto streamed = traversal.stream_table(table.root_buffer_id, table, [&](const RawRecord& record) {
             auto fields = decode_record_fields(table, record.bytes);
             if (!fields)
-                return std::unexpected(fields.error());
-            result.push_back(GzfDatabaseRecord{
+                return core::Result<void>{std::unexpected(fields.error())};
+            ++record_count;
+            return accept(GzfDatabaseRecord{
                 record.has_string_key ? record.string_key : std::to_string(record.key), std::move(*fields)});
-        }
-        return result;
+        });
+        if (!streamed)
+            return std::unexpected(streamed.error());
+        if (record_count != table.record_count)
+            return std::unexpected(invalid_database("The GZF table record count disagrees with its MasterTable descriptor"));
+        return {};
     }
 
 private:
@@ -156,8 +181,29 @@ private:
         bool has_string_key{};
     };
 
-    /// Traverses B-tree nodes while retaining a single checked file stream and cycle-detection set.
+    /// Traverses B-tree nodes with bounded block reads and separate cycle protection for catalog and table walks.
     class Traversal final {
+        /// Carries only the ordering key needed to validate adjacent streamed B-tree ranges.
+        struct StreamKey final {
+            /// Numeric LongField or fixed-width primary key, ignored for string keys.
+            std::int64_t numeric{};
+            /// Variable-length StringField key, ignored for numeric keys.
+            std::string text;
+            /// Selects the string comparison rule used by this source table.
+            bool is_string{};
+        };
+
+        /// Summarizes the first and last key emitted by one B-tree subtree.
+        struct StreamRange final {
+            /// First row key, absent only for a malformed empty leaf/subtree.
+            std::optional<StreamKey> first;
+            /// Last row key used to reject overlapping child ranges.
+            std::optional<StreamKey> last;
+        };
+
+        /// Receives one leaf row while its source buffer is still alive.
+        using RawRecordHandler = std::function<core::Result<void>(const RawRecord&)>;
+
     public:
         /// Connects the reader to the file and validated fixed-block layout.
         /// @param input Open database image stream owned by the parent catalog operation.
@@ -178,6 +224,21 @@ private:
         [[nodiscard]] core::Result<std::vector<RawRecord>> read_table(
             std::int32_t root_buffer_id, const GzfTableDescriptor& table) {
             return visit(root_buffer_id, &table);
+        }
+
+        /// Streams one primary table through its B-tree leaves without retaining completed rows.
+        /// @param root_buffer_id Root node ID from the checked table descriptor.
+        /// @param table Persisted schema that selects key and leaf layouts.
+        /// @param accept Synchronous row receiver; callback failure aborts traversal.
+        /// @return Success with key order and subtree ranges verified, or the first traversal/callback diagnostic.
+        [[nodiscard]] core::Result<void> stream_table(
+            std::int32_t root_buffer_id, const GzfTableDescriptor& table, const RawRecordHandler& accept) {
+            const auto range = visit_stream(root_buffer_id, &table, accept);
+            if (!range)
+                return std::unexpected(range.error());
+            if (!range->first || !range->last)
+                return std::unexpected(invalid_database("A nonempty GZF table root emitted no records"));
+            return {};
         }
 
     private:
@@ -201,6 +262,213 @@ private:
             if (!read_at(offset + prefix.size(), data))
                 return std::unexpected(io_error("Unable to read a referenced GZF database buffer"));
             return data;
+        }
+
+        /// Dispatches one checked node and forwards leaf rows immediately to a caller-owned sink.
+        /// @param buffer_id ID of the current node.
+        /// @param table Schema descriptor, or null for the MasterTable's long-key tree.
+        /// @param accept Synchronous consumer that may stop traversal with a structured error.
+        /// @return First/last subtree keys used by parents to verify persisted separator keys.
+        [[nodiscard]] core::Result<StreamRange> visit_stream(
+            std::int32_t buffer_id, const GzfTableDescriptor* table, const RawRecordHandler& accept) {
+            if (!active_stream_nodes_.insert(buffer_id).second)
+                return std::unexpected(invalid_database("The GZF B-tree contains a repeated node or cycle"));
+            // Completed sibling nodes do not need a retained global ID set: ordered child ranges reject aliases,
+            // while this active-path set catches cycles using memory proportional only to B-tree height.
+            const auto visit_node = [&]() -> core::Result<StreamRange> {
+                const auto loaded = read_buffer(buffer_id);
+                if (!loaded)
+                    return std::unexpected(loaded.error());
+                const auto& node = *loaded;
+                if (node.size() < 5U)
+                    return std::unexpected(invalid_database("A GZF B-tree node is shorter than its header"));
+                const auto type = node[0];
+                const auto count_offset = type == 3U || type == 4U ? 2U : 1U;
+                if (count_offset + 4U > node.size())
+                    return std::unexpected(
+                        invalid_database("A GZF B-tree node is shorter than its type-specific header"));
+                const auto count = big_endian(std::span{node}.subspan(count_offset, 4U));
+                if (count > node.size())
+                    return std::unexpected(invalid_database("A GZF B-tree node key count exceeds its buffer"));
+                // Ghidra assigns each node code to a key encoding and leaf/interior layout; the selected schema must agree.
+                if (type == 0U && (table == nullptr || table->key_type == 3U))
+                    return visit_interior_stream(node, static_cast<std::uint32_t>(count), table, accept);
+                if (type == 1U && (table == nullptr || table->key_type == 3U))
+                    return stream_leaf(read_leaf(node, static_cast<std::uint32_t>(count)), accept);
+                if (type == 2U && table != nullptr && table->key_type == 3U)
+                    return stream_leaf(read_fixed_leaf(node, static_cast<std::uint32_t>(count), *table), accept);
+                if (type == 3U && table != nullptr && table->key_type == node[1U])
+                    return visit_variable_key_interior_stream(node, static_cast<std::uint32_t>(count), *table, accept);
+                if (type == 4U && table != nullptr && table->key_type == node[1U])
+                    return stream_leaf(read_variable_key_leaf(node, static_cast<std::uint32_t>(count), *table), accept);
+                if (type == 5U && table != nullptr && fixed_key_width(table->key_type))
+                    return visit_fixed_key_interior_stream(node, static_cast<std::uint32_t>(count), *table, accept);
+                if (type == 6U && table != nullptr && fixed_key_width(table->key_type))
+                    return stream_leaf(read_fixed_key_variable_leaf(node, static_cast<std::uint32_t>(count), *table), accept);
+                if (type == 7U && table != nullptr && fixed_key_width(table->key_type))
+                    return stream_leaf(read_fixed_key_fixed_leaf(node, static_cast<std::uint32_t>(count), *table), accept);
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "The GZF table uses a B-tree node type not supported by the native reader",
+                    "Add the corresponding Ghidra DB NodeMgr layout to the native record reader."));
+            };
+            auto result = visit_node();
+            active_stream_nodes_.erase(buffer_id);
+            return result;
+        }
+
+        /// Delivers one already bounded leaf buffer and retains only its endpoint keys.
+        /// @param rows Decoded source rows from a single LocalBufferFile block.
+        /// @param accept Receiver invoked synchronously while the block-local row payload remains valid.
+        /// @return Endpoint keys or the leaf decoder/callback error.
+        [[nodiscard]] core::Result<StreamRange> stream_leaf(
+            core::Result<std::vector<RawRecord>> rows, const RawRecordHandler& accept) {
+            if (!rows)
+                return std::unexpected(rows.error());
+            StreamRange range;
+            for (const auto& row : *rows) {
+                const auto key = stream_key(row);
+                if (range.last && !key_less(*range.last, key))
+                    return std::unexpected(invalid_database("A GZF B-tree leaf has unordered or repeated keys"));
+                const auto accepted = accept(row);
+                if (!accepted)
+                    return std::unexpected(accepted.error());
+                if (!range.first)
+                    range.first = key;
+                range.last = key;
+            }
+            return range;
+        }
+
+        /// Traverses long-key interior children in persisted order and checks their separator keys.
+        /// @param node Complete logical node bytes.
+        /// @param count Child entry count from the node header.
+        /// @param table Schema descriptor or null for the MasterTable.
+        /// @param accept Row receiver passed down to leaf nodes.
+        /// @return Combined range endpoints, or a malformed separator/child-range error.
+        [[nodiscard]] core::Result<StreamRange> visit_interior_stream(
+            std::span<const unsigned char> node, std::uint32_t count, const GzfTableDescriptor* table,
+            const RawRecordHandler& accept) {
+            constexpr std::size_t base{5U};
+            constexpr std::size_t entry_size{12U};
+            if (count == 0U || count > (node.size() - base) / entry_size)
+                return std::unexpected(invalid_database("A GZF B-tree interior node has an invalid entry count"));
+            StreamRange range;
+            std::optional<std::int64_t> previous_min;
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const auto offset = base + static_cast<std::size_t>(index) * entry_size;
+                const auto child_min = std::bit_cast<std::int64_t>(big_endian(node.subspan(offset, 8U)));
+                const auto child_id = std::bit_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(big_endian(node.subspan(offset + 8U, 4U))));
+                if (previous_min && child_min <= *previous_min)
+                    return std::unexpected(invalid_database("A GZF B-tree interior node has unordered child keys"));
+                previous_min = child_min;
+                const auto child = visit_stream(child_id, table, accept);
+                if (!child)
+                    return std::unexpected(child.error());
+                if (!child->first || !child->last || child->first->is_string || child->first->numeric != child_min ||
+                    (range.last && !key_less(*range.last, *child->first)))
+                    return std::unexpected(invalid_database("A GZF B-tree child range disagrees with its separator key"));
+                if (!range.first)
+                    range.first = child->first;
+                range.last = child->last;
+            }
+            return range;
+        }
+
+        /// Traverses fixed-width-key interior children while validating decoded separator boundaries.
+        /// @param node Complete logical node bytes.
+        /// @param count Child entry count from the node header.
+        /// @param table Persisted descriptor containing the primitive key width.
+        /// @param accept Row receiver passed down to leaf nodes.
+        /// @return Combined key range endpoints or a malformed child-range diagnostic.
+        [[nodiscard]] core::Result<StreamRange> visit_fixed_key_interior_stream(
+            std::span<const unsigned char> node, std::uint32_t count, const GzfTableDescriptor& table,
+            const RawRecordHandler& accept) {
+            constexpr std::size_t base{5U};
+            const auto key_width = *fixed_key_width(table.key_type);
+            const auto entry_width = key_width + sizeof(std::int32_t);
+            if (count == 0U || count > (node.size() - base) / entry_width)
+                return std::unexpected(invalid_database("A GZF fixed-key interior node has an invalid entry count"));
+            StreamRange range;
+            std::optional<std::int64_t> previous_min;
+            for (std::uint32_t index = 0U; index < count; ++index) {
+                const auto offset = base + static_cast<std::size_t>(index) * entry_width;
+                const auto child_min = decode_fixed_key(node.subspan(offset, key_width), table.key_type);
+                const auto child_id = std::bit_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(big_endian(node.subspan(offset + key_width, sizeof(std::int32_t)))));
+                if (previous_min && child_min <= *previous_min)
+                    return std::unexpected(invalid_database("A GZF fixed-key interior node has unordered keys"));
+                previous_min = child_min;
+                const auto child = visit_stream(child_id, &table, accept);
+                if (!child)
+                    return std::unexpected(child.error());
+                if (!child->first || !child->last || child->first->is_string || child->first->numeric != child_min ||
+                    (range.last && !key_less(*range.last, *child->first)))
+                    return std::unexpected(invalid_database("A GZF fixed-key child range disagrees with its separator"));
+                if (!range.first)
+                    range.first = child->first;
+                range.last = child->last;
+            }
+            return range;
+        }
+
+        /// Traverses variable-length StringField child keys without collecting descendant records.
+        /// @param node Complete logical node bytes.
+        /// @param count Child entry count stored after the key-type byte.
+        /// @param table Persisted descriptor whose key type matches the node.
+        /// @param accept Row receiver passed down to leaf nodes.
+        /// @return Combined string-key range or a malformed key/child boundary diagnostic.
+        [[nodiscard]] core::Result<StreamRange> visit_variable_key_interior_stream(
+            std::span<const unsigned char> node, std::uint32_t count, const GzfTableDescriptor& table,
+            const RawRecordHandler& accept) {
+            constexpr std::size_t base{6U};
+            constexpr std::size_t entry_size{8U};
+            if (count == 0U || count > (node.size() - base) / entry_size)
+                return std::unexpected(invalid_database("A GZF variable-key interior node has an invalid entry count"));
+            StreamRange range;
+            std::optional<std::string> previous_key;
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const auto entry = base + static_cast<std::size_t>(index) * entry_size;
+                const auto key_offset = std::bit_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(big_endian(node.subspan(entry, 4U))));
+                const auto child_id = std::bit_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(big_endian(node.subspan(entry + 4U, 4U))));
+                if (key_offset < static_cast<std::int32_t>(base + count * entry_size) ||
+                    static_cast<std::size_t>(key_offset) >= node.size())
+                    return std::unexpected(invalid_database("A GZF variable-key interior offset exceeds its data area"));
+                std::size_t key_cursor = static_cast<std::size_t>(key_offset);
+                const auto key = GzfDatabaseReader::read_string(node, key_cursor);
+                if (!key || (previous_key && *key <= *previous_key))
+                    return std::unexpected(invalid_database("A GZF variable-key interior node has invalid key order"));
+                previous_key = *key;
+                const auto child = visit_stream(child_id, &table, accept);
+                if (!child)
+                    return std::unexpected(child.error());
+                if (!child->first || !child->last || !child->first->is_string ||
+                    child->first->text != *key || (range.last && !key_less(*range.last, *child->first)))
+                    return std::unexpected(invalid_database("A GZF variable-key child range disagrees with its separator"));
+                if (!range.first)
+                    range.first = child->first;
+                range.last = child->last;
+            }
+            return range;
+        }
+
+        /// Converts one raw B-tree key into the compact form retained between streamed child subtrees.
+        /// @param record Source row whose primary key must be summarized.
+        /// @return Numeric or variable-length string key without copying its record payload.
+        [[nodiscard]] static StreamKey stream_key(const RawRecord& record) {
+            return StreamKey{record.key, record.string_key, record.has_string_key};
+        }
+
+        /// Compares two keys from the same Ghidra table according to its persisted primary-key encoding.
+        /// @param left First row key.
+        /// @param right Second row key.
+        /// @return True only when left precedes right in the table's key order.
+        [[nodiscard]] static bool key_less(const StreamKey& left, const StreamKey& right) {
+            return left.is_string == right.is_string &&
+                   (left.is_string ? left.text < right.text : left.numeric < right.numeric);
         }
 
         /// Dispatches a checked node to its supported long-key interior or variable-record leaf decoder.
@@ -587,8 +855,10 @@ private:
         std::ifstream& input_;
         /// Validated fixed-block image layout.
         const GzfBufferFileMetadata& metadata_;
-        /// IDs already seen in this tree, protecting recursion against cycles and shared child nodes.
+        /// IDs materialized by the small MasterTable catalog traversal, protecting it against cyclic or shared nodes.
         std::set<std::int32_t> visited_;
+        /// IDs on the current streaming recursion path; keeping this set path-local bounds it by B-tree height.
+        std::set<std::int32_t> active_stream_nodes_;
     };
 
     /// Returns the serialized key width for Ghidra's fixed-width primitive key Fields.

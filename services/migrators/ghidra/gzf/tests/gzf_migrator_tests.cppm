@@ -98,6 +98,25 @@ TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
                table.field_names.size() == static_cast<std::size_t>(table.field_count) + 1U;
     }));
 
+    // The largest frequently-read table is consumed one decoded row at a time so callers need not retain its full
+    // record set merely to validate the archive or persist its migration entities.
+    const auto instruction_table = std::ranges::find_if(*table_catalog, [](const auto& table) {
+        return table.name == "Instructions" && table.indexed_column == -1;
+    });
+    ASSERT_NE(instruction_table, table_catalog->end());
+    std::uint64_t streamed_instruction_count{};
+    std::size_t largest_streamed_record{};
+    const auto streamed_instructions = gzf::GzfDatabaseReader::for_each_table_record(
+        output.path(), *instruction_table, [&](gzf::GzfDatabaseRecord record) {
+            ++streamed_instruction_count;
+            largest_streamed_record = std::max(largest_streamed_record, record.fields_json.size());
+            return recode::core::Result<void>{};
+        });
+    ASSERT_TRUE(streamed_instructions.has_value())
+        << (streamed_instructions ? "" : streamed_instructions.error().message);
+    EXPECT_EQ(streamed_instruction_count, 11178U);
+    EXPECT_LT(largest_streamed_record, 1024U * 1024U);
+
     // Resolve persisted symbol IDs to function records before comparing the saved count with Ghidra's public API.
     const auto read_primary_table = [&](std::string_view table_name) {
         const auto descriptor = std::ranges::find_if(*table_catalog, [&](const auto& table) {
@@ -330,7 +349,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(program.at("language_id"), "x86:LE:64:default");
 
     ASSERT_FALSE(progress.empty());
-    EXPECT_EQ(progress.back().phase, "complete");
+    // Extractor completion is intermediate; only the migration service may publish the terminal complete phase.
+    EXPECT_EQ(progress.back().phase, "extraction");
     EXPECT_EQ(progress.back().completed_work, progress.back().total_work);
     EXPECT_TRUE(std::ranges::all_of(progress.back().entities, [](const auto& family) {
         return family.complete && family.completed == family.total;
