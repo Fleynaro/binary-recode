@@ -15,6 +15,7 @@ import recode.core.contracts.global_dfg;
 import recode.core.diagnostics;
 import recode.core.flow;
 import recode.core.function;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.pcode;
@@ -34,6 +35,7 @@ using recode::core::FlowInfo;
 using recode::core::FlowKind;
 using recode::core::FunctionKey;
 using recode::core::FunctionSnapshot;
+using recode::core::hypothesis_digest_hex;
 using recode::core::Instruction;
 using recode::core::InstructionKey;
 using recode::core::PcodeOp;
@@ -595,7 +597,7 @@ export namespace recode::services::global_dfg {
 
 /// Encodes one canonical function input independently of the whole-program target and image inventories.
 /// @param input Function identity, in-scope Low P-code, explicit successors, ABI facts, and digest-only body evidence.
-/// @return Deterministic versioned JSON suitable for one-function repository storage.
+/// @return Deterministic, checksummed versioned JSON suitable for one-function repository storage.
 /// @errors Returns invalid_argument when the function identity, body manifest, or encoded size is invalid.
 [[nodiscard]] recode::core::Result<std::string> encode_global_dfg_function_input(
     const recode::core::contracts::GlobalDfgFunctionInput& input) {
@@ -608,7 +610,10 @@ export namespace recode::services::global_dfg {
              !recode::core::contracts::global_dfg_source_body_manifest_is_valid(*input.source_body_manifest)))
             return std::unexpected(invalid_snapshot_error());
 
-        auto encoded = Json{{"schemaVersion", 6U}, {"function", encode_function_input(input)}}.dump();
+        const auto function_record = encode_function_input(input);
+        const auto canonical_function_record = function_record.dump();
+        const auto digest = "global_dfg_function_input_sha256_v1_" + hypothesis_digest_hex(canonical_function_record);
+        auto encoded = Json{{"schemaVersion", 7U}, {"function", function_record}, {"functionDigest", digest}}.dump();
         if (encoded.size() > maximum_function_input_bytes)
             return std::unexpected(invalid_snapshot_error());
         return encoded;
@@ -620,7 +625,8 @@ export namespace recode::services::global_dfg {
 /// Decodes one independently stored function input without constructing a whole-program JSON snapshot.
 /// @param encoded_input Bounded versioned record returned by encode_global_dfg_function_input.
 /// @return Canonical input that can be passed directly to the local graph builder.
-/// @errors Returns invalid_argument for unsupported schemas, malformed Low P-code, or records beyond service limits.
+/// @errors Returns invalid_argument for unsupported schemas, digest mismatch, malformed Low P-code, or records
+///         beyond service limits.
 [[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgFunctionInput>
 decode_global_dfg_function_input(std::string_view encoded_input) {
     using namespace recode::services::global_dfg::snapshot_detail;
@@ -633,7 +639,7 @@ decode_global_dfg_function_input(std::string_view encoded_input) {
             !root.at("function").is_object())
             return std::unexpected(invalid_snapshot_error());
         const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
-        if (schema_version < 1U || schema_version > 6U ||
+        if (schema_version < 1U || schema_version > 7U ||
             !root.at("function").contains("instructions") ||
             !root.at("function").at("instructions").is_array() ||
             root.at("function").at("instructions").empty() ||
@@ -642,6 +648,18 @@ decode_global_dfg_function_input(std::string_view encoded_input) {
             !root.at("function").at("explicitSuccessors").is_array() ||
             root.at("function").at("explicitSuccessors").size() > 1000000U)
             return std::unexpected(invalid_snapshot_error());
+
+        // A repository record's checksum covers the canonical input object, not JSON whitespace or key ordering in
+        // the outer envelope. Older whole-program snapshot schemas remain readable without this per-record checksum.
+        if (schema_version >= 7U) {
+            if (!root.contains("functionDigest") || !root.at("functionDigest").is_string())
+                return std::unexpected(invalid_snapshot_error());
+            const auto canonical_function_record = root.at("function").dump();
+            const auto expected_digest =
+                "global_dfg_function_input_sha256_v1_" + hypothesis_digest_hex(canonical_function_record);
+            if (root.at("functionDigest").get<std::string>() != expected_digest)
+                return std::unexpected(invalid_snapshot_error());
+        }
 
         auto input = decode_function_input(root.at("function"), schema_version);
         if (schema_version < 4U && std::ranges::any_of(

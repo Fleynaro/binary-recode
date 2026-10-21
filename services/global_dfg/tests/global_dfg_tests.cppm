@@ -217,7 +217,9 @@ TEST(GlobalDfgSnapshot, EncodesIndependentFunctionBodyRecords) {
 
     const auto encoded = encode_global_dfg_function_input(input);
     ASSERT_TRUE(encoded) << (encoded ? std::string{} : encoded.error().message);
-    EXPECT_NE(encoded->find("\"schemaVersion\":6"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schemaVersion\":7"), std::string::npos);
+    EXPECT_NE(encoded->find("\"functionDigest\":\"global_dfg_function_input_sha256_v1_"), std::string::npos)
+        << "The repository must detect truncated or modified canonical input records before graph rebuilding.";
     EXPECT_EQ(encoded->find("\"bytes\":"), std::string::npos)
         << "Independent records retain digest-only provenance, never the decoder's raw instruction bytes.";
 
@@ -246,6 +248,14 @@ TEST(GlobalDfgSnapshot, EncodesIndependentFunctionBodyRecords) {
     malformed.replace(function_marker, std::string_view{"\"function\":"}.size(), "\"function\":null");
     EXPECT_FALSE(decode_global_dfg_function_input(malformed))
         << "A function record with no canonical input object must fail closed.";
+
+    auto checksum_mismatch = *encoded;
+    const auto digest_marker = checksum_mismatch.find("\"functionDigest\":\"");
+    ASSERT_NE(digest_marker, std::string::npos);
+    const auto digest_character = digest_marker + std::string_view{"\"functionDigest\":\""}.size();
+    checksum_mismatch[digest_character] = checksum_mismatch[digest_character] == 'a' ? 'b' : 'a';
+    EXPECT_FALSE(decode_global_dfg_function_input(checksum_mismatch))
+        << "A record with a changed checksum must not be used as a valid graph-body source.";
 
     auto malformed_input = *decoded;
     ASSERT_TRUE(malformed_input.source_body_manifest);

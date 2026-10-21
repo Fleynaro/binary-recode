@@ -51,8 +51,8 @@ or by whole-program consumers.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
 - [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
  portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers. It
- also exposes canonical per-function input encode/decode helpers so a future body repository can reload one body
- without parsing a whole-program snapshot.
+  also exposes checksummed, canonical per-function input encode/decode helpers so a future body repository can
+  reload one body without parsing a whole-program snapshot.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.

@@ -651,10 +651,11 @@ entry points are [`save_portable_snapshot`](src/global_dfg_service.cppm#L858) an
 [`global_dfg_snapshot_codec.cppm`](src/global_dfg_snapshot_codec.cppm).
 
 The same codec module exposes `encode_global_dfg_function_input` and `decode_global_dfg_function_input` for one
-revision-qualified Low P-code input. These records preserve canonical function-local source facts and digest-only
-instruction-byte provenance, but intentionally contain no call-target overlay or program image inventory. They are
-the serialization primitive for per-function repository reload; whole-program graph-body eviction is still a
-separate service capability.
+revision-qualified Low P-code input. Schema-v7 records preserve canonical function-local source facts and
+digest-only instruction-byte provenance, and checksum the canonical input object before it can be used for rebuild.
+They intentionally contain no call-target overlay or program image inventory. These records are the serialization
+primitive for per-function repository reload; whole-program graph-body eviction is still a separate service
+capability.
 
 ### Telemetry
 
