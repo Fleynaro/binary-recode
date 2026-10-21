@@ -2451,6 +2451,189 @@ TEST(GlobalDfgServiceBodyResidency, MemoryEffectCalleeReloadRunsOutsideServiceLo
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies a multi-target memory query releases the service lock for every candidate body, including later targets.
+/// The first candidate reload proceeds; a barrier on the second proves the loop does not regress to loading a body
+/// while the query snapshot lock is held, and publication during that wait must invalidate the combined result.
+TEST(GlobalDfgServiceBodyResidency, MultiTargetMemoryEffectReloadRunsOutsideServiceLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-multi-memory-effect-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x82040U;
+    constexpr std::uint64_t first_target_entry = 0x82050U;
+    constexpr std::uint64_t second_target_entry = 0x82060U;
+    constexpr std::uint64_t unrelated_entry = 0x82070U;
+    constexpr std::uint64_t memory_address = 0x6340U;
+    const auto call_flow = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, first_target_entry},
+                                    std::nullopt, true, false};
+    /// Builds one candidate body that writes a distinct memory value and returns a distinct RAX constant.
+    /// @param name Stable function name used for the candidate identity and instruction ownership.
+    /// @param entry Entry address that anchors the candidate function graph.
+    /// @param value Constant written to the shared memory location and returned in RAX.
+    /// @return Candidate function input whose memory and return effects can be attributed independently.
+    const auto make_writer = [&](std::string name, std::uint64_t entry, std::uint32_t value) {
+        const auto return_register = storage("register", 0U, 8U);
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::store, std::nullopt,
+                                                 {storage("const", 1U), storage("const", memory_address, 8U),
+                                                  storage("const", value, 4U)}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::copy, return_register, {storage("const", value, 8U)})),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {return_register}),
+                                       return_flow())});
+    };
+    const auto first_target = make_writer("multi_memory_effect_alpha", first_target_entry, 0x1234U);
+    const auto second_target = make_writer("multi_memory_effect_beta", second_target_entry, 0x5678U);
+    const auto caller_name = std::string{"multi_memory_effect_caller"};
+    const auto load_output = storage("unique", 0x60U, 4U);
+    const auto caller = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", first_target_entry, 8U)}), call_flow),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U, 8U),
+                                              storage("const", memory_address, 8U)}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    // Drop both builder handles so target bodies can only be read back from the durable body repository.
+    {
+        const auto built_first = service.build_function(first_target);
+        ASSERT_TRUE(built_first) << (built_first ? std::string{} : built_first.error().message);
+    }
+    {
+        const auto built_second = service.build_function(second_target);
+        ASSERT_TRUE(built_second) << (built_second ? std::string{} : built_second.error().message);
+    }
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto load = std::ranges::find_if((*caller_graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load &&
+               candidate.low_pcode.output == std::optional<StorageLocation>{load_output};
+    });
+    ASSERT_NE(load, (*caller_graph)->operations.end());
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto call_site = call->id;
+    ASSERT_TRUE(service.update_call_targets(call_site,
+                                            {first_target.function.key, second_target.function.key}, false));
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U)
+        << "The setup must not pre-load either candidate through a query or target update.";
+
+    const auto publication_input = function_input(
+        "multi_memory_effect_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("multi_memory_effect_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x68U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_read_after(1U);
+    const auto propagated_context = telemetry::capture_context();
+    auto blocked_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_value_at(
+            caller.function.key,
+            GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, (*caller_graph)->graph_version},
+            GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    });
+    const bool second_candidate_read_reached_barrier =
+        blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!second_candidate_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(blocked_query.get());
+        FAIL() << "The second cold candidate body did not reach the controlled storage barrier.";
+        return;
+    }
+
+    const auto read_identities_at_barrier = blocking_store->read_function_identities();
+    const bool first_candidate_loaded_first = read_identities_at_barrier.size() >= 2U &&
+        read_identities_at_barrier[0U].find("multi_memory_effect_alpha") != std::string::npos;
+    const bool barrier_covers_second_candidate = read_identities_at_barrier.size() >= 2U &&
+        read_identities_at_barrier[1U].find("multi_memory_effect_beta") != std::string::npos;
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_result = blocked_query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_GE(read_identities_at_barrier.size(), 2U);
+    EXPECT_TRUE(first_candidate_loaded_first)
+        << "The first candidate body must complete its reload before the second candidate reaches the barrier.";
+    EXPECT_TRUE(barrier_covers_second_candidate)
+        << "The test barrier must cover the later target after the first candidate completed its reload.";
+    EXPECT_TRUE(publication_finished_before_release)
+        << "A later candidate's cold memory-effect body read must not retain the service publication lock.";
+    ASSERT_FALSE(stale_result);
+    EXPECT_EQ(stale_result.error().code, DiagnosticCode::conflict)
+        << "The service must reject candidate effects gathered across different target snapshots.";
+
+    const auto stable_result = service.resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, (*caller_graph)->graph_version},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    ASSERT_TRUE(stable_result) << (stable_result ? std::string{} : stable_result.error().message);
+    ASSERT_FALSE(stable_result->has_unresolved_remainder) << stable_result->incomplete_reason;
+    for (const auto& target : {first_target, second_target}) {
+        EXPECT_TRUE(std::ranges::any_of(stable_result->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind != GlobalDfgValueKind::unknown &&
+                   std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& node) {
+                       return node.function == target.function.key;
+                   });
+        })) << "Each exhaustive candidate must retain its own STORE provenance.";
+    }
+    EXPECT_TRUE(std::ranges::any_of(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.guard.find("multi_memory_effect_alpha") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(stable_result->alternatives, [](const auto& alternative) {
+        return alternative.guard.find("multi_memory_effect_beta") != std::string::npos;
+    }));
+
+    // The same cold candidates must also remain independently attributable when queried through their return port.
+    const auto return_result = service.resolve_call_output(
+        call_site, GlobalDfgLocation{storage("register", 0U, 8U), false, {}});
+    ASSERT_TRUE(return_result) << (return_result ? std::string{} : return_result.error().message);
+    ASSERT_FALSE(return_result->has_unresolved_remainder) << return_result->incomplete_reason;
+    for (const auto& target : {first_target, second_target}) {
+        EXPECT_TRUE(std::ranges::any_of(return_result->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+                   alternative.value.function == target.function.key &&
+                   alternative.guard.find(target.function.key.entity.value()) != std::string::npos;
+        })) << "Each call-output alternative must retain the exact candidate return value and target guard.";
+    }
+    EXPECT_TRUE(std::ranges::all_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every candidate body acquired by this test must report a released service query lock.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies a tail-call input can expand through a cold incoming caller without holding the service snapshot lock.
 /// A blocked caller-body reload must allow unrelated publication to finish, then reject the stale query epoch.
 TEST(GlobalDfgServiceBodyResidency, TailInputCallerReloadRunsOutsideServiceLock) {

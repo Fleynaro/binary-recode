@@ -77,9 +77,11 @@ resolution. If publication changes the target epoch during a body read, these pu
 instead of mixing snapshots. Public tail-stack `resolve_call_input` also reloads cold incoming caller bodies outside
 the lock and returns a conflict on epoch change. The grounded recursive-return SCC solver uses the same handoff for
 each bounded proof member and retains the returned handle only while inspecting that member. The iterative return-
-relay fallback also keeps the active lock handoff when it enters the general leaf resolver. Some summary paths entered
-without an active public-query lock and some multi-target/effect paths still need separate review. Contextual-access
-search now acquires its root before taking the query lock and reloads each reverse-indexed caller through the same
+relay fallback also keeps the active lock handoff when it enters the general leaf resolver. A zero-cache regression
+now blocks the second candidate in a multi-target memory-effect query, checks distinct guarded RAX return values, and
+proves each candidate reload releases the active snapshot lock; other summary paths entered without an active
+public-query lock and other multi-target/effect routes still need separate review. Contextual-access search now
+acquires its root before taking the query lock and reloads each reverse-indexed caller through the same
 exact-revision handoff; publication during either wait rejects the old query epoch. Positive reverse-summary cache
 seeding uses the body-free function identity and revision catalog instead of reloading every caller in the closure;
 zero-cache regressions verify unrelated caller bodies stay cold. Discriminator analysis now forwards the same handoff
