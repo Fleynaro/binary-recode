@@ -15618,16 +15618,19 @@ private:
                     break;
                 if (distance > policy.maximum_call_depth)
                     continue;
-                const auto graph = functions_.find(key);
-                if (graph == functions_.end())
+                // The positive reverse closure contains callers whose bodies were never needed to prove the input.
+                // Seed their reusable May rows from body-free identity/revision metadata instead of materializing
+                // those unrelated graphs while the slice still holds its service query lock.
+                const auto metadata = functions_.metadata_for(key);
+                if (!metadata)
                     continue;
                 GlobalDfgInputSummaryResult positive;
                 positive.state = GlobalDfgProofState::may;
-                positive.graph_version = graph->second->graph_version;
+                positive.graph_version = metadata->graph_version;
                 positive.target_snapshot_version = target_snapshot_version_;
                 positive.exit_policy = policy.exit_policy;
                 positive_cache->try_emplace(
-                    effective_input_cache_key(graph->second->function, storage, policy,
+                    effective_input_cache_key(metadata->function, storage, policy,
                                               target_snapshot_version_),
                     std::move(positive));
             }

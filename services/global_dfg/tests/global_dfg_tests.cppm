@@ -92,6 +92,13 @@ public:
         return read_attempt_count_.load(std::memory_order_relaxed);
     }
 
+    /// Returns stable function identities for body-store reads observed by this wrapper.
+    /// @return Snapshot of the function identities associated with all known read locators.
+    [[nodiscard]] std::vector<std::string> read_function_identities() const {
+        std::lock_guard lock{mutex_};
+        return read_function_identities_;
+    }
+
     /// Preserves immutable record writes by forwarding them to the real backing store.
     /// @param locator Opaque stable body-record identity supplied by Global DFG.
     /// @param encoded_record Checksummed canonical function input to persist.
@@ -99,6 +106,16 @@ public:
     [[nodiscard]] Result<void> write_function_body_record(
         std::string_view locator, std::string_view encoded_record) override {
         write_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
+        // Resolve durable locators to catalog identities so residency tests can attribute reads without depending
+        // on the store's opaque filename format or exposing function names through production telemetry.
+        const auto decoded = decode_global_dfg_function_input(encoded_record);
+        if (decoded) {
+            const auto& key = decoded->function.key;
+            const auto identity = key.entity.value() + "@" + key.entry.space.name() + ":" +
+                                  std::to_string(key.entry.offset);
+            std::lock_guard lock{mutex_};
+            function_identity_by_locator_.insert_or_assign(std::string{locator}, identity);
+        }
         return backing_store_->write_function_body_record(locator, encoded_record);
     }
 
@@ -109,6 +126,9 @@ public:
         read_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
         {
             std::unique_lock lock{mutex_};
+            const auto identity = function_identity_by_locator_.find(std::string{locator});
+            if (identity != function_identity_by_locator_.end())
+                read_function_identities_.push_back(identity->second);
             if (reads_before_block_) {
                 if (*reads_before_block_ > 0U) {
                     --*reads_before_block_;
@@ -148,6 +168,10 @@ private:
     std::atomic<std::size_t> write_attempt_count_{};
     /// Counts read requests so body-free queries can be distinguished from fast cache/store reloads.
     mutable std::atomic<std::size_t> read_attempt_count_{};
+    /// Maps opaque immutable record locators to function identities learned while forwarding valid publications.
+    std::map<std::string, std::string, std::less<>> function_identity_by_locator_;
+    /// Records body identities whose durable records were actually requested, for precise residency assertions.
+    mutable std::vector<std::string> read_function_identities_;
 };
 
 /// Verifies immutable function-body artifacts survive store recreation and reject path traversal or locator reuse.
@@ -1107,6 +1131,120 @@ TEST(GlobalDfgServiceBodyResidency, ReturnRelayLeafReloadDoesNotHoldQueryLock) {
             return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
         });
     })) << "Both relay-chain body reads must report that the service snapshot lock was released.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies positive reverse-summary caching does not materialize unrelated caller bodies while a slice is locked.
+/// The queried target consumes the incoming register, while an additional caller exists only in the body-free reverse
+/// call index; caching that caller's May summary needs its identity and revision, never its local graph body.
+TEST(GlobalDfgServiceBodyResidency, SlicePositiveSummaryCacheSeedingUsesBodyFreeCallerFacts) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-summary-cache-body-free-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto counting_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = counting_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t consumer_entry = 0x822c0U;
+    constexpr std::uint64_t queried_caller_entry = 0x822d0U;
+    constexpr std::uint64_t unrelated_caller_entry = 0x822e0U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto consumer_entry_value = storage("unique", 0x40U, 8U);
+    const FlowInfo consumer_call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, consumer_entry},
+                                      std::nullopt, true, false};
+
+    const auto consumer_input = function_input(
+        "summary_cache_input_consumer", "ram", consumer_entry,
+        {one_operation_instruction("summary_cache_input_consumer", "ram", consumer_entry,
+                                   operation(PcodeOpcode::copy, consumer_entry_value, {rcx})),
+         one_operation_instruction("summary_cache_input_consumer", "ram", consumer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    {
+        const auto built = service.build_function(consumer_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    const auto queried_caller_input = function_input(
+        "summary_cache_queried_caller", "ram", queried_caller_entry,
+        {one_operation_instruction("summary_cache_queried_caller", "ram", queried_caller_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x55U, 8U)})),
+         one_operation_instruction("summary_cache_queried_caller", "ram", queried_caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", consumer_entry, 8U)}),
+                                   consumer_call_flow),
+         one_operation_instruction("summary_cache_queried_caller", "ram", queried_caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    GlobalDfgId caller_register_definition{};
+    {
+        const auto built = service.build_function(queried_caller_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        const auto definition = std::ranges::find_if((*built)->operations, [](const auto& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::copy && candidate.low_pcode.output.has_value();
+        });
+        ASSERT_NE(definition, (*built)->operations.end());
+        ASSERT_TRUE(definition->output);
+        caller_register_definition = *definition->output;
+    }
+
+    const auto unrelated_caller_input = function_input(
+        "summary_cache_unrelated_caller", "ram", unrelated_caller_entry,
+        {one_operation_instruction("summary_cache_unrelated_caller", "ram", unrelated_caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", consumer_entry, 8U)}),
+                                   consumer_call_flow),
+         one_operation_instruction("summary_cache_unrelated_caller", "ram", unrelated_caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    {
+        const auto built = service.build_function(unrelated_caller_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+    ASSERT_EQ(counting_store->read_attempt_count(), 0U);
+
+    const auto slice = service.forward_slice(
+        GlobalDfgSliceOrigin{queried_caller_input.function.key, caller_register_definition, false});
+    EXPECT_FALSE(slice.incomplete) << slice.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(slice.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == consumer_input.function.key && node.is_operation;
+    })) << "The caller's register definition should still reach the target's local input consumer.";
+    const auto function_identity = [](const FunctionKey& key) {
+        return key.entity.value() + "@" + key.entry.space.name() + ":" + std::to_string(key.entry.offset);
+    };
+    const auto read_identities = counting_store->read_function_identities();
+    EXPECT_GT(read_identities.size(), 0U)
+        << "The zero-cache slice should reconstruct at least its root or selected callee graph.";
+    EXPECT_EQ(read_identities.size(), counting_store->read_attempt_count())
+        << "The test store must resolve every observed opaque locator to its owning function.";
+    EXPECT_FALSE(std::ranges::contains(read_identities, function_identity(unrelated_caller_input.function.key)))
+        << "Reverse-summary cache seeding must use body-free identity and revision facts for the unrelated caller.";
+    EXPECT_TRUE(std::ranges::all_of(read_identities, [&](const std::string& identity) {
+        return identity == function_identity(queried_caller_input.function.key) ||
+               identity == function_identity(consumer_input.function.key);
+    })) << "A zero-cache slice may reload its root and selected callee, but no caller discovered only by reverse "
+           "catalog reachability.";
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    })) << "The cold slice should expose its graph-body reload spans.";
+    EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "The two selected slice bodies must reload outside the service snapshot lock.";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);

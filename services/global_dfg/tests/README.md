@@ -124,6 +124,11 @@ revision is returned afterward.
   leaf, lets relay recognition load and release that leaf once, then blocks the general fallback's second leaf read.
   Unrelated publication must finish before release, and the changed query epoch must yield a typed conflict with both
   reload spans marked as lock-released.
+- `GlobalDfgServiceBodyResidency.SlicePositiveSummaryCacheSeedingUsesBodyFreeCallerFacts` places two callers in the
+  target's reverse call closure, then slices through only one caller under a zero-byte graph cache. The body-store
+  wrapper maps opaque locators back to function identities and proves positive summary cache seeding does not reload
+  the unrelated caller just to obtain its key and graph revision; every selected body reload must still report that
+  the service lock is released.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing
