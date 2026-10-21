@@ -4429,9 +4429,10 @@ TEST(ClassRecoveryStress, GlobalSlotWriterAlternativesRemainMayAndSeparate) {
 }
 
 /// Verifies absolute global/TLS storage shares only its address-space-qualified view while stack frames remain
-/// activation-local and dynamic realignment stays unresolved. It also checks the public origin query, durable schema
-/// migration, and rejection of malformed origin coordinates; the repeated shapes ensure address roots, rather than
-/// source labels, control each positive identity and negative merge assertion.
+/// activation-local and dynamic realignment stays unresolved. TLS template coordinates must not prove that two
+/// distinct observations share one runtime thread instance. The test also checks the public origin query, durable
+/// schema migration, and rejection of malformed origin coordinates; repeated shapes ensure address roots, rather
+/// than source labels, control each positive identity and negative merge assertion.
 TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t global_base = 0xB00000U;
@@ -4536,6 +4537,25 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     ASSERT_NE(stack_read, nullptr);
     ASSERT_NE(realigned_stack_read, nullptr);
     ASSERT_NE(tls_call_read, nullptr);
+
+    const auto tls_read_index = static_cast<std::uint32_t>(tls_read - model.fields.data());
+    const auto tls_write_index = static_cast<std::uint32_t>(tls_write - model.fields.data());
+    const auto tls_alias = semantic_service->query_memory_alias(model, tls_read_index, tls_write_index);
+    ASSERT_TRUE(tls_alias) << (tls_alias ? std::string{} : tls_alias.error().message);
+    EXPECT_EQ(tls_alias->kind, SemanticMemoryAliasKind::may_alias)
+        << "Equal TLS-template coordinates can name different per-thread instances without a thread binding.";
+    EXPECT_FALSE(tls_alias->overlap_bits)
+        << "The template-relative overlap is only possible until both observations are tied to one thread.";
+    EXPECT_FALSE(tls_alias->complete);
+    EXPECT_EQ(tls_alias->reason, "tls_runtime_instance_identity_unknown");
+
+    const auto global_read_index = static_cast<std::uint32_t>(global_read - model.fields.data());
+    const auto global_write_index = static_cast<std::uint32_t>(global_write - model.fields.data());
+    const auto global_alias = semantic_service->query_memory_alias(model, global_read_index, global_write_index);
+    ASSERT_TRUE(global_alias) << (global_alias ? std::string{} : global_alias.error().message);
+    EXPECT_EQ(global_alias->kind, SemanticMemoryAliasKind::must_overlap)
+        << "Process-global addresses remain process-wide; only TLS needs an unknown thread-instance qualifier.";
+    EXPECT_TRUE(global_alias->complete);
 
     const auto memory_overlay = semantic_service->create_memory_region_overlay(
         model, *global_dfg, "static-tls-stack-origin-session");

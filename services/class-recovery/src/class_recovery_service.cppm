@@ -15016,7 +15016,8 @@ public:
         return result;
     }
 
-    /// Compares two observed memory ranges using only coordinates proven by their object views.
+    /// Compares two observed memory ranges using only coordinates proven by their object views. A TLS template
+    /// coordinate is not treated as one runtime instance unless a same-thread execution binding exists.
     /// @param model Immutable semantic generation that owns the field and region handles.
     /// @param left_field_index First physical memory access in the field table.
     /// @param right_field_index Second physical memory access in the field table.
@@ -15138,6 +15139,10 @@ public:
 
         const auto field_strength = static_cast<SemanticEvidenceStrength>(std::max(
             std::to_underlying(left.strength), std::to_underlying(right.strength)));
+        const bool distinct_tls_observations = left_field_index != right_field_index &&
+            left_group.origin && right_group.origin &&
+            left_group.origin->kind == SemanticObjectOriginKind::thread_local_storage &&
+            right_group.origin->kind == SemanticObjectOriginKind::thread_local_storage;
         bool exact_coordinates{};
         bool symbolic_address{};
         if (left.owner_group == right.owner_group) {
@@ -15237,6 +15242,15 @@ public:
             }
             result.reason = "field_owner_route_is_not_must";
         }
+        if (distinct_tls_observations && exact_coordinates &&
+            (result.kind == SemanticMemoryAliasKind::must_alias ||
+             result.kind == SemanticMemoryAliasKind::must_overlap)) {
+            // TLS coordinates identify one template slot, but this query has no runtime thread token to prove that
+            // two distinct observations refer to the same per-thread instance.
+            result.kind = SemanticMemoryAliasKind::may_alias;
+            result.overlap_bits.reset();
+            result.reason = "tls_runtime_instance_identity_unknown";
+        }
         const bool recursive_stack_activation_pair =
             left_group.stack_activation_ambiguous && right_group.stack_activation_ambiguous &&
             left_group.origin && right_group.origin &&
@@ -15255,7 +15269,8 @@ public:
         }
         result.complete = exact_coordinates && !symbolic_address && !left_group.incomplete &&
                           !right_group.incomplete && field_strength == SemanticEvidenceStrength::must &&
-                          !recursive_stack_activation_pair;
+                          !recursive_stack_activation_pair &&
+                          (!distinct_tls_observations || result.kind == SemanticMemoryAliasKind::no_alias);
         span.attribute("class_recovery.memory_alias_kind", static_cast<std::int64_t>(std::to_underlying(result.kind)));
         span.attribute("class_recovery.memory_alias_complete", result.complete);
         span.attribute("class_recovery.memory_alias_same_owner", left.owner_group == right.owner_group);
