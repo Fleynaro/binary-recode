@@ -2718,7 +2718,8 @@ TEST(ClassRecoveryMutationTest, LargeFunctionCancellationIsPolledInsideValueUseS
     ASSERT_TRUE(baseline_encoding) << baseline_encoding.error().message;
 
     constexpr std::uint64_t cancellation_poll_interval = 256U;
-    const auto identity_scan_records = 2U * static_cast<std::uint64_t>((*graph)->operations.size()) +
+    // Each operation identity is now built once and its occurrence row is reused by defining values.
+    const auto identity_scan_records = static_cast<std::uint64_t>((*graph)->operations.size()) +
                                       static_cast<std::uint64_t>((*graph)->values.size());
     const auto identity_scan_polls = identity_scan_records / cancellation_poll_interval;
     // The fixed checkpoints precede discovery, follow inventory, begin identity scanning, enter dispatch

@@ -64,10 +64,13 @@ Whole-program builds enumerate revision-pinned metadata pages, acquire each sour
 Global DFG lease, and hand later stages a detached projection of the operation, value, memory, call, CFG, guard, and
 ABI facts they consume. The source body lease ends immediately after the projection is built, so `FunctionWork` no
 longer pins the full service-owned graph. The `class_recovery.compact_graph_handoff` span records aggregate counts.
-FunctionWork's operation/value occurrence and durable-anchor indexes use contiguous slots keyed by the Global DFG's
-one-based local IDs instead of one ordered-tree node per fact. The `class_recovery.build_durable_identity_index` span
-reports `class_recovery.identity_dense_index_slot_bytes` as a slot-only estimate; it excludes string payloads and
-allocator metadata.
+FunctionWork's operation/value occurrence indexes use contiguous slots keyed by the Global DFG's one-based local IDs
+instead of one ordered-tree node per fact. Operation identities are materialized once into the model's append-order
+node index; values that name a defining operation resolve its stable anchor and stability directly through the
+occurrence handle. The `class_recovery.build_durable_identity_index` span reports
+`class_recovery.identity_dense_index_slot_bytes` as a slot-only estimate; it excludes model-owned identity strings
+and allocator metadata. No duplicate anchor/stability tables are retained in `FunctionWork`, and value-anchor strings
+are not copied into an unused side table.
 This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
 also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
 reload work outside the service publication lock.

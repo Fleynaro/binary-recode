@@ -239,12 +239,6 @@ struct FunctionWork final {
     DenseGlobalDfgIdMap<std::uint32_t> value_occurrences;
     /// Map from each local P-code operation to its compact model occurrence.
     DenseGlobalDfgIdMap<std::uint32_t> operation_occurrences;
-    /// Durable operation digests used by SSA values and CFG edges without copying operation records.
-    DenseGlobalDfgIdMap<std::string> operation_anchors;
-    /// Stability quality paired with each operation digest for derived SSA identity summaries.
-    DenseGlobalDfgIdMap<SemanticIdentityStability> operation_identity_stability;
-    /// Durable SSA value digests used by cross-node provenance links.
-    DenseGlobalDfgIdMap<std::string> value_anchors;
     /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
     /// Map from each function-local memory access to its corresponding field row, when recovered.
@@ -3824,32 +3818,34 @@ struct DurableNodeIdentityMaterial final {
 /// @param function_anchor Durable identity of the owning function.
 /// @param graph Local graph containing the value and its nonrecursive defining coordinates.
 /// @param value SSA value whose stable definition role is being encoded.
-/// @param operation_anchors Previously derived operation anchors keyed by current graph-local operation ID.
-/// @param operation_stability Stability quality associated with each defining operation anchor.
+/// @param node_index_by_occurrence Operation identities appended before this value and aligned with occurrence IDs.
+/// @param operation_occurrences Dense graph-local map from an operation ID to its model occurrence index.
 /// @param source_manifest Validated module mappings used to normalize PHI block coordinates.
 /// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
 /// @return Stable value digest, compact node descriptor, and identity stability classification.
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_value_identity(
     std::string_view function_anchor, const GlobalDfgLocalGraph& graph, const GlobalDfgValue& value,
-    const DenseGlobalDfgIdMap<std::string>& operation_anchors,
-    const DenseGlobalDfgIdMap<SemanticIdentityStability>& operation_stability,
+    const std::vector<SemanticNodeIndexEntry>& node_index_by_occurrence,
+    const DenseGlobalDfgIdMap<std::uint32_t>& operation_occurrences,
     const SemanticProgramSourceManifest& source_manifest,
     const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
     std::string node_material{"value"};
     append_integer(node_material, std::to_underlying(value.kind));
     if (value.defining_operation) {
-        const auto operation = operation_anchors.find(*value.defining_operation);
-        if (operation != operation_anchors.end()) {
-            append_component(node_material, "defined-by-operation");
-            append_component(node_material, operation->second);
-            append_graph_storage(node_material, value.storage, unique_slots);
-            if (value.call_site)
-                append_component(node_material, "call-effect");
-            auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
-            const auto stability = operation_stability.find(*value.defining_operation);
-            return {std::move(identity),
-                    stability == operation_stability.end() ? SemanticIdentityStability::local_fallback
-                                                           : stability->second};
+        const auto operation = operation_occurrences.find(*value.defining_operation);
+        if (operation != operation_occurrences.end() && operation->second < node_index_by_occurrence.size()) {
+            const auto& defining_identity = node_index_by_occurrence[operation->second];
+            // Occurrence rows and node-index rows are appended together before the final deterministic sort.
+            if (defining_identity.kind == SemanticNodeKind::operation &&
+                defining_identity.local_id == *value.defining_operation) {
+                append_component(node_material, "defined-by-operation");
+                append_component(node_material, defining_identity.stable_anchor);
+                append_graph_storage(node_material, value.storage, unique_slots);
+                if (value.call_site)
+                    append_component(node_material, "call-effect");
+                auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+                return {std::move(identity), defining_identity.stability};
+            }
         }
     }
 
@@ -7128,10 +7124,7 @@ public:
             FunctionWork item;
             item.graph = make_function_work_graph_projection(graph);
             if (!item.value_occurrences.reset(graph.values.size()) ||
-                !item.operation_occurrences.reset(graph.operations.size()) ||
-                !item.operation_anchors.reset(graph.operations.size()) ||
-                !item.operation_identity_stability.reset(graph.operations.size()) ||
-                !item.value_anchors.reset(graph.values.size())) {
+                !item.operation_occurrences.reset(graph.operations.size())) {
                 const auto error = Error::make(
                     DiagnosticCode::resource_unavailable,
                     "Function graph IDs exceed the supported dense semantic-index range",
@@ -7433,7 +7426,7 @@ public:
             function_manifest.memory_big_endian = graph.memory_big_endian;
             model->functions.push_back(std::move(function_manifest));
 
-            // Operation anchors are derived first because output values, call effects, and CFG edges refer to them.
+            // Operation identities are indexed before values because SSA outputs refer back to their defining operation.
             const auto& unique_slots = item.unique_storage_slots;
             for (const auto& operation : graph.operations) {
                 ++identity_scan_work_items;
@@ -7457,29 +7450,9 @@ public:
                                               "build_operation_identity", error);
                     return std::unexpected(error);
                 }
+                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 // Builder IDs are contiguous and one-based; reject malformed/custom graph identities instead of
                 // silently losing the durable mapping that later cross-function evidence depends on.
-                const bool anchor_inserted = item.operation_anchors.emplace(
-                    operation.id, std::move(identity.anchor)).second;
-                const bool stability_inserted = item.operation_identity_stability.emplace(
-                    operation.id, stability).second;
-                if (!anchor_inserted || !stability_inserted) {
-                    const auto error = Error::make(
-                        DiagnosticCode::invalid_argument,
-                        "Function graph contains a duplicate or non-dense operation ID",
-                        "Rebuild the local graph with the canonical Global DFG operation-ID allocator.");
-                    identity_span.fail(error, "invalid_dense_operation_id");
-                    span.fail(error, "invalid_dense_operation_id");
-                    return std::unexpected(error);
-                }
-            }
-            for (const auto& operation : graph.operations) {
-                ++identity_scan_work_items;
-                if (identity_scan_work_items % identity_scan_cancellation_interval == 0U) {
-                    if (const auto error = identity_scan_cancelled())
-                        return std::unexpected(*error);
-                }
-                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 if (!item.operation_occurrences.emplace(operation.id, occurrence).second) {
                     const auto error = Error::make(
                         DiagnosticCode::invalid_argument,
@@ -7491,8 +7464,6 @@ public:
                 }
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::operation, operation.id});
-                auto [identity, stability] = make_operation_identity(
-                    item.function_anchor, graph, operation, canonical_source_manifest, unique_slots);
                 model->node_index.push_back(SemanticNodeIndexEntry{
                     item.function_index, SemanticNodeKind::operation, operation.id, occurrence,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
@@ -7518,8 +7489,8 @@ public:
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::value, value.id});
                 auto [identity, stability] = make_value_identity(
-                    item.function_anchor, graph, value, item.operation_anchors,
-                    item.operation_identity_stability, canonical_source_manifest, unique_slots);
+                    item.function_anchor, graph, value, model->node_index, item.operation_occurrences,
+                    canonical_source_manifest, unique_slots);
                 const auto [existing, inserted] = canonical_identity_by_node_anchor.emplace(
                     identity.anchor, identity.collision_material);
                 if (!inserted) {
@@ -7532,15 +7503,6 @@ public:
                     span.fail(error, "value_identity_collision");
                     telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
                                               "build_value_identity", error);
-                    return std::unexpected(error);
-                }
-                if (!item.value_anchors.emplace(value.id, identity.anchor).second) {
-                    const auto error = Error::make(
-                        DiagnosticCode::invalid_argument,
-                        "Function graph SSA value IDs cannot be indexed uniquely",
-                        "Rebuild the local graph with the canonical Global DFG value-ID allocator.");
-                    identity_span.fail(error, "invalid_dense_value_anchor_id");
-                    span.fail(error, "invalid_dense_value_anchor_id");
                     return std::unexpected(error);
                 }
                 model->node_index.push_back(SemanticNodeIndexEntry{
@@ -7732,10 +7694,7 @@ public:
         std::uint64_t dense_index_slot_bytes{};
         for (const auto& item : work) {
             for (const auto bytes : {item.value_occurrences.estimated_slot_bytes(),
-                                     item.operation_occurrences.estimated_slot_bytes(),
-                                     item.operation_anchors.estimated_slot_bytes(),
-                                     item.operation_identity_stability.estimated_slot_bytes(),
-                                     item.value_anchors.estimated_slot_bytes()}) {
+                                     item.operation_occurrences.estimated_slot_bytes()}) {
                 const auto bounded_bytes = static_cast<std::uint64_t>(bytes);
                 dense_index_slot_bytes = bounded_bytes >
                                                  std::numeric_limits<std::uint64_t>::max() - dense_index_slot_bytes
