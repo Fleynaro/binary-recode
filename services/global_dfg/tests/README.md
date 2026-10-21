@@ -122,6 +122,9 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.EffectiveInputRootReloadDoesNotHoldQueryLock` blocks a cold
   `effective_may_read_input` root reload and proves unrelated publication completes before the store read is released;
   the summary then uses the pinned root revision without rereading it.
+- `GlobalDfgServiceBodyResidency.EffectiveInputCalleeReloadDoesNotHoldQueryLock` blocks a transit-callee reload,
+  proves unrelated publication can advance the target epoch, then checks the summary retries against that new snapshot
+  and retains the callee's local input-read proof.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or

@@ -5069,7 +5069,7 @@ public:
     /// @param storage Exact storage slice being classified.
     /// @param policy Explicit call-depth and state budgets.
     /// @return May, proven-no, or unknown without creating transit-only local entries.
-    /// @errors Returns the graph acquisition or stale-revision diagnostic when the root changes during body loading.
+    /// @errors Returns graph, target-snapshot, or overlay diagnostics if their revisions change during body loading.
     [[nodiscard]] Result<GlobalDfgInputSummaryResult>
     effective_may_read_input(const FunctionKey& function, StorageLocation storage,
                              GlobalDfgQueryPolicy policy = {}) const override {
@@ -5086,30 +5086,64 @@ public:
         span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>((*root_graph)->graph_version));
         std::shared_lock lock{mutex_};
-        const auto current_root_metadata = functions_.metadata_for(root_key);
-        if (!current_root_metadata) {
-            auto error = missing_function_error();
-            span.fail(error, "effective_input_summary");
-            return std::unexpected(std::move(error));
+        constexpr std::size_t maximum_snapshot_retries = 3U;
+        GlobalDfgInputSummaryResult result;
+        std::size_t cold_body_acquisitions{};
+        std::size_t snapshot_retries{};
+        std::optional<Error> snapshot_error;
+        bool target_snapshot_changed{};
+        for (std::size_t attempt = 0U; attempt < maximum_snapshot_retries; ++attempt) {
+            const auto current_root_metadata = functions_.metadata_for(root_key);
+            if (!current_root_metadata) {
+                auto error = missing_function_error();
+                span.fail(error, "effective_input_summary");
+                return std::unexpected(std::move(error));
+            }
+            if (current_root_metadata->graph_version != (*root_graph)->graph_version) {
+                auto error = stale_revision_error("graph", (*root_graph)->graph_version,
+                                                  current_root_metadata->graph_version);
+                span.fail(error, "effective_input_summary");
+                return std::unexpected(std::move(error));
+            }
+            if (policy.expected_target_snapshot_version &&
+                *policy.expected_target_snapshot_version != target_snapshot_version_) {
+                auto error = stale_revision_error("target snapshot", *policy.expected_target_snapshot_version,
+                                                  target_snapshot_version_);
+                span.fail(error, "effective_input_summary");
+                return std::unexpected(std::move(error));
+            }
+            if (const auto error = query_overlay_validation_error_locked(policy)) {
+                span.fail(*error, "analysis_target_overlay");
+                return std::unexpected(*error);
+            }
+
+            snapshot_error.reset();
+            target_snapshot_changed = false;
+            result = effective_input_locked(function, storage, policy, nullptr, nullptr, &*root_graph, &lock,
+                                            &snapshot_error, &target_snapshot_changed,
+                                            &cold_body_acquisitions);
+            if (!snapshot_error)
+                break;
+            if (!target_snapshot_changed || policy.expected_target_snapshot_version ||
+                attempt + 1U == maximum_snapshot_retries) {
+                span.fail(*snapshot_error, "effective_input_snapshot_revalidation");
+                return std::unexpected(*snapshot_error);
+            }
+
+            // Call-target and graph publication share one epoch; retry only unpinned queries from a fresh snapshot.
+            ++snapshot_retries;
         }
-        if (current_root_metadata->graph_version != (*root_graph)->graph_version) {
-            auto error = stale_revision_error("graph", (*root_graph)->graph_version,
-                                              current_root_metadata->graph_version);
-            span.fail(error, "effective_input_summary");
-            return std::unexpected(std::move(error));
+        span.attribute("recode.global_dfg.query.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
+        span.attribute("recode.global_dfg.query.snapshot_retry_count", static_cast<std::int64_t>(snapshot_retries));
+        if (cold_body_acquisitions > 0U || snapshot_retries > 0U) {
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Effective input summary acquired cold callee bodies outside the service lock",
+                           std::array{telemetry::Field{"recode.global_dfg.query.cold_body_acquisitions_outside_lock",
+                                                       static_cast<std::int64_t>(cold_body_acquisitions)},
+                                      telemetry::Field{"recode.global_dfg.query.snapshot_retry_count",
+                                                       static_cast<std::int64_t>(snapshot_retries)}});
         }
-        if (policy.expected_target_snapshot_version &&
-            *policy.expected_target_snapshot_version != target_snapshot_version_) {
-            auto error = stale_revision_error("target snapshot", *policy.expected_target_snapshot_version,
-                                              target_snapshot_version_);
-            span.fail(error, "effective_input_summary");
-            return std::unexpected(std::move(error));
-        }
-        if (const auto error = query_overlay_validation_error_locked(policy)) {
-            span.fail(*error, "analysis_target_overlay");
-            return std::unexpected(*error);
-        }
-        auto result = effective_input_locked(function, storage, policy, nullptr, nullptr, &*root_graph);
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(result.graph_version));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
@@ -14886,12 +14920,20 @@ private:
     /// @param positive_cache Optional result-local cache populated only with fully proved May summaries.
     /// @param cache_hit Optional output set when the exact positive summary is reused without expansion.
     /// @param pinned_root_graph Optional exact root body acquired before taking the service query lock.
+    /// @param query_lock Optional service lock that can be released around cold callee-body reloads.
+    /// @param snapshot_error Optional diagnostic set when a revision changes during an unlocked reload.
+    /// @param target_snapshot_changed Optional output indicating that target facts changed during an unlocked reload.
+    /// @param cold_body_acquisitions Optional aggregate counter for successful cold loads outside the service lock.
     /// @return Revision-pinned May, ProvenNo, or Unknown summary with aggregate visited-state accounting.
     [[nodiscard]] GlobalDfgInputSummaryResult effective_input_locked(
         const FunctionKey& function, const StorageLocation& storage, const GlobalDfgQueryPolicy& policy,
         std::map<std::string, GlobalDfgInputSummaryResult, std::less<>>* positive_cache = nullptr,
         bool* cache_hit = nullptr,
-        const GlobalDfgFunctionGraphDirectory::GraphHandle* pinned_root_graph = nullptr) const {
+        const GlobalDfgFunctionGraphDirectory::GraphHandle* pinned_root_graph = nullptr,
+        std::shared_lock<std::shared_mutex>* query_lock = nullptr,
+        std::optional<Error>* snapshot_error = nullptr,
+        bool* target_snapshot_changed = nullptr,
+        std::size_t* cold_body_acquisitions = nullptr) const {
         struct PendingSummary final {
             /// Stable graph-map key for the function whose value-specific summary is pending.
             std::string function_key;
@@ -14918,6 +14960,10 @@ private:
         result.graph_version = root_metadata->graph_version;
         result.target_snapshot_version = target_snapshot_version_;
         result.exit_policy = policy.exit_policy;
+        if (snapshot_error != nullptr)
+            snapshot_error->reset();
+        if (target_snapshot_changed != nullptr)
+            *target_snapshot_changed = false;
         if (cache_hit != nullptr)
             *cache_hit = false;
         if (positive_cache != nullptr) {
@@ -14961,11 +15007,70 @@ private:
             if (key == root_key && pinned_root_graph != nullptr) {
                 graph_body = pinned_root_graph->get();
             } else {
-                const auto graph_iterator = functions_.find(key);
-                if (graph_iterator != functions_.end())
-                    acquired_graph = graph_iterator->second;
+                const auto metadata = functions_.metadata_for(key);
+                if (metadata) {
+                    const auto resident = functions_.try_acquire_resident_by_key(key, metadata->graph_version);
+                    if (resident && *resident) {
+                        acquired_graph = std::move(**resident);
+                    } else if (query_lock == nullptr) {
+                        // Legacy nested callers already own the service lock but cannot suspend their wider query.
+                        const auto graph_iterator = functions_.find(key);
+                        if (graph_iterator != functions_.end())
+                            acquired_graph = graph_iterator->second;
+                    } else if (resident && !*resident) {
+                        const auto target_snapshot_before_reload = target_snapshot_version_;
+                        const auto root_revision_before_reload = root_metadata->graph_version;
+                        query_lock->unlock();
+                        const auto reloaded_graph = functions_.acquire_by_key(key, metadata->graph_version);
+                        query_lock->lock();
+                        if (reloaded_graph && cold_body_acquisitions != nullptr)
+                            ++*cold_body_acquisitions;
+
+                        // Any publication during the wait invalidates the call-component and target facts already
+                        // consulted by this attempt; the public entry point will retry from a fresh snapshot.
+                        const auto current_root = functions_.metadata_for(root_key);
+                        if (!current_root || current_root->graph_version != root_revision_before_reload) {
+                            if (snapshot_error != nullptr)
+                                *snapshot_error = stale_revision_error(
+                                    "graph", root_revision_before_reload,
+                                    current_root ? current_root->graph_version : 0U);
+                            return result;
+                        }
+                        if (target_snapshot_version_ != target_snapshot_before_reload) {
+                            if (snapshot_error != nullptr) {
+                                *snapshot_error = stale_revision_error("target snapshot",
+                                                                       target_snapshot_before_reload,
+                                                                       target_snapshot_version_);
+                            }
+                            if (target_snapshot_changed != nullptr)
+                                *target_snapshot_changed = true;
+                            return result;
+                        }
+                        const auto current_metadata = functions_.metadata_for(key);
+                        if (!current_metadata || current_metadata->graph_version != metadata->graph_version) {
+                            if (snapshot_error != nullptr)
+                                *snapshot_error = stale_revision_error(
+                                    "graph", metadata->graph_version,
+                                    current_metadata ? current_metadata->graph_version : 0U);
+                            return result;
+                        }
+                        if (const auto overlay_error = query_overlay_validation_error_locked(policy)) {
+                            if (snapshot_error != nullptr)
+                                *snapshot_error = *overlay_error;
+                            return result;
+                        }
+                        if (reloaded_graph) {
+                            acquired_graph = *reloaded_graph;
+                        }
+                    } else if (snapshot_error != nullptr) {
+                        *snapshot_error = resident.error();
+                        return result;
+                    }
+                }
                 graph_body = acquired_graph.get();
             }
+            if (snapshot_error != nullptr && *snapshot_error)
+                return result;
             if (graph_body == nullptr) {
                 FunctionSummary missing;
                 missing.has_uncertainty = true;
