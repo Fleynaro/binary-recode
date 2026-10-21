@@ -9,6 +9,7 @@ This directory contains isolated RPC contract and helper tests that do not requi
 - [`debugger_json_tests.cppm`](debugger_json_tests.cppm) checks portable debugger DTO conversion and JSON Unicode, duplicate-key, numeric-boundary, and mutable-alias behavior.
 - [`debugger_pcode_tests.cppm`](debugger_pcode_tests.cppm) checks debugger wire contracts and the native High P-Code simplifier.
 - [`http_protocol_tests.cppm`](http_protocol_tests.cppm) checks HTTP framing headers, bearer-token comparison, method metadata, and common parameter validation.
+- The method inventory assertion in http_protocol_tests.cppm includes both P-Code snapshot RPC methods so every direct dispatcher route remains represented in centralized metadata.
 - [`json_tests.cppm`](json_tests.cppm) checks JSON conversion and error cases.
 - [`project_endpoint_tests.cppm`](project_endpoint_tests.cppm) checks project status mapping and lifecycle callback validation without loading a PE fixture.
 - [`transport_server_tests.cppm`](transport_server_tests.cppm) checks framed transport, request dispatch, write classifications, and correlated telemetry metadata.

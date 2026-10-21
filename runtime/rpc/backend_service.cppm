@@ -25,6 +25,7 @@ import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
+import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
@@ -206,6 +207,14 @@ public:
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
             return trace_test_snapshot_rpc(method, params);
+        if (method == "pcodeSnapshot/test")
+            return pcode_snapshot_rpc(params);
+        if (method == "debug/pcodeSnapshot/launch") {
+            auto result = pcode_snapshot_rpc(params, true);
+            const auto session_id = result.at("session").at("sessionId").string();
+            sync_listing_breakpoints_for_session(session_id);
+            return result;
+        }
         if (method.starts_with("runtimePatch/"))
             return runtime_patch_rpc(method, params);
         if (method.starts_with("debug/")) {
@@ -567,6 +576,27 @@ private:
                 .instruction_processor_context = [this] { return instruction_processor_context(); },
             }}
             .handle(method, params);
+    }
+
+    /// Delegates P-Code snapshot verification and debugger launch to the isolated emulator service.
+    /// @param params Function identity and snapshot artifact selected from the active project's snapshot catalog.
+    /// @param launch_debugger Whether to adopt the prepared VM into the live debugger lifecycle.
+    /// @return Comparison outcome or the normal live debugger launch DTO.
+    [[nodiscard]] JsonValue pcode_snapshot_rpc(const JsonValue& params, bool launch_debugger = false) {
+        if (!project_state_.facade || !project_state_.analyzed)
+            throw RpcError{-32001, "Load and analyze a project before running a P-Code snapshot"};
+        service::PcodeSnapshotRpcContext context{
+            .facade = project_state_.facade,
+            .project_root = std::filesystem::path{project_state_.descriptor.rootPath},
+            .binary_path = std::filesystem::path{project_state_.descriptor.binaryPath},
+            .preferred_image_base = query_state_.preferred_image_base,
+            .functions = &query_state_.functions,
+            .instructions = &query_state_.instructions,
+            .function_instruction_indices = &query_state_.function_instruction_indices,
+            .debugger_registry = &debug_sessions_,
+        };
+        service::PcodeSnapshotRpcService runner{std::move(context)};
+        return launch_debugger ? runner.launch_debugger(params) : runner.test_snapshot(params);
     }
 
     /// Delegates provider-neutral trace-recorder DTO handling to the request-scoped service adapter.

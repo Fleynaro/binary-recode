@@ -100,6 +100,13 @@ public:
         return session_->register_name(space_name, offset, size);
     }
 
+    /// Resolves one named processor register to its exact address-space storage through the project decoder.
+    /// @param name Processor register name declared by the active Sleigh specification.
+    /// @return Exact register bank and byte range, or no value when the register is unknown.
+    [[nodiscard]] std::optional<core::StorageLocation> register_storage(std::string_view name) const {
+        return session_->register_storage(name);
+    }
+
     /// Commits one complete data-type descriptor and returns its revision.
     /// @param type Data type descriptor to validate, persist, or render.
     /// @param expected Expected current project revision for optimistic concurrency.

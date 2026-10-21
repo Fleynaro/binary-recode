@@ -4,9 +4,10 @@ This package is the process boundary between the C++ runtime and the VS Code ext
 
 ## Modules and navigation
 
-- [`backend_service.cppm`](backend_service.cppm) composes project lifecycle, analysis, source generation, debugger, trace recording, listing, and type endpoints while delegating trace-test snapshot orchestration to a focused service.
+- [`backend_service.cppm`](backend_service.cppm) composes project lifecycle, analysis, source generation, debugger, trace recording, listing, and type endpoints while delegating trace-test snapshot orchestration and P-Code snapshot execution/debug launch to focused services.
 - [`protocol/`](protocol/README.md) owns stable JSON-RPC errors, shared parameter validation, and method metadata for write-completion and source invalidation notifications.
 - [`http/`](http/README.md) contains the bounded HTTP request-head parser and bearer-token comparison; platform networking and discovery remain in `http_server.cppm`.
+- [service/pcode_snapshot_rpc.cppm](service/pcode_snapshot_rpc.cppm) validates project snapshot/schema artifacts, builds the initial Windows x64 VM state and recorded child-call hooks, maps the selected function's original instruction bytes into VM memory, compares the snapshot oracle, and creates VM-backed sessions through the shared debugger registry.
 - [`service/`](service/README.md) contains collaborators for analysis, backend state/source adaptation, event history, functions, listing, project lifecycle, search, snapshot target discovery and recording, trace recording, source, and types.
 - [`functions.cppm`](service/functions.cppm) serves function metadata, prototypes, address resolution, CFG, instruction, decompiler, and High P-Code queries.
 - [`search.cppm`](service/search.cppm) owns deterministic global search, direct function dependencies, and generated-source symbol references. Current internal function matches are selected and ranked as bounded SQLite pages; marker state and the remaining entity families retain their existing query paths.

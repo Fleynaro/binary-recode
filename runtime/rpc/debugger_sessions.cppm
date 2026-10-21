@@ -364,11 +364,33 @@ public:
 
     /// Installs the callback used for asynchronous stdio notifications and clears it during shutdown.
     /// @param publisher Event publisher used to notify runtime subscribers after commit.
+    /// Installs the callback used for asynchronous stdio notifications and clears it during shutdown.
+    /// @param publisher Event publisher used to notify runtime subscribers after commit.
     void set_event_publisher(EventPublisher publisher) {
         const std::scoped_lock lock(mutex_);
         publisher_ = std::move(publisher);
     }
 
+    /// Adopts an initialized VM session into the same lifecycle, event queue, and RPC identity registry as native sessions.
+    /// @param live Fully constructed debugger session whose process state is already stopped and inspectable.
+    /// @return Normal debugger-session and process DTOs consumed by the existing DAP adapter.
+    [[nodiscard]] JsonValue adopt_live_session(std::shared_ptr<debugger_contracts::ILiveDebugSession> live) {
+        if (!live)
+            throw RpcError{-32602, "A P-Code debugger session must provide a live session handle"};
+        auto record = create_live_record({}, std::move(live));
+        record->process_owned = true;
+        try {
+            const auto process = debugger_detail::require_result(record->live->process());
+            record->ready.store(true, std::memory_order_release);
+            return object({{"session", debugger_detail::serialize_session(record->id, "live", record->live->state())},
+                           {"process", debugger_detail::serialize_process(process)}});
+        } catch (...) {
+            static_cast<void>(record->live->set_event_sink({}));
+            static_cast<void>(record->live->terminate());
+            erase_session(record->id);
+            throw;
+        }
+    }
     /// Dispatches a typed debugger RPC method without holding the project-service mutex.
     /// @param method RPC method name or HTTP verb selected for dispatch.
     /// @param params JSON-RPC parameter object supplied by the caller.
@@ -1090,6 +1112,17 @@ private:
             auto instruction = record->live->instruction_pointer();
             if (instruction)
                 result.emplace("instructionPointer", debugger_detail::address_string(*instruction));
+            if (auto* vm = record->live->virtual_machine_debug_control()) {
+                auto position = vm->execution_position();
+                if (position) {
+                    result.emplace("pcodeInstructionAddress", debugger_detail::address_string(position->instruction));
+                    result.emplace("pcodeOperationIndex", static_cast<std::int64_t>(position->operation_index));
+                    if (position->source) {
+                        result.emplace("pcodeSourcePath", position->source->path);
+                        result.emplace("pcodeSourceLine", static_cast<std::int64_t>(position->source->line));
+                    }
+                }
+            }
         } else {
             auto process = record->trace->process();
             if (process)
@@ -1500,18 +1533,41 @@ private:
         const auto record = find_session_from(params);
         const auto action = debugger_detail::optional_string(params, "action", "into", 16U);
         const bool source_level = debugger_detail::optional_boolean(params, "sourceLevel", false);
+        const auto granularity = debugger_detail::optional_string(params, "granularity", "", 16U);
+        if (!granularity.empty() && granularity != "operation" && granularity != "instruction" &&
+            granularity != "sourceLine")
+            throw RpcError{-32602, "granularity must be 'operation', 'instruction', or 'sourceLine'"};
         telemetry::Span span{"debugger.step", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
         span.attribute("recode.debugger.step.action", action);
         span.attribute("recode.debugger.step.source_level", source_level);
+        if (!granularity.empty())
+            span.attribute("recode.debugger.step.granularity", granularity);
         if (record->live) {
             const auto context = debugger_detail::current_operation_context();
-            auto task = action == "into" && source_level   ? record->live->step_source_line(true, context)
-                        : action == "over" && source_level ? record->live->step_source_line(false, context)
-                        : action == "into"                 ? record->live->step_into(context)
-                        : action == "over"                 ? record->live->step_over(context)
-                        : action == "out" ? record->live->step_out(context)
-                                          : debugger_contracts::Task<core::Result<model::StopReason>>{};
+            debugger_contracts::Task<core::Result<model::StopReason>> task;
+            if (!granularity.empty()) {
+                auto* vm = record->live->virtual_machine_debug_control();
+                if (vm == nullptr)
+                    throw RpcError{-32002, "Requested step granularity is available only for virtual-machine sessions"};
+                const auto boundary = granularity == "operation" ? debugger_contracts::VmStepGranularity::operation
+                                    : granularity == "instruction" ? debugger_contracts::VmStepGranularity::instruction
+                                                                  : debugger_contracts::VmStepGranularity::source_line;
+                const auto policy = action == "into" ? debugger_contracts::VmStepAction::into
+                                  : action == "over" ? debugger_contracts::VmStepAction::over
+                                  : action == "out" ? debugger_contracts::VmStepAction::out
+                                                    : static_cast<debugger_contracts::VmStepAction>(255U);
+                if (std::to_underlying(policy) > std::to_underlying(debugger_contracts::VmStepAction::out))
+                    throw RpcError{-32602, "Live step action must be 'into', 'over', or 'out'"};
+                task = vm->step_at_granularity(boundary, policy, context);
+            } else {
+                task = action == "into" && source_level   ? record->live->step_source_line(true, context)
+                     : action == "over" && source_level ? record->live->step_source_line(false, context)
+                     : action == "into"                 ? record->live->step_into(context)
+                     : action == "over"                 ? record->live->step_over(context)
+                     : action == "out" ? record->live->step_out(context)
+                                       : debugger_contracts::Task<core::Result<model::StopReason>>{};
+            }
             if (!task.valid())
                 throw RpcError{-32602, "Live step action must be 'into', 'over', or 'out'"};
             const auto stopped = debugger_detail::require_result(task.get());
@@ -2163,9 +2219,13 @@ private:
 
     /// Creates and indexes a live core session before installing its event sink.
     /// @param options Options that configure how this operation runs.
-    [[nodiscard]] std::shared_ptr<SessionRecord> create_live_record(model::SessionOptions options) {
-        const auto debugger = require_live_debugger();
-        auto live = debugger_detail::require_result(debugger->create_session(std::move(options)));
+    [[nodiscard]] std::shared_ptr<SessionRecord> create_live_record(
+        model::SessionOptions options, std::shared_ptr<debugger_contracts::ILiveDebugSession> prepared = {}) {
+        auto live = std::move(prepared);
+        if (!live) {
+            const auto debugger = require_live_debugger();
+            live = debugger_detail::require_result(debugger->create_session(std::move(options)));
+        }
         auto record = std::make_shared<SessionRecord>();
         record->id = next_session_id("live");
         record->kind = SessionKind::live;

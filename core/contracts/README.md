@@ -12,3 +12,4 @@ The contract modules define service, provider, operation, command, persistence, 
 - [`runtime_library_loader.cppm`](runtime_library_loader.cppm) and [`test_snapshot_recorder.cppm`](test_snapshot_recorder.cppm) provide provider-neutral runtime-library and test-snapshot entrypoints.
 
 Implementations live under [`../../services`](../../services) and [`../../runtime`](../../runtime); this layer remains independent of those concrete components.
+- [virtual_machine.cppm](virtual_machine.cppm) defines processor-neutral programs, process/thread state, execution observation, call hooks, and bounded stepping without naming a concrete instruction set.

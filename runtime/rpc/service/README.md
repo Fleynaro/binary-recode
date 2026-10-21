@@ -57,6 +57,7 @@ algorithms live in the `source/` child package.
   recording coordinator into request validation and the stable provider, target,
   process, and session lifecycle DTOs. The backend keeps recorder and project
   ownership and supplies a request-scoped copy of the project identity.
+- [pcode_snapshot_rpc.cppm](pcode_snapshot_rpc.cppm) validates snapshot and linked schema files, reconstructs guest state and ordered child-call hooks, maps original instruction bytes for the selected function into VM memory, runs the oracle comparison, and supplies an already-created VM debug session to the shared registry.
 - [`trace_test_snapshot_rpc.cppm`](trace_test_snapshot_rpc.cppm) owns generated-test
   snapshot request orchestration, ABI-backed High-Pcode schema preparation, custom
   schema validation, and TTD replay outcomes. It borrows the project facade,

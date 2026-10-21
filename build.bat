@@ -177,6 +177,11 @@ if /I "%MODE%"=="test_snapshots" (
     set "TEST_FILTER=^(schema_snapshot_tests|test_snapshot_fixture)$"
     goto mode_selected
 )
+if /I "%MODE%"=="pcode_emulator" (
+    set "BUILD_TARGET=recode_pcode_emulator pcode_emulator_tests"
+    set "TEST_FILTER=^pcode_emulator_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="ttd_all" (
     set "FULL_BUILD=1"
     set "BUILD_TARGET="
@@ -452,6 +457,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
     if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"
+    if /I "%MODE%"=="pcode_emulator" set "BUILD_TARGET=recode_pcode_emulator"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"
