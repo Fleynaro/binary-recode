@@ -1829,16 +1829,6 @@ struct LocatedCall final {
     const GlobalDfgCallBoundary* boundary{};
 };
 
-/// Holds a body acquired before taking the service lock together with the validated call-site snapshot lock.
-struct LockedCallSiteRead final {
-    /// Pins the coherent target/index state used with this call boundary.
-    std::shared_lock<std::shared_mutex> state_lock;
-    /// Keeps the exact call-owner graph alive for every pointer returned to the query.
-    std::shared_ptr<const GlobalDfgLocalGraph> graph;
-    /// Boundary selected from the pinned graph after validating its current owner row.
-    const GlobalDfgCallBoundary* boundary{};
-};
-
 /// Represents one predecessor state while resolving a local program point.
 struct LocalQueryPoint final {
     /// Block whose terminal or interior machine state is examined.
@@ -3942,46 +3932,49 @@ public:
         telemetry::Span span{"global_dfg.service.update_call_targets_at", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         annotate_query_identity(span, caller);
-        // Acquire potentially evicted caller bodies before either publication lock so a slow store cannot serialize
-        // unrelated graph builds or hold the graph-state lock.
-        const auto graph = functions_.acquire_by_key(function_key(caller));
-        if (!graph) {
-            span.fail(graph.error(), "update_call_targets_at");
-            return std::unexpected(graph.error());
-        }
         std::unique_lock publication_lock{publication_mutex_};
         std::unique_lock lock{mutex_};
-        const auto current_metadata = functions_.metadata_for(function_key(caller));
-        if (!current_metadata || current_metadata->graph_version != (*graph)->graph_version) {
-            auto error = Error::make(
-                DiagnosticCode::conflict,
-                "Global DFG caller graph changed while its body was loading",
-                "Retry the call-target update against the latest graph revision.");
-            span.fail(error, "caller_revision_changed");
-            return std::unexpected(std::move(error));
-        }
-
-        const GlobalDfgCallBoundary* matching_boundary = nullptr;
-        for (const auto& boundary : (*graph)->call_boundaries) {
-            const auto operation = find_operation(**graph, boundary.operation);
-            if (operation == (*graph)->operations.end() || operation->instruction_address != call_instruction)
-                continue;
-            if (matching_boundary) {
-                auto error = Error::make(DiagnosticCode::invalid_argument,
-                                         "More than one Global DFG transfer matches the instruction address",
-                                         "Use a decoded instruction containing only one call-shaped P-code operation.");
-                span.fail(error, "update_call_targets_at_ambiguous_site");
-                return std::unexpected(std::move(error));
+        const auto owner_key = function_key(caller);
+        // Restrict address matching to the caller's published site list instead of reloading its evicted graph.
+        const auto owner_sites = call_sites_by_owner_.find(owner_key);
+        const CallSiteFact* matching_fact = nullptr;
+        std::string matching_site;
+        if (owner_sites != call_sites_by_owner_.end()) {
+            for (const auto& site : owner_sites->second) {
+                const auto fact = call_site_facts_.find(site);
+                if (fact == call_site_facts_.end() || !fact->second.instruction_address ||
+                    *fact->second.instruction_address != call_instruction)
+                    continue;
+                if (matching_fact) {
+                    auto error = Error::make(DiagnosticCode::invalid_argument,
+                                             "More than one Global DFG transfer matches the instruction address",
+                                             "Use a decoded instruction containing only one call-shaped P-code operation.");
+                    span.fail(error, "update_call_targets_at_ambiguous_site");
+                    return std::unexpected(std::move(error));
+                }
+                matching_fact = &fact->second;
+                matching_site = site;
             }
-            matching_boundary = &boundary;
         }
-        if (!matching_boundary) {
+        if (!matching_fact) {
             auto error = Error::make(DiagnosticCode::resource_unavailable,
                                      "Global DFG transfer is not installed at the requested instruction",
                                      "Use the address of a CALL, CALLIND, or modeled tail JMP in the caller graph.");
             span.fail(error, "update_call_targets_at_missing_site");
             return std::unexpected(std::move(error));
         }
+        const auto current_metadata = functions_.metadata_for(owner_key);
+        if (matching_fact->owner_function != caller || !current_metadata ||
+            current_metadata->graph_version != matching_fact->graph_version) {
+            auto error = Error::make(DiagnosticCode::conflict,
+                                     "Global DFG call-site facts do not match the current caller revision",
+                                     "Retry the call-target update after the caller graph indexes are refreshed.");
+            span.fail(error, "caller_revision_changed");
+            return std::unexpected(std::move(error));
+        }
+        const auto& matching_boundary = matching_fact->boundary;
+        span.attribute("recode.global_dfg.call_site.body_free_index", true);
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(matching_fact->graph_version));
 
         std::set<std::string> unique_entry_keys;
         std::vector<Address> unique_entries;
@@ -3993,7 +3986,7 @@ public:
         }
         std::ranges::sort(unique_entries);
         const auto sequence_check = inspect_target_sequence_locked(
-            matching_boundary->id, {}, unique_entries, residual_unknown_target, source_change_sequence);
+            matching_site, {}, unique_entries, residual_unknown_target, source_change_sequence);
         if (!sequence_check) {
             span.attribute("recode.global_dfg.source_sequence_action", "rejected");
             span.fail(sequence_check.error(), "producer_sequence_validation");
@@ -4017,11 +4010,11 @@ public:
             return sequence_check->value();
         }
         const auto [target_set_version, reverse_link_delta] = publish_call_target_set_locked(
-            matching_boundary->id, {}, std::move(unique_entries), residual_unknown_target, source_change_sequence);
+            matching_site, {}, std::move(unique_entries), residual_unknown_target, source_change_sequence);
         span.attribute("recode.global_dfg.source_sequence_action",
                        source_change_sequence ? "published" : "unordered_override");
-        const auto [resolved_targets, residual, published_revision] =
-            target_keys_locked(matching_boundary->id, *matching_boundary);
+        const auto [resolved_targets, residual, published_revision] = target_keys_locked(
+            matching_site, matching_boundary, nullptr, matching_fact->owner_function.entry.space.name());
         static_cast<void>(published_revision);
         span.attribute("recode.global_dfg.candidate_entry_count",
                        static_cast<std::int64_t>(unique_entry_keys.size()));
@@ -4046,7 +4039,7 @@ public:
         return target_set_version;
     }
 
-    /// Reads candidate targets and completeness under one shared graph-state lock.
+    /// Reads candidate targets and completeness from the body-free call-site index under one shared state lock.
     /// @param call_site Stable call-boundary identity returned by an immutable local graph.
     /// @return Coherent target snapshot with graph identities, retained addresses, and revision metadata.
     /// @errors Returns resource_unavailable when the call boundary is not installed.
@@ -4054,21 +4047,26 @@ public:
         std::string_view call_site, GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.service.get_call_targets", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
-        auto call_result = acquire_call_site_read_snapshot(call_site);
-        if (!call_result) {
-            span.fail(call_result.error(), "get_call_targets");
-            return std::unexpected(call_result.error());
+        std::shared_lock lock{mutex_};
+        const auto site_key = std::string{call_site};
+        const auto call = call_site_facts_.find(site_key);
+        if (call == call_site_facts_.end()) {
+            auto error = missing_call_error();
+            span.fail(error, "get_call_targets");
+            return std::unexpected(std::move(error));
         }
-        auto call = std::move(*call_result);
+        span.attribute("recode.global_dfg.call_site.body_free_index", true);
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(call->second.graph_version));
         if (const auto error = query_overlay_validation_error_locked(policy)) {
             span.fail(*error, "analysis_target_overlay");
             return std::unexpected(*error);
         }
-        annotate_query_identity(span, call.graph->function);
+        annotate_query_identity(span, call->second.owner_function);
 
-        const auto [target_keys, residual, revision] = target_keys_locked(call_site, *call.boundary, &policy);
+        const auto& boundary = call->second.boundary;
+        const auto [target_keys, residual, revision] = target_keys_locked(
+            call_site, boundary, &policy, call->second.owner_function.entry.space.name());
         GlobalDfgCallTargetSnapshot snapshot;
-        const auto site_key = std::string{call_site};
         snapshot.explicit_overlay = target_sets_.contains(site_key) ||
             (!policy.analysis_target_overlay && analysis_target_sets_by_site_.contains(site_key)) ||
             (policy.analysis_target_overlay &&
@@ -4085,8 +4083,8 @@ public:
                                     overlay->second.candidate_entries.end());
             for (const auto& target : overlay->second.candidates)
                 snapshot.entries.push_back(target.entry);
-        } else if (call.boundary->direct_target) {
-            snapshot.entries.push_back(Address{call.graph->function.entry.space, *call.boundary->direct_target});
+        } else if (boundary.direct_target) {
+            snapshot.entries.push_back(Address{call->second.owner_function.entry.space, *boundary.direct_target});
         }
         if (policy.analysis_target_overlay) {
             if (const auto row = policy.analysis_target_overlay->facts_by_call_site.find(site_key);
@@ -4128,7 +4126,7 @@ public:
         return snapshot;
     }
 
-    /// Captures exact call-site ownership and target provenance through the service's indexed reverse lookup.
+    /// Captures exact call-site ownership and target provenance from the body-free call-site index.
     /// @param call_site Stable call-boundary identity returned by the owning graph.
     /// @return Caller operation, caller graph revision, local target row, and global target revision from one lock.
     /// @errors Returns resource_unavailable when the call boundary is no longer installed.
@@ -4146,21 +4144,26 @@ public:
                                                         ? policy.target_environment->analysis_target_overlay->epoch
                                                         : 0U));
         }
-        auto call_result = acquire_call_site_read_snapshot(call_site);
-        if (!call_result) {
-            span.fail(call_result.error(), "get_call_site_snapshot");
-            return std::unexpected(call_result.error());
+        std::shared_lock lock{mutex_};
+        const auto site_key = std::string{call_site};
+        const auto call = call_site_facts_.find(site_key);
+        if (call == call_site_facts_.end()) {
+            auto error = missing_call_error();
+            span.fail(error, "get_call_site_snapshot");
+            return std::unexpected(std::move(error));
         }
-        auto call = std::move(*call_result);
+        span.attribute("recode.global_dfg.call_site.body_free_index", true);
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(call->second.graph_version));
         if (const auto error = query_overlay_validation_error_locked(policy)) {
             span.fail(*error, "analysis_target_overlay");
             return std::unexpected(*error);
         }
-        annotate_query_identity(span, call.graph->function);
+        annotate_query_identity(span, call->second.owner_function);
 
-        const auto [target_keys, residual, revision] = target_keys_locked(call_site, *call.boundary, &policy);
+        const auto& boundary = call->second.boundary;
+        const auto [target_keys, residual, revision] = target_keys_locked(
+            call_site, boundary, &policy, call->second.owner_function.entry.space.name());
         GlobalDfgCallTargetSnapshot targets;
-        const auto site_key = std::string{call_site};
         targets.explicit_overlay = target_sets_.contains(site_key) ||
             (!policy.analysis_target_overlay && analysis_target_sets_by_site_.contains(site_key)) ||
             (policy.analysis_target_overlay &&
@@ -4177,8 +4180,8 @@ public:
                                    overlay->second.candidate_entries.end());
             for (const auto& target : overlay->second.candidates)
                 targets.entries.push_back(target.entry);
-        } else if (call.boundary->direct_target) {
-            targets.entries.push_back(Address{call.graph->function.entry.space, *call.boundary->direct_target});
+        } else if (boundary.direct_target) {
+            targets.entries.push_back(Address{call->second.owner_function.entry.space, *boundary.direct_target});
         }
         if (policy.analysis_target_overlay) {
             if (const auto row = policy.analysis_target_overlay->facts_by_call_site.find(site_key);
@@ -4209,9 +4212,10 @@ public:
 
         GlobalDfgCallSiteSnapshot snapshot;
         snapshot.call_site = std::string{call_site};
-        snapshot.caller = call.graph->function;
-        snapshot.caller_graph_version = call.graph->graph_version;
-        snapshot.boundary = *call.boundary;
+        snapshot.caller = call->second.owner_function;
+        snapshot.caller_graph_version = call->second.graph_version;
+        snapshot.boundary = boundary;
+        snapshot.boundary.id = site_key;
         snapshot.targets = std::move(targets);
         snapshot.target_snapshot_version = target_snapshot_version_;
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(snapshot.caller_graph_version));
@@ -4269,16 +4273,15 @@ public:
             }
             snapshot.call_targets.reserve(target_sets_.size());
             for (const auto& [call_site, target_set] : target_sets_) {
-                const auto call = locate_call_locked(call_site);
-                if (!call.boundary || !call.graph)
+                const auto call = call_site_facts_.find(call_site);
+                if (call == call_site_facts_.end())
                     continue;
-                const auto operation = find_operation(*call.graph, call.boundary->operation);
-                if (operation == call.graph->operations.end())
+                if (!call->second.instruction_address)
                     continue;
                 GlobalDfgPortableCallTargetSet portable_target;
-                portable_target.caller = call.graph->function;
-                portable_target.call_instruction = operation->instruction_address;
-                portable_target.pcode_ordinal = operation->pcode_ordinal;
+                portable_target.caller = call->second.owner_function;
+                portable_target.call_instruction = *call->second.instruction_address;
+                portable_target.pcode_ordinal = call->second.pcode_ordinal;
                 portable_target.candidates = target_set.candidates;
                 portable_target.candidate_entries = target_set.candidate_entries;
                 portable_target.residual_unknown = target_set.residual_unknown;
@@ -4443,7 +4446,7 @@ public:
         direct_callers_by_entry_.swap(staged.direct_callers_by_entry_);
         call_site_owners_.swap(staged.call_site_owners_);
         call_sites_by_owner_.swap(staged.call_sites_by_owner_);
-        call_direct_targets_by_site_.swap(staged.call_direct_targets_by_site_);
+        call_site_facts_.swap(staged.call_site_facts_);
         incoming_calls_.swap(staged.incoming_calls_);
         incoming_targets_by_site_.swap(staged.incoming_targets_by_site_);
         global_memory_accesses_by_space_.swap(staged.global_memory_accesses_by_space_);
@@ -7819,17 +7822,17 @@ private:
             if (sites == call_sites_by_owner_.end())
                 continue;
             for (const auto& site : sites->second) {
-                const auto direct_target = call_direct_targets_by_site_.find(site);
-                if (direct_target == call_direct_targets_by_site_.end()) {
+                const auto direct_target = call_site_facts_.find(site);
+                if (direct_target == call_site_facts_.end()) {
                     append("missing_call_fact");
                     append(site);
                     continue;
                 }
                 GlobalDfgCallBoundary boundary;
                 boundary.id = site;
-                boundary.direct_target = direct_target->second.address;
+                boundary.direct_target = direct_target->second.boundary.direct_target;
                 const auto [targets, residual, revision] = target_keys_locked(
-                    site, boundary, &policy, direct_target->second.code_space);
+                    site, boundary, &policy, direct_target->second.owner_function.entry.space.name());
                 append("call");
                 append(site);
                 append(std::to_string(revision));
@@ -8238,8 +8241,9 @@ private:
     /// @param site Stable call-site identity whose graph supplies the address space.
     /// @return Code address-space name, or empty when the call owner cannot be located.
     [[nodiscard]] std::string boundary_target_space_locked(std::string_view site) const {
-        const auto call = locate_call_locked(site);
-        return call.boundary ? call.graph->function.entry.space.name() : std::string{};
+        const auto call = call_site_facts_.find(std::string{site});
+        return call == call_site_facts_.end() ? std::string{}
+                                              : call->second.owner_function.entry.space.name();
     }
 
     /// Locates a call boundary through the stable inverse index while the service lock is held.
@@ -8256,45 +8260,6 @@ private:
         if (index == graph->second->call_site_index.end() || index->second >= graph->second->call_boundaries.size())
             return {};
         return LocatedCall{graph->second, &graph->second->call_boundaries[index->second]};
-    }
-
-    /// Acquires a call-site owner body before taking the state lock and then pins the matching overlay snapshot.
-    /// @param site Stable call-site identity used by the body-free inverse owner index.
-    /// @return Exact graph body, boundary pointer, and a shared state lock that keeps indexes coherent.
-    /// @errors Returns resource_unavailable for a missing site or conflict if its owner changes during body loading.
-    [[nodiscard]] Result<LockedCallSiteRead> acquire_call_site_read_snapshot(std::string_view site) const {
-        const std::string owned_site{site};
-        std::string owner_key;
-        {
-            std::shared_lock lock{mutex_};
-            const auto owner = call_site_owners_.find(owned_site);
-            if (owner == call_site_owners_.end())
-                return std::unexpected(missing_call_error());
-            owner_key = owner->second;
-        }
-
-        // Body acquisition can perform file I/O and graph reconstruction, so it must remain outside service state.
-        auto graph = functions_.acquire_by_key(owner_key);
-        if (!graph)
-            return std::unexpected(graph.error());
-
-        std::shared_lock state_lock{mutex_};
-        const auto current_owner = call_site_owners_.find(owned_site);
-        const auto current_metadata = functions_.metadata_for(owner_key);
-        if (current_owner == call_site_owners_.end() || current_owner->second != owner_key || !current_metadata ||
-            current_metadata->graph_version != (*graph)->graph_version) {
-            return std::unexpected(Error::make(
-                DiagnosticCode::conflict,
-                "Global DFG call-site owner changed while its function body was loading",
-                "Retry the query against the current call-site identity and graph revision."));
-        }
-        const auto index = (*graph)->call_site_index.find(owned_site);
-        if (index == (*graph)->call_site_index.end() || index->second >= (*graph)->call_boundaries.size())
-            return std::unexpected(missing_call_error());
-
-        auto graph_handle = std::move(*graph);
-        const auto* boundary = &graph_handle->call_boundaries[index->second];
-        return LockedCallSiteRead{std::move(state_lock), std::move(graph_handle), boundary};
     }
 
     /// Indexes one absolute memory access so traversal can find overlapping locations without rescanning every graph.
@@ -8315,12 +8280,18 @@ private:
         bool is_write{};
     };
 
-    /// Retains the body-free code-space and constant destination needed to rebuild one call-site target row.
-    struct CallSiteDirectTarget final {
-        /// Caller address space used to interpret the direct target bits.
-        std::string code_space;
-        /// Constant call target address, absent for indirect or unresolved calls.
-        std::optional<std::uint64_t> address;
+    /// Keeps only the small published call-boundary facts needed by target queries and updates.
+    struct CallSiteFact final {
+        /// Function whose immutable graph published this call boundary.
+        FunctionKey owner_function;
+        /// Graph revision that qualifies the boundary and its operation identity.
+        std::uint64_t graph_version{};
+        /// Copied boundary semantics without its ID string, which is already the unordered-map key.
+        GlobalDfgCallBoundary boundary;
+        /// Machine instruction owning the boundary, retained for address-based target updates.
+        std::optional<Address> instruction_address;
+        /// Low P-code ordinal disambiguating multiple call-like operations in one instruction.
+        std::uint32_t pcode_ordinal{};
     };
 
     /// Rebuilds address, cross-function memory, and reverse-caller indexes from body metadata plus one body pass.
@@ -8352,7 +8323,7 @@ private:
                 ++site;
                 continue;
             }
-            call_direct_targets_by_site_.erase(site->first);
+            call_site_facts_.erase(site->first);
             site = call_site_owners_.erase(site);
         }
         for (const auto& owner_key : changed_function_keys)
@@ -8382,9 +8353,17 @@ private:
                 for (const auto& boundary : graph_body.call_boundaries) {
                     call_site_owners_.insert_or_assign(boundary.id, owner_key);
                     call_sites_by_owner_[owner_key].push_back(boundary.id);
-                    call_direct_targets_by_site_.insert_or_assign(
-                        boundary.id,
-                        CallSiteDirectTarget{graph_body.function.entry.space.name(), boundary.direct_target});
+                    const auto operation = find_operation(graph_body, boundary.operation);
+                    CallSiteFact fact;
+                    fact.owner_function = graph_body.function;
+                    fact.graph_version = graph_body.graph_version;
+                    fact.boundary = boundary;
+                    fact.boundary.id.clear();
+                    if (operation != graph_body.operations.end()) {
+                        fact.instruction_address = operation->instruction_address;
+                        fact.pcode_ordinal = operation->pcode_ordinal;
+                    }
+                    call_site_facts_.insert_or_assign(boundary.id, std::move(fact));
                 }
 
                 const auto reachable_blocks = reachable_blocks_for_global_memory(graph_body);
@@ -8433,21 +8412,22 @@ private:
         });
         direct_callers_by_entry_.clear();
         for (const auto& [site, owner_key] : call_site_owners_) {
-            const auto direct_target = call_direct_targets_by_site_.find(site);
-            if (direct_target == call_direct_targets_by_site_.end())
+            const auto direct_target = call_site_facts_.find(site);
+            if (direct_target == call_site_facts_.end())
                 continue;
-            if (direct_target->second.address)
-                direct_callers_by_entry_[function_entry_key(direct_target->second.code_space,
-                                                             *direct_target->second.address)]
+            if (direct_target->second.boundary.direct_target)
+                direct_callers_by_entry_[function_entry_key(
+                    direct_target->second.owner_function.entry.space.name(),
+                    *direct_target->second.boundary.direct_target)]
                     .push_back(owner_key);
 
             // The reverse target index needs only the call-site identity and exact constant target fact. A compact
             // synthetic boundary preserves target overlay rules without reacquiring the owning graph body.
             GlobalDfgCallBoundary boundary;
             boundary.id = site;
-            boundary.direct_target = direct_target->second.address;
+            boundary.direct_target = direct_target->second.boundary.direct_target;
             const auto [targets, residual, version] = target_keys_locked(
-                site, boundary, nullptr, direct_target->second.code_space);
+                site, boundary, nullptr, direct_target->second.owner_function.entry.space.name());
             static_cast<void>(residual);
             static_cast<void>(version);
             for (const auto& target : targets) {
@@ -8491,10 +8471,11 @@ private:
     /// @param site Call boundary whose target set was just published.
     /// @return Number of caller-to-callee links added or removed for this one site.
     [[nodiscard]] std::size_t refresh_incoming_site_locked(std::string_view site) {
-        const auto call = locate_call_locked(site);
-        if (!call.boundary || !call.graph)
+        const auto call = call_site_facts_.find(std::string{site});
+        if (call == call_site_facts_.end())
             return 0U;
-        const auto [new_targets, residual, version] = target_keys_locked(site, *call.boundary);
+        const auto [new_targets, residual, version] = target_keys_locked(
+            site, call->second.boundary, nullptr, call->second.owner_function.entry.space.name());
         static_cast<void>(residual);
         static_cast<void>(version);
         const auto previous = incoming_targets_by_site_.find(std::string{site});
@@ -17570,8 +17551,8 @@ private:
     std::unordered_map<std::string, std::string> call_site_owners_;
     /// Owner graph keys mapped to their stable call-site IDs for body-free revision-closure queries.
     std::unordered_map<std::string, std::vector<std::string>> call_sites_by_owner_;
-    /// Body-free caller-space and constant-target facts kept beside each call-site owner.
-    std::unordered_map<std::string, CallSiteDirectTarget> call_direct_targets_by_site_;
+    /// Compact owner, boundary, and instruction facts retained without pinning a caller graph body.
+    std::unordered_map<std::string, CallSiteFact> call_site_facts_;
     /// Callee function keys mapped to only their indexed incoming call-site IDs.
     std::unordered_map<std::string, std::vector<std::string>> incoming_calls_;
     /// Current target keys per call site, used to apply one-row reverse-index deltas.

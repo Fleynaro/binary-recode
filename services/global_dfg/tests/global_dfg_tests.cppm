@@ -78,6 +78,12 @@ public:
         return write_attempt_count_.load(std::memory_order_relaxed);
     }
 
+    /// Reports reads that entered the storage boundary, including reads currently stopped at the test barrier.
+    /// @return Monotonic number of body-store read requests.
+    [[nodiscard]] std::size_t read_attempt_count() const noexcept {
+        return read_attempt_count_.load(std::memory_order_relaxed);
+    }
+
     /// Preserves immutable record writes by forwarding them to the real backing store.
     /// @param locator Opaque stable body-record identity supplied by Global DFG.
     /// @param encoded_record Checksummed canonical function input to persist.
@@ -92,6 +98,7 @@ public:
     /// @param locator Opaque body-record identity whose immutable input is requested.
     /// @return The backing store's encoded record or its typed storage error.
     [[nodiscard]] Result<std::string> read_function_body_record(std::string_view locator) const override {
+        read_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
         {
             std::unique_lock lock{mutex_};
             if (block_next_read_) {
@@ -127,6 +134,8 @@ private:
     mutable bool read_blocked_{};
     /// Counts writes that reached the storage boundary, helping tests identify a stalled publication phase.
     std::atomic<std::size_t> write_attempt_count_{};
+    /// Counts read requests so body-free queries can be distinguished from fast cache/store reloads.
+    mutable std::atomic<std::size_t> read_attempt_count_{};
 };
 
 /// Verifies immutable function-body artifacts survive store recreation and reject path traversal or locator reuse.
@@ -428,10 +437,10 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
-/// Verifies call-site snapshots and local input summaries reload bodies without blocking graph publication.
-/// The call-site query is stopped inside the store while a local query, metadata inventory, and a second build run;
-/// publication must finish before release, proving call-site owner bodies are acquired outside service state.
-TEST(GlobalDfgServiceBodyResidency, CallSiteAndLocalQueryReloadDoNotHoldGraphStateLock) {
+/// Verifies small call-site target facts remain queryable while an unrelated local body reload is blocked.
+/// The local query is stopped inside the store while target snapshots, target updates, metadata inventory, and a
+/// second build run; those operations must use body-free indexes and publication must finish before release.
+TEST(GlobalDfgServiceBodyResidency, BodyFreeCallSiteQueriesAndUpdatesDoNotReloadEvictedOwners) {
     telemetry::SpanCaptureScope spans;
     const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-unlocked-body-read-" + sequence);
@@ -478,28 +487,33 @@ TEST(GlobalDfgServiceBodyResidency, CallSiteAndLocalQueryReloadDoNotHoldGraphSta
 
     blocking_store->block_next_read();
     const auto propagated_context = telemetry::capture_context();
-    auto reader = std::async(std::launch::async, [&, propagated_context] {
+    auto local_reader = std::async(std::launch::async, [&, propagated_context] {
         telemetry::ContextScope context_scope{propagated_context};
-        return service.get_call_site_snapshot(reload_call_site);
+        return service.local_may_read_input(reload_input.function.key,
+                                            storage("register", 0x08U, 8U), reload_revision);
     });
     const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
     if (!read_reached_barrier) {
         // Release before joining even on setup failure so a regression cannot strand a worker in the test store.
         blocking_store->release_blocked_read();
-        const auto unexpected_result = reader.get();
+        const auto unexpected_result = local_reader.get();
         EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
         FAIL() << "The graph body reload did not reach the test-controlled storage barrier.";
         return;
     }
 
-    std::promise<void> local_query_started;
-    auto local_reader = std::async(std::launch::async, [&, propagated_context] {
+    const auto blocked_read_count = blocking_store->read_attempt_count();
+    std::promise<void> call_site_query_started;
+    auto call_site_reader = std::async(std::launch::async, [&, propagated_context] {
         telemetry::ContextScope context_scope{propagated_context};
-        local_query_started.set_value();
-        return service.local_may_read_input(reload_input.function.key,
-                                            storage("register", 0x08U, 8U), reload_revision);
+        call_site_query_started.set_value();
+        return service.get_call_site_snapshot(reload_call_site);
     });
-    local_query_started.get_future().wait();
+    call_site_query_started.get_future().wait();
+    auto targets_reader = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.get_call_targets(reload_call_site);
+    });
     std::promise<void> target_update_started;
     auto target_updater = std::async(std::launch::async, [&, propagated_context] {
         telemetry::ContextScope context_scope{propagated_context};
@@ -509,8 +523,12 @@ TEST(GlobalDfgServiceBodyResidency, CallSiteAndLocalQueryReloadDoNotHoldGraphSta
             {Address{AddressSpaceId{"ram"}, 0x81c00U}}, true);
     });
     target_update_started.get_future().wait();
-    const bool target_update_waited_for_body =
-        target_updater.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout;
+    const bool call_site_query_finished_before_read_release =
+        call_site_reader.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    const bool target_query_finished_before_read_release =
+        targets_reader.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    const bool target_update_finished_before_read_release =
+        target_updater.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
 
     const auto write_count_before_publication = blocking_store->write_attempt_count();
     GlobalDfgFunctionInventoryPageRequest inventory_request;
@@ -531,27 +549,53 @@ TEST(GlobalDfgServiceBodyResidency, CallSiteAndLocalQueryReloadDoNotHoldGraphSta
     // Always release and join both operations before asserting, including when publication regresses to blocking.
     blocking_store->release_blocked_read();
     {
-        auto input_summary = reader.get();
         auto local_summary = local_reader.get();
+        auto call_site_snapshot = call_site_reader.get();
+        auto call_targets = targets_reader.get();
         auto target_update = target_updater.get();
         auto inventory = inventory_reader.get();
         auto published_graph = publisher.get();
-        ASSERT_TRUE(input_summary) << (input_summary ? std::string{} : input_summary.error().message);
         ASSERT_TRUE(local_summary) << (local_summary ? std::string{} : local_summary.error().message);
+        ASSERT_TRUE(call_site_snapshot) << (call_site_snapshot ? std::string{} : call_site_snapshot.error().message);
+        ASSERT_TRUE(call_targets) << (call_targets ? std::string{} : call_targets.error().message);
         ASSERT_TRUE(target_update) << (target_update ? std::string{} : target_update.error().message);
         ASSERT_TRUE(inventory) << (inventory ? std::string{} : inventory.error().message);
         ASSERT_TRUE(published_graph) << (published_graph ? std::string{} : published_graph.error().message);
 
         EXPECT_TRUE(inventory_finished_before_read_release)
             << "Metadata-only inventory must not wait behind an unrelated function-body reload.";
-        EXPECT_TRUE(target_update_waited_for_body)
-            << "The call-target update should be waiting on the intentionally blocked exact-revision body reload.";
+        EXPECT_TRUE(call_site_query_finished_before_read_release)
+            << "A call-site snapshot should be served from compact call-boundary facts without loading its owner graph.";
+        EXPECT_TRUE(target_query_finished_before_read_release)
+            << "A target query should resolve caller identity and direct targets from body-free metadata.";
+        EXPECT_TRUE(target_update_finished_before_read_release)
+            << "Address-based target updates should use indexed instruction ownership without waiting for a graph body.";
         EXPECT_TRUE(publication_finished_before_read_release)
             << "A blocked graph-body read must not hold the service graph-state lock needed to publish another function.";
         EXPECT_GT(write_attempts_before_read_release, write_count_before_publication)
             << "The concurrent publication should complete its durable body write before the blocked reload is released.";
-        EXPECT_EQ(input_summary->caller_graph_version, reload_revision);
         EXPECT_EQ(local_summary->graph_version, reload_revision);
+        EXPECT_EQ(call_site_snapshot->caller_graph_version, reload_revision);
+        EXPECT_EQ(call_site_snapshot->call_site, reload_call_site);
+        EXPECT_EQ(call_targets->functions.size(), 0U);
+        EXPECT_EQ(blocking_store->read_attempt_count(), blocked_read_count)
+            << "No call-site query or update may add a body-store read while the local query owns the only blocked read.";
+        /// Checks that a completed public call-site query records its body-free index contract in telemetry.
+        /// @param span_name Exact service span identifying the tested target operation.
+        /// @return True when the captured span marks the compact call-site index as its source.
+        const auto has_body_free_call_site_span = [&](std::string_view span_name) {
+            return std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+                if (span.name != span_name)
+                    return false;
+                return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                    const auto* value = std::get_if<bool>(&field.value);
+                    return field.key == "recode.global_dfg.call_site.body_free_index" && value && *value;
+                });
+            });
+        };
+        EXPECT_TRUE(has_body_free_call_site_span("global_dfg.service.get_call_site_snapshot"));
+        EXPECT_TRUE(has_body_free_call_site_span("global_dfg.service.get_call_targets"));
+        EXPECT_TRUE(has_body_free_call_site_span("global_dfg.service.update_call_targets_at"));
         EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
             return span.name == "global_dfg.service.graph_body_reload" &&
                    std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {

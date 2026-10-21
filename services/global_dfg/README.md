@@ -39,12 +39,13 @@ releases its decoded instructions. It reports exact-byte coverage, a complete-bo
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
 The directory's keyed acquisition reloads a body without holding the service graph-state lock and revalidates the
-requested graph revision before exposing the handle. Local input summaries, local guards, discriminator roots,
-call-target snapshots, call-site snapshots, and address-based target updates use this two-phase handoff where a
-single owner graph can be identified first. Call-site snapshots revalidate the owner row after acquiring the body,
-then retain a shared state lock only while reading the matching target overlay. Cross-function slice, memory, and
-resolution traversals still have paths that can acquire additional graph bodies under the service state lock; those
-paths remain a P2 follow-up and are not covered by the out-of-lock guarantee above.
+requested graph revision before exposing the handle. Local input summaries, local guards, and discriminator roots
+use this two-phase handoff for their single owner graph. Call-target reads, call-site snapshots, address-based target
+updates, and portable target serialization use compact body-free call-site facts copied when each graph is published;
+the facts include the owner identity and address space, graph revision, boundary, and instruction address. This
+keeps common call-graph queries available while the corresponding local body is evicted. Cross-function slice, memory,
+and resolution traversals still have paths that can acquire additional graph bodies under the service state lock; those
+paths remain a P2 follow-up.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
