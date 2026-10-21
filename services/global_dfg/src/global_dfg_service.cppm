@@ -5222,7 +5222,8 @@ public:
             span.fail(*error, "analysis_target_overlay");
             return result;
         }
-        auto result = slice_locked(std::move(origin), policy, false);
+        std::size_t cold_body_acquisitions{};
+        auto result = slice_locked(std::move(origin), policy, false, &lock, &cold_body_acquisitions);
         const auto global_memory_edge_count = static_cast<std::size_t>(std::ranges::count(
             result.edges, GlobalDfgEdgeKind::global_memory_content, &GlobalDfgSliceEdge::kind));
         const auto global_memory_node_count = static_cast<std::size_t>(std::ranges::count_if(
@@ -5242,6 +5243,8 @@ public:
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result.visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result.summary_cache_hits));
+        span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
@@ -5283,7 +5286,8 @@ public:
             span.fail(*error, "analysis_target_overlay");
             return result;
         }
-        auto result = slice_locked(std::move(origin), policy, true);
+        std::size_t cold_body_acquisitions{};
+        auto result = slice_locked(std::move(origin), policy, true, &lock, &cold_body_acquisitions);
         const auto global_memory_edge_count = static_cast<std::size_t>(std::ranges::count(
             result.edges, GlobalDfgEdgeKind::global_memory_content, &GlobalDfgSliceEdge::kind));
         const auto global_memory_node_count = static_cast<std::size_t>(std::ranges::count_if(
@@ -5303,6 +5307,8 @@ public:
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result.visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result.summary_cache_hits));
+        span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
@@ -5345,7 +5351,8 @@ public:
             span.fail(*error, "analysis_target_overlay");
             return result;
         }
-        auto result = slice_locked(origins, policy, false);
+        std::size_t cold_body_acquisitions{};
+        auto result = slice_locked(origins, policy, false, &lock, &cold_body_acquisitions);
         span.attribute("recode.global_dfg.slice.node_count", static_cast<std::int64_t>(result.nodes.size()));
         span.attribute("recode.global_dfg.slice.edge_count", static_cast<std::int64_t>(result.edges.size()));
         span.attribute("recode.global_dfg.slice.call_context_count",
@@ -5357,6 +5364,8 @@ public:
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result.visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result.summary_cache_hits));
+        span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.incomplete", result.incomplete);
@@ -5390,7 +5399,8 @@ public:
             span.fail(*error, "analysis_target_overlay");
             return result;
         }
-        auto result = slice_locked(origins, policy, true);
+        std::size_t cold_body_acquisitions{};
+        auto result = slice_locked(origins, policy, true, &lock, &cold_body_acquisitions);
         span.attribute("recode.global_dfg.slice.node_count", static_cast<std::int64_t>(result.nodes.size()));
         span.attribute("recode.global_dfg.slice.edge_count", static_cast<std::int64_t>(result.edges.size()));
         span.attribute("recode.global_dfg.slice.call_context_count",
@@ -5402,6 +5412,8 @@ public:
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(result.visited_states));
         span.attribute("recode.global_dfg.summary_cache_hits",
                        static_cast<std::int64_t>(result.summary_cache_hits));
+        span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.incomplete", result.incomplete);
@@ -6900,6 +6912,8 @@ private:
     [[nodiscard]] Result<GlobalDfgSlicePage> begin_slice_page(const GlobalDfgSliceOrigin& origin,
                                                               const GlobalDfgQueryPolicy& policy, bool forward,
                                                               std::size_t work_items) const {
+        telemetry::Span span{"global_dfg.query.slice_page.begin", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
         std::shared_lock graph_lock{mutex_};
         SliceTraversalCheckpoint checkpoint;
         if (const auto error = query_overlay_validation_error_locked(policy)) {
@@ -6914,12 +6928,20 @@ private:
                                                       GlobalDfgProofState::unknown});
         } else {
             const std::array origins{origin};
-            static_cast<void>(slice_locked(origins, policy, forward, &checkpoint, work_items));
+            std::size_t cold_body_acquisitions{};
+            static_cast<void>(slice_locked(origins, policy, forward, &checkpoint, work_items,
+                                           &graph_lock, &cold_body_acquisitions));
+            span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                           static_cast<std::int64_t>(cold_body_acquisitions));
         }
 
         auto page = make_slice_page(checkpoint);
         if (page.has_more)
             retain_new_slice_cursor(std::move(checkpoint), page);
+        span.attribute("recode.global_dfg.slice.page.has_more", page.has_more);
+        span.attribute("recode.global_dfg.slice.page.incomplete", page.result.incomplete);
+        span.attribute("recode.global_dfg.slice.page.incomplete_reason", page.result.incomplete_reason);
+        span.result(page.result.incomplete ? "partial" : "ok");
         return page;
     }
 
@@ -6932,6 +6954,8 @@ private:
     ///         direction-mismatched cursors.
     [[nodiscard]] Result<GlobalDfgSlicePage> continue_slice_page(const GlobalDfgSliceCursor& cursor, bool forward,
                                                                  std::size_t work_items) const {
+        telemetry::Span span{"global_dfg.query.slice_page.continue", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
         if (cursor.service_instance != cursor_service_identity_)
             return std::unexpected(Error::make(
                 DiagnosticCode::conflict, "Global DFG slice cursor belongs to another service instance",
@@ -6971,9 +6995,17 @@ private:
         }
 
         const std::span<const GlobalDfgSliceOrigin> no_origins{};
+        std::size_t cold_body_acquisitions{};
         static_cast<void>(slice_locked(no_origins, session.checkpoint.policy, forward,
-                                       &session.checkpoint, work_items));
+                                       &session.checkpoint, work_items, &graph_lock,
+                                       &cold_body_acquisitions));
         auto page = make_slice_page(session.checkpoint);
+        span.attribute("recode.global_dfg.slice.cold_body_acquisitions_outside_lock",
+                       static_cast<std::int64_t>(cold_body_acquisitions));
+        span.attribute("recode.global_dfg.slice.page.has_more", page.has_more);
+        span.attribute("recode.global_dfg.slice.page.incomplete", page.result.incomplete);
+        span.attribute("recode.global_dfg.slice.page.incomplete_reason", page.result.incomplete_reason);
+        span.result(page.result.incomplete ? "partial" : "ok");
         if (!page.has_more) {
             slice_cursor_bytes_ -= session.estimated_bytes;
             slice_cursor_sessions_.erase(found);
@@ -15313,10 +15345,16 @@ private:
     /// @param origin Starting operation or value identity.
     /// @param policy State, alias, and context limits.
     /// @param forward True for consumers, false for origins.
+    /// @param query_lock Shared service-state lock released only around exact cold body reads.
+    /// @param cold_body_acquisitions Optional aggregate counter for successful cold body reloads completed outside
+    /// the service-state lock, including loads rejected later by snapshot revalidation.
     /// @return Stable graph nodes reachable in the selected direction and a completeness marker.
     [[nodiscard]] GlobalDfgSliceResult slice_locked(GlobalDfgSliceOrigin origin,
-                                                    const GlobalDfgQueryPolicy& policy, bool forward) const {
-        return slice_locked(std::span<const GlobalDfgSliceOrigin>{&origin, 1U}, policy, forward);
+                                                    const GlobalDfgQueryPolicy& policy, bool forward,
+                                                    std::shared_lock<std::shared_mutex>* query_lock = nullptr,
+                                                    std::size_t* cold_body_acquisitions = nullptr) const {
+        return slice_locked(std::span<const GlobalDfgSliceOrigin>{&origin, 1U}, policy, forward, nullptr, 0U,
+                            query_lock, cold_body_acquisitions);
     }
 
     /// Adds one distinct frontier while enforcing the portable per-result retention cap.
@@ -15398,6 +15436,20 @@ private:
         return left.certainty < right.certainty;
     }
 
+    /// Traverses a materialized origin batch while allowing cold body reads to release the service lock.
+    /// @param origins Validated local nodes and global-memory ranges selected as joint roots.
+    /// @param policy Shared state, call-depth, alias, and revision limits for the complete batch.
+    /// @param forward True for consumers, false for dependency origins.
+    /// @param query_lock Shared service-state lock held by the caller and released only around body-store reads.
+    /// @param cold_body_acquisitions Optional aggregate counter for successful cold body reloads completed outside
+    /// the service-state lock, including loads rejected later by snapshot revalidation.
+    /// @return Union of all reachable nodes/edges with one shared completeness and visited-state summary.
+    [[nodiscard]] GlobalDfgSliceResult slice_locked(
+        std::span<const GlobalDfgSliceOrigin> origins, const GlobalDfgQueryPolicy& policy, bool forward,
+        std::shared_lock<std::shared_mutex>* query_lock, std::size_t* cold_body_acquisitions = nullptr) const {
+        return slice_locked(origins, policy, forward, nullptr, 0U, query_lock, cold_body_acquisitions);
+    }
+
     /// Traverses multiple origins with one deduplication set so overlaps share bounded work without losing contexts.
     /// @param origins Validated local nodes and global-memory ranges selected as joint roots.
     /// @param policy Shared state, call-depth, alias, and revision limits for the complete batch.
@@ -15408,24 +15460,86 @@ private:
     [[nodiscard]] GlobalDfgSliceResult slice_locked(std::span<const GlobalDfgSliceOrigin> origins,
                                                     const GlobalDfgQueryPolicy& policy, bool forward,
                                                     SliceTraversalCheckpoint* checkpoint = nullptr,
-                                                    std::size_t page_work_limit = 0U) const {
+                                                    std::size_t page_work_limit = 0U,
+                                                    std::shared_lock<std::shared_mutex>* query_lock = nullptr,
+                                                    std::size_t* cold_body_acquisitions = nullptr) const {
         SliceTraversalCheckpoint local_checkpoint;
         auto& saved = checkpoint ? *checkpoint : local_checkpoint;
         auto& result = saved.result;
+        /// Marks a traversal whose pinned target epoch changed while it waited for a cold graph body.
+        /// The exception is caught at this boundary so partial results are retained with an explicit stale frontier.
+        struct SliceSnapshotChanged final {};
+        /// Acquires a graph body without holding the service-state lock across store I/O.
+        /// @param key Canonical function key whose exact current body is needed by this traversal.
+        /// @return A pinned directory iterator, or end when the exact body is unavailable.
+        /// @throws SliceSnapshotChanged when publication invalidates facts already consumed by this traversal.
+        const auto find_graph = [&](std::string_view key) {
+            // A key can view a call-site or memory-index row that publication replaces while this lock is released.
+            const std::string stable_key{key};
+            if (query_lock == nullptr)
+                return functions_.find(stable_key);
+            const auto metadata = functions_.metadata_for(stable_key);
+            if (!metadata)
+                return functions_.end();
+            const auto resident = functions_.try_acquire_resident_by_key(stable_key, metadata->graph_version);
+            if (!resident)
+                return functions_.end();
+            if (*resident)
+                return functions_.find(stable_key);
+
+            const auto pinned_snapshot = result.target_snapshot_version;
+            query_lock->unlock();
+            const auto reloaded = functions_.acquire_by_key(stable_key, metadata->graph_version);
+            if (reloaded && cold_body_acquisitions != nullptr)
+                ++*cold_body_acquisitions;
+            query_lock->lock();
+            if (target_snapshot_version_ != pinned_snapshot ||
+                query_overlay_validation_error_locked(policy).has_value())
+                throw SliceSnapshotChanged{};
+            if (!reloaded)
+                return functions_.end();
+            // Keep `reloaded` alive through find: an oversize body is externally pinned rather than cache-owned.
+            return functions_.find(stable_key);
+        };
+        /// Resolves a stable call-site row to a pinned owner body without loading it under the service lock.
+        /// @param site Canonical call-site identity from the body-free call-site index.
+        /// @return Pinned owner graph and boundary pointer, or an empty record if the owner cannot be loaded.
+        const auto locate_slice_call = [&](std::string_view site) -> LocatedCall {
+            const auto owner = call_site_owners_.find(std::string{site});
+            if (owner == call_site_owners_.end())
+                return {};
+            const auto graph = find_graph(owner->second);
+            if (graph == functions_.end())
+                return {};
+            const auto boundary = graph->second->call_site_index.find(std::string{site});
+            if (boundary == graph->second->call_site_index.end() ||
+                boundary->second >= graph->second->call_boundaries.size())
+                return {};
+            return LocatedCall{graph->second, &graph->second->call_boundaries[boundary->second]};
+        };
         /// Reuses only complete positive proofs; negative and Unknown results still need their own frontier analysis.
         /// @param function Target function whose incoming storage is being checked.
         /// @param storage Exact input slice requested at that target's entry.
         /// @param summary_policy Shared query limits with the remaining slice budget.
+        /// @param pinned_root_graph Optional target body already held by the current traversal.
         /// @return A positive cached proof or a newly computed summary, charging actual work to the slice result.
         const auto summarize_input = [&](const FunctionKey& function, const StorageLocation& storage,
-                                         const GlobalDfgQueryPolicy& summary_policy) {
+                                         const GlobalDfgQueryPolicy& summary_policy,
+                                         const GlobalDfgFunctionGraphDirectory::GraphHandle* pinned_root_graph) {
             bool cache_hit = false;
+            std::optional<Error> snapshot_error;
+            bool target_snapshot_changed = false;
             auto summary = effective_input_locked(function, storage, summary_policy,
-                                                  &saved.positive_input_summaries, &cache_hit);
+                                                  &saved.positive_input_summaries, &cache_hit,
+                                                  pinned_root_graph, query_lock, &snapshot_error,
+                                                  &target_snapshot_changed, cold_body_acquisitions);
+            if (snapshot_error || target_snapshot_changed)
+                throw SliceSnapshotChanged{};
             if (cache_hit)
                 ++result.summary_cache_hits;
             return summary;
         };
+        try {
         const bool initialize = !saved.initialized;
         if (!initialize && (saved.forward != forward || !origins.empty() ||
                             result.target_snapshot_version != target_snapshot_version_)) {
@@ -15470,10 +15584,10 @@ private:
                                     {}, result.incomplete_reason, "unknown", {}, GlobalDfgProofState::unknown});
                 continue;
             }
-            const auto root = starts_at_global_memory
-                                  ? (functions_.empty() ? functions_.end() : functions_.begin())
-                                  : functions_.find(function_key(origin.function));
-            if (root == functions_.end()) {
+            // Absolute-memory origins are synthetic program-wide vertices; acquiring an arbitrary function body
+            // would add unrelated I/O and make their validity depend on catalog order.
+            const auto root = starts_at_global_memory ? functions_.end() : find_graph(function_key(origin.function));
+            if (!starts_at_global_memory && root == functions_.end()) {
                 result.incomplete = true;
                 if (result.incomplete_reason.empty())
                     result.incomplete_reason = "missing_function_graph";
@@ -15496,9 +15610,8 @@ private:
                                     {}, result.incomplete_reason, "unknown", {}, GlobalDfgProofState::unknown});
                 continue;
             }
-            // A global range has no owning revision. The first graph is only a worklist host; global memory indexes
-            // supply provenance and no host-local operation is attached to the root state.
-            SliceState initial{starts_at_global_memory ? root->second->function : origin.function,
+            // A global range has no owning function or revision; its stable identity comes from the absolute range.
+            SliceState initial{starts_at_global_memory ? FunctionKey{} : origin.function,
                                origin.node, false, origin.is_operation, {}, 0U};
             initial.global_memory_location = origin.global_memory_location;
             pending.push_back(std::move(initial));
@@ -15524,7 +15637,7 @@ private:
                     result.incomplete_reason = "call_context_id_budget";
                 return parent;
             }
-            const auto callee_graph = functions_.find(callee);
+            const auto callee_graph = find_graph(callee);
             if (callee_graph == functions_.end()) {
                 result.incomplete = true;
                 if (result.incomplete_reason.empty())
@@ -15596,7 +15709,7 @@ private:
         const auto slice_node_ref = [&](const SliceState& state) -> std::optional<GlobalDfgNodeRef> {
             if (state.global_memory_location)
                 return GlobalDfgNodeRef{FunctionKey{}, 0U, 0U, false, state.global_memory_location};
-            const auto owner = functions_.find(function_key(state.function));
+            const auto owner = find_graph(function_key(state.function));
             if (owner == functions_.end())
                 return std::nullopt;
             auto node_id = state.node;
@@ -15635,6 +15748,9 @@ private:
                 return GlobalDfgEdgeKind::control_dependence;
             return GlobalDfgEdgeKind::value_def_use;
         };
+        // Synthetic global-memory states do not need a graph body. This empty object only supplies a valid reference
+        // for lambdas shared with local states; the global-memory branch continues before any local graph field is read.
+        const GlobalDfgLocalGraph empty_global_memory_graph{};
         saved.paused_for_page = false;
         std::size_t page_work_items{};
         while (!pending.empty()) {
@@ -15650,13 +15766,16 @@ private:
             }
             auto current = std::move(pending.back());
             pending.pop_back();
-            const auto graph_iterator = functions_.find(function_key(current.function));
-            if (graph_iterator == functions_.end()) {
+            const auto graph_iterator = current.global_memory_location
+                                            ? functions_.end()
+                                            : find_graph(function_key(current.function));
+            if (!current.global_memory_location && graph_iterator == functions_.end()) {
                 result.incomplete = true;
                 result.incomplete_reason = "missing_function_graph";
                 continue;
             }
-            const auto& graph = *graph_iterator->second;
+            const auto& graph = graph_iterator == functions_.end() ? empty_global_memory_graph
+                                                                   : *graph_iterator->second;
             /// Queues one neighbor and records the typed semantic edge independent of traversal direction.
             /// @param next Neighbor state selected by the current local or interprocedural relation.
             /// @param kind Dependency category that explains why the neighbor is reachable.
@@ -15781,7 +15900,7 @@ private:
                     if (directly_calls(current_function_key, candidate->function_key) ||
                         directly_calls(candidate->function_key, current_function_key))
                         continue;
-                    const auto candidate_graph = functions_.find(candidate->function_key);
+                    const auto candidate_graph = find_graph(candidate->function_key);
                     if (candidate_graph == functions_.end()) {
                         result.incomplete = true;
                         if (result.incomplete_reason.empty())
@@ -15863,7 +15982,7 @@ private:
                          directly_calls(candidate->function_key, *current.global_memory_excluded_function)))
                         continue;
 
-                    const auto candidate_graph = functions_.find(candidate->function_key);
+                    const auto candidate_graph = find_graph(candidate->function_key);
                     if (candidate_graph == functions_.end()) {
                         result.incomplete = true;
                         if (result.incomplete_reason.empty())
@@ -15951,7 +16070,7 @@ private:
                 for (const auto& reference : provenance) {
                     if (!reference.is_operation)
                         continue;
-                    const auto owner = functions_.find(function_key(reference.function));
+                    const auto owner = find_graph(function_key(reference.function));
                     if (owner == functions_.end() || owner->second->graph_version != reference.graph_version)
                         continue;
                     const auto boundary = std::ranges::find(owner->second->call_boundaries, reference.id,
@@ -16071,7 +16190,7 @@ private:
                 relay_frames.reserve(call_relays.size());
                 for (std::size_t relay_index = 0U; relay_index < call_relays.size(); ++relay_index) {
                     const auto& relay = call_relays[relay_index];
-                    const auto owner = functions_.find(function_key(relay.function));
+                    const auto owner = find_graph(function_key(relay.function));
                     // Stale provenance cannot establish a durable frame; never infer a replacement from a reused ID.
                     if (owner == functions_.end() || owner->second->graph_version != relay.graph_version)
                         continue;
@@ -16220,7 +16339,7 @@ private:
                                 call_guard = combine_guard(call_guard, local_guard->second.expression);
                             }
                             for (const auto& target_key : targets) {
-                                const auto target = functions_.find(target_key);
+                                const auto target = find_graph(target_key);
                                 if (target == functions_.end()) {
                                     result.incomplete = true;
                                     continue;
@@ -16230,7 +16349,7 @@ private:
                                     policy.maximum_visited_states -
                                     std::min(result.visited_states, policy.maximum_visited_states);
                                 auto summary = summarize_input(target->second->function, *current.storage,
-                                                               summary_policy);
+                                                               summary_policy, &target->second);
                                 const auto remaining_states = policy.maximum_visited_states -
                                     std::min(result.visited_states, policy.maximum_visited_states);
                                 if (summary.visited_states > remaining_states) {
@@ -16283,7 +16402,7 @@ private:
                     continue;
                 }
                 for (const auto& site : matching_callers) {
-                    const auto call = locate_call_locked(site);
+                    const auto call = locate_slice_call(site);
                     if (!call.boundary || !current.storage) {
                         result.incomplete = true;
                         continue;
@@ -16305,7 +16424,7 @@ private:
                             SliceState caller_entry{*alternative.value.function, 0U, true, false,
                                                     current.storage, current.call_depth + 1U,
                                                     caller_context, caller_guard};
-                            const auto caller_graph = functions_.find(function_key(*alternative.value.function));
+                            const auto caller_graph = find_graph(function_key(*alternative.value.function));
                             const bool has_persistent_entry = caller_graph != functions_.end() &&
                                 std::ranges::any_of(caller_graph->second->values, [&](const GlobalDfgValue& value) {
                                     return value.kind == GlobalDfgValueKind::local_entry &&
@@ -16441,7 +16560,7 @@ private:
                                 const GlobalDfgNodeRef load_reference{
                                     graph.function, graph.graph_version, operation->id, true};
                                 for (const auto& site : matching_callers) {
-                                    const auto caller = locate_call_locked(site);
+                                    const auto caller = locate_slice_call(site);
                                     if (!caller.boundary || !caller.graph) {
                                         result.incomplete = true;
                                         continue;
@@ -16490,7 +16609,7 @@ private:
                                         for (const auto& source : alternative.provenance) {
                                             if (!source.is_operation)
                                                 continue;
-                                            const auto source_graph = functions_.find(function_key(source.function));
+                                            const auto source_graph = find_graph(function_key(source.function));
                                             if (source_graph == functions_.end() ||
                                                 source_graph->second->graph_version != source.graph_version)
                                                 continue;
@@ -16508,7 +16627,7 @@ private:
                                             linked_source = true;
                                         }
                                         const auto value_source_graph = alternative.value.function
-                                            ? functions_.find(function_key(*alternative.value.function))
+                                            ? find_graph(function_key(*alternative.value.function))
                                             : functions_.end();
                                         if (!linked_source && alternative.value.function &&
                                             alternative.value.graph_version && alternative.value.value_id &&
@@ -16600,7 +16719,7 @@ private:
                                         result.incomplete_reason = "residual_call_target";
                                 }
                                 for (const auto& target_key : targets) {
-                                    const auto target = functions_.find(target_key);
+                                    const auto target = find_graph(target_key);
                                     if (target == functions_.end()) {
                                         result.incomplete = true;
                                         continue;
@@ -16780,7 +16899,7 @@ private:
                             if (targets.empty() || residual)
                                 result.incomplete = true;
                             for (const auto& target_key : targets) {
-                                const auto target = functions_.find(target_key);
+                                const auto target = find_graph(target_key);
                                 if (target == functions_.end()) {
                                     result.incomplete = true;
                                     continue;
@@ -16802,7 +16921,8 @@ private:
                                         policy.maximum_visited_states -
                                         std::min(result.visited_states, policy.maximum_visited_states);
                                     transit_summary = summarize_input(target->second->function,
-                                                                      *value->storage, summary_policy);
+                                                                      *value->storage, summary_policy,
+                                                                      &target->second);
                                     const auto remaining_states = policy.maximum_visited_states -
                                         std::min(result.visited_states, policy.maximum_visited_states);
                                     if (transit_summary->visited_states > remaining_states) {
@@ -16955,7 +17075,7 @@ private:
                                             context_is_exact = false;
                                             break;
                                         }
-                                        const auto relay_owner = functions_.find(active_function);
+                                        const auto relay_owner = find_graph(active_function);
                                         if (relay_owner == functions_.end()) {
                                             context_is_exact = false;
                                             break;
@@ -17019,7 +17139,7 @@ private:
                                     result.incomplete_reason = "call_context_mismatch";
                                 }
                                 for (const auto& site : matching_callers) {
-                                    const auto located = locate_call_locked(site);
+                                    const auto located = locate_slice_call(site);
                                     if (!located.boundary || !located.graph) {
                                         result.incomplete = true;
                                         continue;
@@ -17175,7 +17295,7 @@ private:
                                             continue;
                                         }
                                         for (const auto& outer_site : matching_outer_sites) {
-                                            const auto outer_call = locate_call_locked(outer_site);
+                                            const auto outer_call = locate_slice_call(outer_site);
                                             if (!outer_call.graph || !outer_call.boundary) {
                                                 result.incomplete = true;
                                                 continue;
@@ -17302,7 +17422,7 @@ private:
                                        current.call_depth, current.call_context, current.guard},
                             GlobalDfgEdgeKind::value_def_use, GlobalDfgProofState::must);
                 } else if (value->kind == GlobalDfgValueKind::call_effect && value->storage && value->call_site) {
-                    const auto call = locate_call_locked(*value->call_site);
+                    const auto call = locate_slice_call(*value->call_site);
                     if (forward) {
                         // Local value uses were already queued above. A call result flows from the callee to this
                         // caller-side effect, so following it forward back into the callee would reverse causality.
@@ -17317,7 +17437,7 @@ private:
                         static_cast<void>(forward_version);
                         bool every_target_rejects_result = !forward_targets.empty() && !forward_residual;
                         for (const auto& target_key : forward_targets) {
-                            const auto target = functions_.find(target_key);
+                            const auto target = find_graph(target_key);
                             if (target == functions_.end() || !target->second->calling_convention_profile) {
                                 every_target_rejects_result = false;
                                 break;
@@ -17366,7 +17486,7 @@ private:
                         continue;
                     }
                     for (const auto& target_key : targets) {
-                        const auto target = functions_.find(target_key);
+                        const auto target = find_graph(target_key);
                         if (target == functions_.end()) {
                             result.incomplete = true;
                             continue;
@@ -17455,7 +17575,7 @@ private:
                                 // A tail branch is a function exit even though its CFG edge has an external
                                 // destination. Resolve its target's return register under the same caller frame;
                                 // treating this block as an ordinary non-exit would silently drop the return path.
-                                const auto tail_call = locate_call_locked(tail_boundary->id);
+                                const auto tail_call = locate_slice_call(tail_boundary->id);
                                 active_calls.insert(*value->call_site);
                                 exit_state = resolve_call_output_locked(
                                     tail_call, GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
@@ -17494,7 +17614,7 @@ private:
                                 // alternatives' provenance so the traversal still names the omitted call site.
                                 for (const auto& alternative : exit_state->alternatives) {
                                     for (const auto& relay_reference : call_boundary_relays(alternative.provenance)) {
-                                        const auto relay_owner = functions_.find(
+                                        const auto relay_owner = find_graph(
                                             function_key(relay_reference.function));
                                         if (relay_owner == functions_.end())
                                             continue;
@@ -17629,7 +17749,7 @@ private:
                                     // relay calls need to be appended before the source value is expanded.
                                     for (std::size_t relay_index = relays.size(); relay_index > 0U; --relay_index) {
                                         const auto& relay = relays[relay_index - 1U];
-                                        const auto relay_owner = functions_.find(function_key(relay.function));
+                                        const auto relay_owner = find_graph(function_key(relay.function));
                                         if (relay_owner == functions_.end())
                                             continue;
                                         const auto relay_call = std::ranges::find(
@@ -17678,7 +17798,7 @@ private:
                             call_guard = combine_guard(current.guard, guard->second.expression);
                         }
                         for (const auto& target_key : targets) {
-                            const auto target = functions_.find(target_key);
+                            const auto target = find_graph(target_key);
                             if (target == functions_.end()) {
                                 result.incomplete = true;
                                 continue;
@@ -17701,7 +17821,7 @@ private:
                                         policy.maximum_visited_states -
                                         std::min(result.visited_states, policy.maximum_visited_states);
                                     const auto summary = summarize_input(target->second->function, read_storage,
-                                                                         summary_policy);
+                                                                         summary_policy, &target->second);
                                     const auto remaining_states = policy.maximum_visited_states -
                                         std::min(result.visited_states, policy.maximum_visited_states);
                                     if (summary.visited_states > remaining_states) {
@@ -17777,6 +17897,23 @@ private:
                 append_frontier(result.frontiers, result.frontiers_truncated,
                                 GlobalDfgTraversalFrontier{{}, {}, result.incomplete_reason, "unknown", {},
                                                           GlobalDfgProofState::unknown});
+        }
+        } catch (const SliceSnapshotChanged&) {
+            // A concurrent publication makes every accumulated cross-function index fact stale; preserve the
+            // already visited prefix as partial evidence and discard all unvisited work from the old epoch.
+            result.incomplete = true;
+            result.incomplete_reason = "stale_target_snapshot";
+            saved.pending.clear();
+            saved.paused_for_page = false;
+            append_frontier(result.frontiers, result.frontiers_truncated,
+                            GlobalDfgTraversalFrontier{{}, {}, result.incomplete_reason, "unknown", {},
+                                                      GlobalDfgProofState::unknown});
+            telemetry::log(telemetry::Severity::warning, "global_dfg",
+                           "Slice traversal stopped after its graph snapshot changed during body reload",
+                           std::array{telemetry::Field{"recode.global_dfg.slice.direction",
+                                                       std::string{forward ? "forward" : "backward"}},
+                                      telemetry::Field{"recode.global_dfg.incomplete_reason",
+                                                       result.incomplete_reason}});
         }
         std::ranges::stable_sort(result.frontiers, traversal_frontier_less);
         std::ranges::sort(result.nodes, [](const auto& left, const auto& right) {

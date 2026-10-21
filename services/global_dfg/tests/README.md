@@ -126,6 +126,13 @@ revision is returned afterward.
   proves unrelated publication can advance the target epoch, then checks the summary retries against that new snapshot
   and retains the callee's local input-read proof. It also verifies an explicitly pinned target epoch is rejected as
   stale when publication happens during a later cold-callee read.
+- `GlobalDfgServiceBodyResidency.SliceRootReloadDoesNotHoldQueryLock` blocks a cold slice-root body acquisition,
+  verifies a concurrent graph publication completes, and requires the old traversal to stop with an explicit stale
+  snapshot frontier. A fresh slice then proves the exact entry-to-copy edge remains available, and a zero-cache
+  resumable slice exhausts the same graph across cold-body pages while span telemetry reports each acquisition.
+- `GlobalDfgServiceBodyResidency.GlobalMemoryOriginDoesNotLoadSyntheticHostBody` starts forward, backward, and paged
+  slices at an absolute global-memory range absent from all installed function accesses. It verifies the synthetic root
+  is returned with no edges, no incomplete frontier, and no arbitrary function-body reads.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or

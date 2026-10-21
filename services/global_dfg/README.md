@@ -43,9 +43,17 @@ requested graph revision before exposing the handle. Local input summaries, loca
 use this two-phase handoff for their single owner graph. Call-target reads, call-site snapshots, address-based target
 updates, and portable target serialization use compact body-free call-site facts copied when each graph is published;
 the facts include the owner identity and address space, graph revision, boundary, and instruction address. This
-keeps common call-graph queries available while the corresponding local body is evicted. Cross-function slice, memory,
-and resolution traversals still have paths that can acquire additional graph bodies under the service state lock; those
-paths remain a P2 follow-up.
+keeps common call-graph queries available while the corresponding local body is evicted. Materialized and paged
+`backward_slice`/`forward_slice` now probe residency and acquire a cold exact-revision body after releasing the service
+state lock. Their input-summary roots reuse the already pinned slice body, while cold transit-summary callees use the
+same two-phase acquisition contract. Any graph or target publication during a wait stops the query with an explicit
+partial `stale_target_snapshot` result, so a traversal never appends edges from a newer snapshot to its earlier
+prefix. The service span records successful cold body loads completed outside the lock, including loads rejected after
+snapshot revalidation, and the stale path emits one bounded warning log. Synthetic absolute-memory roots traverse
+the shared memory index without choosing or loading an arbitrary function body.
+Resolver helpers called from slice expansion, transparent value-flow and memory-resolution traversals, and recursive
+SCC proof-member walks still have paths that can acquire graph bodies while the service state lock is held; those
+paths remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together

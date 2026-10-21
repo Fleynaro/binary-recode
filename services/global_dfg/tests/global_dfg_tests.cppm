@@ -962,6 +962,226 @@ TEST(GlobalDfgServiceBodyResidency, EffectiveInputRootReloadDoesNotHoldQueryLock
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies a cold slice root reload releases the service lock and rejects a mixed graph/target snapshot.
+/// The follow-up traversal must then recover the exact local entry-to-copy path and report each successful cold load.
+TEST(GlobalDfgServiceBodyResidency, SliceRootReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-slice-root-lock-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t root_entry = 0x82900U;
+    const auto register_input = storage("register", 0x08U, 8U);
+    const auto root_input = function_input(
+        "cold_slice_root", "ram", root_entry,
+        {one_operation_instruction("cold_slice_root", "ram", root_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x40U, 8U), {register_input})),
+         one_operation_instruction("cold_slice_root", "ram", root_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDfgId entry_value_id{};
+    GlobalDfgId copy_operation_id{};
+    std::uint64_t graph_version{};
+    {
+        const auto built = service.build_function(root_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        graph_version = (*built)->graph_version;
+        const auto entry_value = std::ranges::find_if((*built)->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage == register_input;
+        });
+        ASSERT_NE(entry_value, (*built)->values.end());
+        entry_value_id = entry_value->id;
+        const auto copy = std::ranges::find_if((*built)->operations, [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.opcode == PcodeOpcode::copy;
+        });
+        ASSERT_NE(copy, (*built)->operations.end());
+        copy_operation_id = copy->id;
+    }
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto unrelated_input = function_input(
+        "slice_root_unrelated_publication", "ram", 0x82a00U,
+        {one_operation_instruction("slice_root_unrelated_publication", "ram", 0x82a00U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x10U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto stale_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.forward_slice(
+            GlobalDfgSliceOrigin{root_input.function.key, entry_value_id, false, graph_version});
+    });
+    const bool root_read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!root_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = stale_query.get();
+        EXPECT_TRUE(unexpected_result.incomplete);
+        FAIL() << "The slice root body reload did not reach the controlled storage barrier.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(unrelated_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_root_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_slice = stale_query.get();
+    const auto unrelated_graph = publisher.get();
+    ASSERT_TRUE(unrelated_graph) << (unrelated_graph ? std::string{} : unrelated_graph.error().message);
+    EXPECT_TRUE(publication_finished_before_root_release)
+        << "A cold slice-root body read must not retain the graph-state lock needed for publication.";
+    EXPECT_TRUE(stale_slice.incomplete);
+    EXPECT_EQ(stale_slice.incomplete_reason, "stale_target_snapshot")
+        << "The traversal must stop instead of combining its pre-publication indexes with a later graph body.";
+    EXPECT_TRUE(stale_slice.edges.empty())
+        << "The changed snapshot was observed before the root state could contribute any relation.";
+
+    // A fresh query uses the new target epoch while retaining the unchanged root graph revision.
+    const auto current_slice = service.forward_slice(
+        GlobalDfgSliceOrigin{root_input.function.key, entry_value_id, false, graph_version});
+    EXPECT_FALSE(current_slice.incomplete);
+    EXPECT_TRUE(std::ranges::any_of(current_slice.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == root_input.function.key && node.is_operation && node.id == copy_operation_id;
+    })) << "The reloaded local entry must still reach the copy operation in the canonical graph.";
+    EXPECT_TRUE(std::ranges::any_of(current_slice.edges, [](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::value_def_use;
+    }));
+
+    // The resumable API reacquires bodies on each bounded page; a zero-byte service cache must preserve the same
+    // exact graph revision and complete the cursor without keeping a body pinned in the checkpoint.
+    GlobalDfgSlicePageRequest page_request;
+    page_request.origin = GlobalDfgSliceOrigin{root_input.function.key, entry_value_id, false, graph_version};
+    page_request.work_items = 1U;
+    auto page = service.slice_page(page_request);
+    ASSERT_TRUE(page);
+    ASSERT_TRUE(page->next_cursor) << page->result.incomplete_reason;
+    const auto page_snapshot = page->result.target_snapshot_version;
+    auto cursor = page->next_cursor;
+    std::size_t page_count{1U};
+    while (cursor && page_count < 16U) {
+        GlobalDfgSlicePageRequest continuation;
+        continuation.cursor = cursor;
+        continuation.work_items = 1U;
+        page = service.slice_page(continuation);
+        ASSERT_TRUE(page);
+        EXPECT_EQ(page->result.target_snapshot_version, page_snapshot);
+        EXPECT_FALSE(page->result.incomplete) << page->result.incomplete_reason;
+        cursor = page->next_cursor;
+        ++page_count;
+    }
+    EXPECT_FALSE(cursor) << "The paged traversal should exhaust this small one-function value cone.";
+
+    const auto captured_spans = spans.spans();
+
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.query.forward_slice")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<std::int64_t>(&field.value);
+            return field.key == "recode.global_dfg.slice.cold_body_acquisitions_outside_lock" &&
+                   value && *value == 1;
+        });
+    })) << "Slice telemetry must count a successful cold body reload even when later snapshot validation rejects it.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.query.slice_page.begin" &&
+            span.name != "global_dfg.query.slice_page.continue")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<std::int64_t>(&field.value);
+            return field.key == "recode.global_dfg.slice.cold_body_acquisitions_outside_lock" &&
+                   value && *value == 1;
+        });
+    })) << "Each cold page expansion must expose its body acquisition through bounded span attributes.";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies synthetic absolute-memory origins traverse the shared memory index without loading an arbitrary graph.
+/// The sole installed body has no access to the requested address, so both materialized and paged queries should
+/// return only the synthetic root and leave the zero-residency body store untouched.
+TEST(GlobalDfgServiceBodyResidency, GlobalMemoryOriginDoesNotLoadSyntheticHostBody) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-global-memory-origin-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto counting_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = counting_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t function_entry = 0x82b00U;
+    const auto function = function_input(
+        "global_memory_origin_without_access", "ram", function_entry,
+        {one_operation_instruction("global_memory_origin_without_access", "ram", function_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x40U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    {
+        const auto built = service.build_function(function);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+    ASSERT_EQ(counting_store->read_attempt_count(), 0U);
+
+    GlobalDfgSliceOrigin origin{};
+    origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", 0x900000U, 8U};
+    const auto forward = service.forward_slice(origin);
+    const auto backward = service.backward_slice(origin);
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_FALSE(backward.incomplete) << backward.incomplete_reason;
+    ASSERT_EQ(forward.nodes.size(), 1U);
+    ASSERT_EQ(backward.nodes.size(), 1U);
+    EXPECT_EQ(forward.nodes.front().global_memory_location, origin.global_memory_location);
+    EXPECT_EQ(backward.nodes.front().global_memory_location, origin.global_memory_location);
+    EXPECT_TRUE(forward.edges.empty());
+    EXPECT_TRUE(backward.edges.empty());
+    EXPECT_EQ(counting_store->read_attempt_count(), 0U)
+        << "A synthetic global-memory root must not load the first catalog body as a fake host graph.";
+
+    GlobalDfgSlicePageRequest page_request;
+    page_request.origin = origin;
+    page_request.work_items = 1U;
+    const auto page = service.slice_page(page_request);
+    ASSERT_TRUE(page);
+    EXPECT_FALSE(page->next_cursor);
+    EXPECT_FALSE(page->result.incomplete) << page->result.incomplete_reason;
+    EXPECT_EQ(counting_store->read_attempt_count(), 0U)
+        << "The paged API must use the same host-free semantics as materialized slices.";
+
+    const auto captured_spans = spans.spans();
+    /// Checks the per-query cold-body metric for each exercised public slice API.
+    /// @param span_name Exact materialized or paged query span expected from the operation above.
+    /// @return True only when the named span explicitly records zero cold body loads.
+    const auto reports_zero_cold_body_loads = [&](std::string_view span_name) {
+        return std::ranges::any_of(captured_spans, [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != span_name)
+                return false;
+            return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                const auto* value = std::get_if<std::int64_t>(&field.value);
+                return field.key == "recode.global_dfg.slice.cold_body_acquisitions_outside_lock" && value &&
+                       *value == 0;
+            });
+        });
+    };
+    EXPECT_TRUE(reports_zero_cold_body_loads("global_dfg.query.forward_slice"));
+    EXPECT_TRUE(reports_zero_cold_body_loads("global_dfg.query.backward_slice"));
+    EXPECT_TRUE(reports_zero_cold_body_loads("global_dfg.query.slice_page.begin"));
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies the effective-input worklist releases the service lock before loading a cold transit callee.
 /// A concurrent function publication changes the target epoch during the read, so the query must retry against the
 /// new coherent snapshot and still find the callee's local read without retaining every traversed body.

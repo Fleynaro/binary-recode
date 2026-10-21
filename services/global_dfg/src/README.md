@@ -47,9 +47,15 @@ The source modules implement a Low P-code-only function graph builder and a read
   determine the RETURN target and their accepted count is recorded in the summary span/log. Grounded recursive
   constant-base return components also admit exact closed singleton CALLIND edges from the pinned target view;
   open or multi-target edges and computed return transforms retain the bounded resolver's Unknown frontier.
-  Global slices preserve
-  storage/call/guard context and return typed
-  dependency edges. Its
+  Global slices preserve storage/call/guard context and return typed dependency edges. Materialized and paged
+  slice worklists probe the body directory without I/O, release the graph-state lock for exact cold-body reloads,
+  and revalidate the target epoch before emitting further relations. A changed epoch returns a partial
+  `stale_target_snapshot` prefix and warning instead of mixing graph snapshots; successful cold reloads completed
+  outside the lock are counted on the query span, even if subsequent snapshot validation rejects one. Synthetic
+  absolute-memory roots use the global access index directly without a placeholder function body. Input-summary roots
+  reuse the pinned body, and transit-summary callees use the same lock handoff.
+  Resolver helpers nested inside slice, value-flow, and memory queries still have cold-acquisition paths under the
+  graph-state lock and remain follow-up work. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the
