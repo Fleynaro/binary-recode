@@ -905,6 +905,34 @@ void log_slice_frontier(std::string_view direction, std::size_t origin_count,
     return true;
 }
 
+/// Retains only the compact ABI facts needed to classify demanded call-input storage after body eviction.
+/// The return and preserved-register portions of a full calling-convention profile are deliberately omitted because
+/// this catalog projection serves only the call-input argument filter.
+struct CallingConventionArgumentFacts final {
+    /// Exact register ranges that can carry a formal argument under this convention.
+    std::vector<StorageLocation> register_argument_ranges;
+    /// First stack offset at callee entry that can contain an incoming argument.
+    std::uint32_t first_stack_argument_offset_from_entry_sp{};
+};
+
+/// Checks one requested input against the compact ABI argument facts retained in the body-free directory.
+/// @param facts Register ranges and first accepted incoming stack offset from one resolved ABI profile.
+/// @param location Requested target-entry value or stack slot.
+/// @return True for one exact register argument or a stack argument byte; unrelated spaces stay broad.
+[[nodiscard]] bool convention_allows_argument(const CallingConventionArgumentFacts& facts,
+                                              const GlobalDfgLocation& location) {
+    if (location.memory_contents)
+        return true;
+    if (location.storage.space.name() == "register") {
+        return std::ranges::any_of(facts.register_argument_ranges, [&](const auto& range) {
+            return storage_covers(range, location.storage);
+        });
+    }
+    if (location.storage.space.name() == "stack")
+        return location.storage.offset >= facts.first_stack_argument_offset_from_entry_sp;
+    return true;
+}
+
 /// Checks whether one machine register is a declared function result or preserved ABI state.
 /// @param profile Resolved return slots and callee-preserved register ranges for one candidate target.
 /// @param storage Caller register range requested after the call.
@@ -1986,6 +2014,8 @@ public:
         std::size_t memory_access_count{};
         /// Call boundary count copied from the graph at publication for metadata-only inventory pages.
         std::size_t call_count{};
+        /// Compact ABI argument facts retained for call-input filtering without copying full return/effect profiles.
+        std::optional<CallingConventionArgumentFacts> calling_convention_arguments;
         /// Digest-only source-byte evidence used to reject a body record from a different source revision.
         GlobalDfgSourceBodyManifest source_body_manifest;
         /// Opaque canonical-input locator captured with this graph revision, or empty for no-store services.
@@ -2346,6 +2376,16 @@ private:
     /// @return Metadata safe to retain after the graph body is evicted.
     [[nodiscard]] static Metadata metadata_from_graph(const GlobalDfgLocalGraph& graph,
                                                        std::string body_record_locator) {
+        std::optional<CallingConventionArgumentFacts> calling_convention_arguments;
+        if (graph.calling_convention_profile) {
+            calling_convention_arguments.emplace();
+            calling_convention_arguments->register_argument_ranges.reserve(
+                graph.calling_convention_profile->argument_register_slots.size());
+            for (const auto& slot : graph.calling_convention_profile->argument_register_slots)
+                calling_convention_arguments->register_argument_ranges.push_back(slot.storage);
+            calling_convention_arguments->first_stack_argument_offset_from_entry_sp =
+                graph.calling_convention_profile->first_stack_argument_offset_from_entry_sp;
+        }
         std::vector<std::string> no_return_call_entries;
         for (const auto& edge : graph.cfg_edges) {
             if (edge.transfer_kind == GlobalDfgControlTransferKind::non_returning && edge.external_target)
@@ -2356,8 +2396,10 @@ private:
         no_return_call_entries.erase(std::unique(no_return_call_entries.begin(), no_return_call_entries.end()),
                                      no_return_call_entries.end());
         return Metadata{graph.function, graph.graph_version, graph.operations.size(), graph.values.size(),
-                        graph.memory_accesses.size(), graph.call_boundaries.size(), graph.source_body_manifest,
-                        std::move(body_record_locator), std::move(no_return_call_entries)};
+                        graph.memory_accesses.size(), graph.call_boundaries.size(),
+                        std::move(calling_convention_arguments), graph.source_body_manifest,
+                        std::move(body_record_locator),
+                        std::move(no_return_call_entries)};
     }
 
     /// Estimates major vector and index allocations without scanning nested graph facts on every access.
@@ -10805,9 +10847,11 @@ private:
         static_cast<void>(target_revision);
         bool every_candidate_rejects_input = !candidate_keys.empty() && !residual_target;
         for (const auto& candidate_key : candidate_keys) {
-            const auto candidate = functions_.find(candidate_key);
-            if (candidate == functions_.end() || !candidate->second->calling_convention_profile ||
-                convention_allows_argument(*candidate->second->calling_convention_profile, callee_location)) {
+            // The compact ABI argument facts live in body-free catalog metadata, so this classification never
+            // reloads a cold target while the caller holds the service snapshot lock.
+            const auto candidate = functions_.metadata_for(candidate_key);
+            if (!candidate || !candidate->calling_convention_arguments ||
+                convention_allows_argument(*candidate->calling_convention_arguments, callee_location)) {
                 every_candidate_rejects_input = false;
                 break;
             }

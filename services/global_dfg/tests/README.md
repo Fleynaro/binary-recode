@@ -116,6 +116,9 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.ExactReturnTargetReloadDoesNotHoldQueryLock` blocks the cold body read for one
   exhaustive direct return target and verifies unrelated function publication finishes before the read is released;
   the query retries target selection if that publication advances the snapshot and still returns the callee SSA value.
+- `GlobalDfgServiceBodyResidency.CallInputConventionFilterUsesBodyFreeTargetMetadata` drops a target body under a
+  zero-byte cache and asks for a register excluded by its ABI profile; the resolver returns the explicit unresolved
+  convention result without reading the cold body store.
 - `GlobalDfgServiceBodyResidency.CallComponentIndexDoesNotReloadUnrelatedBodies` builds an unrelated two-function
   recursive component under a zero-byte graph cache, then verifies an input query reloads only its requested root while
   the SCC index still reports the complete body-free function and call-edge inventory.

@@ -29,7 +29,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   input summaries use a cached iterative SCC index for the installed call graph, then discover only call edges that
   carry the queried entry value. A 0-1 worklist charges call-depth only when that value crosses between structural
   SCCs, so recursive components converge without making long acyclic relays unbounded; unresolved targets and
-  exhausted shared work budgets remain Unknown. Forward slices retain complete positive summaries in their
+  exhausted shared work budgets remain Unknown. Call-input ABI argument filtering consults compact target argument
+  metadata, so it does not reload a cold target merely to classify a requested entry register. Forward slices retain
+  complete positive summaries in their
   target-pinned checkpoint, so a long relay does not rescan every remaining suffix. Cache reuse is counted in
   `GlobalDfgSliceResult::summary_cache_hits` and included in cursor byte accounting. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
   address expressions into one symbolic base and signed displacement, so routes such as `p + 0x20 - 4` match

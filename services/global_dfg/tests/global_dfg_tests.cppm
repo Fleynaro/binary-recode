@@ -12,6 +12,7 @@ module;
 export module global_dfg.tests;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.bytes;
 import recode.core.contracts.global_dfg;
@@ -787,6 +788,88 @@ TEST(GlobalDfgServiceBodyResidency, ExactReturnTargetReloadDoesNotHoldQueryLock)
             return field.key == "recode.global_dfg.query.target_body_prefetch_retry_count" && value && *value >= 1;
         });
     })) << "The resolver should reselect its target after unrelated publication changes the target snapshot.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies ABI argument filtering reads a cold target's copied catalog facts instead of reloading its graph body.
+/// A pinned caller and zero-byte cache isolate the target lookup; a register excluded by the target profile must
+/// remain explicitly unresolved while the body store receives no read request.
+TEST(GlobalDfgServiceBodyResidency, CallInputConventionFilterUsesBodyFreeTargetMetadata) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-body-free-abi-input-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto counting_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = counting_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x81f80U;
+    constexpr std::uint64_t callee_entry = 0x81f90U;
+    const auto allowed_register = storage("register", 0x08U, 8U);
+    const auto excluded_register = storage("register", 0x40U, 8U);
+    recode::core::AbiCallingConventionProfile profile;
+    profile.id = "global-dfg-test.integer-argument-only";
+    profile.compiler_spec_id = "global-dfg-test";
+    profile.argument_register_slots.push_back(recode::core::AbiRegisterSlot{
+        0U, recode::core::AbiValueClass::integer_or_pointer, allowed_register});
+    profile.stack_argument_alignment = 1U;
+
+    const std::string callee_name{"cold_abi_input_target"};
+    auto callee_input = function_input(
+        callee_name, "ram", callee_entry,
+        {one_operation_instruction(callee_name, "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                                             {allowed_register})),
+         one_operation_instruction(callee_name, "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    callee_input.calling_convention_profile = profile;
+    {
+        const auto built = service.build_function(callee_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    const std::string caller_name{"cold_abi_input_caller"};
+    const FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                             std::nullopt, true, false};
+    const auto caller_input = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    ASSERT_EQ(counting_store->read_attempt_count(), 0U);
+
+    const auto resolved = service.resolve_call_input(
+        call->id, GlobalDfgLocation{excluded_register, false, {}});
+    ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+    EXPECT_TRUE(resolved->has_unresolved_remainder);
+    EXPECT_EQ(resolved->incomplete_reason, "storage_not_an_argument_for_calling_convention");
+    EXPECT_FALSE(resolved->alternatives.empty());
+    EXPECT_EQ(counting_store->read_attempt_count(), 0U)
+        << "A cold direct target's ABI filter must not load its graph while the caller is already pinned.";
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_call_input" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* value = std::get_if<bool>(&field.value);
+                   return field.key == "recode.global_dfg.calling_convention.filter_applied" && value && *value;
+               });
+    })) << "The compact body-free ABI facts should retain the same observable filter result.";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);
