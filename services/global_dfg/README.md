@@ -314,7 +314,9 @@ frontier list. Value-flow page cursors page those records together with nodes an
 reports draw each returned frontier at the route and range where traversal stopped.
 Transit-only register or stack entry storage stays virtual while the slice crosses a function; the returned path uses
 the relevant call operation as a concrete relay, and the public node list remains closed over every returned edge
-endpoint.
+endpoint. When a page cannot retain its pending worklist, implicit ABI-entry states carry the exact local-entry node
+identity when one is already pinned, so emitting the incomplete frontier never reloads a cold graph body while the
+service and cursor-cache locks are held. A transit-only entry without a local node still points at its call relay.
 
 `get_local_guard` preserves the existing readable predicate string and also returns bounded typed path alternatives.
 Each alternative is a conjunction of exact SSA comparison atoms selected by distinct CFG edge occurrences; separate

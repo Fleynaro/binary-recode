@@ -6699,6 +6699,185 @@ TEST(GlobalDfgSlicePage, ReportsRetentionBudgetAndRejectsMalformedLimits) {
     }));
 }
 
+/// Verifies a disabled cursor cache reports an implicit ABI-entry frontier from its saved node reference.
+/// The frontier is produced after the cold root reload has released its graph handle; rendering that diagnostic must
+/// not issue a third body-store read while the service and cursor-cache locks are held.
+TEST(GlobalDfgSlicePage, DisabledCursorFrontierDoesNotReloadImplicitEntryBody) {
+    constexpr std::uint64_t entry = 0x6ab0U;
+    const auto input_storage = storage("register", 0x08U, 8U);
+    const auto output_storage = storage("unique", 0x20U, 8U);
+    auto input = function_input(
+        "slice_cursor_implicit_frontier", "ram", entry,
+        {one_operation_instruction("slice_cursor_implicit_frontier", "ram", entry,
+                                   operation(PcodeOpcode::copy, output_storage, {input_storage})),
+         one_operation_instruction("slice_cursor_implicit_frontier", "ram", entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-disabled-cursor-frontier-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    options.maximum_slice_cursor_sessions = 0U;
+    GlobalDataFlowService service{options};
+    auto built = service.build_function(input);
+    ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    const auto entry_value = std::ranges::find_if((*built)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == input_storage;
+    });
+    ASSERT_NE(entry_value, (*built)->values.end());
+    const auto graph_revision = (*built)->graph_version;
+    const auto entry_value_id = entry_value->id;
+    std::string graph_value_details;
+    for (const auto& value : (*built)->values) {
+        graph_value_details += "[id=" + std::to_string(value.id) + ", kind=" +
+                               std::to_string(std::to_underlying(value.kind)) + ", storage=";
+        if (value.storage)
+            graph_value_details += value.storage->space.name() + ":" +
+                                   std::to_string(value.storage->offset) + ":" +
+                                   std::to_string(value.storage->size);
+        else
+            graph_value_details += "none";
+        graph_value_details += "]";
+    }
+    (*built).reset();
+
+    GlobalDfgSlicePageRequest request;
+    request.origin = GlobalDfgSliceOrigin{input.function.key, entry_value_id, false, graph_revision};
+    request.work_items = 1U;
+    request.forward = false;
+    // Initialization validates the origin and the worklist then pins it again, so two root reads precede the frontier.
+    blocking_store->block_read_after(2U);
+    const auto query_context = telemetry::capture_context();
+    auto page_future = std::async(std::launch::async, [&, query_context] {
+        telemetry::ContextScope context_scope{query_context};
+        return service.slice_page(request);
+    });
+
+    // A faulty frontier renderer performs a third body-store read and stops at this barrier under both locks.
+    const bool page_finished_before_frontier_reload =
+        page_future.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    const bool frontier_body_read_blocked = blocking_store->wait_until_read_blocked(std::chrono::milliseconds{50});
+    auto publication_input = function_input(
+        "slice_cursor_frontier_unrelated_publication", "ram", entry + 0x10U,
+        {one_operation_instruction("slice_cursor_frontier_unrelated_publication", "ram", entry + 0x10U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    auto publication_future = std::async(std::launch::async, [&] {
+        return static_cast<bool>(service.build_function(publication_input));
+    });
+    const bool publication_completed_without_body_wait =
+        publication_future.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    auto page = page_future.get();
+    const bool publication_succeeded = publication_future.get();
+
+    ASSERT_TRUE(page_finished_before_frontier_reload)
+        << "Cursor-disabled frontier construction must not perform a third cold body read.";
+    EXPECT_FALSE(frontier_body_read_blocked)
+        << "Only origin validation and worklist expansion may reload this root body.";
+    EXPECT_TRUE(publication_completed_without_body_wait)
+        << "A diagnostic frontier must not hold the service lock across body-store I/O.";
+    ASSERT_TRUE(publication_succeeded);
+    ASSERT_TRUE(page) << page.error().message;
+    EXPECT_TRUE(page->has_more);
+    EXPECT_FALSE(page->next_cursor);
+    EXPECT_TRUE(page->result.incomplete);
+    EXPECT_EQ(page->continuation_unavailable_reason, "slice_cursor_cache_disabled");
+    ASSERT_FALSE(page->result.frontiers.empty());
+    const auto expected_frontier = std::ranges::any_of(page->result.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "slice_cursor_cache_disabled" && frontier.node &&
+               frontier.node->function == input.function.key && frontier.node->graph_version == graph_revision &&
+               frontier.node->id == entry_value_id;
+    });
+    std::string frontier_details;
+    for (const auto& frontier : page->result.frontiers) {
+        frontier_details += "[reason=" + frontier.reason + ", node=";
+        if (frontier.node)
+            frontier_details += frontier.node->function.entity.value() + ":" +
+                                std::to_string(frontier.node->graph_version) + ":" +
+                                std::to_string(frontier.node->id);
+        else
+            frontier_details += "none";
+        frontier_details += "]";
+    }
+    EXPECT_TRUE(expected_frontier) << frontier_details << "; expected entry id=" << entry_value_id
+                                  << " revision=" << graph_revision << "; values=" << graph_value_details;
+    EXPECT_EQ(blocking_store->read_attempt_count(), 2U);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies a pending caller ABI-entry retains its exact node when the cursor cache cannot hold continuation state.
+/// The caller has a local read of RCX, so the frontier must identify that persistent entry instead of only the call.
+TEST(GlobalDfgSlicePage, DisabledCursorFrontierUsesPinnedCallerEntryIdentity) {
+    constexpr std::uint64_t caller_entry = 0x6ac0U;
+    constexpr std::uint64_t callee_entry = 0x6ae0U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto caller_copy = storage("unique", 0x20U, 8U);
+    const auto callee_copy = storage("unique", 0x28U, 8U);
+    const FlowInfo caller_to_callee{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                    std::nullopt, true, false};
+    const auto caller = function_input(
+        "slice_cursor_persistent_caller_entry", "ram", caller_entry,
+        {one_operation_instruction("slice_cursor_persistent_caller_entry", "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, caller_copy, {rcx})),
+         one_operation_instruction("slice_cursor_persistent_caller_entry", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}),
+                                   caller_to_callee),
+         one_operation_instruction("slice_cursor_persistent_caller_entry", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto callee = function_input(
+        "slice_cursor_callee_entry_consumer", "ram", callee_entry,
+        {one_operation_instruction("slice_cursor_callee_entry_consumer", "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, callee_copy, {rcx})),
+         one_operation_instruction("slice_cursor_callee_entry_consumer", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDfgServiceOptions options;
+    options.maximum_slice_cursor_sessions = 0U;
+    GlobalDataFlowService service{options};
+    const auto callee_graph = service.build_function(callee);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(callee_graph) << (callee_graph ? std::string{} : callee_graph.error().message);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto callee_entry_value = std::ranges::find_if((*callee_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    const auto caller_entry_value = std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    ASSERT_NE(callee_entry_value, (*callee_graph)->values.end());
+    ASSERT_NE(caller_entry_value, (*caller_graph)->values.end());
+
+    GlobalDfgSlicePageRequest request;
+    request.origin = GlobalDfgSliceOrigin{callee.function.key, callee_entry_value->id, false,
+                                          (*callee_graph)->graph_version};
+    request.forward = false;
+    request.work_items = 2U;
+    const auto page = service.slice_page(request);
+    ASSERT_TRUE(page) << (page ? std::string{} : page.error().message);
+    EXPECT_FALSE(page->next_cursor);
+    EXPECT_EQ(page->continuation_unavailable_reason, "slice_cursor_cache_disabled");
+    const auto caller_frontier = std::ranges::find_if(page->result.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "slice_cursor_cache_disabled" && frontier.node &&
+               frontier.node->function == caller.function.key &&
+               frontier.node->graph_version == (*caller_graph)->graph_version &&
+               frontier.node->id == caller_entry_value->id && !frontier.node->is_operation;
+    });
+    ASSERT_NE(caller_frontier, page->result.frontiers.end())
+        << "A caller with a persistent ABI-entry value must expose that exact frontier node.";
+}
+
 /// Verifies cursor sessions are evicted in least-recently-used order when their count budget is reached.
 /// The evicted client receives an explicit expired-cursor error rather than a partial or recomputed continuation.
 TEST(GlobalDfgSlicePage, BoundedCacheEvictsLeastRecentlyUsedWorklist) {

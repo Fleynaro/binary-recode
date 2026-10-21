@@ -88,7 +88,10 @@ revision is returned afterward.
   checks the batch spans expose root and work counters. `GlobalDfgSlicePage.*` covers real worklist continuation,
   page-union equivalence with the materialized slice, parent-linked call-context reconstruction across A→B→C,
   replay/foreign/direction/snapshot rejection, explicit release, LRU eviction, malformed page limits, disabled and
-  undersized retention, and telemetry attributes for bounded work.
+  undersized retention, and telemetry attributes for bounded work. `DisabledCursorFrontierDoesNotReloadImplicitEntryBody`
+  blocks the next cold body read and proves that a disabled-cursor diagnostic uses its saved local-entry identity
+  without holding up unrelated publication. `DisabledCursorFrontierUsesPinnedCallerEntryIdentity` verifies the
+  exact ABI-entry node survives backward caller expansion when cursor retention is disabled.
   `GlobalDfgValueFlowPage.PreservesTransitionsAcrossGraphPublication` forces one semantic state per page and verifies
   that SUBPIECE extraction, PIECE recomposition, computed arithmetic support, guards, witnesses, certainty, and call
   routes survive an intervening unrelated graph publication. `RejectsCursorWhenReferencedGraphChanges` checks source

@@ -591,6 +591,8 @@ struct SliceState final {
     std::optional<GlobalDfgGlobalMemoryLocation> global_memory_location;
     /// Function already represented by a shared global vertex; prevents local self-aliasing.
     std::optional<std::string> global_memory_excluded_function;
+    /// Exact local-entry node for an implicit ABI state, captured while its owner graph is already pinned.
+    std::optional<GlobalDfgNodeRef> implicit_entry_node;
 };
 
 /// Persistent worklist checkpoint used to pause and resume one direction-specific slice query.
@@ -7170,6 +7172,8 @@ private:
                 add(storage_key(*state.storage).capacity());
             if (state.linkage_anchor)
                 add_node(*state.linkage_anchor);
+            if (state.implicit_entry_node)
+                add_node(*state.implicit_entry_node);
             if (state.global_memory_location) {
                 add(sizeof(GlobalDfgGlobalMemoryLocation));
                 add(state.global_memory_location->memory_space.capacity());
@@ -7250,21 +7254,15 @@ private:
             frontier.node = GlobalDfgNodeRef{FunctionKey{}, 0U, 0U, false, state.global_memory_location};
         } else if (state.linkage_anchor) {
             frontier.node = state.linkage_anchor;
-        } else if (!state.implicit) {
-            const auto owner = functions_.find(function_key(state.function));
-            if (owner != functions_.end())
-                frontier.node = GlobalDfgNodeRef{owner->second->function, owner->second->graph_version,
-                                                 state.node, state.is_operation};
-        } else if (state.storage) {
-            const auto owner = functions_.find(function_key(state.function));
-            if (owner != functions_.end()) {
-                const auto entry = std::ranges::find_if(owner->second->values, [&](const auto& value) {
-                    return value.kind == GlobalDfgValueKind::local_entry && value.storage == state.storage;
-                });
-                if (entry != owner->second->values.end())
-                    frontier.node = GlobalDfgNodeRef{owner->second->function, owner->second->graph_version,
-                                                     entry->id, false};
-            }
+        } else if (state.implicit) {
+            // The pending ABI-entry state captured this exact node before its graph body became cold; never reload a
+            // whole function while both the service snapshot and cursor-cache locks are held to render a frontier.
+            frontier.node = state.implicit_entry_node;
+        } else if (const auto metadata = functions_.metadata_for(function_key(state.function))) {
+            // A non-implicit pending node already carries its local ID, so body-free catalog metadata supplies its
+            // stable graph revision without turning a cursor-budget diagnostic into a cold body acquisition.
+            frontier.node = GlobalDfgNodeRef{metadata->function, metadata->graph_version,
+                                             state.node, state.is_operation};
         }
         append_frontier(page_result.frontiers, page_result.frontiers_truncated, std::move(frontier));
         std::ranges::stable_sort(page_result.frontiers, traversal_frontier_less);
@@ -16366,6 +16364,8 @@ private:
         const auto slice_node_ref = [&](const SliceState& state) -> std::optional<GlobalDfgNodeRef> {
             if (state.global_memory_location)
                 return GlobalDfgNodeRef{FunctionKey{}, 0U, 0U, false, state.global_memory_location};
+            if (state.implicit_entry_node)
+                return state.implicit_entry_node;
             const auto owner = find_graph(function_key(state.function));
             if (owner == functions_.end())
                 return std::nullopt;
@@ -16918,6 +16918,9 @@ private:
                                    std::to_string(current.call_depth) + "/ctx:" +
                                    std::to_string(current.call_context.id()) + "/" +
                                    current.guard + "/" +
+                                   (current.implicit_entry_node
+                                        ? std::to_string(current.implicit_entry_node->id)
+                                        : std::string{"-"}) + "/" +
                                    (current.linkage_anchor
                                         ? function_key(current.linkage_anchor->function) + "/" +
                                               std::to_string(current.linkage_anchor->graph_version) + "/" +
@@ -17083,11 +17086,22 @@ private:
                                                     current.storage, current.call_depth + 1U,
                                                     caller_context, caller_guard};
                             const auto caller_graph = find_graph(function_key(*alternative.value.function));
-                            const bool has_persistent_entry = caller_graph != functions_.end() &&
-                                std::ranges::any_of(caller_graph->second->values, [&](const GlobalDfgValue& value) {
-                                    return value.kind == GlobalDfgValueKind::local_entry &&
-                                           value.storage == current.storage;
-                                });
+                            bool has_persistent_entry = false;
+                            if (caller_graph != functions_.end()) {
+                                const auto persistent_entry = std::ranges::find_if(
+                                    caller_graph->second->values, [&](const GlobalDfgValue& value) {
+                                        return value.kind == GlobalDfgValueKind::local_entry &&
+                                               value.storage == current.storage;
+                                    });
+                                if (persistent_entry != caller_graph->second->values.end()) {
+                                    // Preserve the exact local-entry identity so a cursor-budget frontier can
+                                    // describe this semantic state without loading its cold graph body under locks.
+                                    caller_entry.implicit_entry_node = GlobalDfgNodeRef{
+                                        caller_graph->second->function, caller_graph->second->graph_version,
+                                        persistent_entry->id, false};
+                                    has_persistent_entry = true;
+                                }
+                            }
                             if (!has_persistent_entry && call.graph && call.boundary) {
                                 // The caller's call operation is the visible relay when its untouched input was
                                 // intentionally kept virtual in the local graph.
@@ -18054,8 +18068,11 @@ private:
                     }
                 } else if (value->kind == GlobalDfgValueKind::local_entry && value->storage) {
                     // This virtual state performs caller lookup; it does not add a second semantic node edge.
-                    pending.push_back(SliceState{graph.function, 0U, true, false, value->storage, current.call_depth,
-                                                 current.call_context, current.guard});
+                    SliceState entry_state{graph.function, 0U, true, false, value->storage, current.call_depth,
+                                           current.call_context, current.guard};
+                    entry_state.implicit_entry_node =
+                        GlobalDfgNodeRef{graph.function, graph.graph_version, value->id, false};
+                    pending.push_back(std::move(entry_state));
                 } else if (value->kind == GlobalDfgValueKind::phi ||
                            value->kind == GlobalDfgValueKind::register_composition) {
                     for (std::size_t ordinal = 0; ordinal < value->inputs.size(); ++ordinal) {
