@@ -905,21 +905,25 @@ void log_slice_frontier(std::string_view direction, std::size_t origin_count,
     return true;
 }
 
-/// Retains only the compact ABI facts needed to classify demanded call-input storage after body eviction.
-/// The return and preserved-register portions of a full calling-convention profile are deliberately omitted because
-/// this catalog projection serves only the call-input argument filter.
-struct CallingConventionArgumentFacts final {
+/// Retains compact ABI argument, return, and preservation facts for body-free call-flow classification.
+/// Full profile identity, compiler metadata, value classes, and slot ordinals stay in graph bodies because resolvers
+/// need only exact storage ranges and the first stack-argument boundary after a target body is evicted.
+struct CallingConventionFacts final {
     /// Exact register ranges that can carry a formal argument under this convention.
     std::vector<StorageLocation> register_argument_ranges;
     /// First stack offset at callee entry that can contain an incoming argument.
     std::uint32_t first_stack_argument_offset_from_entry_sp{};
+    /// Exact register ranges designated as return-value locations by this convention.
+    std::vector<StorageLocation> return_register_ranges;
+    /// Exact register ranges the convention requires a conforming callee to preserve.
+    std::vector<StorageLocation> callee_preserved_register_ranges;
 };
 
 /// Checks one requested input against the compact ABI argument facts retained in the body-free directory.
 /// @param facts Register ranges and first accepted incoming stack offset from one resolved ABI profile.
 /// @param location Requested target-entry value or stack slot.
 /// @return True for one exact register argument or a stack argument byte; unrelated spaces stay broad.
-[[nodiscard]] bool convention_allows_argument(const CallingConventionArgumentFacts& facts,
+[[nodiscard]] bool convention_allows_argument(const CallingConventionFacts& facts,
                                               const GlobalDfgLocation& location) {
     if (location.memory_contents)
         return true;
@@ -931,6 +935,21 @@ struct CallingConventionArgumentFacts final {
     if (location.storage.space.name() == "stack")
         return location.storage.offset >= facts.first_stack_argument_offset_from_entry_sp;
     return true;
+}
+
+/// Classifies return and preservation effects from compact body-free calling-convention facts.
+/// @param facts Return and callee-preserved register ranges copied from one resolved profile.
+/// @param storage Caller register range whose ABI roles are being queried.
+/// @return Pair indicating whether the range carries a return value and whether it is callee-preserved.
+[[nodiscard]] std::pair<bool, bool> convention_register_effect(const CallingConventionFacts& facts,
+                                                               const StorageLocation& storage) {
+    const bool is_return = std::ranges::any_of(facts.return_register_ranges, [&](const auto& range) {
+        return storage_covers(range, storage);
+    });
+    const bool is_preserved = std::ranges::any_of(facts.callee_preserved_register_ranges, [&](const auto& range) {
+        return storage_covers(range, storage);
+    });
+    return {is_return, is_preserved};
 }
 
 /// Checks whether one machine register is a declared function result or preserved ABI state.
@@ -2014,8 +2033,8 @@ public:
         std::size_t memory_access_count{};
         /// Call boundary count copied from the graph at publication for metadata-only inventory pages.
         std::size_t call_count{};
-        /// Compact ABI argument facts retained for call-input filtering without copying full return/effect profiles.
-        std::optional<CallingConventionArgumentFacts> calling_convention_arguments;
+        /// Compact ABI argument/effect ranges used by call resolvers without reloading target graph bodies.
+        std::optional<CallingConventionFacts> calling_convention_facts;
         /// Digest-only source-byte evidence used to reject a body record from a different source revision.
         GlobalDfgSourceBodyManifest source_body_manifest;
         /// Opaque canonical-input locator captured with this graph revision, or empty for no-store services.
@@ -2376,15 +2395,21 @@ private:
     /// @return Metadata safe to retain after the graph body is evicted.
     [[nodiscard]] static Metadata metadata_from_graph(const GlobalDfgLocalGraph& graph,
                                                        std::string body_record_locator) {
-        std::optional<CallingConventionArgumentFacts> calling_convention_arguments;
+        std::optional<CallingConventionFacts> calling_convention_facts;
         if (graph.calling_convention_profile) {
-            calling_convention_arguments.emplace();
-            calling_convention_arguments->register_argument_ranges.reserve(
+            calling_convention_facts.emplace();
+            calling_convention_facts->register_argument_ranges.reserve(
                 graph.calling_convention_profile->argument_register_slots.size());
             for (const auto& slot : graph.calling_convention_profile->argument_register_slots)
-                calling_convention_arguments->register_argument_ranges.push_back(slot.storage);
-            calling_convention_arguments->first_stack_argument_offset_from_entry_sp =
+                calling_convention_facts->register_argument_ranges.push_back(slot.storage);
+            calling_convention_facts->first_stack_argument_offset_from_entry_sp =
                 graph.calling_convention_profile->first_stack_argument_offset_from_entry_sp;
+            calling_convention_facts->return_register_ranges.reserve(
+                graph.calling_convention_profile->return_register_slots.size());
+            for (const auto& slot : graph.calling_convention_profile->return_register_slots)
+                calling_convention_facts->return_register_ranges.push_back(slot.storage);
+            calling_convention_facts->callee_preserved_register_ranges =
+                graph.calling_convention_profile->callee_preserved_registers;
         }
         std::vector<std::string> no_return_call_entries;
         for (const auto& edge : graph.cfg_edges) {
@@ -2397,7 +2422,7 @@ private:
                                      no_return_call_entries.end());
         return Metadata{graph.function, graph.graph_version, graph.operations.size(), graph.values.size(),
                         graph.memory_accesses.size(), graph.call_boundaries.size(),
-                        std::move(calling_convention_arguments), graph.source_body_manifest,
+                        std::move(calling_convention_facts), graph.source_body_manifest,
                         std::move(body_record_locator),
                         std::move(no_return_call_entries)};
     }
@@ -2707,6 +2732,10 @@ private:
     /// Configured approximate byte budget for service-owned resident bodies.
     std::size_t maximum_bytes_{};
 };
+
+/// Signals that value-flow facts became stale while one cold immutable body was loaded without the state lock.
+/// Callers convert this marker into a bounded stale-snapshot frontier instead of mixing graph epochs.
+struct ValueFlowSnapshotChanged final {};
 
 /// Provides isolated local graphs, versioned call links, and bounded global query operations.
 class GlobalDataFlowService final : public IGlobalDataFlowService {
@@ -5587,7 +5616,17 @@ public:
             log_value_flow_frontier("backward", result);
             return result;
         }
-        auto result = value_flow_locked(std::move(origin), policy, false);
+        GlobalDfgValueFlowResult result;
+        try {
+            result = value_flow_locked(std::move(origin), policy, false, nullptr, 0U, &lock);
+        } catch (const ValueFlowSnapshotChanged&) {
+            result.target_snapshot_version = target_snapshot_version_;
+            result.incomplete = true;
+            result.incomplete_reason = "stale_target_snapshot";
+            append_frontier(result.frontiers, result.frontiers_truncated,
+                            GlobalDfgTraversalFrontier{{}, {}, result.incomplete_reason, "unknown", {},
+                                                      GlobalDfgProofState::unknown});
+        }
         annotate_value_flow_result(span, result);
         if (result.incomplete)
             log_value_flow_frontier("backward", result);
@@ -5620,7 +5659,17 @@ public:
             log_value_flow_frontier("forward", result);
             return result;
         }
-        auto result = value_flow_locked(std::move(origin), policy, true);
+        GlobalDfgValueFlowResult result;
+        try {
+            result = value_flow_locked(std::move(origin), policy, true, nullptr, 0U, &lock);
+        } catch (const ValueFlowSnapshotChanged&) {
+            result.target_snapshot_version = target_snapshot_version_;
+            result.incomplete = true;
+            result.incomplete_reason = "stale_target_snapshot";
+            append_frontier(result.frontiers, result.frontiers_truncated,
+                            GlobalDfgTraversalFrontier{{}, {}, result.incomplete_reason, "unknown", {},
+                                                      GlobalDfgProofState::unknown});
+        }
         annotate_value_flow_result(span, result);
         if (result.incomplete)
             log_value_flow_frontier("forward", result);
@@ -5697,8 +5746,20 @@ public:
                                                       "unknown", {}, GlobalDfgProofState::unknown});
             span.fail(*error, "analysis_target_overlay");
         } else {
-            static_cast<void>(value_flow_locked(origin, request.policy, request.forward,
-                                                &checkpoint, request.work_items));
+            try {
+                static_cast<void>(value_flow_locked(origin, request.policy, request.forward,
+                                                    &checkpoint, request.work_items, &graph_lock));
+            } catch (const ValueFlowSnapshotChanged&) {
+                checkpoint.result = {};
+                checkpoint.result.target_snapshot_version = target_snapshot_version_;
+                checkpoint.result.incomplete = true;
+                checkpoint.result.incomplete_reason = "stale_target_snapshot";
+                append_frontier(checkpoint.result.frontiers, checkpoint.result.frontiers_truncated,
+                                GlobalDfgTraversalFrontier{{}, origin.ranges, checkpoint.result.incomplete_reason,
+                                                          "unknown", {}, GlobalDfgProofState::unknown});
+                checkpoint.pending.clear();
+                checkpoint.work_complete = true;
+            }
         }
         auto page = begin_value_flow_page(std::move(checkpoint), request.limit);
         annotate_value_flow_page(span, page);
@@ -7383,14 +7444,27 @@ private:
                 "Continue with the exact cursor returned by the immediately preceding page."));
 
         for (const auto& [key, version] : checkpoint.referenced_graph_versions) {
-            const auto graph = functions_.find(key);
-            if (graph == functions_.end() || graph->second->graph_version != version)
+            const auto metadata = functions_.metadata_for(key);
+            if (!metadata || metadata->graph_version != version)
                 return std::unexpected(Error::make(
                     DiagnosticCode::conflict, "Global DFG value-flow cursor graph snapshot is stale",
                     "Restart the traversal after rebuilding a graph used by its original worklist."));
         }
-        static_cast<void>(value_flow_locked(checkpoint.origin, checkpoint.policy, checkpoint.forward,
-                                            &checkpoint, work_items));
+        try {
+            static_cast<void>(value_flow_locked(checkpoint.origin, checkpoint.policy, checkpoint.forward,
+                                                &checkpoint, work_items, &graph_lock));
+        } catch (const ValueFlowSnapshotChanged&) {
+            checkpoint.result = {};
+            checkpoint.result.target_snapshot_version = target_snapshot_version_;
+            checkpoint.result.incomplete = true;
+            checkpoint.result.incomplete_reason = "stale_target_snapshot";
+            append_frontier(checkpoint.result.frontiers, checkpoint.result.frontiers_truncated,
+                            GlobalDfgTraversalFrontier{{}, checkpoint.origin.ranges,
+                                                      checkpoint.result.incomplete_reason, "unknown", {},
+                                                      GlobalDfgProofState::unknown});
+            checkpoint.pending.clear();
+            checkpoint.work_complete = true;
+        }
         auto page = make_value_flow_page(checkpoint.result, session.next_node_index,
                                          session.next_transition_index, session.next_frontier_index, limit,
                                          !checkpoint.pending.empty(), checkpoint.last_page_work_items);
@@ -7498,12 +7572,14 @@ private:
     /// @param forward Selects consumers when true and origins when false.
     /// @param checkpoint Optional resumable state; null preserves the materialized all-work behavior.
     /// @param maximum_work_items Maximum distinct semantic states for one page, or zero for no page limit.
+    /// @param query_lock Shared state lock that may be released during exact cold-body reloads; null keeps legacy mode.
     /// @return Semantic transitions with range mappings, guards, and canonical operation witnesses.
     [[nodiscard]] GlobalDfgValueFlowResult value_flow_locked(GlobalDfgValueFlowOrigin origin,
                                                              const GlobalDfgValueFlowPolicy& policy,
                                                              bool forward,
                                                              ValueFlowTraversalCheckpoint* checkpoint = nullptr,
-                                                             std::size_t maximum_work_items = 0U) const;
+                                                              std::size_t maximum_work_items = 0U,
+                                                              std::shared_lock<std::shared_mutex>* query_lock = nullptr) const;
 
     /// Replaces one target overlay and refreshes only the reverse edges owned by that transfer.
     /// @param call_site Stable boundary identity that owns the new target set.
@@ -9115,14 +9191,13 @@ private:
                             static_cast<void>(target_revision);
                             all_targets_preserve_register_slice = !target_keys.empty() && !residual_target;
                             for (const auto& target_key : target_keys) {
-                                const auto target = functions_.find(target_key);
-                                if (target == functions_.end() || !target->second->calling_convention_profile) {
+                                const auto target = functions_.metadata_for(target_key);
+                                if (!target || !target->calling_convention_facts) {
                                     all_targets_preserve_register_slice = false;
                                     break;
                                 }
                                 const auto [is_return_register, is_preserved_register] =
-                                    convention_register_effect(*target->second->calling_convention_profile,
-                                                               location.storage);
+                                    convention_register_effect(*target->calling_convention_facts, location.storage);
                                 if (is_return_register || !is_preserved_register) {
                                     all_targets_preserve_register_slice = false;
                                     break;
@@ -10850,8 +10925,8 @@ private:
             // The compact ABI argument facts live in body-free catalog metadata, so this classification never
             // reloads a cold target while the caller holds the service snapshot lock.
             const auto candidate = functions_.metadata_for(candidate_key);
-            if (!candidate || !candidate->calling_convention_arguments ||
-                convention_allows_argument(*candidate->calling_convention_arguments, callee_location)) {
+            if (!candidate || !candidate->calling_convention_facts ||
+                convention_allows_argument(*candidate->calling_convention_facts, callee_location)) {
                 every_candidate_rejects_input = false;
                 break;
             }
@@ -13519,15 +13594,30 @@ private:
             }
         };
 
-        if (policy.return_resolution_mode == GlobalDfgReturnResolutionMode::iterative_relay_summaries) {
+        const auto [target_keys, residual, target_version] =
+            target_keys_locked(call.boundary->id, *call.boundary, &policy);
+        static_cast<void>(target_version);
+        bool abi_proves_no_return_relay = !target_keys.empty() && !residual &&
+                                          location.storage.space.name() == "register";
+        if (abi_proves_no_return_relay) {
+            for (const auto& target_key : target_keys) {
+                const auto metadata = functions_.metadata_for(target_key);
+                if (!metadata || !metadata->calling_convention_facts ||
+                    convention_register_effect(*metadata->calling_convention_facts, location.storage).first) {
+                    abi_proves_no_return_relay = false;
+                    break;
+                }
+            }
+        }
+        // A known preserved or volatile range cannot carry a callee return value. Avoid probing a relay body for a
+        // relation the ABI has already excluded; the later candidate logic supplies caller-state or Unknown instead.
+        if (policy.return_resolution_mode == GlobalDfgReturnResolutionMode::iterative_relay_summaries &&
+            !abi_proves_no_return_relay) {
             if (auto relay_result = resolve_return_relay_chain_locked(call, location, policy, active_calls, call_depth)) {
                 attach_call_context_guard(*relay_result);
                 return std::move(*relay_result);
             }
         }
-        const auto [target_keys, residual, target_version] =
-            target_keys_locked(call.boundary->id, *call.boundary, &policy);
-        static_cast<void>(target_version);
 
         /// Adds nested resolver work without allowing a composed call query to exceed its public state budget.
         /// @param nested_states Visited states reported by one candidate's caller-side preservation lookup.
@@ -14567,20 +14657,8 @@ private:
 
         bool every_candidate_preserves = !target_keys.empty();
         for (const auto& target_key : target_keys) {
-            const auto target = functions_.find(target_key);
-            TargetPreservationSummary preservation;
-            if (target != functions_.end()) {
-                const auto remaining_states = policy.maximum_visited_states -
-                    std::min(result.visited_states, policy.maximum_visited_states);
-                auto preservation_policy = policy;
-                preservation_policy.maximum_visited_states = remaining_states;
-                preservation = target_preserves_storage_locked(target->second->function, location.storage,
-                                                               remaining_states, preservation_policy);
-                accumulate_nested_cost(preservation.visited_functions);
-                if (preservation.cache_hit)
-                    ++result.summary_cache_hits;
-            }
-            if (target == functions_.end()) {
+            const auto target_metadata = functions_.metadata_for(target_key);
+            if (!target_metadata) {
                 every_candidate_preserves = false;
                 result.has_unresolved_remainder = true;
                 if (result.incomplete_reason.empty())
@@ -14589,12 +14667,12 @@ private:
                                                                "callee graph is unavailable for storage resolution"));
                 continue;
             }
-            if (target->second->calling_convention_profile && location.storage.space.name() == "register") {
-                const auto [is_return_register, is_preserved_register] = convention_register_effect(
-                    *target->second->calling_convention_profile, location.storage);
+            if (target_metadata->calling_convention_facts && location.storage.space.name() == "register") {
+                const auto [is_return_register, is_preserved_register] =
+                    convention_register_effect(*target_metadata->calling_convention_facts, location.storage);
                 if (!is_return_register && !is_preserved_register) {
-                    // A volatile non-return register has no ABI value relation to the callee's same-named write.
-                    // Preserve uncertainty instead of presenting an arbitrary register write as a function result.
+                    // ABI facts prove a volatile non-return register has no exact call output, without inspecting
+                    // unrelated callee P-code or running a whole-function preservation scan.
                     every_candidate_preserves = false;
                     result.has_unresolved_remainder = true;
                     if (result.incomplete_reason.empty())
@@ -14607,8 +14685,7 @@ private:
                     continue;
                 }
                 if (!is_return_register && is_preserved_register) {
-                    // Callee-preserved registers carry the caller's prior state; their callee-local writes are not
-                    // legitimate ABI outputs even if malformed or hand-authored Low P-code contains one.
+                    // A proven preserved range is sourced from caller state, so the cold callee body is irrelevant.
                     every_candidate_preserves = every_candidate_preserves && !residual;
                     const auto remaining_states = policy.maximum_visited_states -
                         std::min(result.visited_states, policy.maximum_visited_states);
@@ -14651,6 +14728,30 @@ private:
                         result.incomplete_reason = caller_state->incomplete_reason;
                     continue;
                 }
+            }
+
+            // Return-register and memory queries still need the callee body to inspect actual exits or writes.
+            const auto target = functions_.find(target_key);
+            TargetPreservationSummary preservation;
+            if (target != functions_.end()) {
+                const auto remaining_states = policy.maximum_visited_states -
+                    std::min(result.visited_states, policy.maximum_visited_states);
+                auto preservation_policy = policy;
+                preservation_policy.maximum_visited_states = remaining_states;
+                preservation = target_preserves_storage_locked(target->second->function, location.storage,
+                                                               remaining_states, preservation_policy);
+                accumulate_nested_cost(preservation.visited_functions);
+                if (preservation.cache_hit)
+                    ++result.summary_cache_hits;
+            }
+            if (target == functions_.end()) {
+                every_candidate_preserves = false;
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "candidate_graph_unavailable";
+                append_alternative(result, unknown_alternative(call.graph->function, location.storage,
+                                                               "callee graph is unavailable for storage resolution"));
+                continue;
             }
             if (!preservation.preserves) {
                 every_candidate_preserves = false;
@@ -17481,13 +17582,13 @@ private:
                         static_cast<void>(forward_version);
                         bool every_target_rejects_result = !forward_targets.empty() && !forward_residual;
                         for (const auto& target_key : forward_targets) {
-                            const auto target = find_graph(target_key);
-                            if (target == functions_.end() || !target->second->calling_convention_profile) {
+                            const auto target = functions_.metadata_for(target_key);
+                            if (!target || !target->calling_convention_facts) {
                                 every_target_rejects_result = false;
                                 break;
                             }
                             const auto [is_return_register, is_preserved_register] = convention_register_effect(
-                                *target->second->calling_convention_profile, *value->storage);
+                                *target->calling_convention_facts, *value->storage);
                             if (is_return_register || is_preserved_register) {
                                 every_target_rejects_result = false;
                                 break;
@@ -18153,7 +18254,8 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                                                   const GlobalDfgValueFlowPolicy& policy,
                                                                   bool forward,
                                                                   ValueFlowTraversalCheckpoint* checkpoint,
-                                                                  std::size_t maximum_work_items) const {
+                                                                  std::size_t maximum_work_items,
+                                                                  std::shared_lock<std::shared_mutex>* query_lock) const {
     struct Mapping final {
         /// Source interval in the canonical input-to-output direction; empty for a generated constant.
         GlobalDfgBitRange source;
@@ -18198,7 +18300,52 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                         GlobalDfgTraversalFrontier{std::move(node), std::move(ranges), std::move(reason),
                                                    std::move(guard), std::move(call_chain), certainty});
     };
-    const auto root = functions_.find(function_key(origin.function));
+    /// Acquires an exact graph body without keeping the service snapshot lock across cold storage I/O.
+    /// @param key Canonical function identity whose immutable body is needed by this traversal.
+    /// @return A body-pinning directory iterator, or end when the catalog entry or exact body is unavailable.
+    /// @throws ValueFlowSnapshotChanged when publication replaces the pinned target epoch during body reload.
+    const auto find_graph = [&](std::string_view key) {
+        if (query_lock == nullptr)
+            return functions_.find(key);
+        const std::string stable_key{key};
+        const auto metadata = functions_.metadata_for(stable_key);
+        if (!metadata)
+            return functions_.end();
+        const auto resident = functions_.try_acquire_resident_by_key(stable_key, metadata->graph_version);
+        if (!resident)
+            return functions_.end();
+        if (*resident)
+            return functions_.find(stable_key);
+
+        const auto pinned_snapshot = result.target_snapshot_version;
+        query_lock->unlock();
+        const auto reloaded = functions_.acquire_by_key(stable_key, metadata->graph_version);
+        query_lock->lock();
+        if (target_snapshot_version_ != pinned_snapshot ||
+            query_overlay_validation_error_locked(policy.query).has_value())
+            throw ValueFlowSnapshotChanged{};
+        if (!reloaded)
+            return functions_.end();
+        // The returned iterator owns the graph pin, so an oversize body remains valid despite the zero-budget cache.
+        return functions_.find(stable_key);
+    };
+    /// Resolves one stable call-site row through the same lock-releasing body-acquisition path as value states.
+    /// @param site Canonical call-boundary identity from the body-free call-site owner index.
+    /// @return Exact pinned call owner and boundary, or an empty location when either is unavailable.
+    const auto locate_value_flow_call = [&](std::string_view site) -> LocatedCall {
+        const auto owner = call_site_owners_.find(std::string{site});
+        if (owner == call_site_owners_.end())
+            return {};
+        const auto graph = find_graph(owner->second);
+        if (graph == functions_.end())
+            return {};
+        const auto boundary = graph->second->call_site_index.find(std::string{site});
+        if (boundary == graph->second->call_site_index.end() ||
+            boundary->second >= graph->second->call_boundaries.size())
+            return {};
+        return LocatedCall{graph->second, &graph->second->call_boundaries[boundary->second]};
+    };
+    const auto root = find_graph(function_key(origin.function));
     if (root == functions_.end()) {
         result.incomplete = true;
         result.incomplete_reason = "missing_function_graph";
@@ -18269,11 +18416,13 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
     if (resuming) {
         local_raw_slice = checkpoint->raw_slice;
     } else {
-        local_raw_slice = slice_locked(
-            GlobalDfgSliceOrigin{origin.function, origin.value, false, root->second->graph_version}, policy.query,
-            forward);
+        const std::array slice_origins{
+            GlobalDfgSliceOrigin{origin.function, origin.value, false, root->second->graph_version}};
+        local_raw_slice = slice_locked(slice_origins, policy.query, forward, nullptr, 0U, query_lock);
     }
     const auto& raw_slice = local_raw_slice;
+    if (raw_slice.incomplete_reason == "stale_target_snapshot")
+        throw ValueFlowSnapshotChanged{};
     // Slice completeness is coarser than the selected bit ranges. Defer a callerless-entry warning until the
     // range-aware worklist actually reaches that input; masked-out parameters must not make an unrelated route partial.
     if (!resuming) {
@@ -18970,7 +19119,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         transition.detail = std::move(mapping.detail);
         if (operation) {
             transition.witnesses.push_back(*operation);
-            const auto owner = functions_.find(function_key(operation->function));
+            const auto owner = find_graph(function_key(operation->function));
             if (owner != functions_.end()) {
                 const auto found = find_operation(*owner->second, operation->id);
                 if (found != owner->second->operations.end())
@@ -19035,7 +19184,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                             const std::vector<GlobalDfgCallSiteId>* caller_path) {
         if (!load_ref.is_operation)
             return false;
-        const auto owner = functions_.find(function_key(load_ref.function));
+        const auto owner = find_graph(function_key(load_ref.function));
         if (owner == functions_.end() || owner->second->graph_version != load_ref.graph_version)
             return false;
         const auto operation = find_operation(*owner->second, load_ref.id);
@@ -19047,7 +19196,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         if (route) {
             flow->second.routes.push_back(*route);
             for (const auto& site : route->call_chain) {
-                const auto call = locate_call_locked(site);
+                const auto call = locate_value_flow_call(site);
                 if (call.graph && call.boundary)
                     retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                                           call.boundary->operation, true});
@@ -19057,7 +19206,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             std::ranges::find(flow->second.caller_paths, *caller_path) == flow->second.caller_paths.end()) {
             flow->second.caller_paths.push_back(*caller_path);
             for (const auto& site : *caller_path) {
-                const auto call = locate_call_locked(site);
+                const auto call = locate_value_flow_call(site);
                 if (call.graph && call.boundary)
                     retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                                           call.boundary->operation, true});
@@ -19118,7 +19267,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                 for (const auto& provenance : alternative.provenance)
                     retain_graph_version(provenance);
                 for (const auto& context : alternative.call_context_guards) {
-                    const auto call = locate_call_locked(context.call_site);
+                    const auto call = locate_value_flow_call(context.call_site);
                     if (call.graph && call.boundary)
                         retain_graph_version(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                                               call.boundary->operation, true});
@@ -19220,7 +19369,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         for (; worklist_position < caller_worklist.size() && !reverse_search_stopped; ++worklist_position) {
             const auto& current_function = caller_worklist[worklist_position].function;
             const auto depth = caller_worklist[worklist_position].depth;
-            const auto current_graph = functions_.find(current_function);
+            const auto current_graph = find_graph(current_function);
             if (current_graph == functions_.end())
                 continue;
             const auto installed_sites = incoming_calls_.find(current_function);
@@ -19237,7 +19386,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                 if (!consume_reverse_work(root_ref))
                     break;
                 ++reverse_callsite_count;
-                const auto call = locate_call_locked(site);
+                const auto call = locate_value_flow_call(site);
                 if (!call.graph || !call.boundary)
                     continue;
                 const auto [targets, residual, target_revision] =
@@ -19391,7 +19540,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             continue;
         ++result.visited_states;
         ++page_work_items;
-        const auto owner = functions_.find(function_key(current.value.function));
+        const auto owner = find_graph(function_key(current.value.function));
         if (owner == functions_.end() || owner->second->graph_version != current.value.graph_version) {
             result.incomplete = true;
             if (result.incomplete_reason.empty())
@@ -19626,7 +19775,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     if (effect_value == graph.values.end() || effect_value->id == current.value.id)
                         continue;
                     const auto& effect = *effect_value;
-                    const auto call = locate_call_locked(*effect.call_site);
+                    const auto call = locate_value_flow_call(*effect.call_site);
                     if (!call.boundary || !call.graph ||
                         function_key(call.graph->function) != function_key(graph.function) ||
                         call.graph->graph_version != graph.graph_version)
@@ -19644,11 +19793,11 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     // A merged call effect can receive the old state only along target alternatives that preserve
                     // this exact storage range. Keep each target as a guarded route and leave other effects opaque.
                     for (const auto& target_key : targets) {
-                        const auto target = functions_.find(target_key);
-                        if (target == functions_.end() || !target->second->calling_convention_profile)
+                        const auto target = functions_.metadata_for(target_key);
+                        if (!target || !target->calling_convention_facts)
                             continue;
                         const auto [is_return_register, is_preserved_register] = convention_register_effect(
-                            *target->second->calling_convention_profile, *effect.storage);
+                            *target->calling_convention_facts, *effect.storage);
                         if (is_return_register || !is_preserved_register)
                             continue;
 
@@ -19928,7 +20077,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                 }
                 continue;
             }
-            const auto load_owner = functions_.find(function_key(load_flow.output.function));
+            const auto load_owner = find_graph(function_key(load_flow.output.function));
             if (load_owner == functions_.end() ||
                 load_owner->second->graph_version != load_flow.output.graph_version)
                 continue;
@@ -19952,7 +20101,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     const GlobalDfgNodeRef source_ref{*alternative.value.function,
                                                       *alternative.value.graph_version,
                                                       *alternative.value.value_id, false};
-                    const auto source_graph = functions_.find(function_key(source_ref.function));
+                    const auto source_graph = find_graph(function_key(source_ref.function));
                     if (source_graph != functions_.end() &&
                         source_graph->second->graph_version == source_ref.graph_version) {
                         const auto source_value = find_value(*source_graph->second, source_ref.id);
@@ -19986,8 +20135,8 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                     for (const auto& candidate_path : load_flow.caller_paths) {
                                         if (candidate_path.empty())
                                             continue;
-                                        const auto first_call = locate_call_locked(candidate_path.front());
-                                        const auto last_call = locate_call_locked(candidate_path.back());
+                                        const auto first_call = locate_value_flow_call(candidate_path.front());
+                                        const auto last_call = locate_value_flow_call(candidate_path.back());
                                         if (!first_call.graph || !first_call.boundary || !last_call.boundary ||
                                             function_key(first_call.graph->function) !=
                                                 function_key(load_flow.output.function))
@@ -20029,7 +20178,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                         witnesses.push_back(provenance);
                                 }
                                 for (const auto& site : call_chain) {
-                                    const auto call = locate_call_locked(site);
+                                    const auto call = locate_value_flow_call(site);
                                     if (!call.graph || !call.boundary)
                                         continue;
                                     const GlobalDfgNodeRef call_witness{
@@ -20051,7 +20200,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     }
                 }
                 for (const auto& component : alternative.value.memory_components) {
-                    const auto source_graph = functions_.find(function_key(component.source_value.function));
+                    const auto source_graph = find_graph(function_key(component.source_value.function));
                     if (source_graph == functions_.end() ||
                         source_graph->second->graph_version != component.source_value.graph_version)
                         continue;
@@ -20101,13 +20250,13 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                         auto expected_caller = function_key(destination.function);
                         auto call_chain = current.call_chain;
                         for (std::size_t index = 0U; index < local_call_sites.size(); ++index) {
-                            const auto call = locate_call_locked(local_call_sites[index]);
+                            const auto call = locate_value_flow_call(local_call_sites[index]);
                             if (!call.graph || !call.boundary ||
                                 function_key(call.graph->function) != expected_caller)
                                 return std::nullopt;
                             std::string selected_callee;
                             if (index + 1U < local_call_sites.size()) {
-                                const auto next_call = locate_call_locked(local_call_sites[index + 1U]);
+                                const auto next_call = locate_value_flow_call(local_call_sites[index + 1U]);
                                 if (!next_call.graph)
                                     return std::nullopt;
                                 selected_callee = function_key(next_call.graph->function);
@@ -20132,7 +20281,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                             continue;
                         if (component.source_store && route.dependency != *component.source_store)
                             continue;
-                        const auto store_graph = functions_.find(function_key(route.dependency.function));
+                        const auto store_graph = find_graph(function_key(route.dependency.function));
                         if (store_graph == functions_.end() ||
                             store_graph->second->graph_version != route.dependency.graph_version)
                             continue;
@@ -20236,7 +20385,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                         guard = join_guard(guard, selected_route->guard);
                     if (resolver_route) {
                         for (const auto& site : *resolver_route) {
-                            const auto call = locate_call_locked(site);
+                            const auto call = locate_value_flow_call(site);
                             if (!call.graph || !call.boundary)
                                 continue;
                             const GlobalDfgNodeRef call_witness{call.graph->function, call.graph->graph_version,
@@ -20455,8 +20604,8 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             const auto& destination = forward ? trace.endpoint : current.value;
             if (source == destination)
                 continue;
-            const auto source_graph = functions_.find(function_key(source.function));
-            const auto destination_graph = functions_.find(function_key(destination.function));
+            const auto source_graph = find_graph(function_key(source.function));
+            const auto destination_graph = find_graph(function_key(destination.function));
             if (source_graph == functions_.end() || destination_graph == functions_.end())
                 continue;
             const auto source_value = find_value(*source_graph->second, source.id);
@@ -20475,7 +20624,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     return;
                 if (std::ranges::find(trace.call_chain, *site) == trace.call_chain.end())
                     trace.call_chain.push_back(*site);
-                const auto located = locate_call_locked(*site);
+                const auto located = locate_value_flow_call(*site);
                 if (located.boundary && located.graph) {
                     const GlobalDfgNodeRef call_witness{located.graph->function, located.graph->graph_version,
                                                         located.boundary->operation, true};
@@ -20492,7 +20641,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             for (const auto& witness : boundary_candidates) {
                 if (!witness.is_operation)
                     continue;
-                const auto call_owner = functions_.find(function_key(witness.function));
+                const auto call_owner = find_graph(function_key(witness.function));
                 if (call_owner == functions_.end() || call_owner->second->graph_version != witness.graph_version)
                     continue;
                 const auto boundary = std::ranges::find(call_owner->second->call_boundaries, witness.id,

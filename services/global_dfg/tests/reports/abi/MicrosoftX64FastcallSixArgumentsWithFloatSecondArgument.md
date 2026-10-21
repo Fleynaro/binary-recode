@@ -677,7 +677,7 @@ class F1_V26_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **26**; nodes: **22**; edges: **22**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **25**; nodes: **22**; edges: **22**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -819,7 +819,7 @@ class F1_V25_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

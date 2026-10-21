@@ -876,6 +876,160 @@ TEST(GlobalDfgServiceBodyResidency, CallInputConventionFilterUsesBodyFreeTargetM
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies forward value-flow preserves nonvolatile register semantics and reloads cold bodies outside service lock.
+/// The first traversal must connect the caller's pre-call value to its call effect; a blocked second reload must not
+/// prevent unrelated publication, and the mixed epoch must be reported as stale rather than combined.
+TEST(GlobalDfgServiceBodyResidency, PreservedValueFlowReloadsColdBodiesOutsideServiceLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-body-free-abi-flow-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto counting_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = counting_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x81fa0U;
+    constexpr std::uint64_t callee_entry = 0x81fb0U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto rbx = storage("register", 0x30U, 8U);
+    recode::core::AbiCallingConventionProfile profile;
+    profile.id = "global-dfg-test.preserved-register-flow";
+    profile.compiler_spec_id = "global-dfg-test";
+    profile.return_register_slots.push_back(recode::core::AbiRegisterSlot{
+        0U, recode::core::AbiValueClass::integer_or_pointer, rax});
+    profile.callee_preserved_registers.push_back(rbx);
+    profile.stack_argument_alignment = 1U;
+
+    const std::string callee_name{"cold_preservation_target"};
+    auto callee_input = function_input(
+        callee_name, "ram", callee_entry,
+        {one_operation_instruction(callee_name, "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    callee_input.calling_convention_profile = profile;
+    {
+        const auto built = service.build_function(callee_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    const std::string caller_name{"cold_preservation_caller"};
+    const FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                             std::nullopt, true, false};
+    const auto caller_input = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, rbx, {storage("const", 0x7755U, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x40U, 8U), {rbx})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto initial_definition = std::ranges::find_if((*caller_graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::copy && candidate.low_pcode.output == rbx;
+    });
+    ASSERT_NE(initial_definition, (*caller_graph)->operations.end());
+    ASSERT_TRUE(initial_definition->output);
+    const auto call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& candidate) {
+        return candidate.kind == GlobalDfgValueKind::call_effect && candidate.storage == rbx;
+    });
+    ASSERT_NE(call_effect, (*caller_graph)->values.end());
+    ASSERT_EQ(counting_store->read_attempt_count(), 0U);
+
+    const GlobalDfgValueFlowOrigin origin{
+        caller_input.function.key, *initial_definition->output, (*caller_graph)->graph_version, {{0U, 64U}}};
+    const auto forward = service.forward_value_flow(origin);
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source == std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
+                   caller_input.function.key, (*caller_graph)->graph_version, *initial_definition->output, false}} &&
+               transition.destination == GlobalDfgNodeRef{
+                   caller_input.function.key, (*caller_graph)->graph_version, call_effect->id, false} &&
+               transition.operation == PcodeOpcode::call &&
+               transition.semantics == GlobalDfgValueFlowSemantics::exact_identity &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping;
+    })) << "The registered preserved range must connect the actual pre-call SSA definition to its call-effect value.";
+    EXPECT_GT(counting_store->read_attempt_count(), 0U)
+        << "The interprocedural slice may need callee bodies, but those reloads must happen outside the state lock.";
+    const auto reload_spans = spans.spans();
+    const auto body_reload_span_count = std::ranges::count_if(reload_spans, [](const auto& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    });
+    EXPECT_GT(body_reload_span_count, 0U);
+    std::string reload_lock_states;
+    for (const auto& span : reload_spans) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            continue;
+        bool lock_released{};
+        bool lock_state_recorded{};
+        for (const auto& field : span.attributes) {
+            if (field.key != "recode.global_dfg.graph_body.service_lock_released")
+                continue;
+            if (const auto* released = std::get_if<bool>(&field.value)) {
+                lock_released = *released;
+                lock_state_recorded = true;
+            }
+        }
+        reload_lock_states += lock_state_recorded && lock_released ? "released;" : "held-or-missing;";
+    }
+    EXPECT_TRUE(std::ranges::all_of(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every cold body needed by transparent value-flow must use the lock-releasing acquisition path. states="
+         << reload_lock_states;
+
+    const auto publication_input = function_input(
+        "cold_preservation_unrelated_publication", "ram", 0x81fc0U,
+        {one_operation_instruction("cold_preservation_unrelated_publication", "ram", 0x81fc0U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    counting_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto blocked_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.forward_value_flow(origin);
+    });
+    const bool read_reached_barrier = counting_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!read_reached_barrier) {
+        counting_store->release_blocked_read();
+        static_cast<void>(blocked_query.get());
+        FAIL() << "A cold target body needed by the second value-flow traversal did not reach the storage barrier.";
+        return;
+    }
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_reload_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    counting_store->release_blocked_read();
+    const auto stale_flow = blocked_query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_reload_release)
+        << "A blocked cold body reload must not retain the graph-state lock needed by publication.";
+    EXPECT_TRUE(stale_flow.incomplete);
+    EXPECT_EQ(stale_flow.incomplete_reason, "stale_target_snapshot")
+        << "Value-flow must discard partial transitions after publication changes its target epoch.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies structural SCC indexing uses published metadata instead of reloading every cold graph body.
 /// A local input query needs only the root body; the unrelated mutual-recursion cycle still contributes two call edges
 /// to the structural index, proving that avoiding body reads does not silently omit other installed functions.

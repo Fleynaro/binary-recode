@@ -29,8 +29,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   input summaries use a cached iterative SCC index for the installed call graph, then discover only call edges that
   carry the queried entry value. A 0-1 worklist charges call-depth only when that value crosses between structural
   SCCs, so recursive components converge without making long acyclic relays unbounded; unresolved targets and
-  exhausted shared work budgets remain Unknown. Call-input ABI argument filtering consults compact target argument
-  metadata, so it does not reload a cold target merely to classify a requested entry register. Forward slices retain
+  exhausted shared work budgets remain Unknown. Call-input filtering and preserved-register value flow consult compact
+  target ABI range metadata, so they do not reload a cold target merely to classify argument, return, or preserved
+  registers. Forward slices retain
   complete positive summaries in their
   target-pinned checkpoint, so a long relay does not rescan every remaining suffix. Cache reuse is counted in
   `GlobalDfgSliceResult::summary_cache_hits` and included in cursor byte accounting. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
@@ -55,9 +56,11 @@ The source modules implement a Low P-code-only function graph builder and a read
   `stale_target_snapshot` prefix and warning instead of mixing graph snapshots; successful cold reloads completed
   outside the lock are counted on the query span, even if subsequent snapshot validation rejects one. Synthetic
   absolute-memory roots use the global access index directly without a placeholder function body. Input-summary roots
-  reuse the pinned body, and transit-summary callees use the same lock handoff.
-  Resolver helpers nested inside slice, value-flow, and memory queries still have cold-acquisition paths under the
-  graph-state lock and remain follow-up work. Its
+  reuse the pinned body, and transit-summary callees use the same lock handoff. Transparent value-flow uses the same
+  lock release and epoch revalidation for root, cross-function value, operation-witness, and call-owner bodies; it
+  drops partial transitions if a publication changes the target snapshot during reload. Some nested memory-resolution
+  helpers, tail-input caller expansion, and recursive SCC proof-member walks still have cold-acquisition paths under
+  the graph-state lock and remain follow-up work. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the

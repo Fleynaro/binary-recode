@@ -119,6 +119,10 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.CallInputConventionFilterUsesBodyFreeTargetMetadata` drops a target body under a
   zero-byte cache and asks for a register excluded by its ABI profile; the resolver returns the explicit unresolved
   convention result without reading the cold body store.
+- `GlobalDfgServiceBodyResidency.PreservedValueFlowReloadsColdBodiesOutsideServiceLock` starts transparent forward
+  flow at a pre-call register definition, verifies an exact ABI-preserved mapping reaches its call-effect value, and
+  then blocks a cold body reload while unrelated publication proceeds. The traversal discards its partial result when
+  that publication changes the target snapshot.
 - `GlobalDfgServiceBodyResidency.CallComponentIndexDoesNotReloadUnrelatedBodies` builds an unrelated two-function
   recursive component under a zero-byte graph cache, then verifies an input query reloads only its requested root while
   the SCC index still reports the complete body-free function and call-edge inventory.

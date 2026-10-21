@@ -50,12 +50,13 @@ same two-phase acquisition contract. Any graph or target publication during a wa
 partial `stale_target_snapshot` result, so a traversal never appends edges from a newer snapshot to its earlier
 prefix. The service span records successful cold body loads completed outside the lock, including loads rejected after
 snapshot revalidation, and the stale path emits one bounded warning log. Synthetic absolute-memory roots traverse
-the shared memory index without choosing or loading an arbitrary function body. Call-input ABI argument filtering
-reads compact register-range and stack-boundary facts from body-free function metadata, so a cold target does not
-need reconstruction merely to reject a non-argument register. Other resolver helpers called from slice expansion,
-transparent value-flow and memory-resolution traversals, tail-input caller expansion, and recursive SCC proof-member
-walks still have paths that can acquire graph bodies while the service state lock is held; those paths remain P2
-follow-up work.
+the shared memory index without choosing or loading an arbitrary function body. Call-input filtering and transparent
+preserved-register flow read compact ABI range facts from body-free function metadata, so they do not reconstruct a
+cold target merely to classify argument, return, or preserved register ranges. Transparent value-flow now shares the
+slice's lock-releasing body acquisition path for its root, cross-function values, operation witnesses, and call owners;
+a publication during reload discards that result with `stale_target_snapshot`. Nested memory-resolution helpers called
+by value-flow, tail-input caller expansion, and recursive SCC proof-member walks still have paths that can acquire graph
+bodies while the service state lock is held; those paths remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
