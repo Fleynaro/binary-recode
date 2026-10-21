@@ -3620,37 +3620,69 @@ public:
         return GlobalDfgLocalGraphLease{std::move(graph), std::move(permit)};
     }
 
-    /// Copies immutable graph handles and their shared mutation revision for automatic semantic scans.
-    /// @return Deterministic graph inventory, source revisions, and process-local service identity.
+    /// Copies a bounded immutable graph inventory with its shared mutation revision for compatibility scans.
+    /// @return Complete deterministic inventory when both configured body budgets fit; otherwise an empty incomplete
+    ///         snapshot that directs large callers to metadata pages and scoped leases.
     [[nodiscard]] GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const override {
         telemetry::Span span{"global_dfg.service.function_inventory_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         GlobalDfgFunctionInventorySnapshot snapshot;
         constexpr std::size_t maximum_snapshot_attempts = 3U;
+        const auto bounded_telemetry_count = [](std::size_t value) {
+            return static_cast<std::int64_t>(std::min(
+                value, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
+        };
         std::size_t snapshot_attempts{};
+        std::size_t manifest_function_count{};
+        std::size_t estimated_body_bytes{};
         bool snapshot_succeeded = false;
         for (std::size_t attempt = 0U; attempt < maximum_snapshot_attempts; ++attempt) {
             snapshot_attempts = attempt + 1U;
+            estimated_body_bytes = 0U;
             std::vector<std::pair<std::string, std::uint64_t>> function_revisions;
+            bool function_count_limit_exceeded = false;
             {
                 std::shared_lock lock{mutex_};
                 snapshot.target_snapshot_version = target_snapshot_version_;
                 snapshot.machine_data_snapshot_version = machine_data_snapshot_version_;
                 snapshot.service_instance = cursor_service_identity_;
-                function_revisions.reserve(functions_.size());
-                functions_.for_each_metadata([&](std::string_view key,
-                                                 const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
-                    function_revisions.emplace_back(std::string{key}, metadata.graph_version);
-                });
+                manifest_function_count = functions_.size();
+                function_count_limit_exceeded =
+                    manifest_function_count > options_.maximum_compatibility_snapshot_graphs;
+                if (!function_count_limit_exceeded) {
+                    function_revisions.reserve(manifest_function_count);
+                    functions_.for_each_metadata([&](std::string_view key,
+                                                     const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+                        function_revisions.emplace_back(std::string{key}, metadata.graph_version);
+                    });
+                }
+            }
+            if (function_count_limit_exceeded) {
+                snapshot.incomplete_reason = "inventory_snapshot_graph_count_limit";
+                span.attribute("recode.global_dfg.inventory_snapshot.manifest_function_count",
+                               bounded_telemetry_count(manifest_function_count));
+                span.attribute("recode.global_dfg.inventory_snapshot.maximum_graph_count",
+                               bounded_telemetry_count(options_.maximum_compatibility_snapshot_graphs));
+                telemetry::log(telemetry::Severity::warning, "global_dfg",
+                               "Compatibility graph inventory exceeded its body-count budget",
+                               std::array{telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.manifest_function_count",
+                                              bounded_telemetry_count(manifest_function_count)},
+                                          telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.maximum_graph_count",
+                                              bounded_telemetry_count(
+                                                  options_.maximum_compatibility_snapshot_graphs)}});
+                break;
             }
 
             std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graph_handles;
-            graph_handles.reserve(function_revisions.size());
+            graph_handles.reserve(std::min(function_revisions.size(),
+                                            options_.maximum_compatibility_snapshot_graphs));
             bool retry_snapshot = false;
             bool body_unavailable = false;
+            bool body_byte_limit_exceeded = false;
             for (const auto& [key, graph_version] : function_revisions) {
-                // Compatibility snapshots still return complete immutable bodies, but the potentially slow reload
-                // runs without the service lock so publication and metadata queries remain responsive.
+                // Compatibility snapshots return no partial prefix; check each body charge before exposing its owner.
                 const auto graph = functions_.acquire_by_key(key, graph_version);
                 if (!graph) {
                     retry_snapshot = graph.error().code == DiagnosticCode::conflict ||
@@ -3658,7 +3690,37 @@ public:
                     body_unavailable = !retry_snapshot;
                     break;
                 }
+                const auto body_bytes = GlobalDfgFunctionGraphDirectory::estimate_body_bytes(**graph);
+                if (body_bytes > options_.maximum_compatibility_snapshot_body_bytes -
+                                     std::min(estimated_body_bytes,
+                                              options_.maximum_compatibility_snapshot_body_bytes)) {
+                    // Report the rejected candidate too, using saturation so overflow cannot look under budget.
+                    estimated_body_bytes = body_bytes >
+                                                   std::numeric_limits<std::size_t>::max() - estimated_body_bytes
+                                               ? std::numeric_limits<std::size_t>::max()
+                                               : estimated_body_bytes + body_bytes;
+                    body_byte_limit_exceeded = true;
+                    break;
+                }
+                estimated_body_bytes += body_bytes;
                 graph_handles.push_back(external_graph_pin_accounting_.retain(*graph));
+            }
+            if (body_byte_limit_exceeded) {
+                snapshot.incomplete_reason = "inventory_snapshot_body_byte_limit";
+                span.attribute("recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+                               bounded_telemetry_count(estimated_body_bytes));
+                span.attribute("recode.global_dfg.inventory_snapshot.maximum_body_bytes",
+                               bounded_telemetry_count(options_.maximum_compatibility_snapshot_body_bytes));
+                telemetry::log(telemetry::Severity::warning, "global_dfg",
+                               "Compatibility graph inventory exceeded its estimated body-byte budget",
+                               std::array{telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+                                              bounded_telemetry_count(estimated_body_bytes)},
+                                          telemetry::Field{
+                                              "recode.global_dfg.inventory_snapshot.maximum_body_bytes",
+                                              bounded_telemetry_count(
+                                                  options_.maximum_compatibility_snapshot_body_bytes)}});
+                break;
             }
             if (body_unavailable) {
                 snapshot.incomplete_reason = "inventory_graph_body_unavailable";
@@ -3698,6 +3760,14 @@ public:
             return left->function.entity.value() < right->function.entity.value();
         });
         span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(snapshot.functions.size()));
+        span.attribute("recode.global_dfg.inventory_snapshot.manifest_function_count",
+                       bounded_telemetry_count(manifest_function_count));
+        span.attribute("recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+                       bounded_telemetry_count(estimated_body_bytes));
+        span.attribute("recode.global_dfg.inventory_snapshot.maximum_graph_count",
+                       bounded_telemetry_count(options_.maximum_compatibility_snapshot_graphs));
+        span.attribute("recode.global_dfg.inventory_snapshot.maximum_body_bytes",
+                       bounded_telemetry_count(options_.maximum_compatibility_snapshot_body_bytes));
         span.attribute("recode.global_dfg.inventory_snapshot.attempt_count",
                        static_cast<std::int64_t>(snapshot_attempts));
         span.attribute("recode.global_dfg.inventory_snapshot.complete", snapshot.complete);

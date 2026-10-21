@@ -13628,6 +13628,126 @@ TEST(GlobalDfgInventory, RejectsForeignCursorWhenSourceRevisionsMatch) {
     })) << "The rejection records a bounded outcome without exposing the process-local service nonce.";
 }
 
+/// Verifies compatibility snapshots stop before loading bodies when the inventory exceeds their configured graph cap.
+/// Larger callers can still enumerate the same revision-pinned metadata through pages and acquire one body at a time.
+TEST(GlobalDfgInventory, CompatibilitySnapshotHonorsGraphCountBudget) {
+    telemetry::SpanCaptureScope spans;
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-snapshot-count-budget-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    options.maximum_compatibility_snapshot_graphs = 2U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t base_entry = 0xB30000U;
+    for (std::size_t index = 0U; index < 3U; ++index) {
+        const auto entry = base_entry + static_cast<std::uint64_t>(index) * 0x10U;
+        const auto name = "snapshot_count_budget_" + std::to_string(index);
+        const auto input = function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}),
+                                       return_flow())});
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto snapshot = service.get_function_inventory_snapshot();
+    EXPECT_FALSE(snapshot.complete);
+    EXPECT_EQ(snapshot.incomplete_reason, "inventory_snapshot_graph_count_limit");
+    EXPECT_TRUE(snapshot.functions.empty()) << "A limited compatibility result must not expose a misleading prefix.";
+    EXPECT_EQ(blocking_store->read_attempt_count(), 0U)
+        << "The catalog count is enough to reject before loading any graph body.";
+
+    const auto inventory_span = std::ranges::find(
+        spans.spans(), "global_dfg.service.function_inventory_snapshot", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(inventory_span, spans.spans().end());
+    const auto manifest_count = std::ranges::find(
+        inventory_span->attributes, "recode.global_dfg.inventory_snapshot.manifest_function_count",
+        &telemetry::Field::key);
+    ASSERT_NE(manifest_count, inventory_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(manifest_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(manifest_count->value), 3);
+    const auto maximum_count = std::ranges::find(
+        inventory_span->attributes, "recode.global_dfg.inventory_snapshot.maximum_graph_count",
+        &telemetry::Field::key);
+    ASSERT_NE(maximum_count, inventory_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(maximum_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(maximum_count->value), 2);
+    EXPECT_TRUE(std::ranges::any_of(inventory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.global_dfg.graph_body.external_pin_handle_count" &&
+               std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 0;
+    }));
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies a body-size limit discards an oversized compatibility snapshot instead of returning the loaded prefix.
+/// The rejected body is loaded only to estimate its size and must never escape as an externally pinned handle.
+TEST(GlobalDfgInventory, CompatibilitySnapshotHonorsEstimatedBodyByteBudget) {
+    telemetry::SpanCaptureScope spans;
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-snapshot-byte-budget-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    options.maximum_compatibility_snapshot_graphs = 2U;
+    options.maximum_compatibility_snapshot_body_bytes = 1U;
+    GlobalDataFlowService service{options};
+    constexpr std::uint64_t entry = 0xB30100U;
+    const auto input = function_input(
+        "snapshot_byte_budget", "ram", entry,
+        {one_operation_instruction("snapshot_byte_budget", "ram", entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                                             {storage("register", 0x08U, 8U)})),
+         one_operation_instruction("snapshot_byte_budget", "ram", entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    {
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    const auto snapshot = service.get_function_inventory_snapshot();
+    EXPECT_FALSE(snapshot.complete);
+    EXPECT_EQ(snapshot.incomplete_reason, "inventory_snapshot_body_byte_limit");
+    EXPECT_TRUE(snapshot.functions.empty()) << "An oversized body must not escape as a partial snapshot.";
+    EXPECT_EQ(blocking_store->read_attempt_count(), 1U);
+    const auto inventory_span = std::ranges::find(
+        spans.spans(), "global_dfg.service.function_inventory_snapshot", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(inventory_span, spans.spans().end());
+    const auto attempted_body_bytes = std::ranges::find(
+        inventory_span->attributes, "recode.global_dfg.inventory_snapshot.estimated_body_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(attempted_body_bytes, inventory_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(attempted_body_bytes->value));
+    EXPECT_GT(std::get<std::int64_t>(attempted_body_bytes->value), 1)
+        << "The span reports the attempted aggregate estimate that triggered the limit.";
+    EXPECT_TRUE(std::ranges::any_of(inventory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.global_dfg.inventory_snapshot.maximum_body_bytes" &&
+               std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 1;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(inventory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.global_dfg.graph_body.external_pin_handle_count" &&
+               std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 0;
+    })) << "The rejected body may be loaded transiently but is never exported as a compatibility pin.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies an explicit graph-body lease consumes one bounded slot until its move-only owner is destroyed.
 /// The two bodies share one service budget so the assertions detect permit duplication, early release, or leakage.
 TEST(GlobalDfgInventory, BoundedGraphLeasesReleaseOnMoveAndDestruction) {

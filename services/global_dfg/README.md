@@ -20,12 +20,13 @@ or retaining graph-body handles. The first page captures target and machine-data
 is bound to its originating service instance and rejects foreign-service use or later pages after either revision
 changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
-entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
-handles at once. This compatibility snapshot copies the body-free manifest under the service lock, reloads exact body
-revisions without that lock, then validates the snapshot and retries up to three times if publication raced with
-acquisition. If a body is unavailable or the snapshot keeps changing, it returns `complete == false` with a stable
-reason instead of mixing revisions. New consumers that can use scoped ownership should prefer `lease_local_graph`: its move-only handle
-enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
+entries. `get_function_inventory_snapshot` remains available for small compatibility inventories, bounded by
+`maximum_compatibility_snapshot_graphs` (256 by default) and `maximum_compatibility_snapshot_body_bytes` (128 MiB by
+default). The snapshot copies a body-free manifest under the service lock, reloads exact body revisions without that
+lock, and validates the captured revision. When either configured budget is exceeded, or acquisition races with
+publication, it returns `complete == false` and no graph handles; it never returns a prefix as a complete inventory.
+Larger consumers should use metadata pages and acquire/release one `lease_local_graph` body at a time. The move-only
+lease enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
 holders only; compatibility `get_local_graph` handles bypass it. Installed-function metadata and call indexes remain
 available when a body is absent from the directory's approximate LRU cache. The default resident-body budget is
 512 MiB; setting `GlobalDfgServiceOptions::maximum_resident_graph_body_bytes` to zero disables service-owned body
@@ -36,7 +37,8 @@ only compact returnability facts and immutable record locators; exact inputs are
 caller rebuilds, or portable snapshots. These budgets cover only graph bodies owned by the directory: active leases
 and compatibility shared handles may pin bodies beyond the LRU budget. Service spans report the count of exported
 pin-owner blocks and the deduplicated graph-body byte estimate; ordinary copies of one handle remain one owner block.
-`get_function_inventory_snapshot` still explicitly materializes all bodies, and no-store services retain canonical
+Compatibility inventory snapshots are bounded by both body count and estimated graph bytes, while individual
+`get_local_graph` results and graph-build return handles remain outside that cap. No-store services retain canonical
 inputs. PSM still retains detached per-function facts across
 whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
 also carries a digest-only source-body manifest captured before the builder

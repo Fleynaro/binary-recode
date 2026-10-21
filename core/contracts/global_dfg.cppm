@@ -307,6 +307,12 @@ struct GlobalDfgServiceOptions final {
     /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers are not counted.
     /// Zero disables explicit graph-body leases without affecting get_local_graph.
     std::size_t maximum_active_graph_leases{128U};
+    /// Maximum number of graph bodies one compatibility inventory snapshot may retain at once.
+    /// Larger inventories return an incomplete snapshot and must use metadata pages plus scoped leases.
+    std::size_t maximum_compatibility_snapshot_graphs{256U};
+    /// Maximum approximate aggregate body bytes one compatibility inventory snapshot may pin.
+    /// A graph that would exceed the remaining allowance is not added to the returned snapshot.
+    std::size_t maximum_compatibility_snapshot_body_bytes{128U * 1024U * 1024U};
     /// Maximum resumable value-flow worklists retained for short-lived page cursors; zero disables continuation.
     std::size_t maximum_value_flow_cursor_sessions{16U};
     /// Approximate aggregate bytes retained by value-flow checkpoints and results; zero disables continuation.
@@ -1784,9 +1790,10 @@ struct GlobalDfgCallSiteSnapshot final {
     std::uint64_t target_snapshot_version{};
 };
 
-/// Pins the installed immutable local graphs and call-target coherence revision for whole-program discovery.
+/// Pins a bounded set of installed immutable local graphs and the matching call-target coherence revision.
 struct GlobalDfgFunctionInventorySnapshot final {
-    /// Deterministically ordered immutable function graphs visible at target_snapshot_version.
+    /// Deterministically ordered immutable function graphs visible at target_snapshot_version when complete.
+    /// Incomplete snapshots contain no graph handles so callers cannot mistake a prefix for a whole-program view.
     std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> functions;
     /// Monotonic service revision changed by graph publication/removal or call-target mutation.
     std::uint64_t target_snapshot_version{};
@@ -1794,7 +1801,7 @@ struct GlobalDfgFunctionInventorySnapshot final {
     std::uint64_t machine_data_snapshot_version{};
     /// Process-local repository identity that prevents snapshots from being rebound to another service instance.
     std::uint64_t service_instance{};
-    /// False when the service could not acquire and revalidate every graph body from one coherent inventory epoch.
+    /// False when body-count/byte limits are exceeded or the inventory cannot be acquired coherently.
     bool complete{true};
     /// Stable bounded reason for an incomplete compatibility snapshot; empty when `complete` is true.
     std::string incomplete_reason;
@@ -2056,9 +2063,11 @@ public:
     [[nodiscard]] virtual Result<GlobalDfgLocalGraphLease> lease_local_graph(
         const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
-    /// Returns every installed local graph and the exact service revision observed under one read lock.
-    /// @return Immutable function inventory and target revision suitable for automatic semantic discovery.
-    /// @errors The current implementation has no recoverable failure path; allocation failure follows the process policy.
+    /// Returns all installed local graphs when they fit the configured compatibility snapshot budgets.
+    /// @return Immutable function inventory and target revision suitable for bounded automatic discovery.
+    /// @errors Returns an incomplete snapshot with no graph handles when graph-count/byte limits are exceeded, a body
+    /// is unavailable, or the inventory changes during acquisition. Use metadata pages and scoped leases for larger
+    /// inventories; allocation failure follows the process policy.
     [[nodiscard]] virtual GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const = 0;
 
     /// Returns one revision-pinned page of graph metadata without copying or retaining body handles.
