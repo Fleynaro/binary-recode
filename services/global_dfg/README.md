@@ -63,11 +63,12 @@ instead of mixing snapshots. Public tail-stack `resolve_call_input` also reloads
 the lock and returns a conflict on epoch change. The grounded recursive-return SCC solver uses the same handoff for
 each bounded proof member and retains the returned handle only while inspecting that member. The iterative return-
 relay fallback also keeps the active lock handoff when it enters the general leaf resolver. Some summary paths entered
-without an active public-query lock and some multi-target/effect paths still need separate review. Positive reverse-
-summary cache seeding now uses the body-free function identity and revision catalog instead of reloading every caller
-in the closure; a zero-cache slice regression checks that an unrelated caller body stays cold. Compatibility handles,
-whole-inventory snapshots, and repository record collection remain outside the byte-budgeted graph-body cache. These
-remain P2 follow-up work.
+without an active public-query lock and some multi-target/effect paths still need separate review. Contextual-access
+search now acquires its root before taking the query lock and reloads each reverse-indexed caller through the same
+exact-revision handoff; publication during either wait rejects the old query epoch. Positive reverse-summary cache
+seeding uses the body-free function identity and revision catalog instead of reloading every caller in the closure;
+zero-cache regressions verify unrelated caller bodies stay cold. Compatibility handles, whole-inventory snapshots,
+and repository record collection remain outside the byte-budgeted graph-body cache. These remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together

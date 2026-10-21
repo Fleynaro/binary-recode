@@ -129,6 +129,11 @@ revision is returned afterward.
   wrapper maps opaque locators back to function identities and proves positive summary cache seeding does not reload
   the unrelated caller just to obtain its key and graph revision; every selected body reload must still report that
   the service lock is released.
+- `GlobalDfgServiceBodyResidency.ContextualAccessRootAndCallerReloadOutsideServiceLock` separately blocks a cold
+  contextual-access root and its reverse-indexed caller. An unrelated graph publication must complete during each
+  body-store wait; after release, the query returns a typed conflict instead of combining the earlier graph snapshot
+  with newer call-site facts. A fresh query still returns the expected caller context and reload spans confirm the
+  service lock was released.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing

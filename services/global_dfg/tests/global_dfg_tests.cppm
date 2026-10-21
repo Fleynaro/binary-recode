@@ -1251,6 +1251,179 @@ TEST(GlobalDfgServiceBodyResidency, SlicePositiveSummaryCacheSeedingUsesBodyFree
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies contextual-access search reloads both its root and cold reverse-indexed callers outside service state.
+/// Each blocked read must permit unrelated publication to finish; after publication, the query rejects its old epoch
+/// instead of returning contexts assembled from mixed call-site and graph revisions.
+TEST(GlobalDfgServiceBodyResidency, ContextualAccessRootAndCallerReloadOutsideServiceLock) {
+    constexpr std::uint64_t target_entry = 0x82300U;
+    constexpr std::uint64_t caller_entry = 0x82310U;
+    constexpr std::uint64_t root_publication_entry = 0x82320U;
+    constexpr std::uint64_t caller_publication_entry = 0x82330U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto address = storage("unique", 0x20U, 8U);
+    const auto loaded = storage("unique", 0x28U, 4U);
+    const FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, target_entry},
+                             std::nullopt, true, false};
+
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-context-lock-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    const auto target_input = function_input(
+        "context_lock_target", "ram", target_entry,
+        {one_operation_instruction("context_lock_target", "ram", target_entry,
+                                   operation(PcodeOpcode::int_add, address, {rcx, storage("const", 0x10U)})),
+         one_operation_instruction("context_lock_target", "ram", target_entry + 1U,
+                                   operation(PcodeOpcode::load, loaded,
+                                             {storage("const", 1U), address}, memory_space("ram"))),
+         one_operation_instruction("context_lock_target", "ram", target_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    GlobalDfgId target_access{};
+    std::uint64_t target_revision{};
+    {
+        const auto built = service.build_function(target_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        target_revision = (*built)->graph_version;
+        const auto access = std::ranges::find_if((*built)->memory_accesses, [](const auto& candidate) {
+            return !candidate.is_write;
+        });
+        ASSERT_NE(access, (*built)->memory_accesses.end());
+        target_access = access->id;
+    }
+
+    const auto caller_input = function_input(
+        "context_lock_caller", "ram", caller_entry,
+        {one_operation_instruction("context_lock_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", target_entry, 8U)}), call_flow),
+         one_operation_instruction("context_lock_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    GlobalDfgCallSiteId caller_site;
+    {
+        const auto built = service.build_function(caller_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        const auto call = std::ranges::find((*built)->call_boundaries, target_entry,
+                                            &GlobalDfgCallBoundary::direct_target);
+        ASSERT_NE(call, (*built)->call_boundaries.end());
+        caller_site = call->id;
+    }
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto root_publication = function_input(
+        "context_lock_root_publication", "ram", root_publication_entry,
+        {one_operation_instruction("context_lock_root_publication", "ram", root_publication_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto caller_publication = function_input(
+        "context_lock_caller_publication", "ram", caller_publication_entry,
+        {one_operation_instruction("context_lock_caller_publication", "ram", caller_publication_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+
+    // The first query must load its root body without owning the service snapshot lock.
+    {
+        telemetry::SpanCaptureScope spans;
+        blocking_store->block_next_read();
+        const auto query_context = telemetry::capture_context();
+        auto query = std::async(std::launch::async, [&, query_context] {
+            telemetry::ContextScope context_scope{query_context};
+            return service.find_contexts_of_access(target_input.function.key, target_access);
+        });
+        const bool root_read_blocked = blocking_store->wait_until_read_blocked(std::chrono::seconds{2});
+        auto publication = std::async(std::launch::async, [&] {
+            return service.build_function(root_publication);
+        });
+        const bool root_publication_completed =
+            publication.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+        blocking_store->release_blocked_read();
+        const auto query_result = query.get();
+        const auto publication_result = publication.get();
+        EXPECT_TRUE(root_read_blocked);
+        EXPECT_TRUE(root_publication_completed)
+            << "A cold contextual-access root must not hold the service lock while reading its body record.";
+        ASSERT_TRUE(publication_result) << (publication_result ? std::string{} : publication_result.error().message);
+        ASSERT_FALSE(query_result);
+        EXPECT_EQ(query_result.error().code, DiagnosticCode::conflict);
+        const auto captured_spans = spans.spans();
+        EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.graph_body_reload";
+        }));
+        EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "global_dfg.service.graph_body_reload")
+                return true;
+            return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                const auto* released = std::get_if<bool>(&field.value);
+                return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+            });
+        }));
+    }
+
+    // Pin only the root so the next cold store read is the reverse-indexed caller selected by the context walk.
+    const auto pinned_target = service.get_local_graph(target_input.function.key, target_revision);
+    ASSERT_TRUE(pinned_target) << pinned_target.error().message;
+    {
+        telemetry::SpanCaptureScope spans;
+        blocking_store->block_next_read();
+        const auto query_context = telemetry::capture_context();
+        auto query = std::async(std::launch::async, [&, query_context] {
+            telemetry::ContextScope context_scope{query_context};
+            return service.find_contexts_of_access(target_input.function.key, target_access);
+        });
+        const bool caller_read_blocked = blocking_store->wait_until_read_blocked(std::chrono::seconds{2});
+        auto publication = std::async(std::launch::async, [&] {
+            return service.build_function(caller_publication);
+        });
+        const bool caller_publication_completed =
+            publication.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+        blocking_store->release_blocked_read();
+        const auto query_result = query.get();
+        const auto publication_result = publication.get();
+        EXPECT_TRUE(caller_read_blocked)
+            << "The pinned root should keep the barrier on the cold reverse-indexed caller body.";
+        EXPECT_TRUE(caller_publication_completed)
+            << "Context caller reload must release the service lock while reading its body record.";
+        ASSERT_TRUE(publication_result) << (publication_result ? std::string{} : publication_result.error().message);
+        ASSERT_FALSE(query_result);
+        EXPECT_EQ(query_result.error().code, DiagnosticCode::conflict);
+        const auto captured_spans = spans.spans();
+        EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.graph_body_reload";
+        }));
+        EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "global_dfg.service.graph_body_reload")
+                return true;
+            return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                const auto* released = std::get_if<bool>(&field.value);
+                return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+            });
+        }));
+    }
+
+    const auto read_identities = blocking_store->read_function_identities();
+    EXPECT_TRUE(std::ranges::contains(read_identities,
+                                     target_input.function.key.entity.value() + "@ram:" +
+                                         std::to_string(target_entry)));
+    EXPECT_TRUE(std::ranges::contains(read_identities,
+                                     caller_input.function.key.entity.value() + "@ram:" +
+                                         std::to_string(caller_entry)));
+    const auto complete_contexts = service.find_contexts_of_access(target_input.function.key, target_access);
+    ASSERT_TRUE(complete_contexts) << complete_contexts.error().message;
+    ASSERT_EQ(complete_contexts->contexts.size(), 1U);
+    EXPECT_EQ(complete_contexts->contexts.front().call_chain.front(), caller_site);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies ABI argument filtering reads a cold target's copied catalog facts instead of reloading its graph body.
 /// A pinned caller and zero-byte cache isolate the target lookup; a register excluded by the target profile must
 /// remain explicitly unresolved while the body store receives no read request.

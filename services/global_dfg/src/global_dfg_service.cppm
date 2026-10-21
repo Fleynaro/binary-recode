@@ -5849,8 +5849,69 @@ public:
         telemetry::Span span{"global_dfg.query.contextual_access", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         annotate_query_identity(span, function);
+        const auto root_key = function_key(function);
+        std::uint64_t root_graph_revision{};
+        std::uint64_t pinned_target_snapshot{};
+        {
+            std::shared_lock initial_lock{mutex_};
+            const auto metadata = functions_.metadata_for(root_key);
+            if (!metadata) {
+                auto error = missing_function_error();
+                span.fail(error, "contextual_access");
+                return std::unexpected(std::move(error));
+            }
+            root_graph_revision = metadata->graph_version;
+            if (policy.query.expected_graph_version &&
+                *policy.query.expected_graph_version != root_graph_revision) {
+                auto error = stale_revision_error("graph", *policy.query.expected_graph_version,
+                                                  root_graph_revision);
+                span.fail(error, "contextual_access");
+                return std::unexpected(std::move(error));
+            }
+            if (policy.query.expected_target_snapshot_version &&
+                *policy.query.expected_target_snapshot_version != target_snapshot_version_) {
+                auto error = stale_revision_error("target snapshot",
+                                                  *policy.query.expected_target_snapshot_version,
+                                                  target_snapshot_version_);
+                span.fail(error, "contextual_access");
+                return std::unexpected(std::move(error));
+            }
+            if (const auto error = query_overlay_validation_error_locked(policy.query)) {
+                span.fail(*error, "analysis_target_overlay");
+                return std::unexpected(*error);
+            }
+            pinned_target_snapshot = target_snapshot_version_;
+        }
+
+        // Context search needs the root memory-access and guard rows, so pin its exact body before taking the
+        // long-lived query snapshot lock. The revision and target epoch are checked again after the cold read.
+        const auto root_body = functions_.acquire_by_key(root_key, root_graph_revision);
+        if (!root_body) {
+            span.fail(root_body.error(), "contextual_access_root_body");
+            return std::unexpected(root_body.error());
+        }
         std::shared_lock lock{mutex_};
-        const auto found = functions_.find(function_key(function));
+        if (target_snapshot_version_ != pinned_target_snapshot) {
+            auto error = Error::make(
+                DiagnosticCode::conflict,
+                "Contextual-access target snapshot changed while its root body was reloading",
+                "Retry the contextual-access query after Global DFG publication or target updates complete.");
+            span.fail(error, "contextual_access_snapshot_changed");
+            return std::unexpected(std::move(error));
+        }
+        if (const auto error = query_overlay_validation_error_locked(policy.query)) {
+            span.fail(*error, "analysis_target_overlay");
+            return std::unexpected(*error);
+        }
+        const auto current_metadata = functions_.metadata_for(root_key);
+        if (!current_metadata || current_metadata->graph_version != root_graph_revision) {
+            auto error = stale_revision_error("graph", root_graph_revision,
+                                              current_metadata ? current_metadata->graph_version : 0U);
+            span.fail(error, "contextual_access_root_revision_changed");
+            return std::unexpected(std::move(error));
+        }
+        // The acquired root_body keeps this exact revision resident through the directory lookup below.
+        const auto found = functions_.find(root_key);
         if (found == functions_.end()) {
             auto error = missing_function_error();
             span.fail(error, "contextual_access");
@@ -5884,16 +5945,15 @@ public:
         if (policy.root_call_site) {
             // Validate the selected first hop before traversing so a misspelled or unrelated callsite cannot turn a
             // specific-invocation query into an apparently complete empty context set.
-            const auto selected = locate_call_locked(*policy.root_call_site);
-            if (!selected.boundary || !selected.graph) {
-                auto error = missing_call_error();
-                span.fail(error, "root_callsite_lookup");
+            const auto selected = locate_call_locked(*policy.root_call_site, policy.query, &lock);
+            if (!selected) {
+                span.fail(selected.error(), "root_callsite_lookup");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
-                                          "context_root_callsite_missing", error);
-                return std::unexpected(std::move(error));
+                                          "context_root_callsite_lookup_failed", selected.error());
+                return std::unexpected(selected.error());
             }
             const auto [selected_targets, selected_residual, selected_revision] =
-                target_keys_locked(*policy.root_call_site, *selected.boundary, &policy.query);
+                target_keys_locked(*policy.root_call_site, *selected->boundary, &policy.query);
             static_cast<void>(selected_residual);
             static_cast<void>(selected_revision);
             if (std::ranges::find(selected_targets, function_key(function)) == selected_targets.end()) {
@@ -6012,7 +6072,10 @@ public:
             const auto incoming = incoming_calls_.find(current.function_key);
             if (incoming == incoming_calls_.end())
                 continue;
-            for (const auto& site : incoming->second) {
+            // Caller acquisition may release the service lock, so retain stable call-site identities rather than an
+            // iterator into the reverse index across that handoff.
+            const auto incoming_sites = incoming->second;
+            for (const auto& site : incoming_sites) {
                 // A specific invocation filters only the first edge leaving the observed function; once that caller
                 // is selected, its own ancestors remain available as provenance for the same invocation.
                 if (current.call_chain.empty() && policy.root_call_site && site != *policy.root_call_site)
@@ -6022,11 +6085,16 @@ public:
                     break;
                 }
                 ++result.visited_states;
-                const auto owner = locate_call_locked(site);
-                if (!owner.boundary) {
+                const auto owner_result = locate_call_locked(site, policy.query, &lock);
+                if (!owner_result) {
+                    if (owner_result.error().code == DiagnosticCode::conflict) {
+                        span.fail(owner_result.error(), "context_callsite_snapshot_changed");
+                        return std::unexpected(owner_result.error());
+                    }
                     mark_incomplete("context_callsite_disappeared");
                     continue;
                 }
+                auto owner = std::move(*owner_result);
                 const auto [candidate_targets, residual_target, target_revision] =
                     target_keys_locked(site, *owner.boundary, &policy.query);
                 static_cast<void>(target_revision);
@@ -6080,7 +6148,7 @@ public:
                     nested_policy.maximum_visited_states = policy.query.maximum_visited_states - result.visited_states;
                     const auto mapped_base = resolve_call_input_locked(
                         owner, GlobalDfgLocation{*current.object_storage, false, {}}, nested_policy, active_calls,
-                        context_chain.size());
+                        context_chain.size(), &lock);
                     if (!mapped_base) {
                         object_mapping_incomplete = true;
                         mark_incomplete("context_object_binding_failed");
@@ -8708,6 +8776,47 @@ private:
             return std::unexpected(missing_call_error());
         const auto* boundary = &owner_graph->call_boundaries[index->second];
         return LocatedCall{std::move(owner_graph), boundary};
+    }
+
+    /// Locates one indexed call owner while releasing the active query lock for a cold body reload.
+    /// @param site Stable call-boundary identity selected from the current reverse caller index.
+    /// @param policy Query overlay that must remain valid while the exact owner revision is reloaded.
+    /// @param query_lock Active service snapshot lock; null retains the legacy nested resolver behavior.
+    /// @return Revision-checked owner graph and call boundary, or a typed lookup/revision error.
+    [[nodiscard]] Result<LocatedCall> locate_call_locked(
+        std::string_view site, const GlobalDfgQueryPolicy& policy,
+        std::shared_lock<std::shared_mutex>* query_lock) const {
+        const std::string stable_site{site};
+        if (query_lock == nullptr) {
+            const auto call = locate_call_locked(stable_site);
+            if (!call.graph || !call.boundary)
+                return std::unexpected(missing_call_error());
+            return call;
+        }
+
+        const auto fact = call_site_facts_.find(stable_site);
+        if (fact == call_site_facts_.end())
+            return std::unexpected(missing_call_error());
+        const auto owner_key = function_key(fact->second.owner_function);
+        const auto owner_revision = fact->second.graph_version;
+        GlobalDfgFunctionGraphDirectory::GraphHandle owner_graph;
+        try {
+            // The query helper keeps this function's service snapshot coherent across a cold store read.
+            owner_graph = acquire_query_graph_body_locked(owner_key, policy, query_lock);
+        } catch (const QueryTargetSnapshotChanged&) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::conflict, "Context call-site snapshot changed while its owner body was reloading",
+                "Retry the contextual-access query after Global DFG publication or overlay updates complete."));
+        }
+        if (!owner_graph)
+            return std::unexpected(missing_call_error());
+        const auto current_fact = call_site_facts_.find(stable_site);
+        if (current_fact == call_site_facts_.end() || current_fact->second.graph_version != owner_revision ||
+            function_key(current_fact->second.owner_function) != owner_key)
+            return std::unexpected(stale_revision_error(
+                "graph", owner_revision,
+                current_fact == call_site_facts_.end() ? 0U : current_fact->second.graph_version));
+        return locate_call_locked(stable_site, std::move(owner_graph));
     }
 
     /// Locates a call boundary through the stable inverse index while the service lock is held.
