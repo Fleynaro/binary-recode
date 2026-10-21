@@ -32,6 +32,12 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   `GlobalDfgMemory.RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown` also replaces a member body in
   an already cached no-write SCC with a reachable STORE and requires the graph-revision dependency signature to
   invalidate the prior preservation result before separately checking call-target mutation.
+  `GlobalDfgLowPcodeReports.ExactExternalNoWriteContractPreservesMemoryHistory` proves the uncontracted direct call
+  remains an Unknown clobber, then supplies an exact target in a pinned memory overlay and requires the prior STORE
+  to become the complete MUST result without changing the installed graph. Its reviewed graph report is stored under
+  [reports/memory/](reports/memory/). `GlobalDfgLowPcodeReports.VolatileAndAtomicLoadsRemainMemoryTraversalBarriers`
+  separately verifies that volatile and atomic LOADs remain explicit backward-traversal frontiers even when a known
+  STORE precedes them and no unknown call is present; its paired graph report records both reasons.
   `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
   through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion

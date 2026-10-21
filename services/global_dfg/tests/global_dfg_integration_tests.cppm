@@ -9499,4 +9499,277 @@ TEST(GlobalDfgLowPcodeReports, CallsiteNestedStackAddressTranslationComposesPart
         false, {}, call_inputs, traversals, true);
 }
 
+/// Verifies a query-session no-write contract preserves a value across one exact bodyless direct call.
+/// The same graph is queried first without the contract to prove the default remains conservative, then with the
+/// contract to show that only memory history becomes complete while the shared Low P-code graph stays unchanged.
+TEST(GlobalDfgLowPcodeReports, ExactExternalNoWriteContractPreservesMemoryHistory) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x91A000U;
+    constexpr std::uint64_t external_target = 0x91B000U;
+    constexpr std::uint64_t memory_address = 0xA500U;
+    const auto loaded_value = storage("unique", 0x20U, 4U);
+    const auto return_register = storage("register", 0x00U, 4U);
+    const auto input = function_input(
+        "external_no_write_memory_caller", "ram", entry,
+        {one_operation_instruction("external_no_write_memory_caller", "ram", entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address, 8U),
+                                              storage("const", 0x42U, 4U)}, memory_space("ram"))),
+         one_operation_instruction("external_no_write_memory_caller", "ram", entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", external_target, 8U)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, external_target},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("external_no_write_memory_caller", "ram", entry + 2U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), storage("const", memory_address, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("external_no_write_memory_caller", "ram", entry + 3U,
+                                   operation(PcodeOpcode::copy, return_register, {loaded_value})),
+         one_operation_instruction("external_no_write_memory_caller", "ram", entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {return_register}), return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph_result = service.build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = *graph_result;
+    ASSERT_EQ(graph->call_boundaries.size(), 1U);
+    ASSERT_EQ(graph->call_boundaries.front().kind, GlobalDfgCallKind::direct);
+    ASSERT_EQ(graph->call_boundaries.front().direct_target, external_target);
+    const auto load = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, graph->operations.end());
+    const GlobalDfgLocation memory{storage("const", memory_address, 4U), true, AddressSpaceId{"ram"}};
+    const auto default_result = service.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version}, memory);
+    ASSERT_TRUE(default_result) << default_result.error().message;
+    EXPECT_TRUE(default_result->has_unresolved_remainder)
+        << "A missing external body must stay a possible clobber without a scoped effect fact.";
+    EXPECT_TRUE(std::ranges::any_of(default_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+
+    const auto inventory = service.get_function_inventory_snapshot();
+    auto memory_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    memory_overlay->session_identity = "external-no-write-memory-contract-v1";
+    memory_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
+    memory_overlay->epoch = 1U;
+    memory_overlay->no_write_call_targets.push_back(Address{AddressSpaceId{"ram"}, external_target});
+    GlobalDfgQueryPolicy query_policy;
+    query_policy.expected_graph_version = graph->graph_version;
+    query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+    query_policy.memory_region_overlay = memory_overlay;
+    const auto contracted_result = service.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version}, memory,
+        query_policy);
+    ASSERT_TRUE(contracted_result) << contracted_result.error().message;
+    EXPECT_FALSE(contracted_result->has_unresolved_remainder) << contracted_result->incomplete_reason;
+    ASSERT_EQ(contracted_result->alternatives.size(), 1U);
+    EXPECT_EQ(contracted_result->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(contracted_result->alternatives.front().value.constant_value, 0x42U);
+    EXPECT_EQ(contracted_result->alternatives.front().certainty, GlobalDfgProofState::must);
+    EXPECT_TRUE(std::ranges::any_of(contracted_result->alternatives.front().provenance,
+        [&](const GlobalDfgNodeRef& reference) {
+            return reference.function == input.function.key && reference.id == graph->operations.front().id;
+        })) << "The preserved result must still point to its actual source STORE.";
+    const GlobalDfgSliceOrigin load_origin{input.function.key, load->id, true, graph->graph_version};
+    const auto contracted_backward = service.backward_slice(load_origin, query_policy);
+    EXPECT_FALSE(contracted_backward.incomplete) << contracted_backward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(contracted_backward.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::memory_content &&
+               edge.dependency.function == input.function.key &&
+               edge.dependency.id == graph->operations.front().id;
+    })) << "The bounded traversal must follow the preserved memory value to its actual STORE.";
+
+    auto malformed_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>(*memory_overlay);
+    malformed_overlay->session_identity += "/malformed";
+    malformed_overlay->epoch = 2U;
+    malformed_overlay->no_write_call_targets = {Address{AddressSpaceId{}, external_target}};
+    auto malformed_policy = query_policy;
+    malformed_policy.memory_region_overlay = malformed_overlay;
+    const auto malformed_result = service.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version}, memory,
+        malformed_policy);
+    ASSERT_FALSE(malformed_result);
+    EXPECT_EQ(malformed_result.error().code, DiagnosticCode::invalid_argument)
+        << "An unnamed address-space contract must not silently apply to any direct call.";
+
+    GlobalDataFlowService service_with_body;
+    const auto internal_writer = function_input(
+        "installed_memory_writer", "ram", external_target,
+        {one_operation_instruction("installed_memory_writer", "ram", external_target,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address, 8U),
+                                              storage("const", 0x99U, 4U)}, memory_space("ram"))),
+         one_operation_instruction("installed_memory_writer", "ram", external_target + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    ASSERT_TRUE(service_with_body.build_function(internal_writer));
+    const auto caller_graph_with_body = service_with_body.build_function(input);
+    ASSERT_TRUE(caller_graph_with_body);
+    const auto caller_load_with_body = std::ranges::find_if(
+        (*caller_graph_with_body)->operations, [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.opcode == PcodeOpcode::load;
+        });
+    ASSERT_NE(caller_load_with_body, (*caller_graph_with_body)->operations.end());
+    const auto body_inventory = service_with_body.get_function_inventory_snapshot();
+    auto body_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    body_overlay->session_identity = "installed-body-no-write-contract-negative-v1";
+    body_overlay->source_target_snapshot_version = body_inventory.target_snapshot_version;
+    body_overlay->epoch = 1U;
+    body_overlay->no_write_call_targets.push_back(Address{AddressSpaceId{"ram"}, external_target});
+    GlobalDfgQueryPolicy body_policy;
+    body_policy.expected_graph_version = (*caller_graph_with_body)->graph_version;
+    body_policy.expected_target_snapshot_version = body_inventory.target_snapshot_version;
+    body_policy.memory_region_overlay = body_overlay;
+    const auto installed_body_result = service_with_body.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{caller_load_with_body->id, GlobalDfgPointPosition::before,
+                              (*caller_graph_with_body)->graph_version}, memory, body_policy);
+    ASSERT_TRUE(installed_body_result) << installed_body_result.error().message;
+    EXPECT_FALSE(installed_body_result->has_unresolved_remainder) << installed_body_result->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(installed_body_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x99U;
+    })) << "An installed callee body remains authoritative over an external no-write target fact.";
+
+    const auto graph_after_query = service.get_local_graph(input.function.key);
+    ASSERT_TRUE(graph_after_query);
+    EXPECT_EQ(graph_after_query->get(), graph.get())
+        << "The effect fact belongs to the query session and must not replace the installed graph.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_value_at" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.query.no_write_call_target_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    })) << "The memory query span must disclose the bounded session effect-contract count.";
+
+    report::verify_function_report(
+        service, "ExactExternalNoWriteContractPreservesMemoryHistory",
+        "A caller stores 0x42 to one absolute memory range, calls an unavailable exact direct target, and reloads the range. The default query keeps an unknown call-effect remainder; a pinned query-session contract proves that this target cannot write memory, so the earlier STORE remains the complete MUST value. The contract does not resolve the callee's return, register, exception, or lifetime effects and does not mutate the shared graph.",
+        {{input, graph, {{"unique:0x20:4", "loaded value"}, {"register:0x0:4", "return value"}},
+          "uint32_t external_no_write_memory_caller(void) {\n"
+          "    *(uint32_t *)0xa500 = 0x42;\n"
+          "    exact_external_no_write();\n"
+          "    return *(uint32_t *)0xa500;\n"
+          "}"}},
+        {"Without a query-scoped contract, the absent direct callee keeps an explicit Unknown memory effect.",
+         "The exact target contract preserves the prior STORE as one complete MUST value with STORE provenance.",
+         "An unnamed target address space is rejected, and an installed body remains authoritative over a no-write target fact.",
+         "The query-session memory effect does not alter the installed Low P-code graph or default target registry."},
+        false, {}, {}, {}, true, {}, {}, query_policy);
+}
+
+/// Verifies volatile and atomic LOAD operations remain explicit backward-slice barriers without prior unknown calls.
+/// The fixtures place a known STORE before each marked LOAD so completeness depends on the access qualifier itself.
+TEST(GlobalDfgLowPcodeReports, VolatileAndAtomicLoadsRemainMemoryTraversalBarriers) {
+    constexpr std::uint64_t volatile_entry = 0x91C000U;
+    constexpr std::uint64_t atomic_entry = 0x91D000U;
+    constexpr std::uint64_t volatile_memory = 0xA600U;
+    constexpr std::uint64_t atomic_memory = 0xA700U;
+    const auto volatile_value = storage("unique", 0x20U, 4U);
+    const auto volatile_return = storage("register", 0x00U, 4U);
+    const auto atomic_value = storage("unique", 0x30U, 4U);
+    const auto atomic_return = storage("register", 0x00U, 4U);
+    const auto volatile_input = function_input(
+        "volatile_load_barrier", "ram", volatile_entry,
+        {one_operation_instruction("volatile_load_barrier", "ram", volatile_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", volatile_memory, 8U),
+                                              storage("const", 0x42U, 4U)}, memory_space("ram"))),
+         one_operation_instruction("volatile_load_barrier", "ram", volatile_entry + 1U,
+                                   operation(PcodeOpcode::load, volatile_value,
+                                             {storage("const", 1U), storage("const", volatile_memory, 8U)},
+                                             memory_space("ram"), true)),
+         one_operation_instruction("volatile_load_barrier", "ram", volatile_entry + 2U,
+                                   operation(PcodeOpcode::copy, volatile_return, {volatile_value})),
+         one_operation_instruction("volatile_load_barrier", "ram", volatile_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {volatile_return}),
+                                   return_flow())});
+    const auto atomic_input = function_input(
+        "atomic_load_barrier", "ram", atomic_entry,
+        {one_operation_instruction("atomic_load_barrier", "ram", atomic_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", atomic_memory, 8U),
+                                              storage("const", 0x24U, 4U)}, memory_space("ram"))),
+         one_operation_instruction("atomic_load_barrier", "ram", atomic_entry + 1U,
+                                   operation(PcodeOpcode::load, atomic_value,
+                                             {storage("const", 1U), storage("const", atomic_memory, 8U)},
+                                             memory_space("ram"), false, true)),
+         one_operation_instruction("atomic_load_barrier", "ram", atomic_entry + 2U,
+                                   operation(PcodeOpcode::copy, atomic_return, {atomic_value})),
+         one_operation_instruction("atomic_load_barrier", "ram", atomic_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {atomic_return}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto volatile_graph = service.build_function(volatile_input);
+    ASSERT_TRUE(volatile_graph) << volatile_graph.error().message;
+    const auto atomic_graph = service.build_function(atomic_input);
+    ASSERT_TRUE(atomic_graph) << atomic_graph.error().message;
+    const auto volatile_load = std::ranges::find_if((*volatile_graph)->operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto atomic_load = std::ranges::find_if((*atomic_graph)->operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(volatile_load, (*volatile_graph)->operations.end());
+    ASSERT_NE(atomic_load, (*atomic_graph)->operations.end());
+    EXPECT_TRUE(volatile_load->low_pcode.volatile_access);
+    EXPECT_TRUE(atomic_load->low_pcode.atomic_access);
+    // Slice origins use interned SSA identities, so find the operation-output values rather than passing storage keys.
+    const auto find_output_value = [](const auto& graph, const StorageLocation& output_storage) {
+        return std::ranges::find_if(graph->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output && value.storage == output_storage;
+        });
+    };
+    const auto volatile_data = find_output_value(*volatile_graph, volatile_value);
+    const auto atomic_data = find_output_value(*atomic_graph, atomic_value);
+    ASSERT_NE(volatile_data, (*volatile_graph)->values.end());
+    ASSERT_NE(atomic_data, (*atomic_graph)->values.end());
+    const auto volatile_slice = service.backward_slice(
+        GlobalDfgSliceOrigin{volatile_input.function.key, volatile_data->id, false, (*volatile_graph)->graph_version});
+    const auto atomic_slice = service.backward_slice(
+        GlobalDfgSliceOrigin{atomic_input.function.key, atomic_data->id, false, (*atomic_graph)->graph_version});
+    EXPECT_TRUE(volatile_slice.incomplete);
+    EXPECT_EQ(volatile_slice.incomplete_reason, "volatile_memory_access");
+    EXPECT_TRUE(atomic_slice.incomplete);
+    EXPECT_EQ(atomic_slice.incomplete_reason, "atomic_memory_access");
+
+    // The report displays both known-store/load chains and marks each conservative traversal boundary.
+    report::verify_function_report(
+        service, "VolatileAndAtomicLoadsRemainMemoryTraversalBarriers",
+        "Two functions each store a known constant before loading the same range. One LOAD is volatile and the other "
+        "is atomic; backward value traversal must preserve each access as an explicit uncertainty barrier even though "
+        "the graph contains no earlier unknown call.",
+        {{volatile_input, *volatile_graph,
+          {{"unique:0x20:4", "volatile read value"}, {"register:0x0:4", "volatile return value"}},
+          "uint32_t volatile_load_barrier(void) {\n"
+          "    *(uint32_t *)0xa600 = 0x42;\n"
+          "    return *(volatile uint32_t *)0xa600;\n"
+          "}"},
+         {atomic_input, *atomic_graph,
+          {{"unique:0x30:4", "atomic read value"}, {"register:0x0:4", "atomic return value"}},
+          "uint32_t atomic_load_barrier(void) {\n"
+          "    *(uint32_t *)0xa700 = 0x24;\n"
+          "    return atomic_load((uint32_t *)0xa700);\n"
+          "}"}},
+        {"A volatile LOAD reports the volatile_memory_access frontier even when a known STORE precedes it.",
+         "An atomic LOAD independently reports atomic_memory_access for the same reason.",
+         "The service keeps both operations and their stored values in the canonical graphs; the traversal result "
+         "does not claim that an externally observable or concurrent read is an exact snapshot."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{volatile_input.function.key, volatile_data->id, false, (*volatile_graph)->graph_version},
+         GlobalDfgSliceOrigin{atomic_input.function.key, atomic_data->id, false, (*atomic_graph)->graph_version}},
+        true);
+}
+
 } // namespace recode::services::global_dfg::tests

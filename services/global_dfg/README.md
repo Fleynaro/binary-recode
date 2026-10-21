@@ -32,9 +32,13 @@ encoding is present, and contiguous exact-byte ranges; raw encodings are not cop
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together
 with the coherent graph/call and machine-data revisions; the environment retains the immutable target and semantic
-memory overlays for that epoch. A query rejects a foreign service, stale source revision, or compatibility field that
-was edited after binding. Rebuild the environment after publishing another overlay epoch. This contract pins query
-meaning; it does not release graph bodies retained by the repository or by whole-program consumers.
+memory overlays for that epoch. A memory overlay can also name exact direct-call target addresses whose memory-write
+effect is proven empty. `resolve_value_at` then preserves earlier memory history across only those direct calls; this
+does not establish their register, return, exception, object-lifetime, or indirect-call effects. Without such a
+session-scoped fact, unavailable callees remain possible memory clobbers. A query rejects a foreign service, stale
+source revision, or compatibility field that was edited after binding. Rebuild the environment after publishing
+another overlay epoch. This contract pins query meaning; it does not release graph bodies retained by the repository
+or by whole-program consumers.
 
 ## Module map
 

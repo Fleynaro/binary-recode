@@ -3528,9 +3528,12 @@ public:
         span.attribute("recode.global_dfg.query.memory_contents", location.memory_contents);
         span.attribute("recode.global_dfg.query.memory_region_overlay",
                        policy.memory_region_overlay != nullptr);
-        if (policy.memory_region_overlay)
+        if (policy.memory_region_overlay) {
             span.attribute("recode.global_dfg.query.memory_region_overlay_epoch",
                            static_cast<std::int64_t>(policy.memory_region_overlay->epoch));
+            span.attribute("recode.global_dfg.query.no_write_call_target_count",
+                           static_cast<std::int64_t>(policy.memory_region_overlay->no_write_call_targets.size()));
+        }
         if (!valid_semantic_memory_range(location)) {
             const auto error = Error::make(
                 DiagnosticCode::invalid_argument,
@@ -6815,6 +6818,13 @@ private:
             return Error::make(DiagnosticCode::invalid_argument,
                                "Analysis memory overlay has no session identity or positive epoch",
                                "Create an immutable memory overlay with a stable session identity and nonzero epoch.");
+        if (memory_overlay && (memory_overlay->no_write_call_targets.size() > 65536U ||
+            std::ranges::any_of(memory_overlay->no_write_call_targets, [](const Address& target) {
+                return target.space.name().empty();
+            })))
+            return Error::make(DiagnosticCode::invalid_argument,
+                               "Analysis memory overlay contains too many or malformed no-write call targets",
+                               "Use at most 65,536 exact target addresses with nonempty address spaces.");
         if (memory_overlay && memory_overlay->source_target_snapshot_version != target_snapshot_version_)
             return Error::make(DiagnosticCode::conflict,
                                "Analysis memory overlay was built from a stale Global DFG target snapshot",
@@ -6846,6 +6856,27 @@ private:
              (coordinate.certainty != GlobalDfgProofState::must || !coordinate.byte_offset)))
             return std::nullopt;
         return coordinate;
+    }
+
+    /// Checks whether an immutable query-session fact proves this exact direct target cannot write memory.
+    /// @param graph Caller graph that owns the call boundary and defines the direct target's address space.
+    /// @param boundary Exact local direct-call boundary being crossed by the memory-state walk.
+    /// @param policy Query policy carrying the revision-pinned memory effect overlay, when present.
+    /// @return True only for a direct call whose exact machine address appears in the session's no-write set.
+    /// @invariants Indirect, tail, unresolved, and unlisted calls remain opaque; no graph or shared target row mutates.
+    [[nodiscard]] bool has_no_write_memory_call_contract(
+        const GlobalDfgLocalGraph& graph, const GlobalDfgCallBoundary& boundary,
+        const GlobalDfgQueryPolicy& policy) const {
+        if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target ||
+            !policy.memory_region_overlay)
+            return false;
+        const Address target{graph.function.entry.space, *boundary.direct_target};
+        const auto installed_bodies = functions_by_entry_.find(
+            function_entry_key(target.space.name(), target.offset));
+        if (installed_bodies != functions_by_entry_.end() && !installed_bodies->second.empty())
+            return false;
+        return std::ranges::find(policy.memory_region_overlay->no_write_call_targets, target) !=
+               policy.memory_region_overlay->no_write_call_targets.end();
     }
 
     /// Validates a client-supplied semantic range before it can influence a memory-content query.
@@ -8593,6 +8624,12 @@ private:
                 if (call_boundary) {
                     const auto boundary = std::ranges::find(graph.call_boundaries, operation_id,
                                                             &GlobalDfgCallBoundary::operation);
+                    if (boundary != graph.call_boundaries.end() &&
+                        has_no_write_memory_call_contract(graph, *boundary, policy)) {
+                        // A trusted session-scoped no-write fact preserves only this queried memory history. The
+                        // call's register, return, exception, and lifetime behavior remains unresolved elsewhere.
+                        continue;
+                    }
                     const auto located = boundary == graph.call_boundaries.end()
                                              ? LocatedCall{}
                                              : locate_call_locked(boundary->id);
@@ -14598,10 +14635,14 @@ private:
                     if (access == graph.memory_accesses.end()) {
                         result.incomplete = true;
                     } else if (!forward && operation->low_pcode.opcode == PcodeOpcode::load) {
-                        if (access->has_unknown_effect) {
+                        if (access->volatile_access || access->atomic_access) {
+                            // A volatile/atomic LOAD is itself an external-state barrier; a pre-operation memory
+                            // query cannot close that ordering uncertainty even if its older bytes are known.
                             result.incomplete = true;
                             if (result.incomplete_reason.empty())
-                                result.incomplete_reason = "unknown_memory_effect";
+                                result.incomplete_reason = access->atomic_access
+                                    ? "atomic_memory_access"
+                                    : "volatile_memory_access";
                         }
                         if (operation->low_pcode.inputs.size() < 2U) {
                             result.incomplete = true;
@@ -14647,10 +14688,15 @@ private:
                                 result.incomplete = true;
                             } else {
                                 // Query-point resolution removes stores killed by later exact writes and retains
-                                // only the producer provenance for each byte-level memory alternative.
+                                // only the producer provenance for each byte-level memory alternative. Its
+                                // query-scoped effect facts are more precise than the graph's coarse historical
+                                // has_unknown_effect bit, so only an unresolved point query keeps that frontier.
                                 result.alternatives.insert(result.alternatives.end(), contents->alternatives.begin(),
                                                            contents->alternatives.end());
                                 result.incomplete = result.incomplete || contents->has_unresolved_remainder;
+                                if (access->has_unknown_effect && contents->has_unresolved_remainder &&
+                                    result.incomplete_reason.empty())
+                                    result.incomplete_reason = "unknown_memory_effect";
                                 for (const auto& alternative : contents->alternatives) {
                                     for (const auto& source : alternative.provenance) {
                                         if (source.function == graph.function && source.is_operation)

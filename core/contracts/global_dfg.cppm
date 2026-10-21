@@ -1678,6 +1678,10 @@ struct GlobalDfgQueryAnalysisMemoryOverlay final {
     /// Sorted access-to-region rows for logarithmic lookup in local memory resolution.
     std::map<GlobalDfgMemoryAccessRef, GlobalDfgMemoryRegionCoordinate, GlobalDfgMemoryAccessRefLess>
         ranges_by_access;
+    /// Exact direct-call targets whose complete memory-write effect is proven empty for this query epoch.
+    /// This narrows memory-state queries only; it says nothing about register clobbers, returns, exceptions, object
+    /// lifetime, or indirect/residual targets. Targets are absolute machine addresses from the pinned image revision.
+    std::vector<Address> no_write_call_targets;
 };
 
 /// Immutable target and image snapshot shared by queries belonging to one analysis session.
