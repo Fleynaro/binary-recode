@@ -36,6 +36,30 @@ using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::storage;
 namespace telemetry = recode::runtime::telemetry;
 
+/// Removes one top-level scalar property from the deterministic compact snapshot used by migration fixtures.
+/// @param document JSON snapshot copied from the service encoder.
+/// @param property Exact top-level property name to remove.
+/// @return True when the property was found and removed without disturbing adjacent JSON values.
+/// @pre The selected value is a scalar or null, as are the continuation metadata properties in this suite.
+[[nodiscard]] bool erase_snapshot_scalar_property(std::string& document, std::string_view property) {
+    const auto token = std::string{"\""} + std::string{property} + "\":";
+    const auto token_start = document.find(token);
+    if (token_start == std::string::npos)
+        return false;
+    const auto value_start = token_start + token.size();
+    const auto value_end = document.find_first_of(",}", value_start);
+    if (value_end == std::string::npos)
+        return false;
+    if (document[value_end] == ',') {
+        document.erase(token_start, value_end - token_start + 1U);
+        return true;
+    }
+    if (token_start == 0U || document[token_start - 1U] != ',')
+        return false;
+    document.erase(token_start - 1U, value_end - token_start + 1U);
+    return true;
+}
+
 /// Builds a pointer-adjustment chain plus optional copy fan-out, with every loaded value contributing to the return.
 /// @param entry Stable function address used for instruction and unique-space identities.
 /// @param adjustment_count Number of exact pointer adjustments; must exceed a small work budget.
@@ -95,6 +119,50 @@ namespace telemetry = recode::runtime::telemetry;
     });
     input.memory_big_endian = false;
     return input;
+}
+
+/// Builds a noisy caller/callee pair whose local operand roles fill a small observation budget before boundary roles.
+/// @param caller_entry Stable instruction address for the role-heavy caller.
+/// @param callee_entry Direct call target and callee instruction address.
+/// @param profile Established ABI profile used to resolve the call and its return register.
+/// @return Two machine-only function inputs containing many local uses and a real direct call boundary.
+/// @invariants Both function bodies are installed before semantic indexing, so their resolved relation rows are durable.
+[[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput> relation_use_budget_fixture(
+    std::uint64_t caller_entry, std::uint64_t callee_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string caller_name{"relation_use_budget_caller"};
+    const std::string callee_name{"relation_use_budget_callee"};
+    std::vector<recode::core::PcodeOp> caller_operations;
+    caller_operations.reserve(96U);
+    auto current = storage("register", 0x08U, 8U);
+    for (std::uint64_t index = 0U; index < 40U; ++index) {
+        const auto next = storage("unique", caller_entry + 0x100U + index * 8U, 8U);
+        caller_operations.push_back(operation(PcodeOpcode::int_add, next,
+                                              {current, storage("const", index + 1U, 8U)}));
+        current = next;
+    }
+    caller_operations.push_back(operation(PcodeOpcode::call, std::nullopt,
+                                          {storage("const", callee_entry, 8U)}));
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry}, std::move(caller_operations),
+                    recode::core::FlowInfo{recode::core::FlowKind::call,
+                                           Address{AddressSpaceId{"ram"}, callee_entry},
+                                           std::nullopt, true, false}),
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry + 1U}, {
+            operation(PcodeOpcode::copy, storage("unique", caller_entry + 0x800U, 8U),
+                      {storage("register", 0x00U, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    auto callee = function_input(callee_name, "ram", callee_entry, {
+        instruction(callee_name, Address{AddressSpaceId{"ram"}, callee_entry}, {
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {storage("const", 0x5aU, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+    callee.calling_convention_profile = profile;
+    return {std::move(caller), std::move(callee)};
 }
 
 /// Resolves one exact SSA occurrence by function and local value ID after durable snapshot rebinding.
@@ -173,7 +241,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":43"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"pending_use_observation_relation_index\":null"), std::string::npos);
     EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
@@ -184,12 +253,15 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     EXPECT_EQ((*decoded)->pending_dependency_drain_restores_completeness,
               partial.pending_dependency_drain_restores_completeness);
 
-    // Schema v42 persisted cursor rows but had no explicit epoch field; decoding must safely lift its model ID.
+    // Schema v42 persisted pointer cursors but had neither the explicit memory epoch nor relation-use cursor.
     auto schema_v42_snapshot = *encoded;
-    const auto current_schema_marker = std::string{"\"schema\":43"};
+    const auto current_schema_marker = std::string{"\"schema\":44"};
     const auto current_schema_position = schema_v42_snapshot.find(current_schema_marker);
     ASSERT_NE(current_schema_position, std::string::npos);
     schema_v42_snapshot.replace(current_schema_position, current_schema_marker.size(), "\"schema\":42");
+    ASSERT_TRUE(erase_snapshot_scalar_property(schema_v42_snapshot, "pending_use_observation_relation_index"));
+    ASSERT_TRUE(erase_snapshot_scalar_property(
+        schema_v42_snapshot, "pending_use_observation_drain_restores_completeness"));
     const auto epoch_property = std::string{"\"memory_state_epoch_identity\":\""} +
                                 partial.memory_state_epoch_identity + "\",";
     const auto epoch_property_position = schema_v42_snapshot.find(epoch_property);
@@ -199,6 +271,20 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     ASSERT_TRUE(migrated_schema_v42) << migrated_schema_v42.error().message;
     EXPECT_EQ((*migrated_schema_v42)->memory_state_epoch_identity,
               semantic_memory_state_epoch_identity((*migrated_schema_v42)->model_id));
+    // Schema v43 already bound memory facts to the model generation but had no relation-use continuation cursor.
+    auto schema_v43_snapshot = *encoded;
+    const auto schema_v44_marker = std::string{"\"schema\":44"};
+    const auto schema_v44_position = schema_v43_snapshot.find(schema_v44_marker);
+    ASSERT_NE(schema_v44_position, std::string::npos);
+    schema_v43_snapshot.replace(schema_v44_position, schema_v44_marker.size(), "\"schema\":43");
+    ASSERT_TRUE(erase_snapshot_scalar_property(schema_v43_snapshot, "pending_use_observation_relation_index"));
+    ASSERT_TRUE(erase_snapshot_scalar_property(
+        schema_v43_snapshot, "pending_use_observation_drain_restores_completeness"));
+    const auto migrated_schema_v43 = semantic_service->decode_snapshot(schema_v43_snapshot);
+    ASSERT_TRUE(migrated_schema_v43) << migrated_schema_v43.error().message;
+    EXPECT_FALSE((*migrated_schema_v43)->pending_use_observation_relation_index);
+    EXPECT_EQ((*migrated_schema_v43)->memory_state_epoch_identity,
+              (*decoded)->memory_state_epoch_identity);
     auto tampered_epoch_snapshot = *encoded;
     const auto tampered_epoch_property_position = tampered_epoch_snapshot.find(epoch_property);
     ASSERT_NE(tampered_epoch_property_position, std::string::npos);
@@ -206,7 +292,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         tampered_epoch_property_position, epoch_property.size(),
         "\"memory_state_epoch_identity\":\"psm-memory-state-epoch.v1/stale\",");
     EXPECT_FALSE(semantic_service->decode_snapshot(tampered_epoch_snapshot))
-        << "A v43 snapshot must reject an epoch label detached from its content-addressed model ID.";
+        << "A v44 snapshot must reject an epoch label detached from its content-addressed model ID.";
 
     // The epoch is derived metadata, so a tampered label must fail its explicit contract even while handles remain valid.
     auto stale_memory_epoch = **decoded;
@@ -280,6 +366,99 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
                           std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
                });
     })) << "Every resumable delta pass must expose its bounded processed-work count.";
+}
+
+/// Verifies that relation-backed call and return roles resume from a snapshot after local observations use the budget.
+/// @invariants The continuation uses only canonical relation rows and never asks Global DFG to reacquire graph bodies.
+TEST(ProgramSemanticModelDependencyResume, RelationUseCursorSurvivesSnapshotAndDrainsBoundedRows) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x91A800U;
+    constexpr std::uint64_t callee_entry = 0x91B800U;
+    const auto profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    auto [caller, callee] = relation_use_budget_fixture(caller_entry, callee_entry, **profile);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    const auto callee_graph = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph) << callee_graph.error().message;
+
+    ClassRecoveryBuildPolicy policy;
+    // Forty arithmetic operations create more local use rows than this cap, while both function bodies remain indexed.
+    policy.maximum_work_items = 64U;
+    policy.allow_partial_results = true;
+    const auto partial_result = semantic_service->build(*global_dfg, "relation-use-resume-v1", policy);
+    ASSERT_TRUE(partial_result) << partial_result.error().message;
+    const auto& partial = **partial_result;
+    ASSERT_TRUE(partial.pending_use_observation_relation_index)
+        << "The relation-role budget must preserve one next-row cursor when graph-derived use rows fill the table.";
+    EXPECT_TRUE(partial.pending_dependencies.empty())
+        << "This scalar caller/callee fixture isolates the relation-use cursor from pointer inclusion work.";
+    EXPECT_TRUE(std::ranges::any_of(partial.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "use_observation_relation_budget";
+    }));
+    ASSERT_TRUE(std::ranges::any_of(partial.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument ||
+               relation.kind == SemanticRelationKind::call_return;
+    })) << "The fixture must expose a persisted interprocedural relation for resumption.";
+
+    const auto encoded = semantic_service->encode_snapshot(partial);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ((*decoded)->pending_use_observation_relation_index,
+              partial.pending_use_observation_relation_index);
+    EXPECT_EQ((*decoded)->pending_use_observation_drain_restores_completeness,
+              partial.pending_use_observation_drain_restores_completeness);
+
+    auto current = *decoded;
+    const auto first_cursor = current->pending_use_observation_relation_index;
+    const auto one_step = semantic_service->resume_pending_dependencies(*current, 1U);
+    ASSERT_TRUE(one_step) << one_step.error().message;
+    ASSERT_TRUE((*one_step)->pending_use_observation_relation_index);
+    EXPECT_EQ(*(*one_step)->pending_use_observation_relation_index, *first_cursor + 1U)
+        << "One unit of resume budget must inspect exactly one canonical relation row.";
+    EXPECT_EQ(current->pending_use_observation_relation_index, first_cursor)
+        << "Resumption must publish a new generation without mutating the caller's snapshot.";
+    current = *one_step;
+    std::size_t resume_passes{};
+    while (current->pending_use_observation_relation_index && resume_passes < 256U) {
+        const auto resumed = semantic_service->resume_pending_dependencies(*current, 8U);
+        ASSERT_TRUE(resumed) << resumed.error().message;
+        ASSERT_NE((*resumed)->model_id, current->model_id);
+        current = *resumed;
+        ++resume_passes;
+    }
+    ASSERT_FALSE(current->pending_use_observation_relation_index)
+        << "Repeated bounded calls must inspect every remaining relation without a graph lease.";
+    EXPECT_FALSE(std::ranges::any_of(current->frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "use_observation_relation_budget";
+    }));
+    for (std::uint32_t index = 0U; index < current->relations.size(); ++index) {
+        const auto kind = current->relations[index].kind;
+        const bool role_relation = kind == SemanticRelationKind::call_argument ||
+                                   kind == SemanticRelationKind::call_return ||
+                                   kind == SemanticRelationKind::phi_alternative ||
+                                   kind == SemanticRelationKind::external_callback_capture ||
+                                   kind == SemanticRelationKind::external_callback_event;
+        if (!role_relation || current->relations[index].source_occurrence >= current->occurrences.size() ||
+            current->occurrences[current->relations[index].source_occurrence].kind != SemanticNodeKind::value)
+            continue;
+        EXPECT_TRUE(std::ranges::any_of(current->use_observations, [&](const SemanticUseObservation& observation) {
+            return observation.relation_index == index;
+        })) << "Relation " << index << " must have a corresponding durable use-role observation.";
+    }
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.resume_pending_dependencies" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.resume.pending_use_observation_relation_cursor" &&
+                          std::holds_alternative<std::int64_t>(attribute.value);
+               });
+    })) << "The relation-use resume path must expose its durable cursor in the operation span.";
 }
 
 /// Verifies that one pointer with many exact-copy consumers retains only a resumable adjacency cursor.

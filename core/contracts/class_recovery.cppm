@@ -939,7 +939,7 @@ struct SemanticUseObservation final {
     SemanticUseRole role{SemanticUseRole::operation_operand};
     /// Low P-code operand ordinal for a local operation role, absent for roles derived only from a boundary fact.
     std::optional<std::uint32_t> operation_input_ordinal;
-    /// ABI argument ordinal for a resolved call-argument role, when the machine profile exposes one.
+    /// ABI argument ordinal when the exact value-storage-to-profile-slot mapping is available from graph facts.
     std::optional<std::uint32_t> abi_argument_ordinal;
     /// Related value occurrence, such as a callee entry or the other endpoint of a PHI/call relation.
     std::optional<std::uint32_t> related_occurrence;
@@ -1906,6 +1906,11 @@ struct ProgramSemanticModel final {
     std::string pending_dependency_session_identity;
     /// True only when draining pending dependencies can restore completeness without another known frontier.
     bool pending_dependency_drain_restores_completeness{};
+    /// Next canonical relation row whose call, return, PHI, or callback use role still needs materialization.
+    /// This cursor is value-owned and generation-scoped, so it remains valid after the source graphs are released.
+    std::optional<std::uint32_t> pending_use_observation_relation_index;
+    /// True only when draining the relation-use cursor can restore completeness without another known frontier.
+    bool pending_use_observation_drain_restores_completeness{};
     /// Context-qualified argument/return, PHI, memory, and derived object relations.
     std::vector<SemanticRelationFact> relations;
     /// Read-only image facts used to evaluate static indirect-call target expressions; raw bytes are never stored.

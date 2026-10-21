@@ -1465,13 +1465,14 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
   and session; serialize source memberships and resume bounded deltas without graph-body leases.
 - [x] Bound retained pointer-inclusion work by keeping one deterministic outgoing-relation cursor per source membership,
   while preserving one-edge-at-a-time work accounting and snapshot identity.
-- [ ] Extend resumable work beyond pointer inclusion to other dependency families that can be safely reconstructed.
+- [x] Extend resumable work beyond pointer inclusion to other dependency families that can be safely reconstructed.
 - [x] Qualify mutable-memory continuation with an explicit whole-program memory-state epoch identity.
 
 **Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass. The
-role contract, same-width CAST exact-bit relation, schema-v27 persistence, bounded resumable pointer worklist, and
-whole-program memory-state epoch contract pass focused Class Recovery tests and Mermaid report validation. Overall P3
-remains open for additional resumable dependency families.
+role contract, same-width CAST exact-bit relation, schema-v27 persistence, bounded resumable pointer worklist,
+whole-program memory-state epoch contract, and value-owned relation-use continuation pass focused Class Recovery tests
+and Mermaid report validation. Further queue families should be added only when their inputs can be reconstructed
+without graph-body leases and their continuation state remains bounded.
 
 2026-10-18 continuation: Added `SemanticUseRole` and durable `SemanticUseObservation` rows for local operands,
 LOAD/STORE address and contents, call targets, control-flow operands, and relation-backed call arguments, returns,
@@ -1530,6 +1531,16 @@ Snapshots from schemas v2 through v42 migrate the field from their persisted mod
 dependency-resume integration test checks current snapshot round-trip, stale epoch rejection, schema-v42 cursor-queue
 migration, and epoch refresh over repeated resumes. P3 remains open for resumable dependency families beyond pointer
 inclusion.
+
+2026-10-21 continuation: Schema v44 adds a compact cursor over canonical `SemanticRelationFact` rows for deferred
+call-argument, call-return, PHI-alternative, and callback-use observations. The cursor advances by bounded relation
+rows, survives a value-only snapshot round-trip, contributes to model identity, and resumes through the existing
+dependency API after pointer work is absent or drained. It preserves relation provenance, exact selected bit ranges,
+context, and evidence strength. Full storage width and ABI slot refinements remain unknown on body-free continuation
+because those values are not currently retained in the relation facts. Schemas v2-v43 load with an empty relation-use
+cursor. Focused coverage verifies schema-v43 migration, one-row progress, immutability of the prior model generation,
+drainage, and telemetry. The field-projection queue remains intentionally non-resumable until affine receiver
+summaries and its recursive route state have a safe durable representation.
 ### P4 — Context and symbolic memory
 
 - [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.

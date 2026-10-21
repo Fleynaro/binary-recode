@@ -1022,7 +1022,7 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     })) << "An identical observed shape is not a SameType proof.";
     const auto encoded_model = service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model);
-    EXPECT_NE(encoded_model->find("\"schema\":43"), std::string::npos);
+    EXPECT_NE(encoded_model->find("\"schema\":44"), std::string::npos);
     const auto decoded_model = service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model);
     EXPECT_EQ((*decoded_model)->model_id, model.model_id);

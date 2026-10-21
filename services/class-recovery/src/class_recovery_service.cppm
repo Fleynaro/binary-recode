@@ -641,6 +641,70 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     return incomplete_alternative_count;
 }
 
+/// Maps relation categories to use roles without inventing roles for unrelated transformations.
+/// @param kind Canonical machine relation being interpreted.
+/// @return The durable role represented by the relation, or no value when it has no use-role interpretation.
+[[nodiscard]] std::optional<SemanticUseRole> semantic_relation_use_role(SemanticRelationKind kind) {
+    switch (kind) {
+        case SemanticRelationKind::call_argument: return SemanticUseRole::call_argument;
+        case SemanticRelationKind::call_return: return SemanticUseRole::returned_value;
+        case SemanticRelationKind::phi_alternative: return SemanticUseRole::phi_alternative;
+        case SemanticRelationKind::external_callback_capture: return SemanticUseRole::callback_context;
+        case SemanticRelationKind::external_callback_event: return SemanticUseRole::callback_event;
+        default: return std::nullopt;
+    }
+}
+
+/// Rebuilds one relation-backed use role without relying on released graph bodies.
+/// @param model Value-owned facts for the immutable semantic generation.
+/// @param relation_index Canonical relation row selected by a durable resume cursor.
+/// @return A role observation with exact relation provenance, or no value for unsupported/malformed rows.
+/// @invariants Missing storage width and ABI register-slot refinements remain unknown rather than guessed.
+[[nodiscard]] std::optional<SemanticUseObservation> semantic_relation_use_observation(
+    const ProgramSemanticModel& model, std::uint32_t relation_index) {
+    if (relation_index >= model.relations.size())
+        return std::nullopt;
+    const auto& relation = model.relations[relation_index];
+    const auto role = semantic_relation_use_role(relation.kind);
+    const auto no_context = std::numeric_limits<std::uint32_t>::max();
+    if (!role || relation.source_occurrence >= model.occurrences.size() ||
+        relation.destination_occurrence >= model.occurrences.size() ||
+        model.occurrences[relation.source_occurrence].kind != SemanticNodeKind::value ||
+        (relation.context_id != no_context && relation.context_id >= model.contexts.size()))
+        return std::nullopt;
+
+    SemanticUseObservation observation;
+    observation.subject_occurrence = relation.source_occurrence;
+    observation.provenance_occurrence = relation.boundary_occurrence.value_or(relation.destination_occurrence);
+    if (observation.provenance_occurrence >= model.occurrences.size())
+        return std::nullopt;
+    observation.role = *role;
+    observation.related_occurrence = relation.destination_occurrence;
+    observation.relation_index = relation_index;
+    observation.subject_bits = relation.source_bits;
+    observation.context_id = relation.context_id;
+    observation.strength = relation.strength;
+    // The relation keeps exact selected bits; full storage width requires graph metadata absent from snapshots.
+    observation.bit_width = 0U;
+    return observation;
+}
+
+/// Orders use observations by subject and full provenance before removing exact duplicates.
+/// @param left First role row in the canonical sequence.
+/// @param right Second role row compared by every identity coordinate.
+/// @return True when left precedes right in the deterministic table order.
+[[nodiscard]] bool semantic_use_observation_less(const SemanticUseObservation& left,
+                                                 const SemanticUseObservation& right) {
+    const auto key = [](const SemanticUseObservation& row) {
+        return std::tuple{
+            row.subject_occurrence, row.provenance_occurrence, row.role,
+            row.operation_input_ordinal, row.abi_argument_ordinal, row.related_occurrence, row.relation_index,
+            row.subject_bits.has_value(), row.subject_bits ? row.subject_bits->begin_bit : 0U,
+            row.subject_bits ? row.subject_bits->end_bit : 0U, row.bit_width, row.context_id, row.strength};
+    };
+    return key(left) < key(right);
+}
+
 /// Collects explicit value-use roles after relation canonicalization so every derived row can retain a compact link.
 /// @param model Staging model with final occurrences, field observations, and canonical relation rows.
 /// @param work Deterministically ordered graph work records whose operation/value maps own those occurrences.
@@ -651,7 +715,10 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     ProgramSemanticModel& model, std::span<const FunctionWork> work, std::uint64_t maximum_observations) {
     constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
     bool observation_budget_exhausted{};
+    bool relation_budget_exhausted{};
     std::optional<std::uint32_t> first_omitted_occurrence;
+    model.pending_use_observation_relation_index.reset();
+    model.pending_use_observation_drain_restores_completeness = false;
     std::vector<const FunctionWork*> function_work(model.functions.size());
     for (const auto& item : work)
         if (item.function_index < function_work.size())
@@ -852,63 +919,49 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                field.context_id, field.strength);
     }
 
-    // These relations are the authoritative source for call/return, PHI, and explicit callback role bindings.
+    // Relations are value-owned facts, so an omitted boundary role can resume without reacquiring graph bodies.
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
-        if (observation_budget_exhausted)
+        if (model.use_observations.size() >= maximum_observations) {
+            model.pending_use_observation_relation_index = relation_index;
+            relation_budget_exhausted = true;
             break;
-        const auto& relation = model.relations[relation_index];
-        SemanticUseRole role{};
-        switch (relation.kind) {
-            case SemanticRelationKind::call_argument:
-                role = SemanticUseRole::call_argument;
-                break;
-            case SemanticRelationKind::call_return:
-                role = SemanticUseRole::returned_value;
-                break;
-            case SemanticRelationKind::phi_alternative:
-                role = SemanticUseRole::phi_alternative;
-                break;
-            case SemanticRelationKind::external_callback_capture:
-                role = SemanticUseRole::callback_context;
-                break;
-            case SemanticRelationKind::external_callback_event:
-                role = SemanticUseRole::callback_event;
-                break;
-            default:
-                continue;
         }
+        const auto& relation = model.relations[relation_index];
+        const auto role = semantic_relation_use_role(relation.kind);
+        if (!role)
+            continue;
         const auto provenance = relation.boundary_occurrence.value_or(relation.destination_occurrence);
-        append(relation.source_occurrence, provenance, role, std::nullopt,
+        append(relation.source_occurrence, provenance, *role, std::nullopt,
                relation.destination_occurrence, relation_index, relation.source_bits,
                relation.context_id, relation.strength,
-               role == SemanticUseRole::call_argument
+               *role == SemanticUseRole::call_argument
                    ? abi_argument_ordinal(relation.destination_occurrence) : std::nullopt);
+        const auto next_relation_index = static_cast<std::size_t>(relation_index) + 1U;
+        if (model.use_observations.size() >= maximum_observations &&
+            next_relation_index < model.relations.size()) {
+            // Keep one bounded cursor even when the current row filled the budget exactly.
+            model.pending_use_observation_relation_index = static_cast<std::uint32_t>(next_relation_index);
+            relation_budget_exhausted = true;
+            break;
+        }
     }
 
-    /// Orders use rows by semantic subject and full provenance before removing exact duplicates.
-    /// @param left First role row in the canonical sequence.
-    /// @param right Second role row compared by every identity coordinate.
-    /// @return True when left precedes right in the durable deterministic ordering.
-    const auto less = [](const SemanticUseObservation& left, const SemanticUseObservation& right) {
-        const auto key = [](const SemanticUseObservation& row) {
-            return std::tuple{
-                row.subject_occurrence, row.provenance_occurrence, row.role,
-                row.operation_input_ordinal, row.abi_argument_ordinal, row.related_occurrence, row.relation_index,
-                row.subject_bits.has_value(), row.subject_bits ? row.subject_bits->begin_bit : 0U,
-                row.subject_bits ? row.subject_bits->end_bit : 0U, row.bit_width, row.context_id, row.strength};
-        };
-        return key(left) < key(right);
-    };
-    std::ranges::sort(model.use_observations, less);
+    std::ranges::sort(model.use_observations, semantic_use_observation_less);
     model.use_observations.erase(std::unique(model.use_observations.begin(), model.use_observations.end()),
                                  model.use_observations.end());
     if (observation_budget_exhausted) {
         model.complete = false;
         model.frontiers.push_back(SemanticFrontier{
             "use_observation_budget", first_omitted_occurrence, std::nullopt,
-            "The configured semantic work-item budget omitted additional machine-use role observations."});
+            "The configured semantic work-item budget omitted local operation or field-use role observations."});
     }
-    return observation_budget_exhausted;
+    if (relation_budget_exhausted && model.pending_use_observation_relation_index) {
+        model.complete = false;
+        model.frontiers.push_back(SemanticFrontier{
+            "use_observation_relation_budget", std::nullopt, std::nullopt,
+            "The bounded relation-role scan stopped at a canonical relation cursor and can resume from the snapshot."});
+    }
+    return observation_budget_exhausted || relation_budget_exhausted;
 }
 
 /// Assigns each object view to a compact observed-layout signature without merging its object or type identity.
@@ -2642,6 +2695,14 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
                         identity.integer(*dependency.transfer_ordinal);
                 }
             }
+        }
+        if (model.pending_use_observation_relation_index ||
+            model.pending_use_observation_drain_restores_completeness) {
+            identity.component("pending-relation-use-observations.v1");
+            identity.integer(model.pending_use_observation_relation_index.has_value());
+            if (model.pending_use_observation_relation_index)
+                identity.integer(*model.pending_use_observation_relation_index);
+            identity.integer(model.pending_use_observation_drain_restores_completeness);
         }
         identity.integer(model.escape_facts.size());
         for (const auto& fact : model.escape_facts) {
@@ -13077,6 +13138,16 @@ public:
         }
         for (auto& context : model->contexts)
             normalize_guard(context.function_index, context.predicate);
+        const auto only_resumable_dependency_frontiers = std::ranges::all_of(
+            model->frontiers, [](const SemanticFrontier& frontier) {
+                return frontier.reason == "points_to_propagation_budget" ||
+                       frontier.reason == "use_observation_relation_budget";
+            });
+        if (!model->pending_dependencies.empty())
+            model->pending_dependency_drain_restores_completeness = only_resumable_dependency_frontiers;
+        if (model->pending_use_observation_relation_index)
+            model->pending_use_observation_drain_restores_completeness =
+                only_resumable_dependency_frontiers;
         // Publish and fingerprint the same final completeness state; intermediate scans may have accumulated a
         // frontier without yet clearing the optimistic seed flag.
         model->complete = model->complete && model->frontiers.empty();
@@ -13242,6 +13313,12 @@ public:
                        static_cast<std::int64_t>(model->use_observations.size()));
         span.attribute("class_recovery.use_observation_budget_exhausted",
                        use_observation_budget_exhausted);
+        span.attribute("class_recovery.use_observation_relation_cursor_pending",
+                       model->pending_use_observation_relation_index.has_value());
+        span.attribute("class_recovery.use_observation_relation_cursor",
+                       model->pending_use_observation_relation_index
+                           ? static_cast<std::int64_t>(*model->pending_use_observation_relation_index)
+                           : std::int64_t{-1});
         span.attribute("class_recovery.pointer_call_input_query_count",
                        static_cast<std::int64_t>(pointer_call_input_query_count));
         span.attribute("class_recovery.pointer_call_address_root_count",
@@ -13270,7 +13347,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 62>{
+            std::array<telemetry::Field, 63>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -13296,6 +13373,8 @@ public:
                 telemetry::Field{"use_observation_count",
                                  static_cast<std::int64_t>(model->use_observations.size())},
                 telemetry::Field{"use_observation_budget_exhausted", use_observation_budget_exhausted},
+                telemetry::Field{"use_observation_relation_cursor_pending",
+                                 model->pending_use_observation_relation_index.has_value()},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
@@ -13410,6 +13489,10 @@ public:
         };
         span.attribute("class_recovery.resume.input_pending_count",
                        telemetry_count(static_cast<std::uint64_t>(partial_model.pending_dependencies.size())));
+        span.attribute("class_recovery.resume.input_use_observation_relation_cursor",
+                       partial_model.pending_use_observation_relation_index
+                           ? static_cast<std::int64_t>(*partial_model.pending_use_observation_relation_index)
+                           : std::int64_t{-1});
         span.attribute("class_recovery.resume.input_cursor_count",
                        telemetry_count(static_cast<std::uint64_t>(std::ranges::count_if(
                            partial_model.pending_dependencies, [](const SemanticPendingDependency& dependency) {
@@ -13545,6 +13628,68 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_pending_dependency", error);
             return std::unexpected(error);
+        }
+        if (partial_model.pending_dependencies.empty() &&
+            partial_model.pending_use_observation_relation_index) {
+            auto resumed = std::make_shared<ProgramSemanticModel>(partial_model);
+            const auto may_restore_completeness =
+                resumed->pending_use_observation_drain_restores_completeness;
+            auto relation_cursor = *resumed->pending_use_observation_relation_index;
+            std::uint64_t processed_relations{};
+            std::uint64_t appended_observations{};
+            while (relation_cursor < resumed->relations.size() &&
+                   processed_relations < additional_work_items) {
+                // The cursor consumes one canonical relation at a time, including irrelevant rows, to keep latency
+                // bounded even when most relation kinds do not yield public use-role facts.
+                if (auto observation = semantic_relation_use_observation(*resumed, relation_cursor)) {
+                    if (std::ranges::find(resumed->use_observations, *observation) ==
+                        resumed->use_observations.end()) {
+                        resumed->use_observations.push_back(std::move(*observation));
+                        ++appended_observations;
+                    }
+                }
+                ++relation_cursor;
+                ++processed_relations;
+            }
+            const bool relation_work_remains = relation_cursor < resumed->relations.size();
+            if (relation_work_remains) {
+                resumed->pending_use_observation_relation_index = relation_cursor;
+                resumed->complete = false;
+            } else {
+                resumed->pending_use_observation_relation_index.reset();
+                resumed->pending_use_observation_drain_restores_completeness = false;
+                std::erase_if(resumed->frontiers, [](const SemanticFrontier& frontier) {
+                    return frontier.reason == "use_observation_relation_budget";
+                });
+                resumed->complete = may_restore_completeness && resumed->frontiers.empty();
+            }
+            std::ranges::sort(resumed->use_observations, semantic_use_observation_less);
+            resumed->use_observations.erase(
+                std::unique(resumed->use_observations.begin(), resumed->use_observations.end()),
+                resumed->use_observations.end());
+            refresh_semantic_model_identity(*resumed);
+            rebuild_semantic_query_index(*resumed);
+            span.attribute("class_recovery.resume.relation_count", telemetry_count(processed_relations));
+            span.attribute("class_recovery.resume.use_observation_count",
+                           telemetry_count(static_cast<std::uint64_t>(resumed->use_observations.size())));
+            span.attribute("class_recovery.resume.appended_use_observation_count",
+                           telemetry_count(appended_observations));
+            span.attribute("class_recovery.resume.pending_use_observation_relation_cursor",
+                           resumed->pending_use_observation_relation_index
+                               ? static_cast<std::int64_t>(
+                                     *resumed->pending_use_observation_relation_index)
+                               : std::int64_t{-1});
+            span.attribute("class_recovery.resume.complete", resumed->complete);
+            span.result(resumed->complete ? "complete" : relation_work_remains ? "partial" : "frontier");
+            telemetry::log_required(
+                resumed->complete ? telemetry::Severity::info : telemetry::Severity::warning,
+                "class_recovery", "Resumed relation-backed semantic use roles",
+                std::array{telemetry::Field{"processed_relation_count", telemetry_count(processed_relations)},
+                           telemetry::Field{"appended_use_observation_count",
+                                            telemetry_count(appended_observations)},
+                           telemetry::Field{"relation_cursor_pending", relation_work_remains},
+                           telemetry::Field{"complete", resumed->complete}});
+            return std::shared_ptr<const ProgramSemanticModel>{std::move(resumed)};
         }
         if (partial_model.pending_dependencies.empty()) {
             if (!partial_model.pending_dependency_session_identity.empty() ||
@@ -13879,8 +14024,8 @@ public:
                 resumed->escape_facts.push_back(std::move(additional));
             }
 
-        const bool has_unprocessed_work = !pending.empty();
-        if (has_unprocessed_work) {
+        const bool has_unprocessed_pointer_work = !pending.empty();
+        if (has_unprocessed_pointer_work) {
             resumed->pending_dependencies.assign(pending.begin(), pending.end());
             resumed->pending_dependency_session_identity = session_identity;
             resumed->complete = false;
@@ -13929,7 +14074,14 @@ public:
         span.attribute("class_recovery.resume.points_to_fact_count",
                        telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size())));
         span.attribute("class_recovery.resume.complete", resumed->complete);
-        span.result(resumed->complete ? "complete" : has_unprocessed_work ? "partial" : "frontier");
+        const bool has_resumable_work = has_unprocessed_pointer_work ||
+                                        resumed->pending_use_observation_relation_index.has_value();
+        span.attribute("class_recovery.resume.output_use_observation_relation_cursor",
+                       resumed->pending_use_observation_relation_index
+                           ? static_cast<std::int64_t>(
+                                 *resumed->pending_use_observation_relation_index)
+                           : std::int64_t{-1});
+        span.result(resumed->complete ? "complete" : has_resumable_work ? "partial" : "frontier");
         telemetry::log_required(
             resumed->complete ? telemetry::Severity::info : telemetry::Severity::warning,
             "class_recovery", "Pointer dependency delta pass completed",
@@ -13940,6 +14092,8 @@ public:
                        telemetry::Field{"points_to_fact_count",
                                         telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size()))},
                        telemetry::Field{"analysis_session_present", !session_identity.empty()},
+                       telemetry::Field{"relation_use_cursor_pending",
+                                         resumed->pending_use_observation_relation_index.has_value()},
                        telemetry::Field{"memory_state_epoch_identity_valid",
                                          resumed->memory_state_epoch_identity ==
                                              semantic_memory_state_epoch_identity(resumed->model_id)},

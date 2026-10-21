@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 43U},
+    Json root{{"schema", 44U},
               {"model_id", model.model_id},
               {"memory_state_epoch_identity", model.memory_state_epoch_identity},
               {"program_identity", model.program_identity},
@@ -601,6 +601,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
               {"pending_dependency_session_identity", model.pending_dependency_session_identity},
               {"pending_dependency_drain_restores_completeness",
                model.pending_dependency_drain_restores_completeness},
+              {"pending_use_observation_relation_index", model.pending_use_observation_relation_index
+                   ? Json(*model.pending_use_observation_relation_index) : Json(nullptr)},
+              {"pending_use_observation_drain_restores_completeness",
+               model.pending_use_observation_drain_restores_completeness},
               {"data_manifest", std::move(data_manifest)},
               {"rule_set_version", model.rule_set_version},
               {"build_policy_manifest", model.build_policy_manifest
@@ -1576,6 +1580,22 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         return std::unexpected(Error::make(
             DiagnosticCode::invalid_argument,
             "A pending dependency worklist must retain its pinned query-session identity"));
+    }
+    if (model.pending_use_observation_relation_index) {
+        if (*model.pending_use_observation_relation_index >= model.relations.size() ||
+            std::ranges::none_of(model.frontiers, [](const SemanticFrontier& frontier) {
+                return frontier.reason == "use_observation_relation_budget";
+            }))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Relation-use continuation cursor is outside its source table or has no frontier"));
+    } else if (model.pending_use_observation_drain_restores_completeness ||
+               std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+                   return frontier.reason == "use_observation_relation_budget";
+               })) {
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Relation-use continuation metadata is present without a pending cursor"));
     }
     for (const auto& dependency : model.pending_dependencies) {
         if (dependency.source_pointer_occurrence >= model.occurrences.size() ||
@@ -2583,7 +2603,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
                                   root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
-                                  root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U))
+                                  root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U &&
+                                  root.value("schema", 0U) != 44U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2604,6 +2625,21 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         } else {
             // Older snapshots had only the content-addressed model ID; lift it into the explicit epoch contract.
             model.memory_state_epoch_identity = semantic_memory_state_epoch_identity(model.model_id);
+        }
+        if (schema >= 44U) {
+            if (!root.contains("pending_use_observation_relation_index") ||
+                !root.contains("pending_use_observation_drain_restores_completeness") ||
+                (!root.at("pending_use_observation_relation_index").is_null() &&
+                 !root.at("pending_use_observation_relation_index").is_number_unsigned()) ||
+                !root.at("pending_use_observation_drain_restores_completeness").is_boolean())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v44 semantic snapshots require a valid relation-use continuation cursor"));
+            if (!root.at("pending_use_observation_relation_index").is_null())
+                model.pending_use_observation_relation_index =
+                    root.at("pending_use_observation_relation_index").get<std::uint32_t>();
+            model.pending_use_observation_drain_restores_completeness =
+                root.at("pending_use_observation_drain_restores_completeness").get<bool>();
         }
         model.program_identity = root.at("program_identity").get<std::string>();
         if (schema >= 19U) {
