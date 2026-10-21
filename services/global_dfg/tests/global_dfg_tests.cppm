@@ -683,6 +683,116 @@ TEST(GlobalDfgServiceBodyResidency, BodyFreeCallSiteQueriesAndUpdatesDoNotReload
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies an exact direct return target is loaded before resolver snapshot locking.
+/// Keeping the caller pinned isolates the cold callee read, and concurrent publication proves that read never owns
+/// the service graph-state lock; the final constant check protects return-value behavior across the two-phase query.
+TEST(GlobalDfgServiceBodyResidency, ExactReturnTargetReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-unlocked-target-read-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x81d00U;
+    constexpr std::uint64_t callee_entry = 0x81e00U;
+    constexpr std::uint64_t returned_constant = 0x5a31U;
+    FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false};
+    auto caller_input = function_input(
+        "cold_return_caller", "ram", caller_entry,
+        {one_operation_instruction("cold_return_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry)}),
+                                   call_flow),
+         one_operation_instruction("cold_return_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto callee_input = function_input(
+        "cold_return_callee", "ram", callee_entry,
+        {one_operation_instruction("cold_return_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, storage("register", 0U, 8U),
+                                             {storage("const", returned_constant)})),
+         one_operation_instruction("cold_return_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    // Drop the target builder handle so its body must be reloaded, while retaining only the caller needed by the query.
+    {
+        const auto built = service.build_function(callee_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto call_site = call->id;
+
+    auto publication_input = function_input(
+        "unrelated_cold_target_publication", "ram", 0x81f00U,
+        {one_operation_instruction("unrelated_cold_target_publication", "ram", 0x81f00U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto resolver = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_output(call_site, GlobalDfgLocation{storage("register", 0U, 8U), false, {}});
+    });
+    const bool target_read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!target_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = resolver.get();
+        EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
+        FAIL() << "The exact return-target body reload did not reach the test-controlled storage barrier.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_target_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto resolved = resolver.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_target_release)
+        << "A cold exact callee body read must not retain the graph-state lock needed by unrelated publication.";
+    EXPECT_FALSE(resolved->has_unresolved_remainder) << resolved->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == callee_input.function.key;
+    })) << "Two-phase target acquisition must preserve the exact callee SSA return value.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_call_output" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* value = std::get_if<bool>(&field.value);
+                   return field.key == "recode.global_dfg.query.exact_target_body_prefetched" && value && *value;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.query.resolve_call_output")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<std::int64_t>(&field.value);
+            return field.key == "recode.global_dfg.query.target_body_prefetch_retry_count" && value && *value >= 1;
+        });
+    })) << "The resolver should reselect its target after unrelated publication changes the target snapshot.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
 TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
     telemetry::SpanCaptureScope spans;

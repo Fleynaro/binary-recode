@@ -2154,6 +2154,33 @@ public:
         return acquire(key, *metadata, true);
     }
 
+    /// Checks for an exact graph body already resident or externally pinned without starting a reload.
+    /// @param key Canonical function identity string.
+    /// @param expected_graph_version Exact catalog revision required by the query snapshot.
+    /// @return The pinned body when already available, empty when cold, or a typed missing/stale diagnostic.
+    [[nodiscard]] Result<std::optional<GraphHandle>> try_acquire_resident_by_key(
+        std::string_view key, std::uint64_t expected_graph_version) const {
+        const std::string owned_key{key};
+        std::shared_lock catalog_lock{catalog_mutex_};
+        const auto entry = entries_.find(owned_key);
+        if (entry == entries_.end())
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable, "Global DFG function graph is not installed",
+                "Build the function from its Low P-code snapshot before querying it."));
+        if (entry->second.metadata.graph_version != expected_graph_version)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument, "Global DFG query references a stale graph revision",
+                "Refresh the graph before resolving the current call target."));
+        std::lock_guard cache_lock{cache_mutex_};
+        if (entry->second.resident) {
+            touch_locked(owned_key);
+            return std::optional<GraphHandle>{entry->second.resident};
+        }
+        if (auto externally_pinned = entry->second.externally_pinned.lock())
+            return std::optional<GraphHandle>{std::move(externally_pinned)};
+        return std::optional<GraphHandle>{};
+    }
+
     /// Returns the number of installed function metadata rows without loading graph bodies.
     /// @return Complete catalog size, including evicted graph bodies.
     [[nodiscard]] std::size_t size() const {
@@ -4781,7 +4808,18 @@ public:
             return std::unexpected(call_owner.error());
         }
         span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
-        std::shared_lock lock{mutex_};
+        std::shared_lock<std::shared_mutex> lock;
+        std::uint64_t prefetch_target_snapshot{};
+        std::size_t target_prefetch_retry_count{};
+        const auto exact_target_body = prefetch_exact_call_target_body(
+            call_site, *call_owner, policy, prefetch_target_snapshot, target_prefetch_retry_count, lock);
+        if (!exact_target_body) {
+            span.fail(exact_target_body.error(), "resolve_call_output_target_prefetch");
+            return std::unexpected(exact_target_body.error());
+        }
+        span.attribute("recode.global_dfg.query.exact_target_body_prefetched", exact_target_body->has_value());
+        span.attribute("recode.global_dfg.query.target_body_prefetch_retry_count",
+                       static_cast<std::int64_t>(target_prefetch_retry_count));
         const auto located_call = locate_call_locked(call_site, *call_owner);
         if (!located_call) {
             span.fail(located_call.error(), "resolve_call_output");
@@ -8272,6 +8310,82 @@ private:
         const auto call = call_site_facts_.find(std::string{site});
         return call == call_site_facts_.end() ? std::string{}
                                               : call->second.owner_function.entry.space.name();
+    }
+
+    /// Prefetches one exact call target so return resolution cannot perform its first cold callee read under query lock.
+    /// @param site Stable call-boundary identity whose exact target is considered for early acquisition.
+    /// @param caller_graph Revision-pinned owner body already acquired before the service snapshot lock.
+    /// @param policy Query target overlay and snapshot preconditions used to select the target.
+    /// @param target_snapshot_version Output target epoch that must still match when traversal starts.
+    /// @param retry_count Output number of bounded reselections after concurrent target-snapshot changes.
+    /// @param service_lock Output shared lock retained for the resolver after a stable snapshot is selected.
+    /// @return The pinned target body when this call has one exhaustive installed candidate, otherwise an empty value.
+    /// @errors Returns stale overlay/revision or body-store diagnostics; a multi-target/residual call is left to the
+    ///         ordinary resolver so this bounded optimization never pins an unbounded candidate set.
+    [[nodiscard]] Result<std::optional<GlobalDfgFunctionGraphDirectory::GraphHandle>>
+    prefetch_exact_call_target_body(std::string_view site,
+                                    const GlobalDfgFunctionGraphDirectory::GraphHandle& caller_graph,
+                                    const GlobalDfgQueryPolicy& policy,
+                                    std::uint64_t& target_snapshot_version,
+                                    std::size_t& retry_count,
+                                    std::shared_lock<std::shared_mutex>& service_lock) const {
+        constexpr std::size_t maximum_snapshot_retries = 16U;
+        std::optional<std::pair<std::string, GlobalDfgFunctionGraphDirectory::GraphHandle>> last_prefetched_body;
+        for (std::size_t attempt = 0U; attempt < maximum_snapshot_retries; ++attempt) {
+            retry_count = attempt;
+            service_lock = std::shared_lock<std::shared_mutex>{mutex_};
+            const auto call = locate_call_locked(site, caller_graph);
+            if (!call)
+                return std::unexpected(call.error());
+            if (const auto error = query_overlay_validation_error_locked(policy))
+                return std::unexpected(*error);
+            if (policy.expected_target_snapshot_version &&
+                *policy.expected_target_snapshot_version != target_snapshot_version_)
+                return std::unexpected(stale_revision_error("target snapshot",
+                                                            *policy.expected_target_snapshot_version,
+                                                            target_snapshot_version_));
+            target_snapshot_version = target_snapshot_version_;
+            const auto [targets, residual, revision] = target_keys_locked(site, *call->boundary, &policy);
+            static_cast<void>(revision);
+            if (targets.size() != 1U || residual)
+                return std::optional<GlobalDfgFunctionGraphDirectory::GraphHandle>{};
+            const auto metadata = functions_.metadata_for(targets.front());
+            if (!metadata)
+                return std::optional<GlobalDfgFunctionGraphDirectory::GraphHandle>{};
+
+            auto resident = functions_.try_acquire_resident_by_key(targets.front(), metadata->graph_version);
+            if (!resident)
+                return std::unexpected(resident.error());
+            if (*resident)
+                return std::optional<GlobalDfgFunctionGraphDirectory::GraphHandle>{std::move(**resident)};
+
+            // Cold bodies leave the service lock before storage access, then re-enter only to validate the snapshot.
+            service_lock.unlock();
+            Result<GlobalDfgFunctionGraphDirectory::GraphHandle> loaded =
+                std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                            "Global DFG target graph body could not be acquired"));
+            if (last_prefetched_body && last_prefetched_body->first == targets.front() &&
+                last_prefetched_body->second->graph_version == metadata->graph_version) {
+                loaded = last_prefetched_body->second;
+            } else {
+                loaded = functions_.acquire_by_key(targets.front(), metadata->graph_version);
+            }
+            service_lock = std::shared_lock<std::shared_mutex>{mutex_};
+            const bool snapshot_still_current = target_snapshot_version_ == target_snapshot_version;
+            if (!loaded && snapshot_still_current)
+                return std::unexpected(loaded.error());
+            if (loaded && snapshot_still_current) {
+                last_prefetched_body = std::pair{targets.front(), *loaded};
+                return std::optional<GlobalDfgFunctionGraphDirectory::GraphHandle>{std::move(*loaded)};
+            }
+            if (loaded)
+                last_prefetched_body = std::pair{targets.front(), *loaded};
+            service_lock.unlock();
+            // Publication changed target facts during I/O; reselect under the new epoch, retaining at most one body.
+        }
+        return std::unexpected(Error::make(
+            DiagnosticCode::conflict, "Call target snapshot changed repeatedly while prefetching its graph body",
+            "Retry call-output resolution after concurrent Global DFG publication or target updates complete."));
     }
 
     /// Pins one call-site owner by revision without performing a cold body reload under the service state lock.

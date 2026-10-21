@@ -113,6 +113,9 @@ revision is returned afterward.
   `resolve_value_at` reload and verifies `resolve_call_input` and `resolve_call_output` join it without holding the
   service state lock; call-site snapshots, target lookup, address-based target updates, metadata inventory, and another
   function's publication also proceed from body-free facts.
+- `GlobalDfgServiceBodyResidency.ExactReturnTargetReloadDoesNotHoldQueryLock` blocks the cold body read for one
+  exhaustive direct return target and verifies unrelated function publication finishes before the read is released;
+  the query retries target selection if that publication advances the snapshot and still returns the callee SSA value.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
