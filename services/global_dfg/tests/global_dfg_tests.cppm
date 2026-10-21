@@ -36,6 +36,99 @@ using namespace recode::core;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 
+/// Test-only body store that can pause one canonical-input read at the storage boundary.
+/// The pause lets concurrency tests prove whether graph reload retains the service publication lock while I/O waits.
+class BlockingGlobalDfgFunctionBodyStore final : public IGlobalDfgFunctionBodyStore {
+public:
+    /// Creates a synchronization wrapper around a real store so records keep production encoding and validation.
+    /// @param backing_store Durable store that owns the actual immutable function-body records.
+    explicit BlockingGlobalDfgFunctionBodyStore(std::shared_ptr<IGlobalDfgFunctionBodyStore> backing_store)
+        : backing_store_(std::move(backing_store)) {}
+
+    /// Arms exactly one later read to pause until the test releases it.
+    /// @return No value; the next read announces entry and waits on the test-controlled condition variable.
+    void block_next_read() {
+        std::lock_guard lock{mutex_};
+        block_next_read_ = true;
+        release_read_ = false;
+        read_blocked_ = false;
+    }
+
+    /// Waits until the armed read reaches the storage boundary.
+    /// @param timeout Maximum time the test allows the worker to reach the barrier.
+    /// @return True when the read is confirmed blocked before the deadline.
+    [[nodiscard]] bool wait_until_read_blocked(std::chrono::milliseconds timeout) const {
+        std::unique_lock lock{mutex_};
+        return condition_.wait_for(lock, timeout, [this] { return read_blocked_; });
+    }
+
+    /// Releases a blocked read and leaves the wrapped store responsible for returning the record.
+    /// @return No value; all waiters are notified after the release flag is published.
+    void release_blocked_read() {
+        {
+            std::lock_guard lock{mutex_};
+            release_read_ = true;
+        }
+        condition_.notify_all();
+    }
+
+    /// Reports how many publication attempts reached the durable-write stage.
+    /// @return Monotonic number of calls forwarded to the backing store.
+    [[nodiscard]] std::size_t write_attempt_count() const noexcept {
+        return write_attempt_count_.load(std::memory_order_relaxed);
+    }
+
+    /// Preserves immutable record writes by forwarding them to the real backing store.
+    /// @param locator Opaque stable body-record identity supplied by Global DFG.
+    /// @param encoded_record Checksummed canonical function input to persist.
+    /// @return The backing store's write result without changing its error semantics.
+    [[nodiscard]] Result<void> write_function_body_record(
+        std::string_view locator, std::string_view encoded_record) override {
+        write_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
+        return backing_store_->write_function_body_record(locator, encoded_record);
+    }
+
+    /// Pauses the next armed read, then forwards the canonical record request unchanged.
+    /// @param locator Opaque body-record identity whose immutable input is requested.
+    /// @return The backing store's encoded record or its typed storage error.
+    [[nodiscard]] Result<std::string> read_function_body_record(std::string_view locator) const override {
+        {
+            std::unique_lock lock{mutex_};
+            if (block_next_read_) {
+                block_next_read_ = false;
+                read_blocked_ = true;
+                condition_.notify_all();
+                condition_.wait(lock, [this] { return release_read_; });
+                read_blocked_ = false;
+            }
+        }
+        return backing_store_->read_function_body_record(locator);
+    }
+
+    /// Preserves repository cleanup and ownership behavior by forwarding record erasure.
+    /// @param locator Opaque body-record identity to erase.
+    /// @return The backing store's erase result without changing its error semantics.
+    [[nodiscard]] Result<void> erase_function_body_record(std::string_view locator) override {
+        return backing_store_->erase_function_body_record(locator);
+    }
+
+private:
+    /// Underlying durable repository whose behavior is not replaced by this test synchronization layer.
+    std::shared_ptr<IGlobalDfgFunctionBodyStore> backing_store_;
+    /// Protects the one-shot barrier state shared between the test thread and a reload worker.
+    mutable std::mutex mutex_;
+    /// Wakes the test when a read reaches the barrier and wakes the reader after explicit release.
+    mutable std::condition_variable condition_;
+    /// Whether the next read must stop before consulting the backing store.
+    mutable bool block_next_read_{};
+    /// Whether the test has released the currently blocked read.
+    bool release_read_{};
+    /// Whether an armed read is currently waiting for release.
+    mutable bool read_blocked_{};
+    /// Counts writes that reached the storage boundary, helping tests identify a stalled publication phase.
+    std::atomic<std::size_t> write_attempt_count_{};
+};
+
 /// Verifies immutable function-body artifacts survive store recreation and reject path traversal or locator reuse.
 /// The file repository is deliberately tested independently of the graph cache so persistence errors are isolated
 /// from graph-building semantics and cannot be hidden by an already-resident body.
@@ -330,6 +423,162 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
         });
     })) << "A zero cache budget must report zero service-owned resident graph bytes.";
 
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies a slow body-store reload does not keep graph publication waiting for the service state lock.
+/// The reader is deliberately stopped inside the store while a second function is built; publication must finish
+/// before the test releases the read, proving that keyed acquisition detached its storage wait from service state.
+TEST(GlobalDfgServiceBodyResidency, LeaseReloadDoesNotHoldGraphStateLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-unlocked-body-read-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    /// Creates independent one-operation bodies used to distinguish reload from concurrent publication.
+    /// @param entry Function entry and instruction address for the fixture.
+    /// @return Canonical COPY input with stable register and unique-space storage.
+    const auto make_input = [](std::uint64_t entry) {
+        auto instruction = one_operation_instruction(
+            "unlocked_body_read_fixture", "ram", entry,
+            operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U),
+                      {storage("register", 0x08U, 8U)}));
+        return function_input("unlocked_body_read_fixture", "ram", entry, {std::move(instruction)});
+    };
+
+    const auto reload_input = make_input(0x81b00U);
+    const auto publication_input = make_input(0x81b20U);
+    std::uint64_t reload_revision{};
+    GlobalDfgId reload_operation{};
+    {
+        const auto built = service.build_function(reload_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        reload_revision = (*built)->graph_version;
+        ASSERT_FALSE((*built)->operations.empty());
+        reload_operation = (*built)->operations.front().id;
+    }
+
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto reader = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.lease_local_graph(reload_input.function.key, reload_revision);
+    });
+    const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!read_reached_barrier) {
+        // Release before joining even on setup failure so a regression cannot strand a worker in the test store.
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = reader.get();
+        EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
+        FAIL() << "The graph body reload did not reach the test-controlled storage barrier.";
+        return;
+    }
+
+    const auto write_count_before_publication = blocking_store->write_attempt_count();
+    GlobalDfgFunctionInventoryPageRequest inventory_request;
+    inventory_request.limit = 4U;
+    auto inventory_reader = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.get_function_inventory_page(inventory_request);
+    });
+    const bool inventory_finished_before_read_release =
+        inventory_reader.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    std::atomic_bool publication_worker_started{};
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        publication_worker_started.store(true, std::memory_order_release);
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.build_function(publication_input);
+    });
+    const bool publication_finished_before_read_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    const auto write_attempts_before_read_release = blocking_store->write_attempt_count();
+    // Always release and join both operations before asserting, including when publication regresses to blocking.
+    blocking_store->release_blocked_read();
+    {
+        auto reloaded_graph = reader.get();
+        auto inventory = inventory_reader.get();
+        auto published_graph = publisher.get();
+        ASSERT_TRUE(reloaded_graph) << (reloaded_graph ? std::string{} : reloaded_graph.error().message);
+        ASSERT_TRUE(inventory) << (inventory ? std::string{} : inventory.error().message);
+        ASSERT_TRUE(published_graph) << (published_graph ? std::string{} : published_graph.error().message);
+
+        // Publication telemetry is correlated by its newly assigned revision to show whether the wait was before
+        // entering the serialized publication path or inside graph construction/persistence.
+        std::optional<std::int64_t> publication_lock_wait_ms;
+        std::optional<std::int64_t> preflight_state_lock_wait_ms;
+        double publication_span_duration_ms{-1.0};
+        for (const auto& captured_span : spans.spans()) {
+            if (captured_span.name != "global_dfg.service.build_function")
+                continue;
+            const auto version = std::ranges::find_if(captured_span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.graph_version";
+            });
+            if (version == captured_span.attributes.end())
+                continue;
+            const auto* observed_version = std::get_if<std::int64_t>(&version->value);
+            if (!observed_version || static_cast<std::uint64_t>(*observed_version) !=
+                                         (*published_graph)->graph_version)
+                continue;
+            publication_span_duration_ms = captured_span.duration_ms;
+            const auto wait = std::ranges::find_if(captured_span.attributes, [](const telemetry::Field& field) {
+                return field.key == "recode.global_dfg.publication_lock_wait_ms";
+            });
+            if (wait != captured_span.attributes.end())
+                if (const auto* observed_wait = std::get_if<std::int64_t>(&wait->value))
+                    publication_lock_wait_ms = *observed_wait;
+            const auto preflight_wait = std::ranges::find_if(
+                captured_span.attributes, [](const telemetry::Field& field) {
+                    return field.key == "recode.global_dfg.build.preflight_state_lock_wait_ms";
+                });
+            if (preflight_wait != captured_span.attributes.end())
+                if (const auto* observed_wait = std::get_if<std::int64_t>(&preflight_wait->value))
+                    preflight_state_lock_wait_ms = *observed_wait;
+            break;
+        }
+        std::string slow_stage_spans;
+        for (const auto& captured_span : spans.spans()) {
+            if (captured_span.name.starts_with("global_dfg.") && captured_span.duration_ms >= 50.0) {
+                slow_stage_spans += captured_span.name + "=" + std::to_string(captured_span.duration_ms) + "ms; ";
+            }
+            if (captured_span.name != "global_dfg.service.build_function")
+                continue;
+            for (const auto& field : captured_span.attributes) {
+                if (field.key.starts_with("recode.global_dfg.build.")) {
+                    if (const auto* value = std::get_if<std::int64_t>(&field.value))
+                        slow_stage_spans += field.key + "=" + std::to_string(*value) + "; ";
+                }
+            }
+        }
+
+        EXPECT_TRUE(inventory_finished_before_read_release)
+            << "Metadata-only inventory must not wait behind an unrelated function-body reload.";
+        EXPECT_TRUE(publication_finished_before_read_release)
+            << "A blocked graph-body read must not hold the service graph-state lock needed to publish another function; "
+            << "durable write attempts before releasing the reader: "
+            << (write_attempts_before_read_release - write_count_before_publication)
+            << ", publication-lock wait ms: " << publication_lock_wait_ms.value_or(-1)
+            << ", preflight-state-lock wait ms: " << preflight_state_lock_wait_ms.value_or(-1)
+            << ", publication span duration ms: " << publication_span_duration_ms
+            << ", publisher thread started: " << publication_worker_started.load(std::memory_order_acquire)
+            << ", long spans: " << slow_stage_spans << ".";
+        EXPECT_EQ((*reloaded_graph)->graph_version, reload_revision);
+        ASSERT_FALSE((*reloaded_graph)->operations.empty());
+        EXPECT_EQ((*reloaded_graph)->operations.front().id, reload_operation);
+        EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.graph_body_reload" &&
+                   std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                       const auto* value = std::get_if<bool>(&field.value);
+                       return field.key == "recode.global_dfg.graph_body.service_lock_released" && value && *value;
+                   });
+        })) << "Reload telemetry should state whether the service graph-state lock was released during body I/O.";
+    }
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
