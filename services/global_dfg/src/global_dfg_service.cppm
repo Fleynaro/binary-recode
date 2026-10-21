@@ -5630,9 +5630,30 @@ public:
 
             snapshot_error.reset();
             target_snapshot_changed = false;
-            result = effective_input_locked(function, storage, policy, nullptr, nullptr, &*root_graph, &lock,
-                                            &snapshot_error, &target_snapshot_changed,
-                                            &cold_body_acquisitions);
+            const auto target_snapshot_before_boundary_resolution = target_snapshot_version_;
+            try {
+                result = effective_input_locked(function, storage, policy, nullptr, nullptr, &*root_graph, &lock,
+                                                &snapshot_error, &target_snapshot_changed,
+                                                &cold_body_acquisitions);
+            } catch (const QueryTargetSnapshotChanged&) {
+                // A local CALL-input proof can itself cross an earlier call effect and reload a cold return body.
+                // Convert that nested resolver's snapshot signal into the same bounded retry contract used when the
+                // summary worklist directly acquires a candidate callee.
+                span.attribute("recode.global_dfg.query.boundary_resolution_snapshot_changed", true);
+                if (target_snapshot_version_ != target_snapshot_before_boundary_resolution) {
+                    snapshot_error = stale_revision_error("target snapshot",
+                                                          target_snapshot_before_boundary_resolution,
+                                                          target_snapshot_version_);
+                    target_snapshot_changed = true;
+                } else if (const auto overlay_error = query_overlay_validation_error_locked(policy)) {
+                    snapshot_error = *overlay_error;
+                } else {
+                    const auto current_root = functions_.metadata_for(root_key);
+                    const auto current_revision = current_root ? current_root->graph_version : 0U;
+                    snapshot_error = stale_revision_error("graph", (*root_graph)->graph_version,
+                                                          current_revision);
+                }
+            }
             if (!snapshot_error)
                 break;
             if (!target_snapshot_changed || policy.expected_target_snapshot_version ||
@@ -16089,7 +16110,7 @@ private:
                 std::set<std::string> active_calls;
                 auto incoming = resolve_local_locked(
                     graph, GlobalDfgProgramPoint{boundary.operation, GlobalDfgPointPosition::before},
-                    GlobalDfgLocation{storage, false, {}}, nested_policy, active_calls, current.depth);
+                    GlobalDfgLocation{storage, false, {}}, nested_policy, active_calls, current.depth, query_lock);
                 if (!incoming) {
                     summary.has_uncertainty = true;
                     if (summary.incomplete_reason.empty())

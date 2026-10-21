@@ -3149,6 +3149,131 @@ TEST(GlobalDfgServiceBodyResidency, EffectiveInputCalleeReloadDoesNotHoldQueryLo
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies call-boundary input resolution forwards the active lock handoff into nested call-effect resolution.
+/// A second call observes the first call's return value, so resolving the root's input at that boundary must reload
+/// the first callee while the effective-input query is already holding its coherent service snapshot.
+TEST(GlobalDfgServiceBodyResidency, EffectiveInputBoundaryResolverReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-input-boundary-lock-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x82900U;
+    constexpr std::uint64_t returner_entry = 0x82a00U;
+    constexpr std::uint64_t consumer_entry = 0x82b00U;
+    constexpr std::uint64_t unrelated_entry = 0x82c00U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto first_call_flow = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, returner_entry},
+                                          std::nullopt, true, false};
+    const auto second_call_flow = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, consumer_entry},
+                                           std::nullopt, true, false};
+    const auto caller = function_input(
+        "effective_input_boundary_caller", "ram", caller_entry,
+        {one_operation_instruction("effective_input_boundary_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", returner_entry, 8U)}), first_call_flow),
+         one_operation_instruction("effective_input_boundary_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", consumer_entry, 8U)}), second_call_flow),
+         one_operation_instruction("effective_input_boundary_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    const auto returner = function_input(
+        "effective_input_boundary_returner", "ram", returner_entry,
+        {one_operation_instruction("effective_input_boundary_returner", "ram", returner_entry,
+                                   operation(PcodeOpcode::copy, rax, {storage("const", 0x55U, 8U)})),
+         one_operation_instruction("effective_input_boundary_returner", "ram", returner_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {rax}), return_flow())});
+    const auto consumer = function_input(
+        "effective_input_boundary_consumer", "ram", consumer_entry,
+        {one_operation_instruction("effective_input_boundary_consumer", "ram", consumer_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x50U, 8U), {rax})),
+         one_operation_instruction("effective_input_boundary_consumer", "ram", consumer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    const std::array<GlobalDfgFunctionInput, 3U> inputs{caller, returner, consumer};
+    auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    ASSERT_EQ(published->size(), inputs.size());
+    const auto caller_graph = std::ranges::find_if(*published, [&](const auto& graph) {
+        return graph->function == caller.function.key;
+    });
+    ASSERT_NE(caller_graph, published->end());
+    auto caller_pin = std::move(*caller_graph);
+    published->clear();
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const auto unrelated = function_input(
+        "effective_input_boundary_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("effective_input_boundary_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x58U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.effective_may_read_input(caller.function.key, rax);
+    });
+    const bool nested_return_read_reached_barrier =
+        blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!nested_return_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = query.get();
+        EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
+        FAIL() << "Resolving the second CALL boundary did not reload the first callee's cold return body.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(unrelated);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_return_read_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto summary = query.get();
+    const auto newly_published = publisher.get();
+    ASSERT_TRUE(newly_published) << (newly_published ? std::string{} : newly_published.error().message);
+    EXPECT_TRUE(publication_finished_before_return_read_release)
+        << "Nested call-effect reload during input-summary construction must release the service lock.";
+    ASSERT_TRUE(summary) << (summary ? std::string{} : summary.error().message);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::proven_no)
+        << "The earlier caller RAX is overwritten by the first callee and must not be confused with its return value.";
+    EXPECT_EQ(summary->target_snapshot_version,
+              service.get_function_inventory_snapshot().target_snapshot_version);
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "The nested return-body reload must expose that the effective-input query lock was released.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.effective_input_summary" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* changed = std::get_if<bool>(&field.value);
+                   return field.key == "recode.global_dfg.query.boundary_resolution_snapshot_changed" && changed &&
+                          *changed;
+               });
+    })) << "The query should record when a nested call boundary forced coherent snapshot retry.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
 TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
     telemetry::SpanCaptureScope spans;
