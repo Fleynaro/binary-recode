@@ -127,6 +127,10 @@ revision is returned afterward.
   return-SCC root while its recursive peer is cold, blocks that peer's proof-body reload, and proves an unrelated
   publication finishes before the read is released. It checks the partial fixed-point query reports a typed snapshot
   conflict and that every observed reload span marks the service lock released.
+- `GlobalDfgServiceBodyResidency.RecursiveReturnComponentHonorsAggregatePeerBodyByteBudget` uses a deliberately
+  tiny SCC peer-body budget to check metadata preflight rejects the grounded proof before acquiring a cold peer. The
+  captured solver span must report the two-member component, estimated over-budget bytes, and zero peer acquisitions;
+  the enclosing query remains available to its conservative fallback.
 - `GlobalDfgServiceBodyResidency.ReturnRelayLeafReloadDoesNotHoldQueryLock` follows an exact return relay to a cold
   leaf, lets relay recognition load and release that leaf once, then blocks the general fallback's second leaf read.
   Unrelated publication must finish before release, and the changed query epoch must yield a typed conflict with both

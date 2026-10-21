@@ -1011,6 +1011,139 @@ TEST(GlobalDfgServiceBodyResidency, RecursiveReturnProofMemberReloadDoesNotHoldQ
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies a grounded recursive-return SCC obeys its aggregate cold-peer body budget before reloading members.
+/// The metadata preflight must reject the proof as one bounded unit, report its estimated footprint, and leave every
+/// peer body untouched by the SCC solver so the enclosing query can continue through its conservative fallback.
+TEST(GlobalDfgServiceBodyResidency, RecursiveReturnComponentHonorsAggregatePeerBodyByteBudget) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-gdf-recursive-return-component-byte-budget-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto body_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = body_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    options.maximum_recursive_return_component_peer_body_bytes = 1U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t member_a_entry = 0x82300U;
+    constexpr std::uint64_t member_b_entry = 0x82320U;
+    constexpr std::uint64_t caller_entry = 0x82340U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+
+    /// Builds a bounded two-exit SCC member whose recursive return is an unchanged call result.
+    /// @param name Stable identity label used for graph values and immutable body records.
+    /// @param entry Function entry address assigned to the fixture member.
+    /// @param recursive_target Direct-call target forming the two-member cycle.
+    /// @param terminal_value Constant returned by the independent base branch.
+    /// @return Complete Low P-code input containing one recursive relay and one grounded terminal return.
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t recursive_target,
+                                 std::uint64_t terminal_value) {
+        const auto condition = storage("unique", entry + 0x10U, 1U);
+        const auto decremented = storage("unique", entry + 0x18U, 8U);
+        FlowInfo base_branch;
+        base_branch.kind = FlowKind::conditional_branch;
+        base_branch.target = Address{AddressSpaceId{"ram"}, entry + 6U};
+        base_branch.has_fallthrough = true;
+        FlowInfo recursive_call;
+        recursive_call.kind = FlowKind::call;
+        recursive_call.target = Address{AddressSpaceId{"ram"}, recursive_target};
+        recursive_call.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_equal, condition,
+                                                 {rcx, storage("const", 0U, 8U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 6U, 8U), condition}), base_branch),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_sub, decremented,
+                                                 {rcx, storage("const", 1U, 8U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::copy, rcx, {decremented})),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", recursive_target, 8U)}), recursive_call),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow()),
+             one_operation_instruction(name, "ram", entry + 6U,
+                                       operation(PcodeOpcode::copy, rax,
+                                                 {storage("const", terminal_value, 8U)})),
+             one_operation_instruction(name, "ram", entry + 7U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+
+    const auto member_a = make_member("budget_recursive_return_A", member_a_entry, member_b_entry, 0x61U);
+    const auto member_b = make_member("budget_recursive_return_B", member_b_entry, member_a_entry, 0x72U);
+    // Keep A pinned as the query root while B is represented only by body-free metadata and its durable record.
+    const auto root_member_pin = service.build_function(member_a);
+    ASSERT_TRUE(root_member_pin) << (root_member_pin ? std::string{} : root_member_pin.error().message);
+    {
+        const auto built_peer = service.build_function(member_b);
+        ASSERT_TRUE(built_peer) << (built_peer ? std::string{} : built_peer.error().message);
+    }
+
+    const FlowInfo root_call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, member_a_entry},
+                                  std::nullopt, true, false};
+    const auto caller_input = function_input(
+        "budget_recursive_return_caller", "ram", caller_entry,
+        {one_operation_instruction("budget_recursive_return_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", member_a_entry, 8U)}), root_call_flow),
+         one_operation_instruction("budget_recursive_return_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto root_call = std::ranges::find((*caller_graph)->call_boundaries, member_a_entry,
+                                             &GlobalDfgCallBoundary::direct_target);
+    ASSERT_NE(root_call, (*caller_graph)->call_boundaries.end());
+
+    const auto query = service.resolve_call_output(root_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(query) << (query ? std::string{} : query.error().message);
+    const auto captured_spans = spans.spans();
+    const auto component_span = std::ranges::find_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_return_component" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* value = std::get_if<std::string>(&field.value);
+                   return field.key == "recode.global_dfg.recursive_return.outcome" && value &&
+                          *value == "body_budget";
+               });
+    });
+    ASSERT_NE(component_span, captured_spans.end())
+        << "The fixture must reach the recursive-return SCC solver and take its byte-budget fallback.";
+
+    /// Reads one bounded integer result attribute from the captured SCC span.
+    /// @param key Exact telemetry attribute key whose recorded value is required.
+    /// @return The signed integer attribute when present and correctly typed, otherwise no value.
+    const auto integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find_if(component_span->attributes, [key](const telemetry::Field& field) {
+            return field.key == key;
+        });
+        if (found == component_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_EQ(integer_attribute("recode.global_dfg.recursive_return.component_member_count"), 2);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.recursive_return.peer_body_byte_budget"), 1);
+    const auto estimate = integer_attribute("recode.global_dfg.recursive_return.estimated_peer_body_bytes");
+    ASSERT_TRUE(estimate);
+    EXPECT_GT(*estimate, 1);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.recursive_return.peer_body_acquisition_count"), 0);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.recursive_return.acquired_peer_body_bytes"), 0);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies the general leaf resolver reacquires a relay-chain leaf outside its active query lock.
 /// A cold leaf is first loaded to reject it as another transparent relay, then released by the zero-byte cache; the
 /// fallback leaf query must release the same lock for its second read so unrelated publication can finish.

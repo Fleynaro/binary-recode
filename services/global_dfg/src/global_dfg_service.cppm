@@ -13319,6 +13319,9 @@ private:
         std::size_t recursive_edge_count{};
         std::size_t grounded_alternative_count{};
         std::size_t recursive_frontier_count{};
+        std::size_t estimated_peer_body_bytes{};
+        std::size_t acquired_peer_body_bytes{};
+        std::size_t peer_body_acquisition_count{};
         /// Records one bounded result category for every component attempt that reached structural analysis.
         /// @param outcome Stable low-cardinality category describing success or conservative fallback.
         /// @param reason Stable explanation that does not include a function name or other high-cardinality value.
@@ -13334,6 +13337,20 @@ private:
                            static_cast<std::int64_t>(grounded_alternative_count));
             span.attribute("recode.global_dfg.recursive_return.recursive_frontier_count",
                            static_cast<std::int64_t>(recursive_frontier_count));
+            span.attribute("recode.global_dfg.recursive_return.estimated_peer_body_bytes",
+                           static_cast<std::int64_t>(std::min<std::size_t>(
+                               estimated_peer_body_bytes,
+                               static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            span.attribute("recode.global_dfg.recursive_return.acquired_peer_body_bytes",
+                           static_cast<std::int64_t>(std::min<std::size_t>(
+                               acquired_peer_body_bytes,
+                               static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            span.attribute("recode.global_dfg.recursive_return.peer_body_acquisition_count",
+                           static_cast<std::int64_t>(peer_body_acquisition_count));
+            span.attribute("recode.global_dfg.recursive_return.peer_body_byte_budget",
+                           static_cast<std::int64_t>(std::min<std::size_t>(
+                               options_.maximum_recursive_return_component_peer_body_bytes,
+                               static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
             span.attribute("recode.global_dfg.recursive_return.outcome", outcome);
             span.attribute("recode.global_dfg.recursive_return.incomplete_reason", reason);
             span.result(outcome);
@@ -13349,6 +13366,20 @@ private:
                                                        static_cast<std::int64_t>(grounded_alternative_count)},
                                       telemetry::Field{"recode.global_dfg.recursive_return.recursive_frontier_count",
                                                        static_cast<std::int64_t>(recursive_frontier_count)},
+                                       telemetry::Field{"recode.global_dfg.recursive_return.estimated_peer_body_bytes",
+                                                        static_cast<std::int64_t>(std::min<std::size_t>(
+                                                            estimated_peer_body_bytes,
+                                                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())))},
+                                       telemetry::Field{"recode.global_dfg.recursive_return.acquired_peer_body_bytes",
+                                                        static_cast<std::int64_t>(std::min<std::size_t>(
+                                                            acquired_peer_body_bytes,
+                                                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())))},
+                                       telemetry::Field{"recode.global_dfg.recursive_return.peer_body_acquisition_count",
+                                                        static_cast<std::int64_t>(peer_body_acquisition_count)},
+                                       telemetry::Field{"recode.global_dfg.recursive_return.peer_body_byte_budget",
+                                                        static_cast<std::int64_t>(std::min<std::size_t>(
+                                                            options_.maximum_recursive_return_component_peer_body_bytes,
+                                                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())))},
                                       telemetry::Field{"recode.global_dfg.recursive_return.total_work_item_count",
                                                        static_cast<std::int64_t>(total_work_item_count)},
                                       telemetry::Field{"recode.global_dfg.recursive_return.incomplete_reason",
@@ -13357,6 +13388,28 @@ private:
 
         if (component_functions->second.size() > maximum_recursive_component_proof_items) {
             record_outcome("proof_budget", "recursive_component_member_budget");
+            return std::nullopt;
+        }
+
+        // The query already owns its root body, but the proof would pin every cold peer until the fixed point ends.
+        // Preflight their body-free publication estimates so an oversized SCC never reloads a long chain of peers.
+        const auto add_saturating = [](std::size_t left, std::size_t right) {
+            return right > std::numeric_limits<std::size_t>::max() - left
+                ? std::numeric_limits<std::size_t>::max()
+                : left + right;
+        };
+        for (const auto& key : component_functions->second) {
+            if (key == root_key)
+                continue;
+            const auto metadata = functions_.metadata_for(key);
+            if (!metadata) {
+                record_outcome("member_metadata_unavailable", "recursive_component_member_metadata_unavailable");
+                return std::nullopt;
+            }
+            estimated_peer_body_bytes = add_saturating(estimated_peer_body_bytes, metadata->estimated_body_bytes);
+        }
+        if (estimated_peer_body_bytes > options_.maximum_recursive_return_component_peer_body_bytes) {
+            record_outcome("body_budget", "recursive_component_peer_body_byte_budget");
             return std::nullopt;
         }
 
@@ -13393,9 +13446,16 @@ private:
                 // Component membership is body-free; acquire only the bounded SCC members whose local returns are
                 // needed for this proof. Cold member bodies must use the same two-phase snapshot protocol as every
                 // other nested resolver target, otherwise one recursive peer can block publication under this lock.
+                ++peer_body_acquisition_count;
                 auto acquired = acquire_query_graph_body_locked(key, policy, query_lock);
                 if (!acquired) {
                     record_outcome("member_body_unavailable", "recursive_component_member_unavailable");
+                    return std::nullopt;
+                }
+                const auto acquired_bytes = GlobalDfgFunctionGraphDirectory::estimate_body_bytes(*acquired);
+                acquired_peer_body_bytes = add_saturating(acquired_peer_body_bytes, acquired_bytes);
+                if (acquired_peer_body_bytes > options_.maximum_recursive_return_component_peer_body_bytes) {
+                    record_outcome("body_budget", "recursive_component_actual_peer_body_byte_budget");
                     return std::nullopt;
                 }
                 component_graph_handles.push_back(std::move(acquired));

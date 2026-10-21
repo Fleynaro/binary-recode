@@ -276,7 +276,11 @@ union of grounded producers with finite source-to-caller provenance. The
 `global_dfg.solve_grounded_recursive_return_component` span reports member count and bounded proof/query work. A
 multi-member cycle without a terminal producer remains `Unknown`, as does a component with transforms, multiple local
 calls, open/indirect edges, incomplete CFGs, or other unsupported shapes. These special cases still do not form the
-general register-value/MemorySSA SCC lattice.
+general register-value/MemorySSA SCC lattice. The solver preflights cold peer-body estimates against the configurable
+`maximum_recursive_return_component_peer_body_bytes` limit (128 MiB by default) before acquiring any peer body, then
+checks decoded body estimates as each peer is loaded. An over-budget component declines the special proof and lets the
+ordinary conservative resolver continue; its span and structured log report estimated/acquired peer bytes, the budget,
+and peer acquisition count.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods

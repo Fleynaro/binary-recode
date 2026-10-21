@@ -327,6 +327,9 @@ struct GlobalDfgServiceOptions final {
     /// Zero disables resident graph-body caching; explicit graph leases and compatibility shared handles may pin a
     /// body beyond this service-owned cache budget for their lifetime.
     std::size_t maximum_resident_graph_body_bytes{512U * 1024U * 1024U};
+    /// Maximum aggregate estimated bytes of cold peer graph bodies retained by one grounded recursive-return SCC proof.
+    /// Over-budget components fall back to ordinary conservative resolution before any peer body is acquired.
+    std::size_t maximum_recursive_return_component_peer_body_bytes{128U * 1024U * 1024U};
 };
 
 /// Distinguishes canonical values from analysis-created SSA and effect values.
