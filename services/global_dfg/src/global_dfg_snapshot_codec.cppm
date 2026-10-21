@@ -593,6 +593,69 @@ using Json = nlohmann::json;
 
 export namespace recode::services::global_dfg {
 
+/// Encodes one canonical function input independently of the whole-program target and image inventories.
+/// @param input Function identity, in-scope Low P-code, explicit successors, ABI facts, and digest-only body evidence.
+/// @return Deterministic versioned JSON suitable for one-function repository storage.
+/// @errors Returns invalid_argument when the function identity, body manifest, or encoded size is invalid.
+[[nodiscard]] recode::core::Result<std::string> encode_global_dfg_function_input(
+    const recode::core::contracts::GlobalDfgFunctionInput& input) {
+    using namespace recode::services::global_dfg::snapshot_detail;
+    constexpr std::size_t maximum_function_input_bytes = 128U * 1024U * 1024U;
+    try {
+        if (input.function.key.entity.empty() || input.function.key.entry.space.empty() || input.body_revision == 0U ||
+            in_scope_instructions(input).empty() || input.explicit_successors.size() > 1000000U ||
+            (input.source_body_manifest &&
+             !recode::core::contracts::global_dfg_source_body_manifest_is_valid(*input.source_body_manifest)))
+            return std::unexpected(invalid_snapshot_error());
+
+        auto encoded = Json{{"schemaVersion", 6U}, {"function", encode_function_input(input)}}.dump();
+        if (encoded.size() > maximum_function_input_bytes)
+            return std::unexpected(invalid_snapshot_error());
+        return encoded;
+    } catch (const std::exception&) {
+        return std::unexpected(invalid_snapshot_error());
+    }
+}
+
+/// Decodes one independently stored function input without constructing a whole-program JSON snapshot.
+/// @param encoded_input Bounded versioned record returned by encode_global_dfg_function_input.
+/// @return Canonical input that can be passed directly to the local graph builder.
+/// @errors Returns invalid_argument for unsupported schemas, malformed Low P-code, or records beyond service limits.
+[[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgFunctionInput>
+decode_global_dfg_function_input(std::string_view encoded_input) {
+    using namespace recode::services::global_dfg::snapshot_detail;
+    constexpr std::size_t maximum_function_input_bytes = 128U * 1024U * 1024U;
+    if (encoded_input.empty() || encoded_input.size() > maximum_function_input_bytes)
+        return std::unexpected(invalid_snapshot_error());
+    try {
+        const auto root = Json::parse(encoded_input);
+        if (!root.is_object() || !root.contains("schemaVersion") || !root.contains("function") ||
+            !root.at("function").is_object())
+            return std::unexpected(invalid_snapshot_error());
+        const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
+        if (schema_version < 1U || schema_version > 6U ||
+            !root.at("function").contains("instructions") ||
+            !root.at("function").at("instructions").is_array() ||
+            root.at("function").at("instructions").empty() ||
+            root.at("function").at("instructions").size() > 1000000U ||
+            !root.at("function").contains("explicitSuccessors") ||
+            !root.at("function").at("explicitSuccessors").is_array() ||
+            root.at("function").at("explicitSuccessors").size() > 1000000U)
+            return std::unexpected(invalid_snapshot_error());
+
+        auto input = decode_function_input(root.at("function"), schema_version);
+        if (schema_version < 4U && std::ranges::any_of(
+                                      input.explicit_successors, [](const GlobalDfgControlSuccessor& successor) {
+                                          return successor.transfer_kind ==
+                                                 GlobalDfgControlTransferKind::non_returning;
+                                      }))
+            return std::unexpected(invalid_snapshot_error());
+        return input;
+    } catch (const std::exception&) {
+        return std::unexpected(invalid_snapshot_error());
+    }
+}
+
 /// Encodes function-local Low P-code inputs and target overlays in deterministic schema-versioned JSON.
 /// @param snapshot Portable function and call-target records to encode.
 /// @return Stable JSON text or an invalid-argument diagnostic when the schema or source-body facts are invalid.

@@ -191,6 +191,69 @@ TEST(GlobalDfgSnapshot, PreservesDigestOnlySourceBodyManifest) {
         << "The encoder must validate in-memory body manifests before publishing a portable cache.";
 }
 
+/// Verifies one function's canonical input can be stored and reloaded without materializing a whole program snapshot.
+/// This per-function record is the reload boundary needed by a body repository: it preserves the graph revision and
+/// digest-only byte provenance while keeping target overlays and unrelated functions outside the payload.
+TEST(GlobalDfgSnapshot, EncodesIndependentFunctionBodyRecords) {
+    constexpr std::uint64_t entry = 0x81200U;
+    auto first = one_operation_instruction(
+        "independent_function_record", "ram", entry,
+        operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U), {storage("register", 0U, 8U)}));
+    first.length = 2U;
+    first.architecture = "x86_64-independent-record-test";
+    first.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+    auto second = one_operation_instruction(
+        "independent_function_record", "ram", entry + 2U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("unique", 0x20U, 8U)}), return_flow());
+    second.architecture = "x86_64-independent-record-test";
+    second.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    auto input = function_input("independent_function_record", "ram", entry,
+                                {std::move(first), std::move(second)});
+
+    GlobalDataFlowService source_service;
+    const auto source_graph = source_service.build_function(input);
+    ASSERT_TRUE(source_graph) << (source_graph ? std::string{} : source_graph.error().message);
+    input.source_body_manifest = (*source_graph)->source_body_manifest;
+
+    const auto encoded = encode_global_dfg_function_input(input);
+    ASSERT_TRUE(encoded) << (encoded ? std::string{} : encoded.error().message);
+    EXPECT_NE(encoded->find("\"schemaVersion\":6"), std::string::npos);
+    EXPECT_EQ(encoded->find("\"bytes\":"), std::string::npos)
+        << "Independent records retain digest-only provenance, never the decoder's raw instruction bytes.";
+
+    const auto decoded = decode_global_dfg_function_input(*encoded);
+    ASSERT_TRUE(decoded) << (decoded ? std::string{} : decoded.error().message);
+    ASSERT_TRUE(decoded->source_body_manifest);
+    EXPECT_EQ(*decoded->source_body_manifest, (*source_graph)->source_body_manifest);
+    EXPECT_EQ(decoded->body_revision, input.body_revision);
+    const auto reencoded = encode_global_dfg_function_input(*decoded);
+    ASSERT_TRUE(reencoded) << (reencoded ? std::string{} : reencoded.error().message);
+    EXPECT_EQ(*reencoded, *encoded)
+        << "One-function storage must have canonical bytes so locators and checksums remain deterministic.";
+
+    GlobalDataFlowService restored_service;
+    const auto restored_graph = restored_service.build_function(*decoded);
+    ASSERT_TRUE(restored_graph) << (restored_graph ? std::string{} : restored_graph.error().message);
+    EXPECT_EQ((*restored_graph)->graph_version, (*source_graph)->graph_version);
+    EXPECT_EQ((*restored_graph)->source_body_manifest, (*source_graph)->source_body_manifest);
+    ASSERT_EQ((*restored_graph)->operations.size(), (*source_graph)->operations.size());
+    for (std::size_t index = 0U; index < (*source_graph)->operations.size(); ++index)
+        EXPECT_EQ((*restored_graph)->operations[index].id, (*source_graph)->operations[index].id);
+
+    auto malformed = *encoded;
+    const auto function_marker = malformed.find("\"function\":");
+    ASSERT_NE(function_marker, std::string::npos);
+    malformed.replace(function_marker, std::string_view{"\"function\":"}.size(), "\"function\":null");
+    EXPECT_FALSE(decode_global_dfg_function_input(malformed))
+        << "A function record with no canonical input object must fail closed.";
+
+    auto malformed_input = *decoded;
+    ASSERT_TRUE(malformed_input.source_body_manifest);
+    malformed_input.source_body_manifest->manifest_id.back() = 'g';
+    EXPECT_FALSE(encode_global_dfg_function_input(malformed_input))
+        << "A body repository must not persist malformed source identity material.";
+}
+
 /// Reads process private-byte usage so the scale artifact can report a comparable before/after memory delta.
 /// @return Current committed private bytes, or no value when Windows process accounting is unavailable.
 [[nodiscard]] static std::optional<std::size_t> process_private_bytes() {

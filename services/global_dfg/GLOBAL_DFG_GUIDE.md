@@ -650,6 +650,12 @@ entry points are [`save_portable_snapshot`](src/global_dfg_service.cppm#L858) an
 [`load_portable_snapshot`](src/global_dfg_service.cppm#L913), with encoding in
 [`global_dfg_snapshot_codec.cppm`](src/global_dfg_snapshot_codec.cppm).
 
+The same codec module exposes `encode_global_dfg_function_input` and `decode_global_dfg_function_input` for one
+revision-qualified Low P-code input. These records preserve canonical function-local source facts and digest-only
+instruction-byte provenance, but intentionally contain no call-target overlay or program image inventory. They are
+the serialization primitive for per-function repository reload; whole-program graph-body eviction is still a
+separate service capability.
+
 ### Telemetry
 
 Build, service publication, target updates, and public query boundaries emit OpenTelemetry spans and structured logs.
