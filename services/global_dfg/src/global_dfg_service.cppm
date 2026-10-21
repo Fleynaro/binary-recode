@@ -4528,24 +4528,38 @@ public:
             span.fail(error, "validate_semantic_memory_range");
             return std::unexpected(error);
         }
+        // Resolve the immutable root body before entering the service snapshot lock. Nested interprocedural
+        // resolution still uses that coherent snapshot, but a cold root must never make publication wait on disk I/O.
+        const auto root_revision = policy.expected_graph_version ? policy.expected_graph_version : point.graph_version;
+        const auto root_graph = functions_.acquire_by_key(function_key(function), root_revision);
+        if (!root_graph) {
+            span.fail(root_graph.error(), "resolve_value_at_graph_acquire");
+            return std::unexpected(root_graph.error());
+        }
+        span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
         std::shared_lock lock{mutex_};
-        const auto found = functions_.find(function_key(function));
-        if (found == functions_.end()) {
+        const auto current_metadata = functions_.metadata_for(function_key(function));
+        if (!current_metadata) {
             auto error = missing_function_error();
             span.fail(error, "resolve_value_at");
             return std::unexpected(std::move(error));
         }
-        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
+        if (current_metadata->graph_version != (*root_graph)->graph_version) {
+            auto error = stale_revision_error("graph", (*root_graph)->graph_version, current_metadata->graph_version);
+            span.fail(error, "resolve_value_at_graph_revision_changed");
+            return std::unexpected(std::move(error));
+        }
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>((*root_graph)->graph_version));
         // Revision preconditions are checked while the same service snapshot lock protects both the root graph and
         // target relations, so a caller cannot accidentally combine identities from two published snapshots.
-        if (policy.expected_graph_version && *policy.expected_graph_version != found->second->graph_version) {
+        if (policy.expected_graph_version && *policy.expected_graph_version != (*root_graph)->graph_version) {
             auto error = stale_revision_error("graph", *policy.expected_graph_version,
-                                              found->second->graph_version);
+                                              (*root_graph)->graph_version);
             span.fail(error, "resolve_value_at");
             return std::unexpected(std::move(error));
         }
-        if (point.graph_version && *point.graph_version != found->second->graph_version) {
-            auto error = stale_revision_error("graph", *point.graph_version, found->second->graph_version);
+        if (point.graph_version && *point.graph_version != (*root_graph)->graph_version) {
+            auto error = stale_revision_error("graph", *point.graph_version, (*root_graph)->graph_version);
             span.fail(error, "resolve_value_at");
             return std::unexpected(std::move(error));
         }
@@ -4560,8 +4574,8 @@ public:
             span.fail(error, "resolve_value_at");
             return std::unexpected(std::move(error));
         }
-        const auto dependencies = target_dependency_signature_locked(*found->second, policy);
-        const auto cache_key = resolution_cache_key(*found->second, point, location, policy, dependencies);
+        const auto dependencies = target_dependency_signature_locked(**root_graph, policy);
+        const auto cache_key = resolution_cache_key(**root_graph, point, location, policy, dependencies);
         std::optional<GlobalDfgResolutionResult> cached;
         {
             std::lock_guard cache_lock{resolution_cache_mutex_};
@@ -4575,7 +4589,7 @@ public:
             result = std::move(*cached);
         } else {
             std::set<std::string> active_calls;
-            result = resolve_local_locked(*found->second, point, location, policy, active_calls, 0U);
+            result = resolve_local_locked(**root_graph, point, location, policy, active_calls, 0U);
             if (result)
                 cache_resolution(cache_key, *result);
         }
@@ -4585,14 +4599,14 @@ public:
                 telemetry::Severity::warning, "global_dfg", "Global DFG value query could not resolve its reference",
                 std::array{telemetry::Field{"recode.global_dfg.function_identity", function_key(function)},
                            telemetry::Field{"recode.global_dfg.graph_version",
-                                            static_cast<std::int64_t>(found->second->graph_version)},
+                                            static_cast<std::int64_t>((*root_graph)->graph_version)},
                            telemetry::Field{"recode.global_dfg.failure_reason", result.error().message},
                            telemetry::Field{"recode.global_dfg.operation_id",
                                             telemetry::current_operation_id().value()}});
             return std::unexpected(result.error());
         }
         apply_unknown_remainder_policy(*result, policy);
-        result->graph_version = found->second->graph_version;
+        result->graph_version = (*root_graph)->graph_version;
         result->target_snapshot_version = target_snapshot_version_;
         // Report bounded composition shape without emitting storage coordinates or source byte contents.
         std::size_t memory_fragment_count = 0U;
@@ -4612,7 +4626,7 @@ public:
                        cfg_path_alternative_count != 0U ? "cfg_path"
                        : memory_fragment_count != 0U  ? "straight_line"
                                                      : "none");
-        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>((*root_graph)->graph_version));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(target_snapshot_version_));
         span.attribute("recode.global_dfg.query_cache_hit", cache_hit);
@@ -4668,13 +4682,20 @@ public:
             span.fail(error, "validate_semantic_memory_range");
             return std::unexpected(error);
         }
-        std::shared_lock lock{mutex_};
-        const auto call = locate_call_locked(call_site);
-        if (!call.boundary) {
-            auto error = missing_call_error();
-            span.fail(error, "resolve_call_input");
-            return std::unexpected(std::move(error));
+        // Copy the body-free owner revision first, then allow a cold body reload before holding query snapshot state.
+        const auto call_owner = acquire_call_owner_body_before_query_lock(call_site, policy.expected_graph_version);
+        if (!call_owner) {
+            span.fail(call_owner.error(), "resolve_call_input_graph_acquire");
+            return std::unexpected(call_owner.error());
         }
+        span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
+        std::shared_lock lock{mutex_};
+        const auto located_call = locate_call_locked(call_site, *call_owner);
+        if (!located_call) {
+            span.fail(located_call.error(), "resolve_call_input");
+            return std::unexpected(located_call.error());
+        }
+        const auto& call = *located_call;
         if (policy.expected_graph_version && *policy.expected_graph_version != call.graph->graph_version) {
             auto error = stale_revision_error("graph", *policy.expected_graph_version, call.graph->graph_version);
             span.fail(error, "resolve_call_input");
@@ -4753,13 +4774,20 @@ public:
             span.fail(error, "validate_semantic_memory_range");
             return std::unexpected(error);
         }
-        std::shared_lock lock{mutex_};
-        const auto call = locate_call_locked(call_site);
-        if (!call.boundary) {
-            auto error = missing_call_error();
-            span.fail(error, "resolve_call_output");
-            return std::unexpected(std::move(error));
+        // Reuse the compact call-site index to pin the correct caller revision before taking the query lock.
+        const auto call_owner = acquire_call_owner_body_before_query_lock(call_site, policy.expected_graph_version);
+        if (!call_owner) {
+            span.fail(call_owner.error(), "resolve_call_output_graph_acquire");
+            return std::unexpected(call_owner.error());
         }
+        span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
+        std::shared_lock lock{mutex_};
+        const auto located_call = locate_call_locked(call_site, *call_owner);
+        if (!located_call) {
+            span.fail(located_call.error(), "resolve_call_output");
+            return std::unexpected(located_call.error());
+        }
+        const auto& call = *located_call;
         if (policy.expected_graph_version && *policy.expected_graph_version != call.graph->graph_version) {
             auto error = stale_revision_error("graph", *policy.expected_graph_version, call.graph->graph_version);
             span.fail(error, "resolve_call_output");
@@ -8244,6 +8272,49 @@ private:
         const auto call = call_site_facts_.find(std::string{site});
         return call == call_site_facts_.end() ? std::string{}
                                               : call->second.owner_function.entry.space.name();
+    }
+
+    /// Pins one call-site owner by revision without performing a cold body reload under the service state lock.
+    /// @param site Stable call-boundary identity whose owner revision is copied from the compact call-site index.
+    /// @param expected_graph_version Optional caller-supplied revision that must match the indexed owner revision.
+    /// @return Immutable owner graph body, or a typed missing, stale, or body-store diagnostic.
+    [[nodiscard]] Result<GlobalDfgFunctionGraphDirectory::GraphHandle>
+    acquire_call_owner_body_before_query_lock(std::string_view site,
+                                              std::optional<std::uint64_t> expected_graph_version) const {
+        std::string owner_key;
+        std::uint64_t owner_revision{};
+        {
+            std::shared_lock lock{mutex_};
+            const auto fact = call_site_facts_.find(std::string{site});
+            if (fact == call_site_facts_.end())
+                return std::unexpected(missing_call_error());
+            owner_key = function_key(fact->second.owner_function);
+            owner_revision = fact->second.graph_version;
+        }
+        // Reject stale callers before disk I/O; the service lock is intentionally gone during this acquisition.
+        if (expected_graph_version && *expected_graph_version != owner_revision)
+            return std::unexpected(stale_revision_error("graph", *expected_graph_version, owner_revision));
+        return functions_.acquire_by_key(owner_key, owner_revision);
+    }
+
+    /// Revalidates a pre-acquired owner body against the current call-site row while the query snapshot is locked.
+    /// @param site Stable call-boundary identity to locate in the current service snapshot.
+    /// @param owner_graph Revision-pinned immutable body acquired before taking the service lock.
+    /// @return Owning graph and exact boundary record, or a typed missing/stale diagnostic.
+    [[nodiscard]] Result<LocatedCall>
+    locate_call_locked(std::string_view site, GlobalDfgFunctionGraphDirectory::GraphHandle owner_graph) const {
+        const auto fact = call_site_facts_.find(std::string{site});
+        if (fact == call_site_facts_.end())
+            return std::unexpected(missing_call_error());
+        if (!owner_graph || fact->second.graph_version != owner_graph->graph_version ||
+            function_key(fact->second.owner_function) != function_key(owner_graph->function))
+            return std::unexpected(stale_revision_error(
+                "graph", owner_graph ? owner_graph->graph_version : 0U, fact->second.graph_version));
+        const auto index = owner_graph->call_site_index.find(std::string{site});
+        if (index == owner_graph->call_site_index.end() || index->second >= owner_graph->call_boundaries.size())
+            return std::unexpected(missing_call_error());
+        const auto* boundary = &owner_graph->call_boundaries[index->second];
+        return LocatedCall{std::move(owner_graph), boundary};
     }
 
     /// Locates a call boundary through the stable inverse index while the service lock is held.

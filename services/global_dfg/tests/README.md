@@ -109,9 +109,10 @@ revision is returned afterward.
   consume one configured permit until destruction, that zero disables them, and that exhaustion is visible in
   bounded telemetry. The permit count limits explicit lease owners only; service-owned graph bodies are independently
   bounded by the byte-budgeted LRU, while compatibility handles can pin their bodies beyond that budget.
-- `GlobalDfgServiceBodyResidency.BodyFreeCallSiteQueriesAndUpdatesDoNotReloadEvictedOwners` blocks an unrelated local
-  graph reload and verifies call-site snapshots, target lookup, and address-based target updates finish from compact
-  boundary facts while metadata inventory and another function's publication also proceed.
+- `GlobalDfgServiceBodyResidency.BodyFreeCallSiteQueriesAndUpdatesDoNotReloadEvictedOwners` blocks a cold
+  `resolve_value_at` reload and verifies `resolve_call_input` and `resolve_call_output` join it without holding the
+  service state lock; call-site snapshots, target lookup, address-based target updates, metadata inventory, and another
+  function's publication also proceed from body-free facts.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
