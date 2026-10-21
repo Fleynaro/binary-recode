@@ -155,6 +155,9 @@ semantic model.
 - Semantic use-role extraction polls the caller cancellation callback every 256 operation, field, and relation rows.
   The `class_recovery.derive_use_observations` span reports bounded scan counts and the cancellation stage; a cancelled
   pass returns a typed error and cannot publish the partial staging model.
+- Paged function-metadata reads poll cancellation after every 256 copied rows and between shorter pages. Their stage
+  span reports rows and pages scanned; callbacks run only after each Global DFG page call returns, so callers may
+  safely re-enter inventory without inheriting the source lock.
 - Validated asynchronous callback work records retain dense function indexes plus call-site, operation, and entry-value
   IDs, then re-resolve graph-local rows at the consuming stage. This removes cross-stage pointers into graph vectors;
   `FunctionWork` still retains shared graph handles, so this prerequisite does not yet bound whole-build body residency.

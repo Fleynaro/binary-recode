@@ -1460,6 +1460,8 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 2026-10-21 continuation: opaque callback work descriptors now retain dense source-function indexes and stable call-site, operation, and local-entry IDs instead of raw pointers into graph-owned boundary/value vectors. The consuming stage re-resolves and validates those local records before emitting relations. This removes one cross-stage pointer family as a prerequisite for body release, but `FunctionWork` still pins every source graph and Global DFG still owns every installed body; bounded body residency remains open.
 
+2026-10-21 continuation: paged function-metadata copying now polls caller cancellation every 256 rows and before continuing from a shorter page. The `class_recovery.read_function_inventory` span reports pages and rows scanned and the exact cancellation stage. `InventoryMetadataCancellationIsPolledWithinPage` installs 257 small functions, cancels at row 256, re-enters the inventory API from the callback, and proves the prior semantic snapshot remains unchanged. This improves cancellation latency and lock-boundary coverage; it does not close graph-body residency.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.

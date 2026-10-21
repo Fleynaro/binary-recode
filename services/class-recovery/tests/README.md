@@ -488,6 +488,8 @@ documentation-only oracles and are never passed to the analyzer.
   and proves a held prior generation still answers queries and serializes
   byte-for-byte identically. A large-function cancellation case also stops semantic use-role extraction after its
   first 256-operation batch and verifies the bounded stage counters, callback re-entry, and unchanged prior snapshot.
+  A 257-function inventory case cancels after 256 metadata rows, re-enters the page API from the callback, verifies
+  the inventory-stage telemetry, and checks the prior semantic generation remains byte-for-byte unchanged.
   It intentionally omits a full DFG Mermaid report because the stress graph exceeds the validator's 500-edge limit;
   this test checks cancellation lifecycle rather than graph semantics. The cache-reload mutation restores both portable source graphs and the semantic snapshot
   in fresh services, checks stable-content identity and lookup, then replaces one body to prove the old handle does not

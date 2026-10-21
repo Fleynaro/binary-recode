@@ -6590,15 +6590,49 @@ public:
         };
         const auto read_inventory_metadata = [&](std::uint64_t maximum_entries)
             -> Result<InventoryMetadataSnapshot> {
+            constexpr std::uint64_t cancellation_poll_interval = 256U;
+            telemetry::Span inventory_span{"class_recovery.read_function_inventory",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "class_recovery"};
             InventoryMetadataSnapshot snapshot;
+            std::uint64_t pages_read{};
+            std::uint64_t rows_scanned{};
+            std::optional<Error> cancellation_error;
+            /// Converts a count to the signed representation supported by OpenTelemetry attributes.
+            /// @param count Unsigned rows, pages, or total functions measured by this inventory pass.
+            /// @return The exact count when representable, otherwise the largest supported signed value.
+            const auto telemetry_count = [](std::uint64_t count) {
+                const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+                return static_cast<std::int64_t>(std::min(count, maximum));
+            };
+            /// Polls only after a page query returns, so re-entrant reads do not inherit the source service lock.
+            /// @sideeffects Marks the inventory/build spans failed and emits one bounded cancellation diagnostic.
+            /// @return True when cancellation was requested and the partial metadata prefix must be discarded.
+            const auto cancellation_requested = [&] {
+                if (!policy.is_cancelled || !policy.is_cancelled())
+                    return false;
+                cancellation_error = Error::make(
+                    DiagnosticCode::cancelled,
+                    "Class recovery was cancelled while reading function inventory metadata");
+                inventory_span.fail(*cancellation_error, "cancelled_during_function_inventory_scan");
+                inventory_span.attribute("class_recovery.inventory.pages_read", telemetry_count(pages_read));
+                inventory_span.attribute("class_recovery.inventory.rows_scanned", telemetry_count(rows_scanned));
+                span.fail(*cancellation_error, "cancelled_during_function_inventory_scan");
+                telemetry::log_diagnostic(telemetry::Severity::info, "class_recovery",
+                                          "cancelled_during_function_inventory_scan", *cancellation_error);
+                return true;
+            };
             GlobalDfgFunctionInventoryPageRequest request;
             const auto requested_limit = std::max<std::uint64_t>(maximum_entries, 1U);
             request.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 requested_limit, global_dfg_max_function_inventory_page_size));
             auto page_result = global_dfg.get_function_inventory_page(request);
-            if (!page_result)
+            if (!page_result) {
+                inventory_span.fail(page_result.error(), "function_inventory_page");
                 return std::unexpected(page_result.error());
+            }
             auto page = std::move(*page_result);
+            ++pages_read;
             snapshot.total_function_count = page.total_function_count;
             snapshot.target_snapshot_version = page.target_snapshot_version;
             snapshot.machine_data_snapshot_version = page.machine_data_snapshot_version;
@@ -6610,31 +6644,50 @@ public:
                     if (snapshot.functions.size() >= maximum_entries)
                         break;
                     snapshot.functions.push_back(std::move(function));
+                    ++rows_scanned;
+                    if (rows_scanned % cancellation_poll_interval == 0U && cancellation_requested())
+                        return std::unexpected(*cancellation_error);
                 }
                 if (snapshot.functions.size() >= maximum_entries || !page.next_cursor)
                     break;
+                // Small custom pages may not hit the row interval; poll before another service call in that case.
+                if (rows_scanned % cancellation_poll_interval != 0U && cancellation_requested())
+                    return std::unexpected(*cancellation_error);
                 request.cursor = *page.next_cursor;
                 const auto remaining = maximum_entries - snapshot.functions.size();
                 request.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     std::max<std::uint64_t>(remaining, 1U), global_dfg_max_function_inventory_page_size));
                 page_result = global_dfg.get_function_inventory_page(request);
-                if (!page_result)
+                if (!page_result) {
+                    inventory_span.fail(page_result.error(), "function_inventory_page");
                     return std::unexpected(page_result.error());
+                }
                 page = std::move(*page_result);
+                ++pages_read;
                 if (page.total_function_count != snapshot.total_function_count ||
                     page.target_snapshot_version != snapshot.target_snapshot_version ||
                     page.machine_data_snapshot_version != snapshot.machine_data_snapshot_version ||
-                    page.service_instance != snapshot.service_instance)
-                    return std::unexpected(Error::make(
+                    page.service_instance != snapshot.service_instance) {
+                    const auto error = Error::make(
                         DiagnosticCode::conflict,
-                        "Global DFG inventory pages do not belong to one coherent source environment"));
+                        "Global DFG inventory pages do not belong to one coherent source environment");
+                    inventory_span.fail(error, "inventory_revision_mismatch");
+                    return std::unexpected(error);
+                }
             }
+            inventory_span.attribute("class_recovery.inventory.pages_read", telemetry_count(pages_read));
+            inventory_span.attribute("class_recovery.inventory.rows_scanned", telemetry_count(rows_scanned));
+            inventory_span.attribute("class_recovery.inventory.total_function_count",
+                                     telemetry_count(snapshot.total_function_count));
+            const bool metadata_prefix_is_bounded = snapshot.functions.size() < snapshot.total_function_count;
+            inventory_span.result(metadata_prefix_is_bounded ? "bounded_prefix" : "complete");
             return snapshot;
         };
         auto inventory_result = read_inventory_metadata(policy.maximum_functions);
         if (!inventory_result) {
             const auto error = inventory_result.error();
-            span.fail(error, "function_inventory_page");
+            if (error.code != DiagnosticCode::cancelled)
+                span.fail(error, "function_inventory_page");
             return std::unexpected(error);
         }
         auto inventory = std::move(*inventory_result);
@@ -13233,7 +13286,8 @@ public:
         auto current_inventory_result = read_inventory_metadata(inventory.functions.size());
         if (!current_inventory_result) {
             const auto error = current_inventory_result.error();
-            span.fail(error, "source_inventory_validation");
+            if (error.code != DiagnosticCode::cancelled)
+                span.fail(error, "source_inventory_validation");
             return std::unexpected(error);
         }
         const auto current_inventory = std::move(*current_inventory_result);

@@ -2712,6 +2712,85 @@ TEST(ClassRecoveryMutationTest, LargeFunctionCancellationIsPolledInsideValueUseS
     })) << "The stage span should name the cancellation checkpoint.";
 }
 
+/// Cancels the metadata scan inside its first page and preserves the previously published value-only generation.
+/// The callback re-enters the paged inventory after the service returned its page, proving no DFG lock is inherited.
+TEST(ClassRecoveryMutationTest, InventoryMetadataCancellationIsPolledWithinPage) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t first_entry = 0x92d000U;
+    const auto base_name = std::string{"inventory_cancel_base"};
+    const auto base_input = function_input(
+        base_name, "ram", first_entry,
+        {one_operation_instruction(base_name, "ram", first_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}),
+                                   return_flow())});
+    const auto base_graph = global_dfg->build_function(base_input);
+    ASSERT_TRUE(base_graph) << base_graph.error().message;
+    const auto baseline = semantic_service->build(*global_dfg, "inventory-metadata-cancel-v1");
+    ASSERT_TRUE(baseline) << baseline.error().message;
+    const auto baseline_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(baseline_encoding) << baseline_encoding.error().message;
+
+    constexpr std::size_t additional_function_count = 256U;
+    std::vector<GlobalDfgFunctionInput> additional_functions;
+    additional_functions.reserve(additional_function_count);
+    for (std::size_t index = 0U; index < additional_function_count; ++index) {
+        const auto entry = first_entry + 0x1000U + static_cast<std::uint64_t>(index) * 0x10U;
+        const auto name = "inventory_cancel_" + std::to_string(index);
+        additional_functions.push_back(function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U, 8U)}),
+                                       return_flow())}));
+    }
+    const auto installed = global_dfg->build_functions(additional_functions);
+    ASSERT_TRUE(installed) << installed.error().message;
+
+    std::uint64_t cancellation_checks{};
+    bool cancellation_callback_reentered_global_dfg{};
+    ClassRecoveryBuildPolicy policy;
+    policy.is_cancelled = [&] {
+        ++cancellation_checks;
+        if (cancellation_checks == 2U) {
+            GlobalDfgFunctionInventoryPageRequest request;
+            request.limit = 1U;
+            cancellation_callback_reentered_global_dfg =
+                static_cast<bool>(global_dfg->get_function_inventory_page(request));
+        }
+        return cancellation_checks == 2U;
+    };
+
+    const auto cancelled_build = semantic_service->build(*global_dfg, "inventory-metadata-cancel-v1", policy);
+    ASSERT_FALSE(cancelled_build);
+    EXPECT_EQ(cancelled_build.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_EQ(cancellation_checks, 2U)
+        << "The first callback runs before discovery; the second must fire after metadata row 256.";
+    EXPECT_TRUE(cancellation_callback_reentered_global_dfg)
+        << "The cancellation callback can issue a bounded inventory query after the page lock is released.";
+    const auto unchanged_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(unchanged_encoding) << unchanged_encoding.error().message;
+    EXPECT_EQ(*unchanged_encoding, *baseline_encoding)
+        << "Discarding a cancelled metadata prefix must leave the prior immutable generation byte-for-byte stable.";
+
+    const auto inventory_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& candidate) {
+            return candidate.name == "class_recovery.read_function_inventory" &&
+                   candidate.outcome == "error";
+        });
+    ASSERT_NE(inventory_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(inventory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.inventory.rows_scanned" &&
+               std::get_if<std::int64_t>(&field.value) != nullptr && std::get<std::int64_t>(field.value) == 256;
+    })) << "The inventory span should report the exact bounded metadata prefix scanned.";
+    EXPECT_TRUE(std::ranges::any_of(inventory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.error.stage" && std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "cancelled_during_function_inventory_scan";
+    })) << "The inventory span should identify the cancellation stage.";
+}
+
 /// Reloads both source graphs and semantic facts, then proves content anchors survive exact reconstruction only.
 /// The snapshot round trip creates new process-local graph revisions; a later body change deliberately reuses the
 /// same function address and local ID shape so the old content-qualified reference must stop resolving.

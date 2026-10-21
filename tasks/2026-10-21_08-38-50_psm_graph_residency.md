@@ -11,6 +11,7 @@ Continue implementing the active Program Semantic Model objective described in `
 - 2026-10-21 08:42-08:45 UTC - Replaced callback and indirect-call cross-stage graph-record pointers with function indexes and stable call-site, operation, and value IDs. Added fail-closed re-resolution checks and documented this as a prerequisite, not a claim of bounded body residency.
 - 2026-10-21 08:45-08:47 UTC - The compile-only wrapper failed because tests were disabled while its selected target expected the test target. Re-ran the focused Class Recovery wrapper with `--test`; both the callback relation and initial indirect-target overlay cases passed.
 - 2026-10-21 08:47-08:49 UTC - Tightened owner references from `FunctionWork*` to frozen dense indexes, rebuilt, re-ran both focused integration cases plus Mermaid validation, and reviewed the source and documentation diff.
+- 2026-10-21 08:52-08:54 UTC - After the checkpoint commit, ran the full Class Recovery VERIFY suite once; both the GoogleTest executable and complete Mermaid report validation passed.
 
 ## Implementation Details
 
@@ -35,11 +36,11 @@ Validation used the affected feature wrapper and the two integration cases that 
 - The same focused command was run again after replacing owner pointers with frozen dense indexes - passed CTest 2/2; total wrapper time was about 115 seconds, including dependent C++ module recompilation; CTest took 17.20 seconds. The selected GoogleTests and Mermaid validation passed.
 - `git diff --check` - passed after the final edits; Git emitted only its LF-to-CRLF working-copy notices.
 
-The full Class Recovery GoogleTest suite was not run for this representation-only change because the two affected end-to-end paths were selected directly; Mermaid validation still checked the complete generated report set. The full PSM/Global DFG project suite was intentionally not run.
+The full Class Recovery GoogleTest suite was subsequently run after the checkpoint commit. `class_recovery_tests` passed in 11.17 seconds and `class_recovery_mermaid_validation` passed in 17.10 seconds; CTest passed 2/2 in 28.42 seconds. The full wrapper took about 134 seconds because CMake regenerated and rebuilt the feature's C++ modules. The full PSM/Global DFG project suite was intentionally not run.
 
 ## Performance and Process Reflection
 
-Elapsed wall time was about 10 minutes 24 seconds (08:38:50-08:49:14 UTC). Estimated effort: 4 minutes ownership/API investigation, 2 minutes implementation and documentation, 4 minutes build/test wait, and 24 seconds final review/reporting. The compile-only wrapper ran once and failed in 5.5 seconds due to test-target selection. The focused wrapper ran twice and passed; incremental C++ module rebuild and report validation took about 126 seconds and 115 seconds respectively. `git diff --check` ran at least twice, with the final run passing. The main process cost was repeated module recompilation after refining the descriptor representation; making the dense function index available before callback validation avoided that second representation change. No agents, worktree conflicts, rebases, or duplicated edits were involved.
+Elapsed wall time through the post-commit full verification was about 15 minutes 50 seconds (08:38:50-08:54:40 UTC). Estimated effort: 4 minutes ownership/API investigation, 2 minutes implementation and documentation, 7 minutes build/test waits, and about 2 minutes 50 seconds final review/reporting. The compile-only wrapper ran once and failed in 5.5 seconds due to test-target selection. The focused wrapper ran twice and passed; incremental C++ module rebuild and report validation took about 126 seconds and 115 seconds respectively. The full Class Recovery wrapper then ran once and passed in about 134 seconds including the CMake regeneration and rebuild; CTest itself took 28.42 seconds. `git diff --check` ran at least twice, with the final run passing. The main process cost was repeated module recompilation after refining the descriptor representation; making the dense function index available before callback validation avoided that second representation change. No agents, worktree conflicts, rebases, or duplicated edits were involved.
 
 ## Final Outcome
 
