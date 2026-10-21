@@ -23,9 +23,17 @@ memory/call counts so clients can decide when to acquire a body through `get_loc
 entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
 handles at once. New consumers that can use scoped ownership should prefer `lease_local_graph`: its move-only handle
 enforces the configured concurrent lease count and releases its permit at scope exit. This count limits explicit lease
-holders only; compatibility `get_local_graph` handles bypass it, and the current repository still retains every
-installed graph body. The default explicit-lease limit is 128 and setting `GlobalDfgServiceOptions::maximum_active_graph_leases`
-to zero disables leases; this is not an eviction or total-memory bound. Each immutable graph also carries a digest-only source-body manifest captured before the builder
+holders only; compatibility `get_local_graph` handles bypass it. Installed-function metadata and call indexes remain
+available when a body is absent from the directory's approximate LRU cache. The default resident-body budget is
+512 MiB; setting `GlobalDfgServiceOptions::maximum_resident_graph_body_bytes` to zero disables service-owned body
+retention. A cache miss reads and checksum-validates the revision-qualified body record, rebuilds the immutable local
+graph, and verifies its function key, graph revision, and source-byte manifest before returning it. If the record is
+unavailable or invalid while the compatibility `source_inputs_` catalog still contains the exact revision, the
+service rebuilds from that retained input and emits a recovery warning. These budgets cover only graph bodies owned
+by the directory: active leases and compatibility shared handles pin their bodies, `get_function_inventory_snapshot`
+explicitly materializes all handles, and `source_inputs_` still retains every canonical input. PSM also still retains
+graph handles across whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
+also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
@@ -56,9 +64,14 @@ or by whole-program consumers.
   filesystem artifact capability for immutable per-function records, with bounded I/O, idempotent publication,
   conflict detection, and repository lifecycle spans. When `GlobalDfgServiceOptions::function_body_store` is set,
   graph publication persists the checksummed canonical input before exposing a revision and tracks its opaque locator;
-  portable reload writes/reuses the same records. The service still retains every installed graph and does not yet
-  reload an evicted graph on query. Old immutable records are deliberately not deleted by an individual service
-  instance because another service may share the repository; repository-wide garbage collection remains open.
+  portable reload writes/reuses the same records. The body directory now keeps body-free revision metadata and an
+  approximate byte-budgeted LRU of graph bodies, coalesces concurrent misses, and reconstructs evicted bodies from
+  checksummed records with revision/manifest verification. When the record cannot be read, the current retained-input
+  catalog is a compatibility recovery path. `maximum_resident_graph_body_bytes` defaults to 512 MiB and zero disables
+  service-owned body retention. This does not bound external shared handles, whole-inventory compatibility snapshots,
+  retained `source_inputs_`, or PSM's current per-function handles. Old immutable records are deliberately not deleted
+  by an individual service instance because another service may share the repository; repository-wide garbage
+  collection remains open.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.

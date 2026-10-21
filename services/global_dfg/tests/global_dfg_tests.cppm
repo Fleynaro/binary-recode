@@ -223,6 +223,234 @@ TEST(GlobalDfgServiceBodyStore, PersistsPublishedRevisionsAndReloadsCanonicalInp
     })) << "A durable-record failure must remain visible on the parent graph-publication span.";
 }
 
+/// Verifies a zero-byte body budget preserves complete inventory metadata and reconstructs the same graph revision
+/// for ordinary handles and explicit leases without retaining a service-owned strong body after each acquisition.
+TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNotLoadBodies) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-zero-body-cache-" + sequence);
+    auto store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    /// Creates a small immutable function whose operation ID is stable across body-store reconstruction.
+    /// @param entry Instruction and function entry offset used to distinguish this catalog row.
+    /// @return One-operation canonical input with a fixed COPY shape and register source.
+    const auto make_input = [](std::uint64_t entry) {
+        auto instruction = one_operation_instruction(
+            "zero_body_cache_fixture", "ram", entry,
+            operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U), {storage("register", 0x08U, 8U)}));
+        return function_input("zero_body_cache_fixture", "ram", entry, {std::move(instruction)});
+    };
+
+    const auto input = make_input(0x81920U);
+    const auto function = input.function.key;
+    std::uint64_t revision{};
+    GlobalDfgId operation_id{};
+    /// Counts body-reload spans to distinguish an external weak pin from a repository-owned cache entry.
+    /// @return Number of graph-body reconstruction spans captured so far in this test.
+    const auto body_reload_count = [&]() {
+        return std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.graph_body_reload";
+        });
+    };
+    {
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        revision = (*built)->graph_version;
+        ASSERT_FALSE((*built)->operations.empty());
+        operation_id = (*built)->operations.front().id;
+        const auto externally_pinned = service.get_local_graph(function, revision);
+        ASSERT_TRUE(externally_pinned) << (externally_pinned ? std::string{} : externally_pinned.error().message);
+        EXPECT_EQ((*externally_pinned)->operations.front().id, operation_id);
+        EXPECT_EQ(body_reload_count(), 0)
+            << "An active builder result should be reused without becoming service-owned cache residency.";
+    }
+
+    const auto reloads_before_inventory = body_reload_count();
+    GlobalDfgFunctionInventoryPageRequest page_request;
+    page_request.limit = 8U;
+    const auto inventory = service.get_function_inventory_page(page_request);
+    ASSERT_TRUE(inventory) << (inventory ? std::string{} : inventory.error().message);
+    ASSERT_EQ(inventory->functions.size(), 1U);
+    EXPECT_EQ(inventory->functions.front().graph_version, revision);
+    EXPECT_FALSE(inventory->next_cursor);
+    const auto reloads_after_inventory = body_reload_count();
+    EXPECT_EQ(reloads_after_inventory, reloads_before_inventory)
+        << "Paged inventories must use the body-free function manifest.";
+
+    /// Reacquires one body in a short scope so the next lookup proves the zero-budget cache did not keep it.
+    /// @param expected_operation Stable operation identity captured before releasing the published handle.
+    /// @return True when the revision and canonical operation identity were preserved.
+    const auto verify_reload = [&](GlobalDfgId expected_operation) {
+        const auto graph = service.get_local_graph(function, revision);
+        EXPECT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+        if (!graph || (*graph)->operations.empty())
+            return false;
+        EXPECT_EQ((*graph)->graph_version, revision);
+        EXPECT_EQ((*graph)->operations.front().id, expected_operation);
+        return (*graph)->operations.front().id == expected_operation;
+    };
+    const auto reloads_before_handles = body_reload_count();
+    const auto reads_before_handles = std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+    });
+    EXPECT_TRUE(verify_reload(operation_id));
+    EXPECT_TRUE(verify_reload(operation_id));
+    {
+        const auto lease = service.lease_local_graph(function, revision);
+        ASSERT_TRUE(lease) << (lease ? std::string{} : lease.error().message);
+        EXPECT_EQ((*lease)->graph_version, revision);
+        ASSERT_FALSE((*lease)->operations.empty());
+        EXPECT_EQ((*lease)->operations.front().id, operation_id);
+    }
+
+    const auto captured = spans.spans();
+    const auto reload_count = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.graph_body.cached" &&
+                          std::get_if<bool>(&field.value) && !*std::get_if<bool>(&field.value);
+               });
+    });
+    EXPECT_EQ(reload_count - reloads_before_handles, 3)
+        << "Each graph-handle or explicit-lease acquisition after release should reconstruct this zero-budget body.";
+    const auto read_count = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+    });
+    EXPECT_EQ(read_count - reads_before_handles, 3);
+    EXPECT_TRUE(std::ranges::all_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.graph_body.resident_bytes" &&
+                   std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 0;
+        });
+    })) << "A zero cache budget must report zero service-owned resident graph bytes.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
+/// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
+TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-lru-body-cache-" + sequence);
+    auto store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+
+    /// Creates same-shaped function bodies so the estimated cache charge can be calibrated before testing eviction.
+    /// @param entry Distinct function and operation address used to create one catalog row.
+    /// @return Canonical one-operation COPY input with equal vector and index shape across entries.
+    const auto make_input = [](std::uint64_t entry) {
+        auto instruction = one_operation_instruction(
+            "lru_body_cache_fixture", "ram", entry,
+            operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U), {storage("register", 0x08U, 8U)}));
+        return function_input("lru_body_cache_fixture", "ram", entry, {std::move(instruction)});
+    };
+
+    /// Reads a signed integer span attribute while avoiding assumptions about the attribute's variant position.
+    /// @param span Captured telemetry span containing a bounded cache counter.
+    /// @param key Exact stable attribute name to find.
+    /// @return Integer value when the requested counter is present and has the expected type.
+    const auto integer_attribute = [](const telemetry::CapturedSpanRecord& span,
+                                      std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find_if(span.attributes, [key](const telemetry::Field& field) {
+            return field.key == key;
+        });
+        if (found == span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+
+    const auto first_input = make_input(0x81a00U);
+    const auto second_input = make_input(0x81a20U);
+    std::vector<std::size_t> estimated_sizes;
+    {
+        GlobalDfgServiceOptions probe_options;
+        probe_options.function_body_store = store;
+        probe_options.maximum_resident_graph_body_bytes = 0U;
+        GlobalDataFlowService probe{probe_options};
+        for (const auto& input : {first_input, second_input}) {
+            const auto built = probe.build_function(input);
+            ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        }
+        for (const auto& span : spans.spans()) {
+            if (span.name != "global_dfg.service.build_function")
+                continue;
+            if (const auto estimated = integer_attribute(span, "recode.global_dfg.graph_body.estimated_bytes");
+                estimated && *estimated > 0)
+                estimated_sizes.push_back(static_cast<std::size_t>(*estimated));
+        }
+    }
+    ASSERT_EQ(estimated_sizes.size(), 2U);
+    ASSERT_GT(estimated_sizes.front(), 0U);
+    ASSERT_GT(estimated_sizes[0] + estimated_sizes[1], 1U);
+    const auto body_budget = estimated_sizes[0] + estimated_sizes[1] - 1U;
+
+    GlobalDfgServiceOptions options;
+    options.function_body_store = store;
+    options.maximum_resident_graph_body_bytes = body_budget;
+    GlobalDataFlowService service{options};
+    std::uint64_t first_revision{};
+    std::uint64_t second_revision{};
+    {
+        const auto first = service.build_function(first_input);
+        ASSERT_TRUE(first) << (first ? std::string{} : first.error().message);
+        first_revision = (*first)->graph_version;
+    }
+    {
+        const auto second = service.build_function(second_input);
+        ASSERT_TRUE(second) << (second ? std::string{} : second.error().message);
+        second_revision = (*second)->graph_version;
+    }
+    ASSERT_GT(second_revision, first_revision);
+
+    /// Finds the bounded service's publication span by both graph revision and configured byte limit.
+    /// @param revision Graph revision emitted by the bounded service's build_function call.
+    /// @return Captured publication span or no value when telemetry omitted the expected operation.
+    const auto build_span_for = [&](std::uint64_t revision)
+        -> std::optional<telemetry::CapturedSpanRecord> {
+        for (const auto& span : spans.spans()) {
+            if (span.name == "global_dfg.service.build_function" &&
+                integer_attribute(span, "recode.global_dfg.graph_version") ==
+                    std::optional<std::int64_t>{static_cast<std::int64_t>(revision)} &&
+                integer_attribute(span, "recode.global_dfg.graph_body.maximum_bytes") ==
+                    std::optional<std::int64_t>{static_cast<std::int64_t>(body_budget)})
+                return span;
+        }
+        return std::nullopt;
+    };
+    const auto second_publication = build_span_for(second_revision);
+    ASSERT_TRUE(second_publication);
+    const auto evicted_count = integer_attribute(*second_publication,
+                                                  "recode.global_dfg.graph_body.evicted_count");
+    ASSERT_TRUE(evicted_count);
+    EXPECT_GE(*evicted_count, 1)
+        << "Admitting a second body into a one-body budget should evict the older unpinned LRU body.";
+
+    const auto first = service.get_local_graph(first_input.function.key, first_revision);
+    ASSERT_TRUE(first) << (first ? std::string{} : first.error().message);
+    EXPECT_EQ((*first)->graph_version, first_revision);
+    EXPECT_FALSE((*first)->operations.empty());
+    EXPECT_EQ((*first)->operations.front().instruction_address.offset, first_input.function.key.entry.offset);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.reload_function_body" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.body_record_loaded" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "The evicted function must be reconstructed from its persisted canonical body record.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Captures exact decoded source bytes as digest-only provenance and reports incomplete byte coverage truthfully.
 /// The two complete bodies share function-relative coordinates but use different process bases; the incomplete body
 /// proves a partial encoding cannot be promoted to a complete source-content identity.

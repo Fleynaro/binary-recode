@@ -302,8 +302,7 @@ struct GlobalDfgServiceOptions final {
     std::optional<recode::core::AbiCallingConventionProfile> default_calling_convention_profile;
     /// Optional independent storage for canonical function inputs retained as a reload source for each graph revision.
     /// When supplied, publication persists the input before exposing the graph and keeps only its opaque locator in
-    /// the body-record directory. The current compatibility graph catalog still retains graph bodies; eviction is a
-    /// separate residency step.
+    /// the body-record directory. The graph-body directory can rebuild an evicted body from this record.
     std::shared_ptr<IGlobalDfgFunctionBodyStore> function_body_store;
     /// Maximum concurrent holders of explicit lease_local_graph handles; compatibility shared pointers are not counted.
     /// Zero disables explicit graph-body leases without affecting get_local_graph.
@@ -316,6 +315,12 @@ struct GlobalDfgServiceOptions final {
     std::size_t maximum_slice_cursor_sessions{16U};
     /// Approximate aggregate bytes retained by resumable slice worklists; zero disables worklist cursors.
     std::size_t maximum_slice_cursor_bytes{32U * 1024U * 1024U};
+    /// Approximate byte budget for graph bodies retained by the Global DFG directory.
+    /// Bodies larger than this budget, or bodies that cannot fit after unpinned LRU eviction, remain transient and
+    /// are reconstructed from the immutable body store (or compatibility source-input catalog) on next access.
+    /// Zero disables resident graph-body caching; explicit graph leases and compatibility shared handles may pin a
+    /// body beyond this service-owned cache budget for their lifetime.
+    std::size_t maximum_resident_graph_body_bytes{512U * 1024U * 1024U};
 };
 
 /// Distinguishes canonical values from analysis-created SSA and effect values.

@@ -1918,6 +1918,594 @@ private:
     bool acquired_{};
 };
 
+/// Keeps the complete function catalog independent from a byte-bounded set of resident immutable graph bodies.
+/// The service graph-state lock protects catalog mutations; this directory's mutex protects body residency and its
+/// LRU. Every iterator owns the graph handle it exposes, so an eviction can never invalidate an active query row.
+class GlobalDfgFunctionGraphDirectory final {
+public:
+    /// Identifies a published graph revision and the bounded facts needed by body-free inventory pages.
+    struct Metadata final {
+        /// Function identity whose canonical string key is stored in the directory.
+        FunctionKey function;
+        /// Immutable graph revision expected from any body reload.
+        std::uint64_t graph_version{};
+        /// Operation count copied from the graph at publication for metadata-only inventory pages.
+        std::size_t operation_count{};
+        /// SSA value count copied from the graph at publication for metadata-only inventory pages.
+        std::size_t value_count{};
+        /// Memory access count copied from the graph at publication for metadata-only inventory pages.
+        std::size_t memory_access_count{};
+        /// Call boundary count copied from the graph at publication for metadata-only inventory pages.
+        std::size_t call_count{};
+        /// Digest-only source-byte evidence used to reject a body record from a different source revision.
+        GlobalDfgSourceBodyManifest source_body_manifest;
+    };
+
+    /// Returns bounded metadata for one directory page without acquiring any graph body.
+    struct MetadataPage final {
+        /// Ordered key/metadata rows beginning after the requested cursor.
+        std::vector<std::pair<std::string, Metadata>> entries;
+        /// True when at least one additional catalog row follows this page.
+        bool has_more{};
+    };
+
+    /// Reports approximate service-owned graph residency for bounded telemetry and tests.
+    struct CacheStats final {
+        /// Number of graph bodies held strongly by the directory cache.
+        std::size_t resident_graph_count{};
+        /// Approximate bytes charged to resident graph bodies.
+        std::size_t resident_bytes{};
+        /// Maximum configured byte charge for directory-owned graph bodies.
+        std::size_t maximum_bytes{};
+        /// Approximate size of the body affected by the most recent insert or reload admission.
+        std::size_t affected_body_bytes{};
+        /// Number of bodies evicted to admit the most recent body.
+        std::size_t evicted_graph_count{};
+        /// Approximate bytes evicted to admit the most recent body.
+        std::size_t evicted_bytes{};
+        /// True when the most recently affected body is retained by the directory cache.
+        bool affected_body_cached{};
+    };
+
+    /// Immutable handle returned by each graph acquisition.
+    using GraphHandle = std::shared_ptr<const GlobalDfgLocalGraph>;
+    /// Rebuilds one body after a cache miss using revision-checked canonical source input.
+    using Loader = std::function<Result<GraphHandle>(std::string_view, const Metadata&)>;
+
+private:
+    /// Catalog entry keeps revision metadata even when its derived graph body has been evicted.
+    struct Entry final {
+        /// Body-free graph identity and inventory counts.
+        Metadata metadata;
+        /// The sole service-owned strong graph handle when this body is resident.
+        GraphHandle resident;
+        /// Observes bodies still pinned by a builder result or compatibility/lease handle without owning their bytes.
+        std::weak_ptr<const GlobalDfgLocalGraph> externally_pinned;
+        /// Approximate resident memory charge retained with the body.
+        std::size_t estimated_bytes{};
+    };
+
+    /// Ordered catalog type gives deterministic iteration and stable cursor ordering.
+    using EntryMap = std::map<std::string, Entry, std::less<>>;
+
+public:
+    /// Forward iterator whose exposed pair pins exactly the current graph body.
+    class const_iterator final {
+    public:
+        /// Declares this as a standard forward iterator over key/graph rows.
+        using iterator_category = std::forward_iterator_tag;
+        /// Declares the distance type required by standard iterator algorithms.
+        using difference_type = std::ptrdiff_t;
+        /// Declares the owned key/immutable graph pair exposed by dereference.
+        using value_type = std::pair<std::string, GraphHandle>;
+        /// Dereference returns a stable reference to the iterator-owned pair.
+        using reference = const value_type&;
+        /// Arrow access returns a pointer to the iterator-owned pair.
+        using pointer = const value_type*;
+
+        /// Creates an end iterator associated with no directory.
+        const_iterator() = default;
+
+        /// Returns the current key/graph pair while its shared handle pins the body.
+        /// @return Iterator-owned pair; dereferencing end is invalid like a standard iterator.
+        [[nodiscard]] reference operator*() const { return value_; }
+
+        /// Returns the current key/graph pair by pointer while pinning the body in this iterator.
+        /// @return Non-owning pointer valid until this iterator advances or is destroyed.
+        [[nodiscard]] pointer operator->() const { return &value_; }
+
+        /// Advances to the next body that can be acquired, skipping catalog rows whose backing source is unavailable.
+        /// @return This iterator after advancing, or the directory end iterator.
+        const_iterator& operator++() {
+            if (owner_)
+                owner_->advance(*this);
+            return *this;
+        }
+
+        /// Advances a copy and returns the prior pinned graph row.
+        /// @return Iterator value before advancing.
+        const_iterator operator++(int) {
+            auto previous = *this;
+            ++(*this);
+            return previous;
+        }
+
+        /// Compares directory ownership and ordered catalog position.
+        /// @param left First iterator.
+        /// @param right Second iterator.
+        /// @return True when both refer to the same directory position.
+        friend bool operator==(const const_iterator& left, const const_iterator& right) {
+            if (left.owner_ != right.owner_)
+                return false;
+            if (!left.owner_)
+                return true;
+            return left.position_ == right.position_;
+        }
+
+    private:
+        /// Constructs a pinned iterator for one already acquired graph body.
+        /// @param owner Directory owning the ordered entry.
+        /// @param position Stable catalog iterator protected by the service graph-state lock.
+        /// @param graph Immutable graph acquired for this row.
+        const_iterator(const GlobalDfgFunctionGraphDirectory* owner, EntryMap::const_iterator position,
+                       GraphHandle graph)
+            : owner_(owner), position_(position), graph_(std::move(graph)) {
+            if (owner_ && position_ != owner_->entries_.cend())
+                value_ = {position_->first, graph_};
+        }
+
+        /// Directory whose map position and resident cache own the current row.
+        const GlobalDfgFunctionGraphDirectory* owner_{};
+        /// Ordered row position valid while the service's shared graph-state lock is held.
+        EntryMap::const_iterator position_;
+        /// Owning handle preventing concurrent LRU activity from invalidating the current body.
+        GraphHandle graph_;
+        /// Pair returned by iterator dereference; refreshed only when the iterator advances.
+        value_type value_;
+
+        friend class GlobalDfgFunctionGraphDirectory;
+    };
+
+    /// Installs the body loader and approximate memory budget before any graph is published.
+    /// @param loader Revision-checking service callback used after a body cache miss.
+    /// @param maximum_bytes Approximate service-owned graph residency limit; zero disables caching.
+    void configure(Loader loader, std::size_t maximum_bytes) {
+        std::lock_guard lock{cache_mutex_};
+        loader_ = std::move(loader);
+        maximum_bytes_ = maximum_bytes;
+    }
+
+    /// Finds a function identity and loads its graph body into a pinned iterator on demand.
+    /// @param key Canonical function identity string.
+    /// @return Pinned graph iterator, or end when no catalog row or reloadable body exists.
+    [[nodiscard]] const_iterator find(std::string_view key) const {
+        const auto position = entries_.find(key);
+        if (position == entries_.cend())
+            return end();
+        const auto graph = acquire(position->first, position->second.metadata);
+        if (!graph)
+            return end();
+        return const_iterator{this, position, *graph};
+    }
+
+    /// Returns the first reloadable catalog body in deterministic key order.
+    /// @return Pinned first graph iterator, or end when the catalog is empty or unavailable.
+    [[nodiscard]] const_iterator begin() const {
+        auto position = entries_.cbegin();
+        while (position != entries_.cend()) {
+            const auto graph = acquire(position->first, position->second.metadata);
+            if (graph)
+                return const_iterator{this, position, *graph};
+            ++position;
+        }
+        return end();
+    }
+
+    /// Returns the catalog sentinel used by standard iterator loops.
+    /// @return End iterator associated with this directory.
+    [[nodiscard]] const_iterator end() const { return const_iterator{this, entries_.cend(), {}}; }
+
+    /// Checks catalog membership without loading a graph body.
+    /// @param key Canonical function identity string.
+    /// @return True when body-free metadata for the function remains installed.
+    [[nodiscard]] bool contains(std::string_view key) const { return entries_.contains(key); }
+
+    /// Returns the number of installed function metadata rows without loading graph bodies.
+    /// @return Complete catalog size, including evicted graph bodies.
+    [[nodiscard]] std::size_t size() const { return entries_.size(); }
+
+    /// Checks whether any function metadata is installed.
+    /// @return True only when the catalog contains no function rows.
+    [[nodiscard]] bool empty() const { return entries_.empty(); }
+
+    /// Returns a pinned graph body for the requested key or throws the standard missing-key exception.
+    /// @param key Canonical function identity string.
+    /// @return Owning immutable graph body.
+    /// @throws std::out_of_range when no body can be acquired for the key.
+    [[nodiscard]] GraphHandle at(std::string_view key) const {
+        const auto found = find(key);
+        if (found == end())
+            throw std::out_of_range{"Global DFG graph directory key is unavailable"};
+        return found->second;
+    }
+
+    /// Publishes or replaces metadata and optionally retains the body within the configured byte budget.
+    /// @param key Canonical function identity string.
+    /// @param graph Newly published immutable function graph.
+    /// @return Updated body-cache residency and budget counters.
+    CacheStats insert_or_assign(std::string key, GraphHandle graph) {
+        const auto metadata = metadata_from_graph(*graph);
+        const auto estimated_bytes = estimate_graph_bytes(*graph);
+        std::lock_guard lock{cache_mutex_};
+        auto& entry = entries_[key];
+        remove_resident_locked(key, entry);
+        entry.metadata = metadata;
+        // Keep a non-owning path to the just-published body: when the caller already pins an oversize graph, query
+        // lookups can reuse it instead of rebuilding the same graph while respecting the service-owned byte budget.
+        entry.externally_pinned = graph;
+        entry.resident.reset();
+        entry.estimated_bytes = 0U;
+        std::size_t evicted_count{};
+        std::size_t evicted_bytes{};
+        const bool retained = can_cache_locked(estimated_bytes, key, &evicted_count, &evicted_bytes);
+        if (retained)
+            retain_locked(key, entry, std::move(graph), estimated_bytes);
+        return stats_locked(estimated_bytes, evicted_count, evicted_bytes, retained);
+    }
+
+    /// Removes one function identity and its service-owned resident body.
+    /// @param key Canonical function identity string.
+    /// @return Number of catalog rows removed, either zero or one.
+    std::size_t erase(std::string_view key) {
+        std::lock_guard lock{cache_mutex_};
+        const auto found = entries_.find(key);
+        if (found == entries_.end())
+            return 0U;
+        remove_resident_locked(found->first, found->second);
+        entries_.erase(found);
+        return 1U;
+    }
+
+    /// Replaces one service's staged catalog while retaining each directory's own loader and configured budget.
+    /// @param other Staged directory whose entries and resident cache are exchanged with this directory.
+    void swap(GlobalDfgFunctionGraphDirectory& other) {
+        if (this == &other)
+            return;
+        std::scoped_lock lock{cache_mutex_, other.cache_mutex_};
+        entries_.swap(other.entries_);
+        lru_.swap(other.lru_);
+        lru_positions_.swap(other.lru_positions_);
+        std::swap(resident_bytes_, other.resident_bytes_);
+    }
+
+    /// Returns up to a requested number of ordered function records after a cursor without touching graph bodies.
+    /// @param after_key Exclusive cursor key; empty starts at the catalog beginning.
+    /// @param limit Maximum number of metadata rows to return.
+    /// @return Ordered metadata rows plus an indication that another page exists.
+    [[nodiscard]] MetadataPage metadata_after(std::string_view after_key, std::size_t limit) const {
+        MetadataPage page;
+        auto position = after_key.empty() ? entries_.cbegin() : entries_.upper_bound(after_key);
+        page.entries.reserve(limit);
+        while (position != entries_.cend() && page.entries.size() < limit) {
+            page.entries.emplace_back(position->first, position->second.metadata);
+            ++position;
+        }
+        page.has_more = position != entries_.cend();
+        return page;
+    }
+
+    /// Visits ordered body-free catalog rows while the owning service holds its graph-state lock.
+    /// @param visitor Callback receiving each canonical key and immutable graph metadata.
+    /// @pre The service graph-state lock must prevent catalog insertion, replacement, or erasure for the visit.
+    template <typename Visitor>
+    void for_each_metadata(Visitor&& visitor) const {
+        for (const auto& [key, entry] : entries_)
+            std::invoke(visitor, std::string_view{key}, std::as_const(entry.metadata));
+    }
+
+    /// Returns the current cache counts under its own synchronization boundary.
+    /// @return Approximate number of resident graph bodies, charged bytes, and configured maximum.
+    [[nodiscard]] CacheStats cache_stats() const {
+        std::lock_guard lock{cache_mutex_};
+        return stats_locked();
+    }
+
+private:
+    /// Copies graph identity, revision, source manifest, and counts into a body-free catalog record.
+    /// @param graph Immutable graph being published.
+    /// @return Metadata safe to retain after the graph body is evicted.
+    [[nodiscard]] static Metadata metadata_from_graph(const GlobalDfgLocalGraph& graph) {
+        return Metadata{graph.function, graph.graph_version, graph.operations.size(), graph.values.size(),
+                        graph.memory_accesses.size(), graph.call_boundaries.size(), graph.source_body_manifest};
+    }
+
+    /// Estimates major vector and index allocations without scanning nested graph facts on every access.
+    /// This charge is intentionally approximate; active leases and external shared handles are observable pins.
+    /// @param graph Immutable graph whose top-level allocations are being charged.
+    /// @return Saturating byte estimate used only for service-owned cache admission and eviction.
+    [[nodiscard]] static std::size_t estimate_graph_bytes(const GlobalDfgLocalGraph& graph) {
+        std::size_t bytes = sizeof(GlobalDfgLocalGraph);
+        const auto add = [&bytes](std::size_t amount) {
+            if (amount > std::numeric_limits<std::size_t>::max() - bytes)
+                bytes = std::numeric_limits<std::size_t>::max();
+            else
+                bytes += amount;
+        };
+        const auto add_vector = [&add](const auto& rows) {
+            using Row = typename std::remove_reference_t<decltype(rows)>::value_type;
+            const auto capacity = rows.capacity();
+            if (capacity > std::numeric_limits<std::size_t>::max() / sizeof(Row))
+                add(std::numeric_limits<std::size_t>::max());
+            else
+                add(capacity * sizeof(Row));
+        };
+        const auto add_index = [&add](const auto& index) {
+            using Row = typename std::remove_reference_t<decltype(index)>::value_type;
+            constexpr auto row_charge = sizeof(Row) + 32U;
+            const auto size = index.size();
+            if (size > std::numeric_limits<std::size_t>::max() / row_charge)
+                add(std::numeric_limits<std::size_t>::max());
+            else
+                add(size * row_charge);
+            if constexpr (requires { index.bucket_count(); }) {
+                const auto buckets = index.bucket_count();
+                if (buckets > std::numeric_limits<std::size_t>::max() / sizeof(void*))
+                    add(std::numeric_limits<std::size_t>::max());
+                else
+                    add(buckets * sizeof(void*));
+            }
+        };
+        add_vector(graph.blocks);
+        add_vector(graph.cfg_edges);
+        add_vector(graph.operations);
+        add_vector(graph.values);
+        add_vector(graph.memory_accesses);
+        add_vector(graph.call_boundaries);
+        add_vector(graph.local_input_reads);
+        add_vector(graph.input_summaries);
+        add_index(graph.operation_guards);
+        add_index(graph.operation_blocks);
+        add_index(graph.operation_index);
+        add_index(graph.operation_ordinals);
+        add_index(graph.value_index);
+        add_index(graph.memory_access_index);
+        add_index(graph.load_operations_by_output_storage);
+        add_index(graph.immediate_dominators);
+        add_index(graph.dominance_frontiers);
+        add_index(graph.immediate_post_dominators);
+        add_index(graph.control_dependencies);
+        add_index(graph.call_site_index);
+        return bytes;
+    }
+
+    /// Acquires one body, coalescing concurrent misses and caching only bodies that fit after unpinned eviction.
+    /// @param key Canonical function identity string.
+    /// @param metadata Immutable expected revision and reconstruction facts.
+    /// @return Owning graph handle or the revision-specific loader error.
+    [[nodiscard]] Result<GraphHandle> acquire(std::string_view key, const Metadata& metadata) const {
+        const std::string owned_key{key};
+        std::shared_future<Result<GraphHandle>> shared_load;
+        std::shared_ptr<std::promise<Result<GraphHandle>>> producer;
+        {
+            std::lock_guard lock{cache_mutex_};
+            const auto entry = entries_.find(owned_key);
+            if (entry == entries_.end() || entry->second.metadata.graph_version != metadata.graph_version)
+                return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                                   "Global DFG body revision changed during acquisition"));
+            if (entry->second.resident) {
+                touch_locked(owned_key);
+                return entry->second.resident;
+            }
+            if (auto externally_pinned = entry->second.externally_pinned.lock())
+                return externally_pinned;
+            if (const auto pending = in_flight_.find(owned_key); pending != in_flight_.end()) {
+                shared_load = pending->second;
+            } else {
+                producer = std::make_shared<std::promise<Result<GraphHandle>>>();
+                shared_load = producer->get_future().share();
+                in_flight_.emplace(owned_key, shared_load);
+            }
+        }
+        if (!producer) {
+            const auto& result = shared_load.get();
+            if (!result)
+                return std::unexpected(result.error());
+            return *result;
+        }
+
+        telemetry::Span span{"global_dfg.service.graph_body_reload", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(metadata.graph_version));
+        Result<GraphHandle> loaded = std::unexpected(Error::make(
+            DiagnosticCode::resource_unavailable, "Global DFG graph body could not be reloaded"));
+        try {
+            loaded = loader_(owned_key, metadata);
+        } catch (const std::exception&) {
+            loaded = std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable, "Global DFG graph body reload raised an exception"));
+        }
+
+        std::size_t evicted_count{};
+        std::size_t evicted_bytes{};
+        bool retained{};
+        if (loaded) {
+            const auto estimate = estimate_graph_bytes(**loaded);
+            {
+                std::lock_guard lock{cache_mutex_};
+                const auto entry = entries_.find(owned_key);
+                if (entry != entries_.end() && entry->second.metadata.graph_version == metadata.graph_version &&
+                    !entry->second.resident) {
+                    entry->second.externally_pinned = *loaded;
+                    if (can_cache_locked(estimate, owned_key, &evicted_count, &evicted_bytes)) {
+                        retain_locked(owned_key, entry->second, *loaded, estimate);
+                        retained = true;
+                    }
+                }
+                in_flight_.erase(owned_key);
+            }
+            span.attribute("recode.global_dfg.graph_body.estimated_bytes", bounded_count(estimate));
+            span.attribute("recode.global_dfg.graph_body.cached", retained);
+            span.attribute("recode.global_dfg.graph_body.evicted_count", bounded_count(evicted_count));
+            span.attribute("recode.global_dfg.graph_body.evicted_bytes", bounded_count(evicted_bytes));
+            span.attribute("recode.global_dfg.graph_body.resident_bytes", bounded_count(cache_stats().resident_bytes));
+            span.attribute("recode.global_dfg.graph_body.maximum_bytes", bounded_count(maximum_bytes_));
+            span.result(retained ? "cached" : "transient");
+            if (evicted_count != 0U)
+                telemetry::log(telemetry::Severity::info, "global_dfg", "Evicted unpinned function graph bodies",
+                               std::array{telemetry::Field{"recode.global_dfg.graph_body.evicted_count",
+                                                           bounded_count(evicted_count)},
+                                          telemetry::Field{"recode.global_dfg.graph_body.evicted_bytes",
+                                                           bounded_count(evicted_bytes)},
+                                          telemetry::Field{"recode.global_dfg.graph_body.resident_bytes",
+                                                           bounded_count(cache_stats().resident_bytes)}});
+            producer->set_value(loaded);
+            return *loaded;
+        }
+
+        {
+            std::lock_guard lock{cache_mutex_};
+            in_flight_.erase(owned_key);
+        }
+        span.fail(loaded.error(), "body_reload");
+        telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "graph_body_reload", loaded.error());
+        producer->set_value(std::unexpected(loaded.error()));
+        return std::unexpected(loaded.error());
+    }
+
+    /// Advances an iterator to the next graph body that can be reconstructed and pinned.
+    /// @param iterator Iterator state being advanced in the ordered catalog.
+    void advance(const_iterator& iterator) const {
+        if (iterator.position_ == entries_.cend())
+            return;
+        ++iterator.position_;
+        iterator.graph_.reset();
+        iterator.value_.second.reset();
+        iterator.value_.first.clear();
+        while (iterator.position_ != entries_.cend()) {
+            const auto graph = acquire(iterator.position_->first, iterator.position_->second.metadata);
+            if (graph) {
+                iterator.graph_ = *graph;
+                iterator.value_ = {iterator.position_->first, iterator.graph_};
+                return;
+            }
+            ++iterator.position_;
+        }
+        iterator.value_ = {};
+    }
+
+    /// Marks one resident key as most recently used while the cache mutex is held.
+    /// @param key Catalog identity whose LRU position is refreshed.
+    void touch_locked(const std::string& key) const {
+        const auto position = lru_positions_.find(key);
+        if (position == lru_positions_.end())
+            return;
+        lru_.erase(position->second);
+        lru_.push_front(key);
+        position->second = lru_.begin();
+    }
+
+    /// Drops one resident body and subtracts its approximate charge while the cache mutex is held.
+    /// @param key Function identity whose body is being removed from the resident set.
+    /// @param entry Mutable catalog entry whose body and charge are reset.
+    void remove_resident_locked(const std::string& key, Entry& entry) const {
+        if (!entry.resident)
+            return;
+        if (resident_bytes_ >= entry.estimated_bytes)
+            resident_bytes_ -= entry.estimated_bytes;
+        else
+            resident_bytes_ = 0U;
+        entry.resident.reset();
+        entry.estimated_bytes = 0U;
+        if (const auto position = lru_positions_.find(key); position != lru_positions_.end()) {
+            lru_.erase(position->second);
+            lru_positions_.erase(position);
+        }
+    }
+
+    /// Evicts unpinned least-recently-used bodies until an incoming body fits or all remaining bodies are pinned.
+    /// @param incoming_bytes Approximate charge of the body being admitted.
+    /// @param incoming_key Identity being admitted, protected from eviction during this trim.
+    /// @param evicted_count Optional counter receiving the number of evictions.
+    /// @param evicted_bytes Optional counter receiving the sum of approximate evicted charges.
+    /// @return True when the incoming body fits the configured cache after eligible evictions.
+    bool can_cache_locked(std::size_t incoming_bytes, const std::string& incoming_key,
+                          std::size_t* evicted_count = nullptr, std::size_t* evicted_bytes = nullptr) const {
+        if (maximum_bytes_ == 0U || incoming_bytes > maximum_bytes_)
+            return false;
+        while (resident_bytes_ > maximum_bytes_ - incoming_bytes) {
+            bool evicted = false;
+            for (auto position = lru_.rbegin(); position != lru_.rend(); ++position) {
+                if (*position == incoming_key)
+                    continue;
+                const auto entry = entries_.find(*position);
+                if (entry == entries_.end() || !entry->second.resident ||
+                    entry->second.resident.use_count() != 1L)
+                    continue;
+                const auto key = *position;
+                const auto charge = entry->second.estimated_bytes;
+                remove_resident_locked(key, entry->second);
+                if (evicted_count)
+                    ++(*evicted_count);
+                if (evicted_bytes && charge <= std::numeric_limits<std::size_t>::max() - *evicted_bytes)
+                    *evicted_bytes += charge;
+                evicted = true;
+                break;
+            }
+            if (!evicted)
+                return false;
+        }
+        return true;
+    }
+
+    /// Adds a body to the cache and updates its LRU and approximate byte accounting.
+    /// @param key Function identity whose body is being retained.
+    /// @param entry Catalog metadata row receiving the resident body.
+    /// @param graph Immutable graph body admitted into the cache.
+    /// @param estimated_bytes Approximate charge previously computed for this body.
+    void retain_locked(const std::string& key, Entry& entry, GraphHandle graph, std::size_t estimated_bytes) const {
+        entry.resident = std::move(graph);
+        entry.estimated_bytes = estimated_bytes;
+        resident_bytes_ += estimated_bytes;
+        lru_.push_front(key);
+        lru_positions_.insert_or_assign(key, lru_.begin());
+    }
+
+    /// Clamps size telemetry to the signed integer type required by the shared OpenTelemetry API.
+    /// @param value Exact in-process size counter.
+    /// @return Nonnegative signed value suitable for bounded span attributes.
+    [[nodiscard]] static std::int64_t bounded_count(std::size_t value) {
+        const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+        return static_cast<std::int64_t>(std::min(value, maximum));
+    }
+
+    /// Creates one synchronized snapshot of resident-body cache counters.
+    /// @return Current directory residency and configured byte limit.
+    [[nodiscard]] CacheStats stats_locked(std::size_t affected_body_bytes = 0U,
+                                          std::size_t evicted_graph_count = 0U,
+                                          std::size_t evicted_bytes = 0U,
+                                          bool affected_body_cached = false) const {
+        return CacheStats{lru_.size(), resident_bytes_, maximum_bytes_, affected_body_bytes, evicted_graph_count,
+                          evicted_bytes, affected_body_cached};
+    }
+
+    /// Ordered installed-function catalog; structurally mutated only while the service graph-state lock is exclusive.
+    mutable EntryMap entries_;
+    /// Rebuild callback bound to the owning service but never exchanged during portable snapshot publication.
+    Loader loader_;
+    /// Mutex for resident handles, LRU state, and in-flight body loads.
+    mutable std::mutex cache_mutex_;
+    /// Most-recently-used function identities appear first.
+    mutable std::list<std::string> lru_;
+    /// Direct links make cache hits and LRU updates independent of catalog size.
+    mutable std::unordered_map<std::string, std::list<std::string>::iterator> lru_positions_;
+    /// Shared reload futures coalesce concurrent misses for one function revision.
+    mutable std::unordered_map<std::string, std::shared_future<Result<GraphHandle>>> in_flight_;
+    /// Approximate aggregate memory held by service-owned resident bodies.
+    mutable std::size_t resident_bytes_{};
+    /// Configured approximate byte budget for service-owned resident bodies.
+    std::size_t maximum_bytes_{};
+};
+
 /// Provides isolated local graphs, versioned call links, and bounded global query operations.
 class GlobalDataFlowService final : public IGlobalDataFlowService {
 public:
@@ -1930,7 +2518,15 @@ public:
           maximum_value_flow_cursor_bytes_(options_.maximum_value_flow_cursor_bytes),
           maximum_slice_cursor_sessions_(options_.maximum_slice_cursor_sessions),
           maximum_slice_cursor_bytes_(options_.maximum_slice_cursor_bytes),
-          cursor_service_identity_(next_service_cursor_identity()) {}
+          cursor_service_identity_(next_service_cursor_identity()) {
+        // The directory callback is bound only after all constructor-owned catalogs are initialized. Body misses
+        // occur while the service's shared graph-state lock protects these revision and source-input records.
+        functions_.configure(
+            [this](std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+                return load_function_graph_body_locked(key, metadata);
+            },
+            options_.maximum_resident_graph_body_bytes);
+    }
 
     /// Builds and publishes one immutable local graph from the supplied Low P-code snapshot.
     /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
@@ -2043,6 +2639,8 @@ public:
             }
         }
         std::size_t invalidated_target_set_count = 0U;
+        GlobalDfgFunctionGraphDirectory::CacheStats body_cache_stats;
+        const std::array<GlobalDfgFunctionGraphDirectory::GraphHandle, 1U> primary_published_graph{graph};
         {
             std::unique_lock lock{mutex_};
             // A stable call-site ID can survive a body rebuild even when its CALL target or effect changed. Target
@@ -2051,24 +2649,50 @@ public:
             invalidate_replaced_analysis_targets_locked(function_key(graph->function));
             replace_returnability_summary_locked(previous_fact, replacement_fact);
             publish_body_record_locator_locked(function_key(graph->function), body_records_to_publish);
-            functions_.insert_or_assign(function_key(graph->function), graph);
-            source_inputs_.insert_or_assign(function_key(graph->function), revision_input);
+            body_cache_stats = functions_.insert_or_assign(function_key(graph->function), graph);
+            // The revision input is no longer needed after the immutable record and graph have been published; moving
+            // it avoids keeping a third Low P-code copy beside the caller's snapshot and the graph body.
+            source_inputs_.insert_or_assign(function_key(graph->function), std::move(revision_input));
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
                 publish_body_record_locator_locked(dependent_key, body_records_to_publish);
-                functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
+                body_cache_stats = functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
                 source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
             }
             discard_orphaned_target_sets_locked();
-            rebuild_reverse_callers_locked();
+            rebuild_reverse_callers_locked(std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{
+                                                primary_published_graph},
+                                            std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{
+                                                revised_dependent_graphs});
             ++target_snapshot_version_;
         }
         span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
         span.attribute("recode.global_dfg.body_record_count",
                        static_cast<std::int64_t>(body_records_to_publish.size()));
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
+        span.attribute("recode.global_dfg.graph_body.estimated_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache_stats.affected_body_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.cached", body_cache_stats.affected_body_cached);
+        span.attribute("recode.global_dfg.graph_body.resident_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache_stats.resident_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.maximum_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache_stats.maximum_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.evicted_count",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache_stats.evicted_graph_count,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.evicted_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache_stats.evicted_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         span.attribute("recode.global_dfg.function_operation_count",
                        static_cast<std::int64_t>(graph->operations.size()));
         span.attribute("recode.global_dfg.function_call_count",
@@ -2284,7 +2908,9 @@ public:
             }
             rebuild_no_return_summary_index_locked();
             discard_orphaned_target_sets_locked();
-            rebuild_reverse_callers_locked();
+            rebuild_reverse_callers_locked(
+                std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{staged_graphs},
+                std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{revised_dependent_graphs});
             ++target_snapshot_version_;
         }
         span.attribute("recode.global_dfg.batch_graph_count", static_cast<std::int64_t>(staged_graphs.size()));
@@ -2415,7 +3041,8 @@ public:
                 source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
             }
             discard_orphaned_target_sets_locked();
-            rebuild_reverse_callers_locked();
+            rebuild_reverse_callers_locked(
+                {}, std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{revised_dependent_graphs});
             ++target_snapshot_version_;
         }
         span.attribute("recode.global_dfg.body_record_persisted", options_.function_body_store != nullptr);
@@ -2453,6 +3080,17 @@ public:
             return std::unexpected(std::move(error));
         }
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
+        const auto body_cache = functions_.cache_stats();
+        span.attribute("recode.global_dfg.graph_body.resident_count",
+                       static_cast<std::int64_t>(body_cache.resident_graph_count));
+        span.attribute("recode.global_dfg.graph_body.resident_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache.resident_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.maximum_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache.maximum_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         span.result("ok");
         return found->second;
     }
@@ -2516,6 +3154,17 @@ public:
         }
 
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(graph->graph_version));
+        const auto body_cache = functions_.cache_stats();
+        span.attribute("recode.global_dfg.graph_body.resident_count",
+                       static_cast<std::int64_t>(body_cache.resident_graph_count));
+        span.attribute("recode.global_dfg.graph_body.resident_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache.resident_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.global_dfg.graph_body.maximum_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           body_cache.maximum_bytes,
+                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         span.attribute("recode.global_dfg.active_graph_lease_count",
                        bounded_telemetry_count(graph_lease_budget_->active_count()));
         span.attribute("recode.global_dfg.maximum_graph_lease_count",
@@ -2599,16 +3248,13 @@ public:
             span.fail(error, "inventory_revision_changed");
             return std::unexpected(error);
         }
-        auto position = functions_.begin();
         if (cursor.initialized) {
-            const auto previous = functions_.find(cursor.after_function_key);
-            if (previous == functions_.end()) {
+            if (!functions_.contains(cursor.after_function_key)) {
                 const auto error = Error::make(DiagnosticCode::invalid_argument,
                                                "Function inventory cursor no longer names an installed function");
                 span.fail(error, "cursor_key_not_found");
                 return std::unexpected(error);
             }
-            position = std::next(previous);
         }
 
         GlobalDfgFunctionInventoryPage page;
@@ -2618,15 +3264,16 @@ public:
         page.service_instance = cursor_service_identity_;
         page.functions.reserve(request.limit);
         std::string last_key;
-        while (position != functions_.end() && page.functions.size() < request.limit) {
-            const auto& [key, graph] = *position;
+        const auto metadata = functions_.metadata_after(
+            cursor.initialized ? std::string_view{cursor.after_function_key} : std::string_view{}, request.limit);
+        for (const auto& [key, row] : metadata.entries) {
             page.functions.push_back(GlobalDfgFunctionInventoryEntry{
-                graph->function, graph->graph_version, graph->operations.size(), graph->values.size(),
-                graph->memory_accesses.size(), graph->call_boundaries.size(), key});
+                row.function, row.graph_version, static_cast<std::uint64_t>(row.operation_count),
+                static_cast<std::uint64_t>(row.value_count), static_cast<std::uint64_t>(row.memory_access_count),
+                static_cast<std::uint64_t>(row.call_count), key});
             last_key = key;
-            ++position;
         }
-        if (position != functions_.end()) {
+        if (metadata.has_more) {
             page.next_cursor = GlobalDfgFunctionInventoryCursor{
                 true, cursor_service_identity_, std::move(last_key), target_snapshot_version_,
                 machine_data_snapshot_version_};
@@ -2636,6 +3283,7 @@ public:
         span.attribute("recode.global_dfg.inventory_page_limit", static_cast<std::int64_t>(request.limit));
         span.attribute("recode.global_dfg.inventory_page_count",
                        static_cast<std::int64_t>(page.functions.size()));
+        span.attribute("recode.global_dfg.inventory_body_load_count", std::int64_t{0});
         span.attribute("recode.global_dfg.inventory_total_count",
                        static_cast<std::int64_t>(page.total_function_count));
         span.attribute("recode.global_dfg.target_snapshot_version",
@@ -6583,6 +7231,114 @@ private:
         return std::optional<std::string>{locator};
     }
 
+    /// Reconstructs one evicted graph while the caller holds the service's shared graph-state lock.
+    /// A durable record is preferred and checked against the directory's stable identity, graph revision, and source
+    /// manifest. The retained canonical input is a temporary compatibility fallback so a damaged/missing artifact
+    /// does not turn an installed function into a false catalog miss while source-input compaction is still pending.
+    /// @param key Canonical function identity used by all cross-function indexes.
+    /// @param metadata Body-free revision and source facts retained by the graph directory.
+    /// @return Immutable graph rebuilt for exactly the installed revision.
+    /// @errors Returns resource_unavailable or conflict when neither source can reconstruct the installed revision.
+    [[nodiscard]] Result<GlobalDfgFunctionGraphDirectory::GraphHandle> load_function_graph_body_locked(
+        std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata) const {
+        telemetry::Span span{"global_dfg.service.reload_function_body", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(metadata.graph_version));
+        span.attribute("recode.global_dfg.body_store_configured", options_.function_body_store != nullptr);
+
+        const auto expected_key = function_key(metadata.function);
+        if (key != expected_key) {
+            const auto error = Error::make(DiagnosticCode::conflict,
+                                           "Global DFG body directory identity does not match its function metadata");
+            span.fail(error, "directory_identity_mismatch");
+            return std::unexpected(error);
+        }
+
+        std::optional<GlobalDfgFunctionInput> input;
+        std::optional<Error> body_record_error;
+        bool loaded_from_body_store = false;
+        if (options_.function_body_store) {
+            const auto locator = function_body_record_locators_.find(expected_key);
+            if (locator == function_body_record_locators_.end()) {
+                body_record_error = Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Global DFG function has no persisted body locator",
+                    "Republish the function with a configured body store before evicting its graph body.");
+            } else {
+                const auto encoded = options_.function_body_store->read_function_body_record(locator->second);
+                if (!encoded) {
+                    body_record_error = encoded.error();
+                } else {
+                    auto decoded = decode_global_dfg_function_input(*encoded);
+                    if (!decoded) {
+                        body_record_error = decoded.error();
+                    } else if (function_key(decoded->function.key) != expected_key ||
+                               decoded->body_revision != metadata.graph_version ||
+                               !decoded->source_body_manifest ||
+                               *decoded->source_body_manifest != metadata.source_body_manifest) {
+                        body_record_error = Error::make(
+                            DiagnosticCode::conflict,
+                            "Persisted Global DFG body record does not match the installed graph revision");
+                    } else {
+                        input = std::move(*decoded);
+                        loaded_from_body_store = true;
+                    }
+                }
+            }
+        }
+
+        bool retained_input_fallback = false;
+        if (!input) {
+            const auto source = source_inputs_.find(expected_key);
+            if (source != source_inputs_.end() && source->second.body_revision == metadata.graph_version &&
+                source->second.source_body_manifest &&
+                *source->second.source_body_manifest == metadata.source_body_manifest &&
+                function_key(source->second.function.key) == expected_key) {
+                input = source->second;
+                retained_input_fallback = options_.function_body_store != nullptr;
+            }
+        }
+        if (!input) {
+            auto error = body_record_error.value_or(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Global DFG function input needed to reconstruct its graph is unavailable",
+                "Restore the immutable function-body record or rebuild the function from Low P-code."));
+            span.fail(error, "canonical_input_unavailable");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "reload_function_body", error);
+            return std::unexpected(std::move(error));
+        }
+
+        auto rebuilt = build_global_dfg_local_graph(*input, known_no_return_entry_keys_, {}, {}, false);
+        if (!rebuilt) {
+            span.fail(rebuilt.error(), "local_graph_rebuild");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "reload_function_body",
+                                      rebuilt.error());
+            return std::unexpected(rebuilt.error());
+        }
+        if (function_key(rebuilt->function) != expected_key || rebuilt->graph_version != metadata.graph_version ||
+            rebuilt->source_body_manifest != metadata.source_body_manifest) {
+            const auto error = Error::make(
+                DiagnosticCode::conflict,
+                "Rebuilt Global DFG graph does not match the installed identity, revision, or source manifest",
+                "Rebuild the service from the canonical Low P-code snapshot before querying this function.");
+            span.fail(error, "rebuilt_revision_mismatch");
+            return std::unexpected(error);
+        }
+
+        auto graph = std::make_shared<const GlobalDfgLocalGraph>(std::move(*rebuilt));
+        span.attribute("recode.global_dfg.body_record_loaded", loaded_from_body_store);
+        span.attribute("recode.global_dfg.retained_input_fallback", retained_input_fallback);
+        span.attribute("recode.global_dfg.operation_count", static_cast<std::int64_t>(graph->operations.size()));
+        span.attribute("recode.global_dfg.call_count", static_cast<std::int64_t>(graph->call_boundaries.size()));
+        if (body_record_error) {
+            span.attribute("recode.global_dfg.body_record_fallback_stage", "read_or_validate");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                      "reload_from_retained_input", *body_record_error);
+        }
+        span.result(retained_input_fallback ? "recovered" : "ok");
+        return graph;
+    }
+
     /// Replaces one function's latest body locator while the graph-state mutex is held.
     /// @param function_identity Canonical service key owning the newly published graph.
     /// @param staged_locators Opaque locators prepared before the graph publication lock was acquired.
@@ -7049,10 +7805,12 @@ private:
     /// Computes candidate keys and residual status from explicit identity/address overlays or direct targets.
     /// @param site Stable call-site identity to resolve.
     /// @param boundary Raw call boundary whose constant target may identify a known function.
+    /// @param known_boundary_space Optional owning address-space name already available to a bulk index refresh.
     /// @return Deduplicated candidate function keys, residual uncertainty, and target revision.
     [[nodiscard]] std::tuple<std::vector<std::string>, bool, std::uint64_t>
     target_keys_locked(std::string_view site, const GlobalDfgCallBoundary& boundary,
-                       const GlobalDfgQueryPolicy* query_policy = nullptr) const {
+                       const GlobalDfgQueryPolicy* query_policy = nullptr,
+                       std::string_view known_boundary_space = {}) const {
         std::vector<std::string> keys;
         bool residual = true;
         std::uint64_t version = 0U;
@@ -7077,7 +7835,11 @@ private:
                 keys.insert(keys.end(), indexed->second.begin(), indexed->second.end());
             }
         } else if (boundary.direct_target) {
-            const auto target_space = boundary_target_space_locked(site);
+            // Bulk rebuilds already hold the body that owns this boundary; using its space avoids a second lookup of
+            // a transient or over-budget body through the general call-site directory.
+            const auto target_space = known_boundary_space.empty()
+                                          ? boundary_target_space_locked(site)
+                                          : std::string{known_boundary_space};
             const auto indexed = functions_by_entry_.find(function_entry_key(target_space, *boundary.direct_target));
             if (indexed != functions_by_entry_.end())
                 keys = indexed->second;
@@ -7193,37 +7955,86 @@ private:
         bool is_write{};
     };
 
-    /// Rebuilds address, cross-function global-memory, and reverse-caller indexes after graph-set changes.
+    /// Rebuilds address, cross-function memory, and reverse-caller indexes from body metadata plus one body pass.
+    /// Newly published graph handles are supplied directly so an oversize staged body is not rebuilt immediately
+    /// after publication just because it is intentionally transient under the configured cache budget.
+    /// @param published_graphs New primary/replacement bodies still owned by the current publication operation.
+    /// @param dependent_graphs New dependent bodies staged with the primary publication, when applicable.
     /// @return No value; target-only updates use a bounded single-site delta instead of this full refresh.
-    void rebuild_reverse_callers_locked() {
+    void rebuild_reverse_callers_locked(
+        std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle> published_graphs = {},
+        std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle> dependent_graphs = {}) {
         functions_by_entry_.clear();
         direct_callers_by_entry_.clear();
         call_site_owners_.clear();
         incoming_calls_.clear();
         incoming_targets_by_site_.clear();
         global_memory_accesses_by_space_.clear();
-        for (const auto& [caller_key, graph] : functions_) {
-            functions_by_entry_[function_entry_key(graph->function.entry.space.name(),
-                                                   graph->function.entry.offset)]
-                .push_back(caller_key);
-            const auto reachable_blocks = reachable_blocks_for_global_memory(*graph);
-            for (const auto& access : graph->memory_accesses) {
+
+        // Entry-address resolution needs only function identity and can be built without loading any local graph.
+        functions_.for_each_metadata([&](std::string_view caller_key,
+                                         const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+            functions_by_entry_[function_entry_key(metadata.function.entry.space.name(),
+                                                   metadata.function.entry.offset)]
+                .emplace_back(caller_key);
+        });
+        std::unordered_map<std::string, GlobalDfgFunctionGraphDirectory::GraphHandle> staged_graphs;
+        staged_graphs.reserve(published_graphs.size() + dependent_graphs.size());
+        for (const auto& graph : published_graphs)
+            staged_graphs.insert_or_assign(function_key((*graph).function), graph);
+        for (const auto& graph : dependent_graphs)
+            staged_graphs.insert_or_assign(function_key((*graph).function), graph);
+
+        // One loaded body supplies its memory and call summaries together, so an evicted body is never rebuilt twice
+        // during one full index refresh.
+        functions_.for_each_metadata([&](std::string_view caller_key,
+                                         const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+            static_cast<void>(metadata);
+            GlobalDfgFunctionGraphDirectory::GraphHandle graph;
+            if (const auto staged = staged_graphs.find(std::string{caller_key}); staged != staged_graphs.end()) {
+                graph = staged->second;
+            } else {
+                const auto acquired = functions_.find(caller_key);
+                if (acquired == functions_.end())
+                    return;
+                graph = acquired->second;
+            }
+            const auto& graph_body = *graph;
+            const auto reachable_blocks = reachable_blocks_for_global_memory(graph_body);
+            for (const auto& access : graph_body.memory_accesses) {
                 if (!access.memory_space)
                     continue;
                 if (reachable_blocks) {
-                    const auto operation_position = graph->operation_index.find(access.operation);
-                    if (operation_position == graph->operation_index.end() ||
-                        !reachable_blocks->contains(graph->operations[operation_position->second].parent_block))
+                    const auto operation_position = graph_body.operation_index.find(access.operation);
+                    if (operation_position == graph_body.operation_index.end() ||
+                        !reachable_blocks->contains(
+                            graph_body.operations[operation_position->second].parent_block))
                         continue;
                 }
                 const auto interval = absolute_memory_interval(access);
                 if (!interval)
                     continue;
                 global_memory_accesses_by_space_[access.memory_space->name()].push_back(
-                    GlobalMemoryAccessIndexEntry{interval->first, interval->second, 0U, caller_key,
+                    GlobalMemoryAccessIndexEntry{interval->first, interval->second, 0U, std::string{caller_key},
                                                   access.operation, access.id, access.is_write});
             }
-        }
+
+            for (const auto& boundary : graph_body.call_boundaries) {
+                call_site_owners_.insert_or_assign(boundary.id, function_key(graph_body.function));
+                if (boundary.direct_target)
+                    direct_callers_by_entry_[function_entry_key(graph_body.function.entry.space.name(),
+                                                                 *boundary.direct_target)]
+                        .push_back(function_key(graph_body.function));
+                auto [targets, residual, version] = target_keys_locked(
+                    boundary.id, boundary, nullptr, graph_body.function.entry.space.name());
+                static_cast<void>(residual);
+                static_cast<void>(version);
+                for (const auto& target : targets) {
+                    incoming_calls_[target].push_back(boundary.id);
+                    incoming_targets_by_site_[boundary.id].push_back(target);
+                }
+            }
+        });
         for (auto& [space_name, entries] : global_memory_accesses_by_space_) {
             static_cast<void>(space_name);
             std::ranges::sort(entries, [](const auto& left, const auto& right) {
@@ -7239,23 +8050,6 @@ private:
         for (auto& [entry, function_keys] : functions_by_entry_) {
             static_cast<void>(entry);
             std::ranges::sort(function_keys);
-        }
-        for (const auto& [caller_key, graph] : functions_) {
-            static_cast<void>(caller_key);
-            for (const auto& boundary : graph->call_boundaries) {
-                call_site_owners_.insert_or_assign(boundary.id, function_key(graph->function));
-                if (boundary.direct_target)
-                    direct_callers_by_entry_[function_entry_key(graph->function.entry.space.name(),
-                                                                 *boundary.direct_target)]
-                        .push_back(function_key(graph->function));
-                auto [targets, residual, version] = target_keys_locked(boundary.id, boundary);
-                static_cast<void>(residual);
-                static_cast<void>(version);
-                for (const auto& target : targets) {
-                    incoming_calls_[target].push_back(boundary.id);
-                    incoming_targets_by_site_[boundary.id].push_back(target);
-                }
-            }
         }
         for (auto& [target, sites] : incoming_calls_) {
             static_cast<void>(target);
@@ -16321,8 +17115,8 @@ private:
     mutable std::uint64_t slice_cursor_lru_sequence_{};
     /// Lock protecting graph publication, target snapshots, and all cross-function indexes.
     mutable std::shared_mutex mutex_;
-    /// Immutable function graphs indexed by canonical function identity.
-    std::map<std::string, std::shared_ptr<const GlobalDfgLocalGraph>> functions_;
+    /// Complete function manifest directory plus a bounded LRU of immutable local graph bodies.
+    GlobalDfgFunctionGraphDirectory functions_;
     /// Original inputs retained so snapshots can rebuild graphs without serializing derived IDs or pointers.
     std::map<std::string, GlobalDfgFunctionInput> source_inputs_;
     /// Opaque locators for persisted canonical inputs, independent from the currently resident graph ownership map.

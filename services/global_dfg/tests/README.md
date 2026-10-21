@@ -13,7 +13,11 @@ idempotent writes, locator conflict rejection, path-safe locators, idempotent er
 `GlobalDfgServiceBodyStore.PersistsPublishedRevisionsAndReloadsCanonicalInputs` verifies service publication stores
 the exact graph revision before exposure, portable reload reuses its record, replacements get new immutable records,
 storage failure prevents publication, and removal from one service leaves artifacts available to other repository
-consumers. Service-level body eviction and repository-wide stale-record collection remain unimplemented.
+consumers. `GlobalDfgServiceBodyResidency.ZeroBudgetReloadsRevisionAndInventoryDoesNotLoadBodies` checks that a zero
+body budget reloads the same graph IDs for both compatibility handles and explicit leases while paged inventory
+remains body-free. `ByteBudgetEvictsAndReloadsExactOlderRevision` calibrates equal-shaped bodies, verifies unpinned
+LRU eviction under a one-body budget, and checks reconstruction from the exact stored revision. Repository-wide stale
+record collection and compaction of the retained canonical-input catalog remain open.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.
@@ -96,8 +100,8 @@ consumers. Service-level body eviction and repository-wide stale-record collecti
   revision behavior, overlay isolation, and a bounded telemetry attribute for pinned environments.
 - `GlobalDfgInventory.BoundedGraphLeasesReleaseOnMoveAndDestruction` verifies that move-only explicit graph leases
   consume one configured permit until destruction, that zero disables them, and that exhaustion is visible in
-  bounded telemetry. The permit count limits explicit lease owners only; it does not evict repository-owned graph
-  bodies or constrain the compatibility `get_local_graph` API.
+  bounded telemetry. The permit count limits explicit lease owners only; service-owned graph bodies are independently
+  bounded by the byte-budgeted LRU, while compatibility handles can pin their bodies beyond that budget.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
