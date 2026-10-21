@@ -1071,6 +1071,60 @@ TEST(GlobalDfgServiceBodyResidency, EffectiveInputCalleeReloadDoesNotHoldQueryLo
         return retried_once && acquired_cold_callee_outside_lock;
     })) << "Telemetry should show the bounded restart caused by the concurrent target-snapshot publication.";
 
+    // A caller-pinned target epoch cannot be silently refreshed: if it changes during I/O, the API must reject the
+    // query so downstream consumers never combine evidence from two call-target snapshots.
+    const auto pinned_publication_input = function_input(
+        "effective_input_pinned_snapshot_publication", "ram", 0x82800U,
+        {one_operation_instruction("effective_input_pinned_snapshot_publication", "ram", 0x82800U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x50U, 8U),
+                                             {storage("register", 0x18U, 8U)}))});
+    GlobalDfgQueryPolicy pinned_policy;
+    pinned_policy.expected_target_snapshot_version =
+        service.get_function_inventory_snapshot().target_snapshot_version;
+    blocking_store->block_next_read();
+    auto pinned_query = std::async(std::launch::async, [&, propagated_context, pinned_policy] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.effective_may_read_input(caller.function.key, register_input, pinned_policy);
+    });
+    const bool pinned_callee_read_reached_barrier =
+        blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!pinned_callee_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = pinned_query.get();
+        EXPECT_FALSE(unexpected_result)
+            << (unexpected_result ? "The pinned-snapshot query unexpectedly completed without a cold read."
+                                  : unexpected_result.error().message);
+        FAIL() << "The pinned effective-input callee reload did not reach the controlled storage barrier.";
+        return;
+    }
+
+    std::promise<void> pinned_publication_started;
+    auto pinned_publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        pinned_publication_started.set_value();
+        return service.build_function(pinned_publication_input);
+    });
+    pinned_publication_started.get_future().wait();
+    const bool pinned_publication_finished_before_release =
+        pinned_publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_summary = pinned_query.get();
+    const auto pinned_publication = pinned_publisher.get();
+    ASSERT_TRUE(pinned_publication) << (pinned_publication ? std::string{} : pinned_publication.error().message);
+    EXPECT_TRUE(pinned_publication_finished_before_release)
+        << "A caller-pinned summary must release the service lock while waiting for its callee body.";
+    ASSERT_FALSE(stale_summary)
+        << "A target epoch change must reject an explicitly pinned summary instead of retrying silently.";
+    EXPECT_EQ(stale_summary.error().code, DiagnosticCode::invalid_argument);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.query.effective_input_summary")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.query.target_snapshot_change_rejected" && value && *value;
+        });
+    })) << "The stale-snapshot rejection should be visible as a bounded telemetry attribute.";
+
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();

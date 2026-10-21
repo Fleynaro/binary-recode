@@ -5126,6 +5126,12 @@ public:
                 break;
             if (!target_snapshot_changed || policy.expected_target_snapshot_version ||
                 attempt + 1U == maximum_snapshot_retries) {
+                span.attribute("recode.global_dfg.query.cold_body_acquisitions_outside_lock",
+                               static_cast<std::int64_t>(cold_body_acquisitions));
+                span.attribute("recode.global_dfg.query.snapshot_retry_count",
+                               static_cast<std::int64_t>(snapshot_retries));
+                span.attribute("recode.global_dfg.query.target_snapshot_change_rejected",
+                               target_snapshot_changed);
                 span.fail(*snapshot_error, "effective_input_snapshot_revalidation");
                 return std::unexpected(*snapshot_error);
             }
