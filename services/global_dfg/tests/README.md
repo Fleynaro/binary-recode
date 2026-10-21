@@ -119,6 +119,9 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.CallComponentIndexDoesNotReloadUnrelatedBodies` builds an unrelated two-function
   recursive component under a zero-byte graph cache, then verifies an input query reloads only its requested root while
   the SCC index still reports the complete body-free function and call-edge inventory.
+- `GlobalDfgServiceBodyResidency.EffectiveInputRootReloadDoesNotHoldQueryLock` blocks a cold
+  `effective_may_read_input` root reload and proves unrelated publication completes before the store read is released;
+  the summary then uses the pinned root revision without rereading it.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or

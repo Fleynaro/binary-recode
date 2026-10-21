@@ -881,6 +881,87 @@ TEST(GlobalDfgServiceBodyResidency, CallComponentIndexDoesNotReloadUnrelatedBodi
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies an effective input query loads its cold root before locking the service snapshot.
+/// The concurrent publisher must complete while the root read is blocked, and the query must still summarize the exact
+/// pinned root revision after it enters the later target snapshot.
+TEST(GlobalDfgServiceBodyResidency, EffectiveInputRootReloadDoesNotHoldQueryLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-input-root-lock-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t root_entry = 0x82300U;
+    const auto register_input = storage("register", 0x08U, 8U);
+    const auto root_input = function_input(
+        "cold_effective_input_root", "ram", root_entry,
+        {one_operation_instruction("cold_effective_input_root", "ram", root_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x40U, 8U), {register_input}))});
+    {
+        const auto built = service.build_function(root_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    const auto publication_input = function_input(
+        "effective_input_unrelated_publication", "ram", 0x82400U,
+        {one_operation_instruction("effective_input_unrelated_publication", "ram", 0x82400U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x10U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.effective_may_read_input(root_input.function.key, register_input);
+    });
+    const bool root_read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!root_read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        const auto unexpected_result = query.get();
+        EXPECT_TRUE(unexpected_result) << (unexpected_result ? std::string{} : unexpected_result.error().message);
+        FAIL() << "The effective-input root reload did not reach the controlled storage barrier.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_root_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto summary = query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(summary) << (summary ? std::string{} : summary.error().message);
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_root_release)
+        << "A cold effective-input root read must not retain the service snapshot lock.";
+    EXPECT_EQ(summary->state, GlobalDfgProofState::may);
+    EXPECT_EQ(summary->graph_version, 1U);
+    EXPECT_EQ(blocking_store->read_attempt_count(), 1U)
+        << "The effective-input solver should reuse its pre-acquired root body inside the query.";
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.effective_input_summary" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   const auto* value = std::get_if<bool>(&field.value);
+                   return field.key == "recode.global_dfg.query.root_body_acquired_before_service_lock" &&
+                          value && *value;
+               });
+    }));
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
 TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
     telemetry::SpanCaptureScope spans;

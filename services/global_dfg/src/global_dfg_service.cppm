@@ -5069,21 +5069,32 @@ public:
     /// @param storage Exact storage slice being classified.
     /// @param policy Explicit call-depth and state budgets.
     /// @return May, proven-no, or unknown without creating transit-only local entries.
+    /// @errors Returns the graph acquisition or stale-revision diagnostic when the root changes during body loading.
     [[nodiscard]] Result<GlobalDfgInputSummaryResult>
     effective_may_read_input(const FunctionKey& function, StorageLocation storage,
                              GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.query.effective_input_summary", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         annotate_query_identity(span, function);
+        const auto root_key = function_key(function);
+        // A cold root reload can wait on persistent storage, so pin it before acquiring the shared query snapshot.
+        const auto root_graph = functions_.acquire_by_key(root_key, policy.expected_graph_version);
+        if (!root_graph) {
+            span.fail(root_graph.error(), "effective_input_root_acquisition");
+            return std::unexpected(root_graph.error());
+        }
+        span.attribute("recode.global_dfg.query.root_body_acquired_before_service_lock", true);
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>((*root_graph)->graph_version));
         std::shared_lock lock{mutex_};
-        const auto root = functions_.find(function_key(function));
-        if (root == functions_.end()) {
+        const auto current_root_metadata = functions_.metadata_for(root_key);
+        if (!current_root_metadata) {
             auto error = missing_function_error();
             span.fail(error, "effective_input_summary");
             return std::unexpected(std::move(error));
         }
-        if (policy.expected_graph_version && *policy.expected_graph_version != root->second->graph_version) {
-            auto error = stale_revision_error("graph", *policy.expected_graph_version, root->second->graph_version);
+        if (current_root_metadata->graph_version != (*root_graph)->graph_version) {
+            auto error = stale_revision_error("graph", (*root_graph)->graph_version,
+                                              current_root_metadata->graph_version);
             span.fail(error, "effective_input_summary");
             return std::unexpected(std::move(error));
         }
@@ -5098,7 +5109,7 @@ public:
             span.fail(*error, "analysis_target_overlay");
             return std::unexpected(*error);
         }
-        auto result = effective_input_locked(function, storage, policy);
+        auto result = effective_input_locked(function, storage, policy, nullptr, nullptr, &*root_graph);
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(result.graph_version));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
@@ -14874,11 +14885,13 @@ private:
     /// @param policy Shared state, inter-SCC depth, and snapshot preconditions for nested call expansion.
     /// @param positive_cache Optional result-local cache populated only with fully proved May summaries.
     /// @param cache_hit Optional output set when the exact positive summary is reused without expansion.
+    /// @param pinned_root_graph Optional exact root body acquired before taking the service query lock.
     /// @return Revision-pinned May, ProvenNo, or Unknown summary with aggregate visited-state accounting.
     [[nodiscard]] GlobalDfgInputSummaryResult effective_input_locked(
         const FunctionKey& function, const StorageLocation& storage, const GlobalDfgQueryPolicy& policy,
         std::map<std::string, GlobalDfgInputSummaryResult, std::less<>>* positive_cache = nullptr,
-        bool* cache_hit = nullptr) const {
+        bool* cache_hit = nullptr,
+        const GlobalDfgFunctionGraphDirectory::GraphHandle* pinned_root_graph = nullptr) const {
         struct PendingSummary final {
             /// Stable graph-map key for the function whose value-specific summary is pending.
             std::string function_key;
@@ -14943,15 +14956,24 @@ private:
                 continue;
             shallowest_depth.insert_or_assign(key, current.depth);
             ++result.visited_states;
-            const auto graph_iterator = functions_.find(key);
-            if (graph_iterator == functions_.end()) {
+            GlobalDfgFunctionGraphDirectory::GraphHandle acquired_graph;
+            const GlobalDfgLocalGraph* graph_body{};
+            if (key == root_key && pinned_root_graph != nullptr) {
+                graph_body = pinned_root_graph->get();
+            } else {
+                const auto graph_iterator = functions_.find(key);
+                if (graph_iterator != functions_.end())
+                    acquired_graph = graph_iterator->second;
+                graph_body = acquired_graph.get();
+            }
+            if (graph_body == nullptr) {
                 FunctionSummary missing;
                 missing.has_uncertainty = true;
                 missing.incomplete_reason = "candidate_graph_unavailable";
                 summaries.insert_or_assign(key, std::move(missing));
                 continue;
             }
-            const auto& graph = *graph_iterator->second;
+            const auto& graph = *graph_body;
             FunctionSummary summary;
             summary.local_state = local_input_state(graph, storage);
             if (summary.local_state == GlobalDfgProofState::unknown) {
