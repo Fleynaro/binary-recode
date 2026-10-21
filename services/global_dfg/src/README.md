@@ -87,7 +87,13 @@ pointer-port mappings stay absent and leave the route incomplete.
 - [global_dfg_function_body_store.cppm](global_dfg_function_body_store.cppm) implements the injected filesystem
   store for immutable checksummed per-function records. It requires an explicit root path, validates locator shape,
   bounds reads/writes, publishes through same-directory rename, and exposes lifecycle spans. Installed graph publication
-  and eviction do not yet use this store; that integration remains a P2 requirement.
+  persists each canonical input before publication, and evicted bodies reload from the exact stored revision. A
+  store-backed service keeps only compact returnability facts and record locators instead of duplicating all Low
+  P-code inputs; direct callers are rebuilt from checked records when no-return metadata changes. Portable snapshots
+  capture locators and body metadata under the graph-state lock, then read and validate those immutable records after
+  releasing that lock. Without a configured store the service retains its compatibility source-input catalog. Old
+  immutable records are not deleted by one service because repositories may be shared; repository-wide collection
+  remains an open boundary.
 - [global_dfg_service.cppm](global_dfg_service.cppm) keeps each exact callsite guard attached to a current-memory
   discriminator STORE alternative. Its discriminator-query span reports the aggregate number of retained invocation
   guards without exposing callsite IDs or predicate text.

@@ -445,6 +445,19 @@ TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision
                           std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
                });
     })) << "The evicted function must be reconstructed from its persisted canonical body record.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.reload_function_body")
+            return false;
+        const auto loaded = std::ranges::find_if(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.body_record_loaded";
+        });
+        const auto fallback = std::ranges::find_if(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.retained_input_fallback";
+        });
+        return loaded != span.attributes.end() && std::get_if<bool>(&loaded->value) &&
+               *std::get_if<bool>(&loaded->value) && fallback != span.attributes.end() &&
+               std::get_if<bool>(&fallback->value) && !*std::get_if<bool>(&fallback->value);
+    })) << "Store-backed reload should succeed without a duplicate in-memory Low P-code fallback.";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);
@@ -1863,6 +1876,103 @@ TEST(GlobalDfgLocalGraph, KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnk
     ASSERT_TRUE(caller_graph);
     EXPECT_TRUE(has_normal_continuation(**caller_graph))
         << "Removing the only closed target removes the no-return proof and restores conservative fallthrough.";
+}
+
+/// Verifies store-backed services release Low P-code inputs yet can still rebuild callers after returnability changes.
+/// The zero-byte body cache forces the published caller to be reconstructed only from its immutable canonical record.
+TEST(GlobalDfgServiceBodyStore, RebuildsNoReturnDependentsWithoutRetainingInputs) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-noreturn-body-store-" + sequence);
+    auto store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = store;
+    options.maximum_resident_graph_body_bytes = 0U;
+
+    constexpr std::uint64_t caller_entry = 0x23e8U;
+    constexpr std::uint64_t callee_entry = 0x9020U;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "store_backed_noreturn_caller", "ram", caller_entry,
+        {one_operation_instruction("store_backed_noreturn_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction("store_backed_noreturn_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    auto callee = function_input(
+        "store_backed_noreturn_callee", "ram", callee_entry,
+        {one_operation_instruction("store_backed_noreturn_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}),
+                                   branch_flow("ram", callee_entry))});
+    callee.function.no_return = true;
+
+    /// Detects whether the call terminates in the explicit external no-return target edge.
+    /// @param graph Immutable caller revision whose call effects are being checked.
+    /// @return True when the installed callee metadata produced the expected non-returning transfer.
+    const auto has_non_returning_transfer = [&](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::any_of(graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.external_target == Address{AddressSpaceId{"ram"}, callee_entry} &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+        });
+    };
+
+    /// Detects whether ordinary call fallthrough reaches the decoded instruction after the call.
+    /// @param graph Immutable caller revision whose local CFG continuation is being checked.
+    /// @return True when an exact normal edge connects the call block to its next instruction block.
+    const auto has_normal_continuation = [&](const GlobalDfgLocalGraph& graph) {
+        const auto call_block = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, caller_entry}) !=
+                   block.instructions.end();
+        });
+        const auto continuation = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, caller_entry + 1U}) !=
+                   block.instructions.end();
+        });
+        if (call_block == graph.blocks.end() || continuation == graph.blocks.end())
+            return false;
+        return std::ranges::any_of(graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.source == call_block->id && edge.destination == continuation->id &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+        });
+    };
+
+    GlobalDataFlowService service{options};
+    {
+        const auto initial = service.build_function(caller);
+        ASSERT_TRUE(initial) << (initial ? std::string{} : initial.error().message);
+        EXPECT_TRUE(has_normal_continuation(**initial));
+    }
+    ASSERT_TRUE(service.build_function(callee));
+    auto caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    EXPECT_TRUE(has_non_returning_transfer(**caller_graph));
+    EXPECT_FALSE(has_normal_continuation(**caller_graph));
+
+    callee.function.no_return = false;
+    ASSERT_TRUE(service.build_function(callee));
+    caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    EXPECT_TRUE(has_normal_continuation(**caller_graph));
+    EXPECT_FALSE(has_non_returning_transfer(**caller_graph));
+
+    callee.function.no_return = true;
+    ASSERT_TRUE(service.build_function(callee));
+    ASSERT_TRUE(service.remove_function(callee.function.key));
+    caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    EXPECT_TRUE(has_normal_continuation(**caller_graph));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+    })) << "Dependent rebuilds and zero-cache reads must source canonical Low P-code from the body store.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
 /// Verifies batch order independence and refuses a no-return proof when entry aliases disagree.

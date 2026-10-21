@@ -606,9 +606,14 @@ When a function-body store is configured, `build_function` and `build_functions`
 including its digest-only source-byte manifest, and persist it before publishing that graph revision. A failed record
 write fails publication so the service never exposes a graph that it cannot later reconstruct from the configured
 repository. `load_portable_snapshot` rebuilds the graphs and idempotently writes the same revision records. The
-service-level locator directory is metadata only at this stage: all graph bodies remain resident, query APIs do not
-yet reload evicted bodies, and old records are retained because a shared repository may be used by another service
-instance. Repository-wide record collection and bounded graph residency are follow-up work.
+service-level locator directory keeps immutable record identities while a separate body-free function catalog tracks
+graph revisions and a byte-budgeted LRU owns only resident graph bodies. A cache miss reloads and validates the exact
+canonical input before rebuilding. Store-backed instances do not retain a duplicate Low P-code input catalog; they
+keep compact no-return facts and reload source inputs only for dependent caller rebuilds and portable snapshots. A
+portable snapshot captures body-free metadata and locators under the graph-state lock, then reads and validates records
+after releasing that lock. No-store instances retain canonical inputs for compatibility. Old records are not deleted
+by one service because a shared repository may be used by another instance; repository-wide record collection remains
+open.
 
 ### Service API reference
 

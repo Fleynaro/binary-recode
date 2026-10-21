@@ -27,12 +27,13 @@ holders only; compatibility `get_local_graph` handles bypass it. Installed-funct
 available when a body is absent from the directory's approximate LRU cache. The default resident-body budget is
 512 MiB; setting `GlobalDfgServiceOptions::maximum_resident_graph_body_bytes` to zero disables service-owned body
 retention. A cache miss reads and checksum-validates the revision-qualified body record, rebuilds the immutable local
-graph, and verifies its function key, graph revision, and source-byte manifest before returning it. If the record is
-unavailable or invalid while the compatibility `source_inputs_` catalog still contains the exact revision, the
-service rebuilds from that retained input and emits a recovery warning. These budgets cover only graph bodies owned
-by the directory: active leases and compatibility shared handles pin their bodies, `get_function_inventory_snapshot`
-explicitly materializes all handles, and `source_inputs_` still retains every canonical input. PSM also still retains
-graph handles across whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
+graph, and verifies its function key, graph revision, and source-byte manifest before returning it. When no body store
+is configured, `source_inputs_` remains a compatibility fallback. When a body store is configured, the service keeps
+only compact returnability facts and immutable record locators; exact inputs are read on demand for reload, dependent
+caller rebuilds, or portable snapshots. These budgets cover only graph bodies owned by the directory: active leases
+and compatibility shared handles pin their bodies, `get_function_inventory_snapshot` explicitly materializes all
+handles, and no-store services retain canonical inputs. PSM still retains detached per-function facts across
+whole-build stages, so the P2 whole-program residency gate remains open. Each immutable graph
 also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
@@ -66,10 +67,12 @@ or by whole-program consumers.
   graph publication persists the checksummed canonical input before exposing a revision and tracks its opaque locator;
   portable reload writes/reuses the same records. The body directory now keeps body-free revision metadata and an
   approximate byte-budgeted LRU of graph bodies, coalesces concurrent misses, and reconstructs evicted bodies from
-  checksummed records with revision/manifest verification. When the record cannot be read, the current retained-input
-  catalog is a compatibility recovery path. `maximum_resident_graph_body_bytes` defaults to 512 MiB and zero disables
-  service-owned body retention. This does not bound external shared handles, whole-inventory compatibility snapshots,
-  retained `source_inputs_`, or PSM's current per-function handles. Old immutable records are deliberately not deleted
+  checksummed records with revision/manifest verification. Without a configured body store, the retained input
+  catalog supplies reconstruction data; store-backed services report missing or corrupt records as explicit errors.
+  `maximum_resident_graph_body_bytes`
+  defaults to 512 MiB and zero disables service-owned body retention. This does not bound external shared handles,
+  whole-inventory compatibility snapshots, no-store `source_inputs_`, or PSM's detached per-function projections.
+  Old immutable records are deliberately not deleted
   by an individual service instance because another service may share the repository; repository-wide garbage
   collection remains open.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as

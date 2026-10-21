@@ -13,11 +13,14 @@ idempotent writes, locator conflict rejection, path-safe locators, idempotent er
 `GlobalDfgServiceBodyStore.PersistsPublishedRevisionsAndReloadsCanonicalInputs` verifies service publication stores
 the exact graph revision before exposure, portable reload reuses its record, replacements get new immutable records,
 storage failure prevents publication, and removal from one service leaves artifacts available to other repository
-consumers. `GlobalDfgServiceBodyResidency.ZeroBudgetReloadsRevisionAndInventoryDoesNotLoadBodies` checks that a zero
+consumers. `GlobalDfgServiceBodyStore.RebuildsNoReturnDependentsWithoutRetainingInputs` verifies a store-backed,
+zero-cache service rebuilds direct callers from persisted inputs as no-return metadata is added, changed, and removed.
+`GlobalDfgServiceBodyResidency.ZeroBudgetReloadsRevisionAndInventoryDoesNotLoadBodies` checks that a zero
 body budget reloads the same graph IDs for both compatibility handles and explicit leases while paged inventory
 remains body-free. `ByteBudgetEvictsAndReloadsExactOlderRevision` calibrates equal-shaped bodies, verifies unpinned
-LRU eviction under a one-body budget, and checks reconstruction from the exact stored revision. Repository-wide stale
-record collection and compaction of the retained canonical-input catalog remain open.
+LRU eviction under a one-body budget, and checks reconstruction from the exact stored revision without a retained
+Low P-code fallback. No-store compatibility instances still retain canonical inputs; repository-wide stale-record
+collection remains open.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.

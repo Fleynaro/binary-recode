@@ -2110,6 +2110,14 @@ public:
     /// @return True when body-free metadata for the function remains installed.
     [[nodiscard]] bool contains(std::string_view key) const { return entries_.contains(key); }
 
+    /// Copies revision metadata for a single installed function without acquiring its graph body.
+    /// @param key Canonical function identity string.
+    /// @return Exact body-free metadata when the function is installed, otherwise no value.
+    [[nodiscard]] std::optional<Metadata> metadata_for(std::string_view key) const {
+        const auto found = entries_.find(key);
+        return found == entries_.end() ? std::nullopt : std::optional<Metadata>{found->second.metadata};
+    }
+
     /// Returns the number of installed function metadata rows without loading graph bodies.
     /// @return Complete catalog size, including evicted graph bodies.
     [[nodiscard]] std::size_t size() const { return entries_.size(); }
@@ -2519,8 +2527,8 @@ public:
           maximum_slice_cursor_sessions_(options_.maximum_slice_cursor_sessions),
           maximum_slice_cursor_bytes_(options_.maximum_slice_cursor_bytes),
           cursor_service_identity_(next_service_cursor_identity()) {
-        // The directory callback is bound only after all constructor-owned catalogs are initialized. Body misses
-        // occur while the service's shared graph-state lock protects these revision and source-input records.
+        // The directory callback is bound only after all constructor-owned catalogs are initialized. Its loader
+        // currently uses the shared graph-state lock for an exact revision's locator and compact returnability view.
         functions_.configure(
             [this](std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
                 return load_function_graph_body_locked(key, metadata);
@@ -2542,9 +2550,9 @@ public:
         NoReturnEligibilityDelta no_return_delta;
         {
             std::shared_lock lock{mutex_};
-            if (const auto previous = source_inputs_.find(owner_key); previous != source_inputs_.end())
-                previous_fact = FunctionReturnabilityFact{previous->second.function.key.entry,
-                                                          previous->second.function.no_return};
+            if (const auto previous = function_returnability_facts_.find(owner_key);
+                previous != function_returnability_facts_.end())
+                previous_fact = previous->second;
             no_return_delta = compute_no_return_delta(no_return_entry_summaries_, previous_fact,
                                                        replacement_fact);
         }
@@ -2558,7 +2566,7 @@ public:
             revision_input.calling_convention_profile = options_.default_calling_convention_profile;
 
         const auto changed_entries = no_return_delta.changed_keys();
-        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        std::vector<std::string> dependent_keys_to_rebuild;
         if (!changed_entries.empty()) {
             std::shared_lock lock{mutex_};
             std::set<std::string, std::less<>> dependent_keys;
@@ -2569,10 +2577,19 @@ public:
                 dependent_keys.insert(callers->second.begin(), callers->second.end());
             }
             dependent_keys.erase(owner_key);
-            for (const auto& dependent_key : dependent_keys) {
-                if (const auto source = source_inputs_.find(dependent_key); source != source_inputs_.end())
-                    dependent_inputs.push_back(source->second);
+            dependent_keys_to_rebuild.assign(dependent_keys.begin(), dependent_keys.end());
+        }
+        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        dependent_inputs.reserve(dependent_keys_to_rebuild.size());
+        for (const auto& dependent_key : dependent_keys_to_rebuild) {
+            auto source = load_published_function_input_for_rebuild(dependent_key);
+            if (!source) {
+                span.fail(source.error(), "direct_caller_input_reload");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "direct_caller_input_reload", source.error());
+                return std::unexpected(source.error());
             }
+            dependent_inputs.push_back(std::move(*source));
         }
 
         auto built = build_global_dfg_local_graph(revision_input, known_no_return_entry_keys_,
@@ -2647,19 +2664,17 @@ public:
             // overlays describe the old machine snapshot, so retire them before exposing the replacement graph.
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(function_key(graph->function));
             invalidate_replaced_analysis_targets_locked(function_key(graph->function));
-            replace_returnability_summary_locked(previous_fact, replacement_fact);
+            replace_returnability_summary_locked(function_key(graph->function), previous_fact, replacement_fact);
             publish_body_record_locator_locked(function_key(graph->function), body_records_to_publish);
             body_cache_stats = functions_.insert_or_assign(function_key(graph->function), graph);
-            // The revision input is no longer needed after the immutable record and graph have been published; moving
-            // it avoids keeping a third Low P-code copy beside the caller's snapshot and the graph body.
-            source_inputs_.insert_or_assign(function_key(graph->function), std::move(revision_input));
+            retain_source_input_if_needed(function_key(graph->function), std::move(revision_input));
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
                 const auto dependent_key = function_key(revised_dependent_graphs[index]->function);
                 invalidated_target_set_count += invalidate_replaced_target_sets_locked(dependent_key);
                 invalidate_replaced_analysis_targets_locked(dependent_key);
                 publish_body_record_locator_locked(dependent_key, body_records_to_publish);
                 body_cache_stats = functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
-                source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
+                retain_source_input_if_needed(dependent_key, std::move(revised_dependent_inputs[index]));
             }
             discard_orphaned_target_sets_locked();
             rebuild_reverse_callers_locked(std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{
@@ -2795,7 +2810,7 @@ public:
         }
         const auto no_return_targets = known_no_return_entry_keys(returnability_after);
         const auto changed_entries = changed_no_return_entries(returnability_before, returnability_after);
-        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        std::vector<std::string> dependent_keys_to_rebuild;
         if (!changed_entries.empty()) {
             std::shared_lock lock{mutex_};
             std::set<std::string, std::less<>> dependent_keys;
@@ -2808,10 +2823,19 @@ public:
                         dependent_keys.insert(caller_key);
                 }
             }
-            for (const auto& dependent_key : dependent_keys) {
-                if (const auto source = source_inputs_.find(dependent_key); source != source_inputs_.end())
-                    dependent_inputs.push_back(source->second);
+            dependent_keys_to_rebuild.assign(dependent_keys.begin(), dependent_keys.end());
+        }
+        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        dependent_inputs.reserve(dependent_keys_to_rebuild.size());
+        for (const auto& dependent_key : dependent_keys_to_rebuild) {
+            auto source = load_published_function_input_for_rebuild(dependent_key);
+            if (!source) {
+                span.fail(source.error(), "direct_caller_input_reload");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "direct_caller_input_reload", source.error());
+                return std::unexpected(source.error());
             }
+            dependent_inputs.push_back(std::move(*source));
         }
 
         // The complete final catalog makes build order irrelevant for exact direct no-return calls.
@@ -2896,7 +2920,7 @@ public:
                 invalidate_replaced_analysis_targets_locked(key);
                 publish_body_record_locator_locked(key, body_records_to_publish);
                 functions_.insert_or_assign(key, staged_graphs[index]);
-                source_inputs_.insert_or_assign(key, std::move(staged_inputs[index]));
+                retain_source_input_if_needed(key, std::move(staged_inputs[index]));
             }
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
                 const auto key = function_key(revised_dependent_graphs[index]->function);
@@ -2904,8 +2928,9 @@ public:
                 invalidate_replaced_analysis_targets_locked(key);
                 publish_body_record_locator_locked(key, body_records_to_publish);
                 functions_.insert_or_assign(key, revised_dependent_graphs[index]);
-                source_inputs_.insert_or_assign(key, std::move(revised_dependent_inputs[index]));
+                retain_source_input_if_needed(key, std::move(revised_dependent_inputs[index]));
             }
+            function_returnability_facts_ = std::move(returnability_after);
             rebuild_no_return_summary_index_locked();
             discard_orphaned_target_sets_locked();
             rebuild_reverse_callers_locked(
@@ -2954,7 +2979,7 @@ public:
         const auto owner_key = function_key(function);
         std::optional<FunctionReturnabilityFact> previous_fact;
         NoReturnEligibilityDelta no_return_delta;
-        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        std::vector<std::string> dependent_keys_to_rebuild;
         {
             std::shared_lock lock{mutex_};
             if (!functions_.contains(owner_key)) {
@@ -2964,10 +2989,9 @@ public:
                 span.fail(error, "remove_function");
                 return std::unexpected(std::move(error));
             }
-            const auto source = source_inputs_.find(owner_key);
-            if (source != source_inputs_.end())
-                previous_fact = FunctionReturnabilityFact{source->second.function.key.entry,
-                                                          source->second.function.no_return};
+            if (const auto previous = function_returnability_facts_.find(owner_key);
+                previous != function_returnability_facts_.end())
+                previous_fact = previous->second;
             no_return_delta = compute_no_return_delta(no_return_entry_summaries_, previous_fact, std::nullopt);
         }
 
@@ -2981,10 +3005,19 @@ public:
                     dependent_keys.insert(callers->second.begin(), callers->second.end());
             }
             dependent_keys.erase(owner_key);
-            for (const auto& dependent_key : dependent_keys) {
-                if (const auto source = source_inputs_.find(dependent_key); source != source_inputs_.end())
-                    dependent_inputs.push_back(source->second);
+            dependent_keys_to_rebuild.assign(dependent_keys.begin(), dependent_keys.end());
+        }
+        std::vector<GlobalDfgFunctionInput> dependent_inputs;
+        dependent_inputs.reserve(dependent_keys_to_rebuild.size());
+        for (const auto& dependent_key : dependent_keys_to_rebuild) {
+            auto source = load_published_function_input_for_rebuild(dependent_key);
+            if (!source) {
+                span.fail(source.error(), "direct_caller_input_reload");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "direct_caller_input_reload", source.error());
+                return std::unexpected(source.error());
             }
+            dependent_inputs.push_back(std::move(*source));
         }
 
         std::vector<GlobalDfgFunctionInput> revised_dependent_inputs;
@@ -3028,7 +3061,7 @@ public:
             std::unique_lock lock{mutex_};
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(owner_key);
             invalidate_replaced_analysis_targets_locked(owner_key);
-            replace_returnability_summary_locked(previous_fact, std::nullopt);
+            replace_returnability_summary_locked(owner_key, previous_fact, std::nullopt);
             function_body_record_locators_.erase(owner_key);
             functions_.erase(owner_key);
             source_inputs_.erase(owner_key);
@@ -3038,7 +3071,7 @@ public:
                 invalidate_replaced_analysis_targets_locked(dependent_key);
                 publish_body_record_locator_locked(dependent_key, body_records_to_publish);
                 functions_.insert_or_assign(dependent_key, revised_dependent_graphs[index]);
-                source_inputs_.insert_or_assign(dependent_key, std::move(revised_dependent_inputs[index]));
+                retain_source_input_if_needed(dependent_key, std::move(revised_dependent_inputs[index]));
             }
             discard_orphaned_target_sets_locked();
             rebuild_reverse_callers_locked(
@@ -4045,30 +4078,45 @@ public:
 
     /// Saves rebuildable Low P-code inputs and explicit target overlays as portable JSON.
     /// @return Versioned deterministic snapshot text containing no native pointers or graph handles.
-    /// @errors Returns an invalid-argument diagnostic if the current inputs or source-body provenance are invalid.
+    /// @errors Returns a typed storage, identity, or encoding diagnostic if an exact input or its provenance is invalid.
     [[nodiscard]] Result<std::string> save_portable_snapshot() const override {
         telemetry::Span span{"global_dfg.service.save_portable_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         GlobalDfgPortableSnapshot snapshot;
+        std::vector<std::tuple<std::string, GlobalDfgFunctionGraphDirectory::Metadata, std::string>> stored_inputs;
+        std::shared_ptr<IGlobalDfgFunctionBodyStore> body_store;
+        std::size_t installed_function_count{};
         {
             std::shared_lock lock{mutex_};
             snapshot.default_calling_convention_profile = options_.default_calling_convention_profile;
-            snapshot.functions.reserve(source_inputs_.size());
-            for (const auto& [key, input] : source_inputs_) {
-                const auto graph = functions_.find(key);
-                if (graph == functions_.end() || !graph->second) {
-                    const auto error = Error::make(
-                        DiagnosticCode::invalid_argument,
-                        "Global DFG source input has no published function graph",
-                        "Rebuild the affected function before saving a portable graph snapshot.");
-                    span.fail(error, "snapshot_source_graph_missing");
-                    return std::unexpected(error);
+            body_store = options_.function_body_store;
+            installed_function_count = functions_.size();
+            if (options_.function_body_store) {
+                stored_inputs.reserve(functions_.size());
+                functions_.for_each_metadata([&](std::string_view key,
+                                                 const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+                    const auto locator = function_body_record_locators_.find(key);
+                    if (locator != function_body_record_locators_.end())
+                        stored_inputs.emplace_back(std::string{key}, metadata, locator->second);
+                });
+            } else {
+                snapshot.functions.reserve(source_inputs_.size());
+                for (const auto& [key, input] : source_inputs_) {
+                    const auto metadata = functions_.metadata_for(key);
+                    if (!metadata) {
+                        const auto error = Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Global DFG source input has no published function graph",
+                            "Rebuild the affected function before saving a portable graph snapshot.");
+                        span.fail(error, "snapshot_source_graph_missing");
+                        return std::unexpected(error);
+                    }
+                    auto portable_input = input;
+                    // Decoded instruction bytes are deliberately omitted from the portable input; preserve their
+                    // digest-only summary on the same function record so a reload can keep stable semantic anchors.
+                    portable_input.source_body_manifest = metadata->source_body_manifest;
+                    snapshot.functions.push_back(std::move(portable_input));
                 }
-                auto portable_input = input;
-                // Decoded instruction bytes are deliberately omitted from the portable input; preserve their
-                // digest-only summary on the same function record so a reload can keep stable semantic anchors.
-                portable_input.source_body_manifest = graph->second->source_body_manifest;
-                snapshot.functions.push_back(std::move(portable_input));
             }
             snapshot.call_targets.reserve(target_sets_.size());
             for (const auto& [call_site, target_set] : target_sets_) {
@@ -4098,6 +4146,29 @@ public:
                 snapshot.machine_data_relocations.insert(snapshot.machine_data_relocations.end(),
                                                          relocations.begin(), relocations.end());
             }
+        }
+        // Record I/O and decoding can be large for a whole program, so keep the graph-state mutex free while the
+        // captured metadata and immutable locators describe one coherent service revision.
+        snapshot.functions.reserve(snapshot.functions.size() + stored_inputs.size());
+        for (const auto& [key, metadata, locator] : stored_inputs) {
+            auto input = read_persisted_function_input(locator, key, metadata, body_store);
+            if (!input) {
+                span.fail(input.error(), "snapshot_body_record_reload");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "snapshot_body_record_reload", input.error());
+                return std::unexpected(input.error());
+            }
+            snapshot.functions.push_back(std::move(*input));
+        }
+        if (snapshot.functions.size() != installed_function_count) {
+            const auto error = Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Global DFG portable snapshot could not materialize every installed function input",
+                "Restore missing immutable body records or rebuild the affected function before saving a snapshot.");
+            span.fail(error, "snapshot_body_record_count_mismatch");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                      "snapshot_body_record_count_mismatch", error);
+            return std::unexpected(error);
         }
         auto encoded = encode_global_dfg_snapshot(snapshot);
         if (!encoded) {
@@ -4207,6 +4278,7 @@ public:
         const auto previous_machine_data_version = machine_data_snapshot_version_;
         functions_.swap(staged.functions_);
         source_inputs_.swap(staged.source_inputs_);
+        function_returnability_facts_.swap(staged.function_returnability_facts_);
         function_body_record_locators_.swap(staged.function_body_record_locators_);
         no_return_entry_summaries_.swap(staged.no_return_entry_summaries_);
         known_no_return_entry_keys_.swap(staged.known_no_return_entry_keys_);
@@ -7141,13 +7213,12 @@ private:
         return true;
     }
 
-    /// Builds the service's address-qualified returnability catalog from the retained rebuildable inputs.
-    /// @return One compact no-return fact per stable function identity; the caller must hold the graph-state lock.
+    /// Copies the service's compact address-qualified returnability catalog for a batch rebuild.
+    /// @return One entry and no-return fact per stable function identity; the caller must hold the graph-state lock.
     [[nodiscard]] std::map<std::string, FunctionReturnabilityFact, std::less<>>
     function_returnability_catalog_locked() const {
         std::map<std::string, FunctionReturnabilityFact, std::less<>> result;
-        for (const auto& [identity, input] : source_inputs_)
-            result.emplace(identity, FunctionReturnabilityFact{input.function.key.entry, input.function.no_return});
+        result = function_returnability_facts_;
         return result;
     }
 
@@ -7156,7 +7227,8 @@ private:
     /// @param replacement New fact, or empty when the identity is being removed.
     /// @sideeffects Updates the per-address alias counts and their O(1) eligible-entry lookup set.
     /// @pre The graph-state mutex is held exclusively and previous matches the published source input.
-    void replace_returnability_summary_locked(const std::optional<FunctionReturnabilityFact>& previous,
+    void replace_returnability_summary_locked(std::string_view function_identity,
+                                              const std::optional<FunctionReturnabilityFact>& previous,
                                               const std::optional<FunctionReturnabilityFact>& replacement) {
         const auto update = [&](const FunctionReturnabilityFact& fact, bool add) {
             const auto key = function_entry_key(fact.entry.space.name(), fact.entry.offset);
@@ -7186,20 +7258,24 @@ private:
             update(*previous, false);
         if (replacement)
             update(*replacement, true);
+        if (replacement)
+            function_returnability_facts_.insert_or_assign(std::string{function_identity}, *replacement);
+        else
+            function_returnability_facts_.erase(std::string{function_identity});
     }
 
     /// Rebuilds the compact alias-safe no-return index after an atomic function batch.
-    /// @return No value; every retained source input contributes once to its address summary.
+    /// @return No value; every compact function fact contributes once to its address summary.
     /// @sideeffects Replaces the summary map and eligible-entry set while the graph-state mutex is held exclusively.
     void rebuild_no_return_summary_index_locked() {
         no_return_entry_summaries_.clear();
         known_no_return_entry_keys_.clear();
-        for (const auto& [identity, input] : source_inputs_) {
-            const auto& entry = input.function.key.entry;
+        for (const auto& [identity, fact] : function_returnability_facts_) {
+            const auto& entry = fact.entry;
             const auto key = function_entry_key(entry.space.name(), entry.offset);
             auto& summary = no_return_entry_summaries_[key];
             static_cast<void>(identity);
-            adjust_returnability_summary(summary, FunctionReturnabilityFact{entry, input.function.no_return}, true);
+            adjust_returnability_summary(summary, fact, true);
         }
         for (const auto& [key, summary] : no_return_entry_summaries_) {
             if (proves_no_return(summary))
@@ -7231,10 +7307,92 @@ private:
         return std::optional<std::string>{locator};
     }
 
+    /// Reads and validates one immutable canonical input record against the body-free graph directory.
+    /// @param locator Opaque immutable record locator captured from the published service index.
+    /// @param key Canonical function identity expected by the caller's publication snapshot.
+    /// @param metadata Revision and source manifest that the decoded input must reproduce.
+    /// @return Canonical Low P-code input for a dependent rebuild or portable snapshot.
+    /// @errors Returns the store, codec, identity, revision, or source-manifest diagnostic on any mismatch.
+    [[nodiscard]] Result<GlobalDfgFunctionInput> read_persisted_function_input(
+        std::string_view locator, std::string_view key,
+        const GlobalDfgFunctionGraphDirectory::Metadata& metadata,
+        const std::shared_ptr<IGlobalDfgFunctionBodyStore>& body_store) const {
+        if (!body_store) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Global DFG canonical body store is not configured",
+                "Configure an immutable function-body store before releasing canonical Low P-code inputs."));
+        }
+        const auto encoded = body_store->read_function_body_record(locator);
+        if (!encoded)
+            return std::unexpected(encoded.error());
+        auto decoded = decode_global_dfg_function_input(*encoded);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        const auto expected_key = function_key(metadata.function);
+        if (key != expected_key || function_key(decoded->function.key) != expected_key ||
+            decoded->body_revision != metadata.graph_version || !decoded->source_body_manifest ||
+            *decoded->source_body_manifest != metadata.source_body_manifest) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::conflict,
+                "Persisted Global DFG input does not match the installed graph revision",
+                "Restore or republish the immutable record for the exact function, graph revision, and source manifest."));
+        }
+        return decoded;
+    }
+
+    /// Obtains one installed function's canonical input without retaining it between operations.
+    /// @param key Canonical function identity whose exact body is needed for a graph rebuild.
+    /// @return A copied compatibility input when persistence is disabled, or a checked body-store reload.
+    /// @errors Returns resource_unavailable when neither retained input nor an exact body record is available.
+    /// @pre Callers that publish graphs hold `publication_mutex_`, keeping the locator and revision stable.
+    [[nodiscard]] Result<GlobalDfgFunctionInput> load_published_function_input_for_rebuild(
+        std::string_view key) const {
+        std::optional<std::string> locator;
+        std::optional<GlobalDfgFunctionGraphDirectory::Metadata> metadata;
+        std::shared_ptr<IGlobalDfgFunctionBodyStore> body_store;
+        {
+            std::shared_lock lock{mutex_};
+            body_store = options_.function_body_store;
+            if (!body_store) {
+                const auto retained = source_inputs_.find(std::string{key});
+                if (retained != source_inputs_.end())
+                    return retained->second;
+                return std::unexpected(Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Global DFG canonical function input is unavailable",
+                    "Rebuild the function from Low P-code before rebuilding its direct callers."));
+            }
+            const auto stored = function_body_record_locators_.find(key);
+            metadata = functions_.metadata_for(key);
+            if (stored != function_body_record_locators_.end())
+                locator = stored->second;
+        }
+        if (!locator || !metadata) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Global DFG canonical function record is unavailable",
+                "Republish the exact function revision with its configured body store before rebuilding callers."));
+        }
+        return read_persisted_function_input(*locator, key, *metadata, body_store);
+    }
+
+    /// Retains source inputs only when no durable body store can reconstruct them on demand.
+    /// @param key Canonical function identity owning this graph revision.
+    /// @param input Exact canonical source input that produced the published graph.
+    /// @sideeffects Removes duplicate Low P-code ownership in store-backed services, or updates the legacy fallback.
+    void retain_source_input_if_needed(std::string_view key, GlobalDfgFunctionInput input) {
+        if (options_.function_body_store) {
+            source_inputs_.erase(std::string{key});
+            return;
+        }
+        source_inputs_.insert_or_assign(std::string{key}, std::move(input));
+    }
+
     /// Reconstructs one evicted graph while the caller holds the service's shared graph-state lock.
     /// A durable record is preferred and checked against the directory's stable identity, graph revision, and source
-    /// manifest. The retained canonical input is a temporary compatibility fallback so a damaged/missing artifact
-    /// does not turn an installed function into a false catalog miss while source-input compaction is still pending.
+    /// manifest. Retained canonical inputs are available only in no-store compatibility mode; a store-backed service
+    /// deliberately has no duplicate input fallback, so missing or corrupt records remain explicit failures.
     /// @param key Canonical function identity used by all cross-function indexes.
     /// @param metadata Body-free revision and source facts retained by the graph directory.
     /// @return Immutable graph rebuilt for exactly the installed revision.
@@ -10705,9 +10863,9 @@ private:
                     return boundary.block == block.id && boundary.kind == GlobalDfgCallKind::tail;
                 });
             });
-            const auto source_input = source_inputs_.find(current_key);
-            const bool function_marked_non_returning = source_input != source_inputs_.end() &&
-                                                        source_input->second.function.no_return;
+            const auto returnability = function_returnability_facts_.find(current_key);
+            const bool function_marked_non_returning = returnability != function_returnability_facts_.end() &&
+                                                        returnability->second.no_return;
             const bool entry_is_known_non_returning = known_no_return_entry_keys_.contains(function_entry_key(
                 local.function.entry.space.name(), local.function.entry.offset));
             // Non-returning targets have no ordinary post-call value, even when their reachable body has no STORE.
@@ -11020,8 +11178,8 @@ private:
             }))
             return std::nullopt;
 
-        const auto source = source_inputs_.find(function_key(graph.function));
-        if ((source != source_inputs_.end() && source->second.function.no_return) ||
+        const auto returnability = function_returnability_facts_.find(function_key(graph.function));
+        if ((returnability != function_returnability_facts_.end() && returnability->second.no_return) ||
             known_no_return_entry_keys_.contains(function_entry_key(graph.function.entry.space.name(),
                                                                     graph.function.entry.offset)))
             return std::nullopt;
@@ -11399,8 +11557,8 @@ private:
         for (const auto& value : graph.values)
             if (!add_work(value.inputs.size()))
                 return std::nullopt;
-        const auto source = source_inputs_.find(function_key(graph.function));
-        if ((source != source_inputs_.end() && source->second.function.no_return) ||
+        const auto returnability = function_returnability_facts_.find(function_key(graph.function));
+        if ((returnability != function_returnability_facts_.end() && returnability->second.no_return) ||
             known_no_return_entry_keys_.contains(function_entry_key(graph.function.entry.space.name(),
                                                                     graph.function.entry.offset)))
             return std::nullopt;
@@ -17117,8 +17275,10 @@ private:
     mutable std::shared_mutex mutex_;
     /// Complete function manifest directory plus a bounded LRU of immutable local graph bodies.
     GlobalDfgFunctionGraphDirectory functions_;
-    /// Original inputs retained so snapshots can rebuild graphs without serializing derived IDs or pointers.
+    /// Canonical inputs retained only when no durable body store is configured for exact lazy reconstruction.
     std::map<std::string, GlobalDfgFunctionInput> source_inputs_;
+    /// Compact per-function facts keep direct-call no-return behavior independent from canonical input residency.
+    std::map<std::string, FunctionReturnabilityFact, std::less<>> function_returnability_facts_;
     /// Opaque locators for persisted canonical inputs, independent from the currently resident graph ownership map.
     std::map<std::string, std::string, std::less<>> function_body_record_locators_;
     /// Alias-safe no-return counts keyed by address, so one graph update does not rescan the program catalog.
