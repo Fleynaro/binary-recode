@@ -53,14 +53,14 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 ## Query observations
 
-- Pre-LOAD memory query: visited 34 states, returned 2 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
+- Pre-LOAD memory query: visited 33 states, returned 2 listed alternatives, unresolved remainder: true, reason: unknown_call_or_memory_history.
 - Caller LOAD memory base: register:0x38:8 + 16; callee STORE memory base: register:0x8:8 + 16.
 - Direct call-output memory query: returned 1 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
 - Direct call-output call context counted_loop_memory_driver@ram:8568832/g:1/call:8568840:0 guard unknown(call_context_guard); caller memory base register:0x38:8 + 16; callee memory base register:0x8:8 + 16.
 - Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
 - Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
 - Memory-base binding span: status exact, caller alternatives 1, unresolved false, reason , pointer routes agree true, callee candidates 1, exact input matches 1, ambiguous false.
-- Caller RDI state before the loop call: visited 9 states, returned 2 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
+- Caller RDI state before the loop call: visited 8 states, returned 2 alternatives, unresolved remainder: true, reason: caller_call_guard_incomplete.
 - Caller RDI alternative: operation_output value V3, guard unknown(widened:(true && value:v4[register:24:8] != const:0:8)).
 - Caller RDI alternative: operation_output value V3, guard unknown(widened:(true && value:v4[register:24:8] != const:0:8)).
 - Raw alternative: operation_output value, constant unknown, certainty must, guard (unknown(memory_path) && unknown(call_context_guard)).
@@ -491,7 +491,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **52**; nodes: **20**; edges: **32**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **50**; nodes: **20**; edges: **32**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

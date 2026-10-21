@@ -18,13 +18,16 @@ namespace telemetry = recode::runtime::telemetry;
 /// @param graph Immutable Low P-code-derived graph whose LOAD and STORE accesses are authoritative.
 /// @param value_occurrences Map from this graph's SSA value IDs to durable model occurrence handles.
 /// @param operation_occurrences Map from this graph's operation IDs to durable model occurrence handles.
+/// @tparam ValueOccurrenceIndex Dense or sparse lookup that maps local value IDs to occurrence handles.
+/// @tparam OperationOccurrenceIndex Dense or sparse lookup that maps local operation IDs to occurrence handles.
 /// @return No value; appends pointer upper requirements with operation provenance and any resolved guard context.
 /// @sideeffects Adds data-pointer evidence; does not claim absent read/write capabilities are forbidden.
 /// @invariants Constant addresses are not treated as object pointers, and access width comes from the address value.
+template <typename ValueOccurrenceIndex, typename OperationOccurrenceIndex>
 void seed_pointer_access_requirements(
     ProgramSemanticModel& model, const GlobalDfgLocalGraph& graph,
-    const std::map<GlobalDfgId, std::uint32_t>& value_occurrences,
-    const std::map<GlobalDfgId, std::uint32_t>& operation_occurrences) {
+    const ValueOccurrenceIndex& value_occurrences,
+    const OperationOccurrenceIndex& operation_occurrences) {
     // Field rows retain branch certainty when pointer ownership was resolved; otherwise the exact machine access
     // still proves the pointer role but has no inferred guard context to attach.
     for (const auto& access : graph.memory_accesses) {

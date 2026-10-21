@@ -68,6 +68,9 @@ documentation-only oracles and are never passed to the analyzer.
   current-schema round trips, schema-v7 migration without fabricating later guard facts, and aggregate span counters for
   mapped routes, atoms, incomplete alternatives, and masked operands. A masked-guard case maps chained constant masks
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
+  `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
+  indexing and the durable-identity span's slot-byte estimate; the estimate intentionally excludes anchor-string
+  payloads and allocator metadata.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

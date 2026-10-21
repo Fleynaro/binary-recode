@@ -35,6 +35,182 @@ using recode::services::class_recovery::project_memory_component_constant_value;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 
+/// Stores function-local Global DFG facts in slots indexed by their dense, one-based builder IDs.
+/// FunctionWork is retained across many semantic stages, so this replaces one tree node and allocation per fact with
+/// compact contiguous slots while preserving the map-like lookup interface used by those stages.
+/// @tparam T Copyable fact stored for one operation or SSA value ID.
+/// @invariants Slot zero is unused; every accepted key is in [1, maximum_key] and can occur only once.
+template <typename T>
+class DenseGlobalDfgIdMap final {
+public:
+    /// Provides a non-owning key/value view so iteration and lookup never copy large anchor strings.
+    struct EntryView final {
+        /// One-based Global DFG identifier that selected this slot.
+        GlobalDfgId first{};
+        /// Immutable fact stored in the selected slot for the lifetime of its owning index.
+        const T& second;
+    };
+
+    /// Keeps an EntryView alive for the duration of `iterator->member` access.
+    struct ArrowProxy final {
+        /// Reference view returned by this proxy's pointer-like access operator.
+        EntryView entry;
+
+        /// Returns the stored reference view without copying its potentially large fact.
+        /// @return Pointer to this proxy's stable EntryView member.
+        [[nodiscard]] const EntryView* operator->() const noexcept { return &entry; }
+    };
+
+    /// Forward iterator over occupied one-based slots in ascending stable-ID order.
+    class const_iterator final {
+    public:
+        /// Default-constructs an iterator that compares equal only to another default iterator.
+        const_iterator() = default;
+
+        /// Returns a non-owning view of the current occupied slot.
+        /// @return Key and immutable value reference for this slot.
+        /// @pre The iterator is not equal to its owning index's end iterator.
+        [[nodiscard]] EntryView operator*() const { return EntryView{static_cast<GlobalDfgId>(index_),
+                                                                      *owner_->slots_[index_]}; }
+
+        /// Returns an arrow proxy for direct `.first` and `.second` member access.
+        /// @return Proxy whose EntryView remains valid for the full member-access expression.
+        /// @pre The iterator is not equal to its owning index's end iterator.
+        [[nodiscard]] ArrowProxy operator->() const { return ArrowProxy{operator*()}; }
+
+        /// Advances to the next occupied ID slot, skipping holes without allocating iterator state.
+        /// @return This iterator after advancement.
+        /// @pre The iterator is not equal to its owning index's end iterator.
+        const_iterator& operator++() {
+            ++index_;
+            skip_empty_slots();
+            return *this;
+        }
+
+        /// Advances a copy and returns the prior position for range-compatible iteration.
+        /// @return Iterator position before advancement.
+        /// @pre The iterator is not equal to its owning index's end iterator.
+        const_iterator operator++(int) {
+            auto previous = *this;
+            ++(*this);
+            return previous;
+        }
+
+        /// Compares the owning index and current slot position.
+        /// @param other Iterator position being compared.
+        /// @return True only when both iterators identify the same position in the same index.
+        [[nodiscard]] bool operator==(const const_iterator& other) const noexcept {
+            return owner_ == other.owner_ && index_ == other.index_;
+        }
+
+    private:
+        friend class DenseGlobalDfgIdMap<T>;
+
+        /// Creates an iterator and normalizes its position to the next occupied slot.
+        /// @param owner Index whose slots remain alive during iteration.
+        /// @param index Candidate slot position, including the one-past-end position.
+        const_iterator(const DenseGlobalDfgIdMap<T>* owner, std::size_t index) : owner_{owner}, index_{index} {
+            skip_empty_slots();
+        }
+
+        /// Skips unoccupied slots while preserving the canonical end position.
+        /// @return No value; updates index_ to an occupied slot or the owner's one-past-end slot.
+        void skip_empty_slots() {
+            if (!owner_)
+                return;
+            while (index_ < owner_->slots_.size() && !owner_->slots_[index_])
+                ++index_;
+        }
+
+        /// Index owning the referenced slot, or null for a default iterator.
+        const DenseGlobalDfgIdMap<T>* owner_{};
+        /// Current one-based slot or the one-past-end position.
+        std::size_t index_{};
+    };
+
+    /// Creates an empty index with the reserved slot-zero sentinel.
+    DenseGlobalDfgIdMap() : slots_(1U) {}
+
+    /// Sizes the slot array to the largest ID expected from one graph body.
+    /// @param maximum_key Largest accepted one-based Global DFG ID.
+    /// @return True when the slot count is representable by this vector implementation.
+    /// @sideeffects Replaces the current slots and clears all prior values.
+    [[nodiscard]] bool reset(std::size_t maximum_key) {
+        if (maximum_key == std::numeric_limits<std::size_t>::max() || maximum_key >= slots_.max_size())
+            return false;
+        std::vector<std::optional<T>> replacement(maximum_key + 1U);
+        slots_.swap(replacement);
+        size_ = 0U;
+        return true;
+    }
+
+    /// Inserts a fact at its exact dense ID without shifting any existing occurrence handles.
+    /// @param key One-based local operation or value identity from the graph builder.
+    /// @param value Fact to own at that slot.
+    /// @return Iterator to the existing or inserted slot and whether insertion occurred.
+    /// @sideeffects Moves value into one empty slot; invalid or duplicate keys are rejected.
+    [[nodiscard]] std::pair<const_iterator, bool> emplace(GlobalDfgId key, T value) {
+        if (key == 0U || key >= slots_.size())
+            return {end(), false};
+        auto& slot = slots_[static_cast<std::size_t>(key)];
+        if (slot)
+            return {const_iterator{this, static_cast<std::size_t>(key)}, false};
+        slot.emplace(std::move(value));
+        ++size_;
+        return {const_iterator{this, static_cast<std::size_t>(key)}, true};
+    }
+
+    /// Finds one exact graph-local ID without scanning or copying its stored fact.
+    /// @param key One-based local ID being queried.
+    /// @return Iterator to the fact, or end when the ID is zero, out of range, or absent.
+    [[nodiscard]] const_iterator find(GlobalDfgId key) const noexcept {
+        if (key == 0U || key >= slots_.size())
+            return end();
+        const auto index = static_cast<std::size_t>(key);
+        return slots_[index] ? const_iterator{this, index} : end();
+    }
+
+    /// Returns the canonical iterator after the largest accepted ID slot.
+    /// @return One-past-end iterator for this index.
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, slots_.size()}; }
+
+    /// Returns the first occupied ID, skipping the unused zero slot and any sparse holes.
+    /// @return Iterator to the first fact or end when no values are stored.
+    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 1U}; }
+
+    /// Checks whether one exact ID has an associated fact.
+    /// @param key One-based local ID being queried.
+    /// @return True when find(key) identifies an occupied slot.
+    [[nodiscard]] bool contains(GlobalDfgId key) const noexcept { return find(key) != end(); }
+
+    /// Accesses one required fact or reports a violated dense-index invariant.
+    /// @param key One-based local ID whose fact must exist.
+    /// @return Immutable stored fact.
+    /// @errors Throws std::out_of_range when key is absent or outside the configured graph range.
+    [[nodiscard]] const T& at(GlobalDfgId key) const {
+        const auto found = find(key);
+        if (found == end())
+            throw std::out_of_range{"Global DFG ID is not present in the dense function index"};
+        return found->second;
+    }
+
+    /// Reports the number of populated slots.
+    /// @return Count of inserted facts, excluding empty holes and slot zero.
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+    /// Estimates only contiguous slot storage, excluding allocator metadata and separately allocated string bytes.
+    /// @return Number of bytes occupied by vector capacity for this index's optional slots.
+    [[nodiscard]] std::size_t estimated_slot_bytes() const noexcept {
+        return slots_.capacity() * sizeof(std::optional<T>);
+    }
+
+private:
+    /// Contiguous optional facts indexed directly by their one-based local IDs.
+    std::vector<std::optional<T>> slots_;
+    /// Number of occupied slots retained for constant-time size reporting.
+    std::size_t size_{};
+};
+
 /// Holds one pre-call value selected for a stack-pointer call effect without erasing resolver uncertainty.
 struct PreservedCallEffectInput final {
     /// Local SSA value that may reach the requested stack-pointer slice before the call.
@@ -60,15 +236,15 @@ struct FunctionWork final {
     /// Canonical graph-content digest that rejects stale source references.
     std::string content_id;
     /// Map from each local SSA value to its compact model occurrence.
-    std::map<GlobalDfgId, std::uint32_t> value_occurrences;
+    DenseGlobalDfgIdMap<std::uint32_t> value_occurrences;
     /// Map from each local P-code operation to its compact model occurrence.
-    std::map<GlobalDfgId, std::uint32_t> operation_occurrences;
+    DenseGlobalDfgIdMap<std::uint32_t> operation_occurrences;
     /// Durable operation digests used by SSA values and CFG edges without copying operation records.
-    std::map<GlobalDfgId, std::string> operation_anchors;
+    DenseGlobalDfgIdMap<std::string> operation_anchors;
     /// Stability quality paired with each operation digest for derived SSA identity summaries.
-    std::map<GlobalDfgId, SemanticIdentityStability> operation_identity_stability;
+    DenseGlobalDfgIdMap<SemanticIdentityStability> operation_identity_stability;
     /// Durable SSA value digests used by cross-node provenance links.
-    std::map<GlobalDfgId, std::string> value_anchors;
+    DenseGlobalDfgIdMap<std::string> value_anchors;
     /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
     /// Map from each function-local memory access to its corresponding field row, when recovered.
@@ -3655,8 +3831,8 @@ struct DurableNodeIdentityMaterial final {
 /// @return Stable value digest, compact node descriptor, and identity stability classification.
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_value_identity(
     std::string_view function_anchor, const GlobalDfgLocalGraph& graph, const GlobalDfgValue& value,
-    const std::map<GlobalDfgId, std::string>& operation_anchors,
-    const std::map<GlobalDfgId, SemanticIdentityStability>& operation_stability,
+    const DenseGlobalDfgIdMap<std::string>& operation_anchors,
+    const DenseGlobalDfgIdMap<SemanticIdentityStability>& operation_stability,
     const SemanticProgramSourceManifest& source_manifest,
     const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
     std::string node_material{"value"};
@@ -6951,6 +7127,19 @@ public:
             }
             FunctionWork item;
             item.graph = make_function_work_graph_projection(graph);
+            if (!item.value_occurrences.reset(graph.values.size()) ||
+                !item.operation_occurrences.reset(graph.operations.size()) ||
+                !item.operation_anchors.reset(graph.operations.size()) ||
+                !item.operation_identity_stability.reset(graph.operations.size()) ||
+                !item.value_anchors.reset(graph.values.size())) {
+                const auto error = Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Function graph IDs exceed the supported dense semantic-index range",
+                    "Rebuild the graph with the current Global DFG builder or lower the per-function graph limit.");
+                graph_handoff_span.fail(error, "dense_function_index_range");
+                span.fail(error, "dense_function_index_range");
+                return std::unexpected(error);
+            }
             item.unique_storage_slots = make_unique_storage_slots(graph);
             item.function_anchor_material = make_function_anchor_material(graph.function, canonical_source_manifest);
             item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest);
@@ -7268,8 +7457,21 @@ public:
                                               "build_operation_identity", error);
                     return std::unexpected(error);
                 }
-                item.operation_anchors.emplace(operation.id, std::move(identity.anchor));
-                item.operation_identity_stability.emplace(operation.id, stability);
+                // Builder IDs are contiguous and one-based; reject malformed/custom graph identities instead of
+                // silently losing the durable mapping that later cross-function evidence depends on.
+                const bool anchor_inserted = item.operation_anchors.emplace(
+                    operation.id, std::move(identity.anchor)).second;
+                const bool stability_inserted = item.operation_identity_stability.emplace(
+                    operation.id, stability).second;
+                if (!anchor_inserted || !stability_inserted) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Function graph contains a duplicate or non-dense operation ID",
+                        "Rebuild the local graph with the canonical Global DFG operation-ID allocator.");
+                    identity_span.fail(error, "invalid_dense_operation_id");
+                    span.fail(error, "invalid_dense_operation_id");
+                    return std::unexpected(error);
+                }
             }
             for (const auto& operation : graph.operations) {
                 ++identity_scan_work_items;
@@ -7278,7 +7480,15 @@ public:
                         return std::unexpected(*error);
                 }
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
-                item.operation_occurrences.emplace(operation.id, occurrence);
+                if (!item.operation_occurrences.emplace(operation.id, occurrence).second) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Function graph operation IDs cannot be indexed uniquely",
+                        "Rebuild the local graph with the canonical Global DFG operation-ID allocator.");
+                    identity_span.fail(error, "invalid_dense_operation_occurrence_id");
+                    span.fail(error, "invalid_dense_operation_occurrence_id");
+                    return std::unexpected(error);
+                }
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::operation, operation.id});
                 auto [identity, stability] = make_operation_identity(
@@ -7296,7 +7506,15 @@ public:
                         return std::unexpected(*error);
                 }
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
-                item.value_occurrences.emplace(value.id, occurrence);
+                if (!item.value_occurrences.emplace(value.id, occurrence).second) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Function graph contains a duplicate or non-dense SSA value ID",
+                        "Rebuild the local graph with the canonical Global DFG value-ID allocator.");
+                    identity_span.fail(error, "invalid_dense_value_id");
+                    span.fail(error, "invalid_dense_value_id");
+                    return std::unexpected(error);
+                }
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::value, value.id});
                 auto [identity, stability] = make_value_identity(
@@ -7316,7 +7534,15 @@ public:
                                               "build_value_identity", error);
                     return std::unexpected(error);
                 }
-                item.value_anchors.emplace(value.id, identity.anchor);
+                if (!item.value_anchors.emplace(value.id, identity.anchor).second) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Function graph SSA value IDs cannot be indexed uniquely",
+                        "Rebuild the local graph with the canonical Global DFG value-ID allocator.");
+                    identity_span.fail(error, "invalid_dense_value_anchor_id");
+                    span.fail(error, "invalid_dense_value_anchor_id");
+                    return std::unexpected(error);
+                }
                 model->node_index.push_back(SemanticNodeIndexEntry{
                     item.function_index, SemanticNodeKind::value, value.id, occurrence,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
@@ -7503,6 +7729,25 @@ public:
                                 static_cast<std::int64_t>(model->cfg_edge_identities.size()));
         identity_span.attribute("class_recovery.identity_global_storage_count",
                                 static_cast<std::int64_t>(model->global_storage_identities.size()));
+        std::uint64_t dense_index_slot_bytes{};
+        for (const auto& item : work) {
+            for (const auto bytes : {item.value_occurrences.estimated_slot_bytes(),
+                                     item.operation_occurrences.estimated_slot_bytes(),
+                                     item.operation_anchors.estimated_slot_bytes(),
+                                     item.operation_identity_stability.estimated_slot_bytes(),
+                                     item.value_anchors.estimated_slot_bytes()}) {
+                const auto bounded_bytes = static_cast<std::uint64_t>(bytes);
+                dense_index_slot_bytes = bounded_bytes >
+                                                 std::numeric_limits<std::uint64_t>::max() - dense_index_slot_bytes
+                                             ? std::numeric_limits<std::uint64_t>::max()
+                                             : dense_index_slot_bytes + bounded_bytes;
+            }
+        }
+        // This counter covers contiguous slot arrays only; anchor-string payloads and allocator metadata are separate.
+        identity_span.attribute(
+            "class_recovery.identity_dense_index_slot_bytes",
+            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                dense_index_slot_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         identity_span.result("ok");
 
         // Local graph uncertainty is a model frontier even when every observed LOAD/STORE can be normalized.

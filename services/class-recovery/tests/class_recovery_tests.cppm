@@ -6067,6 +6067,7 @@ TEST(ClassRecoveryIdentityTest, BodyMutationChangesContentIdentityAndRejectsOldN
 /// Global DFG allocates these two namespaces independently, so stable references must retain SemanticNodeKind in the
 /// index key and query path rather than treating the numeric ID as a globally unique node handle.
 TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualified) {
+    telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto input = arithmetic_fixture(0x80fd00U);
@@ -6110,6 +6111,19 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
     ASSERT_EQ(value_views->size(), 1U);
     EXPECT_EQ(operation_views->front().node.kind, SemanticNodeKind::operation);
     EXPECT_EQ(value_views->front().node.kind, SemanticNodeKind::value);
+
+    const auto captured_spans = spans.spans();
+    const auto identity_span = std::ranges::find(captured_spans, "class_recovery.build_durable_identity_index",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(identity_span, captured_spans.end());
+    const auto dense_index_bytes = std::ranges::find_if(identity_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.identity_dense_index_slot_bytes";
+    });
+    ASSERT_NE(dense_index_bytes, identity_span->attributes.end());
+    const auto* measured_bytes = std::get_if<std::int64_t>(&dense_index_bytes->value);
+    ASSERT_NE(measured_bytes, nullptr);
+    EXPECT_GT(*measured_bytes, 0)
+        << "The identity build must expose the compact local-ID slot storage for future corpus-scale measurements.";
 }
 
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
