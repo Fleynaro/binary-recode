@@ -111,6 +111,13 @@ documentation-only oracles and are never passed to the analyzer.
   retains the caller STORE provenance, and publishes the alias frontier. Aggregate memory-state telemetry is checked.
   See the [semantic report](reports/semantic_model/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md)
   and [raw DFG report](reports/global_dfg/memory/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md).
+  `ClassRecoveryMemoryStateIntegration.LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen` seeds a four-byte
+  receiver field, uses a counted CFG loop that can skip its body or invoke an increment callee repeatedly, and reads
+  the field after exit. The zero-iteration STORE remains a MAY source, while the repeated history remains incomplete
+  with an explicit frontier and aggregate memory telemetry. The paired reports show both local CFGs, the bounded raw
+  memory query, and the semantic current-state route; they also make clear that the current model cannot yet bind the
+  repeated callee STORE to a complete post-loop epoch. See the [semantic report](reports/semantic_model/LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen.md)
+  and [raw Global DFG report](reports/global_dfg/memory/LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen.md).
   `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
   absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
   unrelated incoming pointer roots remain unresolved instead of being declared disjoint. The query emits a bounded

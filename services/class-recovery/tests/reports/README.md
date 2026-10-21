@@ -26,6 +26,11 @@ Markdown golden snapshot comparison.
   read through `p`. The semantic current-memory fact retains 10 only as MAY evidence with its source STORE, while an
   unknown call-memory frontier prevents a must-current claim. The paired [raw Global DFG report](global_dfg/memory/InterproceduralUnknownPointerStoreKeepsMayAliasMemoryState.md)
   shows the direct call and both local graphs.
+- [Loop-carried callee-write report](semantic_model/LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen.md) shows a
+  counted loop whose body repeatedly calls a field increment helper. The zero-iteration initializer remains a MAY
+  source, and the model reports an incomplete current-memory epoch with explicit loop/call frontiers instead of
+  claiming that one callee STORE is the complete post-loop value. The paired [raw Global DFG report](global_dfg/memory/LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen.md)
+  includes the counted-loop CFG, direct call, post-loop LOAD, and bounded DFG traversal.
 - [Fixture specification](../../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) defines the
   required scenarios and independent expectations.
 - [Service documentation](../../README.md) describes the model and focused build.

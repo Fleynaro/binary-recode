@@ -2517,4 +2517,277 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsResidualTargetUnknownBesideKnownS
 }
 
 
+/// Verifies a counted loop keeps its zero-iteration seed possible while repeated callee writes remain unresolved.
+/// The entry count can skip the body, and every body iteration calls the same writer before decrementing the count.
+TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen) {
+    using recode::services::global_dfg::tests::branch_flow;
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    constexpr std::uint64_t caller_entry = 0x82C000U;
+    constexpr std::uint64_t writer_entry = 0x82C800U;
+    const std::string caller_name{"counted_loop_memory_driver"};
+    const std::string writer_name{"counted_loop_memory_increment"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto rbx = storage("register", 0x18U, 8U);
+    const auto rdi = storage("register", 0x38U, 8U);
+    const auto seed_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto initial_condition = storage("unique", caller_entry + 0x108U, 1U);
+    const auto next_condition = storage("unique", caller_entry + 0x110U, 1U);
+    const auto result_address = storage("unique", caller_entry + 0x118U, 8U);
+    const auto loaded_field = storage("unique", caller_entry + 0x120U, 4U);
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    const auto previous_field = storage("unique", writer_entry + 0x108U, 4U);
+    const auto incremented_field = storage("unique", writer_entry + 0x110U, 4U);
+
+    // Keep the receiver in RDI and the count in RBX; both are nonvolatile under the Windows x64 profile.
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, rdi, {rcx})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, rbx, {rdx})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::int_add, seed_address, {rdi, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U), seed_address, storage("const", 0U, 4U)}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::int_not_equal, initial_condition, {rbx, storage("const", 0U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", caller_entry + 7U), initial_condition}),
+            conditional_flow("ram", caller_entry + 7U)),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", caller_entry + 13U)}),
+            branch_flow("ram", caller_entry + 13U)),
+        one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+            operation(PcodeOpcode::copy, rcx, {rdi})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", writer_entry, 8U), rcx}),
+            recode::core::FlowInfo{recode::core::FlowKind::call,
+                                   recode::core::Address{AddressSpaceId{"ram"}, writer_entry},
+                                   std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::int_sub, rbx, {rbx, storage("const", 1U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::int_not_equal, next_condition, {rbx, storage("const", 0U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 11U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", caller_entry + 7U), next_condition}),
+            conditional_flow("ram", caller_entry + 7U)),
+        one_operation_instruction(caller_name, "ram", caller_entry + 12U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", caller_entry + 13U)}),
+            branch_flow("ram", caller_entry + 13U)),
+        one_operation_instruction(caller_name, "ram", caller_entry + 13U,
+            operation(PcodeOpcode::int_add, result_address, {rdi, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 14U,
+            operation(PcodeOpcode::load, loaded_field,
+                      {storage("const", 1U, 8U), result_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 15U,
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {loaded_field})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 16U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::load, previous_field,
+                      {storage("const", 1U, 8U), writer_address}, memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::int_add, incremented_field,
+                      {previous_field, storage("const", 1U, 4U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 3U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U), writer_address, incremented_field}, memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.calling_convention_profile = **profile_result;
+    writer.calling_convention_profile = **profile_result;
+    caller.memory_big_endian = false;
+    writer.memory_big_endian = false;
+    recode::core::contracts::GlobalDfgMachineEffectProfile caller_effect_profile;
+    caller_effect_profile.id = "test.microsoft_x64.counted_loop.v1";
+    caller_effect_profile.return_address_size = 8U;
+    caller_effect_profile.stack_pointer = storage("register", 0x20U, 8U);
+    caller_effect_profile.preserved_storage = {rbx, rdi};
+    caller_effect_profile.volatile_storage = {
+        storage("register", 0x00U, 8U), rcx, rdx,
+        storage("register", 0x40U, 8U), storage("register", 0x48U, 8U)};
+    caller_effect_profile.convention_is_established = true;
+    caller.effect_profile = std::move(caller_effect_profile);
+
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto writer_graph_result = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+    const auto& caller_graph = *caller_graph_result;
+    const auto& writer_graph = *writer_graph_result;
+    ASSERT_FALSE(caller_graph->cfg_incomplete);
+    ASSERT_TRUE(std::ranges::any_of(caller_graph->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+        return edge.is_back_edge;
+    })) << "The repeated invocation must be represented by a real CFG cycle.";
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    const auto call = caller_graph->call_boundaries.front();
+    ASSERT_TRUE(global_dfg->update_call_targets(call.id, {writer.function.key}, false));
+
+    const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(caller_load, caller_graph->memory_accesses.end());
+    ASSERT_TRUE(caller_load->normalized_base);
+    const auto seed_store = std::ranges::find_if(caller_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(seed_store, caller_graph->memory_accesses.end());
+    const auto writer_store = std::ranges::find_if(writer_graph->memory_accesses,
+        [](const GlobalDfgMemoryAccess& access) {
+            return access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(writer_store, writer_graph->memory_accesses.end());
+
+    GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, caller_load->size_bytes},
+                                   true, caller_load->memory_space};
+    memory_query.memory_base = caller_load->normalized_base;
+    memory_query.memory_offset = caller_load->normalized_offset;
+    const auto raw_state = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{caller_load->operation, GlobalDfgPointPosition::before,
+                              caller_graph->graph_version},
+        memory_query);
+    ASSERT_TRUE(raw_state) << raw_state.error().message;
+    ASSERT_LE(raw_state->visited_states, 512U)
+        << "Loop-carried memory resolution must terminate under a finite state budget.";
+    EXPECT_TRUE(std::ranges::any_of(raw_state->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{0U};
+    })) << "The raw memory query must keep the initializer as a feasible zero-iteration source.";
+    EXPECT_FALSE(raw_state->alternatives.size() == 1U &&
+                 raw_state->alternatives.front().value.constant_value == std::optional<std::uint64_t>{0U} &&
+                 !raw_state->has_unresolved_remainder)
+        << "The initializer cannot describe every positive-count exit.";
+    EXPECT_TRUE(raw_state->has_unresolved_remainder || raw_state->alternatives.size() > 1U ||
+                std::ranges::any_of(raw_state->alternatives, [](const auto& alternative) {
+                    return alternative.value.kind == GlobalDfgValueKind::unknown ||
+                           alternative.value.kind == GlobalDfgValueKind::phi ||
+                           alternative.value.kind == GlobalDfgValueKind::register_composition;
+                })) << "Repeated updates must remain an alternative or explicit frontier.";
+
+    const auto model_result = service->build(*global_dfg, "p4-loop-carried-callee-memory-state-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto load_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+    const auto seed_store_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, seed_store->operation);
+    const auto writer_store_occurrence = find_model_occurrence(
+        model, writer.function.key, SemanticNodeKind::operation, writer_store->operation);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(seed_store_occurrence);
+    ASSERT_TRUE(writer_store_occurrence);
+    const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+        [&](const SemanticMemoryStateFact& fact) {
+            return fact.access_operation_occurrence == *load_occurrence;
+        });
+    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    EXPECT_FALSE(state_fact->complete)
+        << "The loop exit state cannot be represented as one exact write epoch.";
+    EXPECT_EQ(state_fact->strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::any_of(state_fact->alternatives, [&](const auto& alternative) {
+        return alternative.constant_value == std::optional<std::uint64_t>{0U} &&
+               alternative.strength == SemanticEvidenceStrength::may &&
+               std::ranges::any_of(alternative.sources, [&](const auto& source) {
+                   return source.source_operation_occurrence == *seed_store_occurrence;
+               });
+    })) << "The zero-iteration path must retain the exact caller STORE as a possible alternative.";
+    const auto writer_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *writer_store_occurrence && field.byte_offset == 0x10 &&
+               field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(writer_field, model.fields.end())
+        << "The callee write remains field evidence even when its reaching history is open.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.object_group == state_fact->owner_group || frontier.occurrence == *load_occurrence;
+    })) << "The model must name why the repeated memory state cannot be proven complete.";
+
+    const auto memory_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.memory_state_projection";
+    });
+    ASSERT_NE(memory_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(memory_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.memory_state_unresolved_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "Aggregate memory telemetry must account for the unresolved loop-carried state.";
+
+    ASSERT_TRUE(caller_load->content_value);
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct CounterRecord { unsigned int value_0x10; };\n"
+         "unsigned int counted_loop_memory_driver(CounterRecord *record, unsigned int count) {\n"
+         "    record->value_0x10 = 0;\n"
+         "    while (count != 0) {\n"
+         "        counted_loop_memory_increment(record);\n"
+         "        --count;\n"
+         "    }\n"
+         "    return record->value_0x10;\n"
+         "}"},
+        {writer, writer_graph,
+         "void counted_loop_memory_increment(CounterRecord *record) {\n"
+         "    ++record->value_0x10;\n"
+         "}"},
+    };
+    constexpr std::array<std::string_view, 8> value_kind_names{
+        "constant", "operation_output", "local_entry", "phi", "call_effect", "register_composition",
+        "memory_result", "unknown"};
+    constexpr std::array<std::string_view, 4> certainty_names{"proven_no", "may", "must", "unknown"};
+    std::vector<std::string> raw_query_observations{std::format(
+        "Pre-LOAD memory query: visited {} states, returned {} listed alternatives, unresolved remainder: {}, reason: {}.",
+        raw_state->visited_states, raw_state->alternatives.size(), raw_state->has_unresolved_remainder,
+        raw_state->incomplete_reason.empty() ? "none" : raw_state->incomplete_reason)};
+    for (const auto& alternative : raw_state->alternatives) {
+        const auto kind_index = static_cast<std::size_t>(std::to_underlying(alternative.value.kind));
+        const auto certainty_index = static_cast<std::size_t>(std::to_underlying(alternative.certainty));
+        ASSERT_LT(kind_index, value_kind_names.size());
+        ASSERT_LT(certainty_index, certainty_names.size());
+        const auto constant = alternative.value.constant_value
+                                  ? std::format("0x{:x}", *alternative.value.constant_value)
+                                  : std::string{"unknown"};
+        raw_query_observations.push_back(std::format(
+            "Raw alternative: {} value, constant {}, certainty {}, guard {}.",
+            value_kind_names[kind_index], constant, certainty_names[certainty_index],
+            alternative.guard.empty() ? "true" : alternative.guard));
+    }
+    verify_semantic_reports(
+        *global_dfg, "LoopCarriedCalleeWriteKeepsZeroAndRepeatedUpdatesOpen",
+        "The caller seeds record+0x10 with zero, skips the loop when the incoming count is zero, and otherwise invokes "
+        "one direct increment helper repeatedly before reading the field. The model keeps zero as a possible "
+        "zero-iteration source while leaving repeated update history open.",
+        report_functions, model,
+        {"The counted loop has a real back edge and a direct call to the field writer.",
+         "The caller's zero initializer remains a MAY source for the zero-iteration path.",
+         "The callee's +0x10 four-byte STORE remains field evidence while telemetry records an open state."},
+        {"The loop may execute any positive number of times; one increment is not an exact post-loop value."},
+        {"The seed value zero is reported as the complete must-current state after an arbitrary number of iterations.",
+         "One repeated callee STORE is treated as the only possible field update."},
+        {},
+        {{caller.function.key, *caller_load->content_value, false, caller_graph->graph_version}},
+        std::move(raw_query_observations));
+}
+
 } // namespace recode::services::class_recovery::memory_state_route_tests
