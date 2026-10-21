@@ -116,6 +116,9 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.ExactReturnTargetReloadDoesNotHoldQueryLock` blocks the cold body read for one
   exhaustive direct return target and verifies unrelated function publication finishes before the read is released;
   the query retries target selection if that publication advances the snapshot and still returns the callee SSA value.
+- `GlobalDfgServiceBodyResidency.CallComponentIndexDoesNotReloadUnrelatedBodies` builds an unrelated two-function
+  recursive component under a zero-byte graph cache, then verifies an input query reloads only its requested root while
+  the SCC index still reports the complete body-free function and call-edge inventory.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or

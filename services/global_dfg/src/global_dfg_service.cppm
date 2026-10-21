@@ -620,7 +620,7 @@ struct SliceTraversalCheckpoint final {
     std::size_t last_page_work_items{};
 };
 
-/// Immutable strongly-connected-component labels for one call-target snapshot and optional analysis overlay.
+/// Immutable body-free strongly-connected-component labels for one target snapshot and optional analysis overlay.
 struct FunctionCallComponentSnapshot final {
     /// Target revision whose known call edges were used to form the components.
     std::uint64_t target_snapshot_version{};
@@ -628,13 +628,13 @@ struct FunctionCallComponentSnapshot final {
     std::size_t maximum_alias_candidates{};
     /// Overlay identity pinned with the derived edges; null denotes the service-wide target view.
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> analysis_target_overlay;
-    /// Component label for each graph body pointer, which remains stable while the service snapshot is pinned.
-    std::unordered_map<const GlobalDfgLocalGraph*, std::size_t> component_by_graph;
-    /// Entry-reachable blocks per graph, used to keep dead call sites out of recursion components and summaries.
-    std::unordered_map<const GlobalDfgLocalGraph*, std::vector<bool>> reachable_blocks_by_graph;
-    /// Members of bounded multi-function recursive components, stored so return queries avoid rescanning all
-    /// published functions. Acyclic singletons and components above the return proof cap allocate no member vector.
-    std::unordered_map<std::size_t, std::vector<const GlobalDfgLocalGraph*>> recursive_component_graphs;
+    /// Component label keyed by canonical function identity, independent of graph-body residency and address reuse.
+    std::unordered_map<std::string, std::size_t> component_by_function;
+    /// Sorted entry-reachable local call operation IDs keyed sparsely by functions that own call sites.
+    std::unordered_map<std::string, std::vector<GlobalDfgId>> reachable_call_operations_by_function;
+    /// Members of bounded multi-function recursive components, stored as identities so the index pins no graph bodies.
+    /// Acyclic singletons and components above the return proof cap allocate no member vector.
+    std::unordered_map<std::size_t, std::vector<std::string>> recursive_component_functions;
 };
 
 /// Retains a bounded resumable DFG worklist without holding the immutable source graphs alive.
@@ -1636,6 +1636,55 @@ struct GuardValueInterval final {
         }
     }
     return reachable;
+}
+
+/// Computes entry-reachable CFG block IDs using the same malformed-entry fallback as call-summary analysis.
+/// @param graph Immutable local graph whose call boundaries need a compact reachability fact.
+/// @return Reachable block IDs; an empty graph or a graph with no valid blocks returns an empty set.
+[[nodiscard]] std::unordered_set<GlobalDfgId> entry_reachable_call_blocks(const GlobalDfgLocalGraph& graph) {
+    std::vector<bool> reachable(graph.blocks.size(), false);
+    std::deque<GlobalDfgId> pending;
+    for (const auto& edge : graph.cfg_edges) {
+        if (edge.source != 0U || !edge.destination || *edge.destination == 0U ||
+            *edge.destination > graph.blocks.size())
+            continue;
+        const auto block_index = static_cast<std::size_t>(*edge.destination - 1U);
+        if (reachable[block_index])
+            continue;
+        reachable[block_index] = true;
+        pending.push_back(*edge.destination);
+    }
+    if (pending.empty() && !graph.blocks.empty()) {
+        // Legacy/malformed graphs without an explicit synthetic-entry edge use the deterministic first-block rule.
+        reachable.front() = true;
+        pending.push_back(graph.blocks.front().id);
+    }
+    while (!pending.empty()) {
+        const auto block_id = pending.front();
+        pending.pop_front();
+        if (block_id == 0U || block_id > graph.blocks.size())
+            continue;
+        const auto& block = graph.blocks[static_cast<std::size_t>(block_id - 1U)];
+        for (const auto edge_id : block.successors) {
+            if (edge_id == 0U || edge_id > graph.cfg_edges.size())
+                continue;
+            const auto& edge = graph.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+            if (!edge.destination || *edge.destination == 0U || *edge.destination > graph.blocks.size())
+                continue;
+            const auto next_index = static_cast<std::size_t>(*edge.destination - 1U);
+            if (reachable[next_index])
+                continue;
+            reachable[next_index] = true;
+            pending.push_back(*edge.destination);
+        }
+    }
+    std::unordered_set<GlobalDfgId> reachable_ids;
+    reachable_ids.reserve(std::ranges::count(reachable, true));
+    for (std::size_t index = 0U; index < reachable.size(); ++index) {
+        if (reachable[index])
+            reachable_ids.insert(static_cast<GlobalDfgId>(index + 1U));
+    }
+    return reachable_ids;
 }
 
 /// Checks whether two normalized memory accesses must be disjoint or may address overlapping bytes.
@@ -8477,6 +8526,8 @@ private:
         std::optional<Address> instruction_address;
         /// Low P-code ordinal disambiguating multiple call-like operations in one instruction.
         std::uint32_t pcode_ordinal{};
+        /// True when this call boundary's CFG block is reachable from the synthetic function entry.
+        bool entry_reachable{};
     };
 
     /// Rebuilds address, cross-function memory, and reverse-caller indexes from body metadata plus one body pass.
@@ -8535,6 +8586,7 @@ private:
             for (const auto& graph : graphs) {
                 const auto& graph_body = *graph;
                 const auto owner_key = function_key(graph_body.function);
+                const auto reachable_call_blocks = entry_reachable_call_blocks(graph_body);
                 for (const auto& boundary : graph_body.call_boundaries) {
                     call_site_owners_.insert_or_assign(boundary.id, owner_key);
                     call_sites_by_owner_[owner_key].push_back(boundary.id);
@@ -8544,6 +8596,7 @@ private:
                     fact.graph_version = graph_body.graph_version;
                     fact.boundary = boundary;
                     fact.boundary.id.clear();
+                    fact.entry_reachable = reachable_call_blocks.contains(boundary.block);
                     if (operation != graph_body.operations.end()) {
                         fact.instruction_address = operation->instruction_address;
                         fact.pcode_ordinal = operation->pcode_ordinal;
@@ -12447,18 +12500,19 @@ private:
             return std::nullopt;
 
         const auto components = function_call_components_locked(policy);
-        const auto root_component = components->component_by_graph.find(&root_graph);
-        if (root_component == components->component_by_graph.end())
+        const auto root_component = components->component_by_function.find(root_key);
+        if (root_component == components->component_by_function.end())
             return std::nullopt;
-        const auto component_graphs = components->recursive_component_graphs.find(root_component->second);
-        if (component_graphs == components->recursive_component_graphs.end() || component_graphs->second.size() < 2U)
+        const auto component_functions = components->recursive_component_functions.find(root_component->second);
+        if (component_functions == components->recursive_component_functions.end() ||
+            component_functions->second.size() < 2U)
             return std::nullopt;
 
         constexpr std::size_t maximum_recursive_component_proof_items = 256U;
         telemetry::Span span{"global_dfg.solve_grounded_recursive_return_component",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "global_dfg"};
         span.attribute("recode.global_dfg.recursive_return.component_member_count",
-                       static_cast<std::int64_t>(component_graphs->second.size()));
+                       static_cast<std::int64_t>(component_functions->second.size()));
         span.attribute("recode.global_dfg.recursive_return.available_state_budget",
                        static_cast<std::int64_t>(maximum_visited_states));
 
@@ -12490,7 +12544,7 @@ private:
                            std::array{telemetry::Field{"recode.global_dfg.recursive_return.outcome",
                                                        std::string{outcome}},
                                       telemetry::Field{"recode.global_dfg.recursive_return.component_member_count",
-                                                       static_cast<std::int64_t>(component_graphs->second.size())},
+                                                       static_cast<std::int64_t>(component_functions->second.size())},
                                       telemetry::Field{"recode.global_dfg.recursive_return.recursive_edge_count",
                                                        static_cast<std::int64_t>(recursive_edge_count)},
                                       telemetry::Field{"recode.global_dfg.recursive_return.grounded_alternative_count",
@@ -12503,7 +12557,7 @@ private:
                                                        std::string{reason}}});
         };
 
-        if (component_graphs->second.size() > maximum_recursive_component_proof_items) {
+        if (component_functions->second.size() > maximum_recursive_component_proof_items) {
             record_outcome("proof_budget", "recursive_component_member_budget");
             return std::nullopt;
         }
@@ -12524,17 +12578,30 @@ private:
             std::unordered_set<std::string> recursive_call_sites;
         };
 
-        std::unordered_set<std::string> component_member_keys;
-        component_member_keys.reserve(component_graphs->second.size());
-        for (const auto* member_graph : component_graphs->second)
-            component_member_keys.insert(function_key(member_graph->function));
+        std::unordered_set<std::string> component_member_keys(component_functions->second.begin(),
+                                                              component_functions->second.end());
+        std::vector<GlobalDfgFunctionGraphDirectory::GraphHandle> component_graph_handles;
+        component_graph_handles.reserve(component_functions->second.size());
         std::vector<ComponentMember> members;
-        members.reserve(component_graphs->second.size());
+        members.reserve(component_functions->second.size());
         std::unordered_map<std::string, std::size_t> member_index_by_key;
-        member_index_by_key.reserve(component_graphs->second.size());
+        member_index_by_key.reserve(component_functions->second.size());
         std::size_t independent_return_member_count{};
-        for (const auto* member_graph : component_graphs->second) {
-            const auto key = function_key(member_graph->function);
+        for (const auto& key : component_functions->second) {
+            const GlobalDfgLocalGraph* member_graph{};
+            if (key == root_key) {
+                member_graph = &root_graph;
+            } else {
+                // Component membership is body-free; acquire only the bounded SCC members whose local returns are
+                // needed for this proof, and retain their owning handles while the fixed-point facts are inspected.
+                const auto acquired = functions_.acquire_by_key(key);
+                if (!acquired) {
+                    record_outcome("member_body_unavailable", "recursive_component_member_unavailable");
+                    return std::nullopt;
+                }
+                component_graph_handles.push_back(*acquired);
+                member_graph = component_graph_handles.back().get();
+            }
             const auto proof = proven_grounded_recursive_return_locked(
                 *member_graph, location, policy, component_member_keys);
             if (!proof) {
@@ -14641,7 +14708,7 @@ private:
         return result;
     }
 
-    /// Builds or reuses SCC labels for the currently pinned known call graph.
+    /// Builds or reuses stable SCC labels from the currently published known call graph.
     /// @param policy Target view and alias budget used to select known call edges.
     /// @return Immutable graph-body labels; only the latest target/overlay revision is retained.
     [[nodiscard]] std::shared_ptr<const FunctionCallComponentSnapshot> function_call_components_locked(
@@ -14655,76 +14722,42 @@ private:
 
         telemetry::Span span{"global_dfg.index_call_components", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
-        std::vector<const GlobalDfgLocalGraph*> graphs;
-        graphs.reserve(functions_.size());
-        for (const auto& [key, graph] : functions_) {
-            static_cast<void>(key);
-            graphs.push_back(graph.get());
-        }
-        std::ranges::sort(graphs, [](const auto* left, const auto* right) {
-            return function_key(left->function) < function_key(right->function);
+        // Function identity and call-boundary reachability are published as compact facts, so constructing the SCC
+        // index never reloads every evicted DFG body or stores raw pointers whose lifetime follows the cache.
+        std::vector<std::string> function_keys;
+        function_keys.reserve(functions_.size());
+        functions_.for_each_metadata([&](std::string_view key,
+                                         const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
+            static_cast<void>(metadata);
+            function_keys.emplace_back(key);
         });
+        std::ranges::sort(function_keys);
         std::unordered_map<std::string, std::size_t> graph_index;
-        graph_index.reserve(graphs.size());
-        for (std::size_t index = 0U; index < graphs.size(); ++index)
-            graph_index.emplace(function_key(graphs[index]->function), index);
+        graph_index.reserve(function_keys.size());
+        for (std::size_t index = 0U; index < function_keys.size(); ++index)
+            graph_index.emplace(function_keys[index], index);
 
         // This structural graph is shared across all storage queries at one target snapshot. Only entry-reachable
         // call sites participate: unreachable decoded instructions are not executable recursion edges. Value-specific
         // propagation still checks each call-site binding, while SCC membership distinguishes recursion from a
         // long acyclic relay before the input-summary worklist expands downstream functions.
-        std::vector<std::vector<bool>> reachable_blocks_by_index;
-        reachable_blocks_by_index.reserve(graphs.size());
-        for (const auto* graph : graphs) {
-            std::vector<bool> reachable(graph->blocks.size(), false);
-            std::deque<GlobalDfgId> pending_blocks;
-            for (const auto& edge : graph->cfg_edges) {
-                if (edge.source == 0U && edge.destination && *edge.destination > 0U &&
-                    *edge.destination <= graph->blocks.size()) {
-                    const auto block_index = static_cast<std::size_t>(*edge.destination - 1U);
-                    if (!reachable[block_index]) {
-                        reachable[block_index] = true;
-                        pending_blocks.push_back(*edge.destination);
-                    }
-                }
-            }
-            if (pending_blocks.empty() && !graph->blocks.empty()) {
-                // Malformed legacy graphs use the same deterministic first-block fallback as the CFG builder.
-                reachable.front() = true;
-                pending_blocks.push_back(graph->blocks.front().id);
-            }
-            while (!pending_blocks.empty()) {
-                const auto block_id = pending_blocks.front();
-                pending_blocks.pop_front();
-                if (block_id == 0U || block_id > graph->blocks.size())
-                    continue;
-                const auto& block = graph->blocks[static_cast<std::size_t>(block_id - 1U)];
-                for (const auto edge_id : block.successors) {
-                    if (edge_id == 0U || edge_id > graph->cfg_edges.size())
-                        continue;
-                    const auto& edge = graph->cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
-                    if (!edge.destination || *edge.destination == 0U ||
-                        *edge.destination > graph->blocks.size())
-                        continue;
-                    const auto next_index = static_cast<std::size_t>(*edge.destination - 1U);
-                    if (reachable[next_index])
-                        continue;
-                    reachable[next_index] = true;
-                    pending_blocks.push_back(*edge.destination);
-                }
-            }
-            reachable_blocks_by_index.push_back(std::move(reachable));
-        }
-        std::vector<std::vector<std::size_t>> callees(graphs.size());
-        std::vector<std::vector<std::size_t>> callers(graphs.size());
+        std::vector<std::vector<GlobalDfgId>> reachable_call_operations_by_index(function_keys.size());
+        std::vector<std::vector<std::size_t>> callees(function_keys.size());
+        std::vector<std::vector<std::size_t>> callers(function_keys.size());
+        std::size_t reachable_call_site_count{};
         std::size_t edge_count = 0U;
-        for (std::size_t caller_index = 0U; caller_index < graphs.size(); ++caller_index) {
-            for (const auto& boundary : graphs[caller_index]->call_boundaries) {
-                if (boundary.block == 0U || boundary.block > reachable_blocks_by_index[caller_index].size() ||
-                    !reachable_blocks_by_index[caller_index][static_cast<std::size_t>(boundary.block - 1U)])
+        for (std::size_t caller_index = 0U; caller_index < function_keys.size(); ++caller_index) {
+            const auto sites = call_sites_by_owner_.find(function_keys[caller_index]);
+            if (sites == call_sites_by_owner_.end())
+                continue;
+            for (const auto& site : sites->second) {
+                const auto fact = call_site_facts_.find(site);
+                if (fact == call_site_facts_.end() || !fact->second.entry_reachable)
                     continue;
-                const auto [targets, residual, target_revision] =
-                    target_keys_locked(boundary.id, boundary, &policy);
+                reachable_call_operations_by_index[caller_index].push_back(fact->second.boundary.operation);
+                ++reachable_call_site_count;
+                const auto [targets, residual, target_revision] = target_keys_locked(
+                    site, fact->second.boundary, &policy, fact->second.owner_function.entry.space.name());
                 static_cast<void>(residual);
                 static_cast<void>(target_revision);
                 for (const auto& target_key : targets) {
@@ -14742,10 +14775,10 @@ private:
         }
 
         // Iterative Kosaraju passes keep call-graph depth independent from the native C++ stack.
-        std::vector<bool> visited(graphs.size(), false);
+        std::vector<bool> visited(function_keys.size(), false);
         std::vector<std::size_t> finishing_order;
-        finishing_order.reserve(graphs.size());
-        for (std::size_t start = 0U; start < graphs.size(); ++start) {
+        finishing_order.reserve(function_keys.size());
+        for (std::size_t start = 0U; start < function_keys.size(); ++start) {
             if (visited[start])
                 continue;
             visited[start] = true;
@@ -14765,7 +14798,7 @@ private:
             }
         }
         const auto unassigned = std::numeric_limits<std::size_t>::max();
-        std::vector<std::size_t> component_by_index(graphs.size(), unassigned);
+        std::vector<std::size_t> component_by_index(function_keys.size(), unassigned);
         std::size_t component_count = 0U;
         for (auto order = finishing_order.rbegin(); order != finishing_order.rend(); ++order) {
             if (component_by_index[*order] != unassigned)
@@ -14789,19 +14822,30 @@ private:
         snapshot->target_snapshot_version = target_snapshot_version_;
         snapshot->maximum_alias_candidates = policy.maximum_alias_candidates;
         snapshot->analysis_target_overlay = policy.analysis_target_overlay;
-        snapshot->component_by_graph.reserve(graphs.size());
-        snapshot->reachable_blocks_by_graph.reserve(graphs.size());
+        snapshot->component_by_function.reserve(function_keys.size());
+        snapshot->reachable_call_operations_by_function.reserve(call_sites_by_owner_.size());
         std::vector<std::size_t> component_sizes(component_count, 0U);
         for (const auto component : component_by_index)
             ++component_sizes[component];
-        for (std::size_t index = 0U; index < graphs.size(); ++index) {
-            snapshot->component_by_graph.emplace(graphs[index], component_by_index[index]);
-            snapshot->reachable_blocks_by_graph.emplace(graphs[index], std::move(reachable_blocks_by_index[index]));
+        for (std::size_t index = 0U; index < function_keys.size(); ++index) {
+            snapshot->component_by_function.emplace(function_keys[index], component_by_index[index]);
+            const auto sites = call_sites_by_owner_.find(function_keys[index]);
+            if (sites != call_sites_by_owner_.end()) {
+                auto& reachable_operations = reachable_call_operations_by_index[index];
+                std::ranges::sort(reachable_operations);
+                reachable_operations.erase(std::unique(reachable_operations.begin(), reachable_operations.end()),
+                                           reachable_operations.end());
+                snapshot->reachable_call_operations_by_function.emplace(
+                    function_keys[index], std::move(reachable_operations));
+            }
             if (component_sizes[component_by_index[index]] > 1U &&
                 component_sizes[component_by_index[index]] <= 256U)
-                snapshot->recursive_component_graphs[component_by_index[index]].push_back(graphs[index]);
+                snapshot->recursive_component_functions[component_by_index[index]].push_back(function_keys[index]);
         }
-        span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(graphs.size()));
+        span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(function_keys.size()));
+        span.attribute("recode.global_dfg.call_index.body_free", true);
+        span.attribute("recode.global_dfg.reachable_call_site_count",
+                       static_cast<std::int64_t>(reachable_call_site_count));
         span.attribute("recode.global_dfg.call_edge_count", static_cast<std::int64_t>(edge_count));
         span.attribute("recode.global_dfg.call_component_count", static_cast<std::int64_t>(component_count));
         span.attribute("recode.global_dfg.target_snapshot_version",
@@ -14811,6 +14855,15 @@ private:
         span.attribute("recode.global_dfg.query.has_target_overlay",
                        policy.analysis_target_overlay != nullptr);
         span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "global_dfg",
+                       "Built recursive call components from body-free function and call-site facts",
+                       std::array{telemetry::Field{"recode.global_dfg.function_count",
+                                                   static_cast<std::int64_t>(function_keys.size())},
+                                  telemetry::Field{"recode.global_dfg.call_edge_count",
+                                                   static_cast<std::int64_t>(edge_count)},
+                                  telemetry::Field{"recode.global_dfg.call_component_count",
+                                                   static_cast<std::int64_t>(component_count)},
+                                  telemetry::Field{"recode.global_dfg.call_index.body_free", true}});
         function_call_components_cache_ = snapshot;
         return snapshot;
     }
@@ -14843,15 +14896,15 @@ private:
             std::vector<std::string> callees;
         };
         GlobalDfgInputSummaryResult result;
-        const auto root = functions_.find(function_key(function));
-        if (root == functions_.end()) {
+        const auto root_key = function_key(function);
+        const auto root_metadata = functions_.metadata_for(root_key);
+        if (!root_metadata) {
             result.incomplete_reason = "root_graph_unavailable";
             return result;
         }
-        result.graph_version = root->second->graph_version;
+        result.graph_version = root_metadata->graph_version;
         result.target_snapshot_version = target_snapshot_version_;
         result.exit_policy = policy.exit_policy;
-        const auto root_key = function_key(function);
         if (cache_hit != nullptr)
             *cache_hit = false;
         if (positive_cache != nullptr) {
@@ -14859,7 +14912,7 @@ private:
                 effective_input_cache_key(function, storage, policy, target_snapshot_version_));
             if (cached != positive_cache->end()) {
                 result = cached->second;
-                result.graph_version = root->second->graph_version;
+                result.graph_version = root_metadata->graph_version;
                 result.target_snapshot_version = target_snapshot_version_;
                 result.visited_states = 0U;
                 if (cache_hit != nullptr)
@@ -14911,19 +14964,22 @@ private:
                 summary.incomplete_reason = graph.has_unmodeled_control_flow ? "unmodeled_local_control_flow"
                                                                              : "incomplete_local_cfg";
 
-            const auto reachable_blocks = call_components->reachable_blocks_by_graph.find(graph_iterator->second.get());
-            if (reachable_blocks == call_components->reachable_blocks_by_graph.end()) {
+            const auto reachable_call_operations =
+                call_components->reachable_call_operations_by_function.find(key);
+            if (reachable_call_operations == call_components->reachable_call_operations_by_function.end() &&
+                !graph.call_boundaries.empty()) {
                 summary.has_uncertainty = true;
                 if (summary.incomplete_reason.empty())
-                    summary.incomplete_reason = "reachable_block_index_unavailable";
+                    summary.incomplete_reason = "reachable_call_index_unavailable";
                 summaries.insert_or_assign(key, std::move(summary));
                 continue;
             }
 
             for (const auto& boundary : graph.call_boundaries) {
                 // Dead decoded call instructions cannot transfer an incoming value or create a recursive route.
-                if (boundary.block == 0U || boundary.block > reachable_blocks->second.size() ||
-                    !reachable_blocks->second[static_cast<std::size_t>(boundary.block - 1U)])
+                if (reachable_call_operations == call_components->reachable_call_operations_by_function.end() ||
+                    !std::binary_search(reachable_call_operations->second.begin(),
+                                        reachable_call_operations->second.end(), boundary.operation))
                     continue;
                 if (result.visited_states >= policy.maximum_visited_states) {
                     work_budget_exhausted = true;
@@ -14974,8 +15030,8 @@ private:
                     if (summary.incomplete_reason.empty())
                         summary.incomplete_reason = residual ? "residual_call_target" : "call_target_unavailable";
                 }
-                const auto current_component = call_components->component_by_graph.find(&graph);
-                if (current_component == call_components->component_by_graph.end()) {
+                const auto current_component = call_components->component_by_function.find(key);
+                if (current_component == call_components->component_by_function.end()) {
                     summary.has_uncertainty = true;
                     if (summary.incomplete_reason.empty())
                         summary.incomplete_reason = "call_component_unavailable";
@@ -14983,15 +15039,8 @@ private:
                 }
                 for (const auto& target_key : targets) {
                     summary.callees.push_back(target_key);
-                    const auto target = functions_.find(target_key);
-                    if (target == functions_.end()) {
-                        summary.has_uncertainty = true;
-                        if (summary.incomplete_reason.empty())
-                            summary.incomplete_reason = "candidate_graph_unavailable";
-                        continue;
-                    }
-                    const auto target_component = call_components->component_by_graph.find(target->second.get());
-                    if (target_component == call_components->component_by_graph.end()) {
+                    const auto target_component = call_components->component_by_function.find(target_key);
+                    if (target_component == call_components->component_by_function.end()) {
                         summary.has_uncertainty = true;
                         if (summary.incomplete_reason.empty())
                             summary.incomplete_reason = "call_component_unavailable";
@@ -15056,20 +15105,14 @@ private:
             auto consumer_key = std::move(positive_pending.front());
             positive_pending.pop_front();
             const auto consumer_depth = positive_distance.at(consumer_key);
-            const auto consumer_graph = functions_.find(consumer_key);
-            if (consumer_graph == functions_.end())
-                continue;
-            const auto consumer_component = call_components->component_by_graph.find(consumer_graph->second.get());
+            const auto consumer_component = call_components->component_by_function.find(consumer_key);
             const auto callers = reverse_callees.find(consumer_key);
-            if (consumer_component == call_components->component_by_graph.end() ||
+            if (consumer_component == call_components->component_by_function.end() ||
                 callers == reverse_callees.end())
                 continue;
             for (const auto& caller_key : callers->second) {
-                const auto caller_graph = functions_.find(caller_key);
-                if (caller_graph == functions_.end())
-                    continue;
-                const auto caller_component = call_components->component_by_graph.find(caller_graph->second.get());
-                if (caller_component == call_components->component_by_graph.end())
+                const auto caller_component = call_components->component_by_function.find(caller_key);
+                if (caller_component == call_components->component_by_function.end())
                     continue;
                 const auto edge_cost = caller_component->second == consumer_component->second ? 0U : 1U;
                 const auto next_depth = consumer_depth + edge_cost;

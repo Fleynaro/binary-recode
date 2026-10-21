@@ -793,6 +793,94 @@ TEST(GlobalDfgServiceBodyResidency, ExactReturnTargetReloadDoesNotHoldQueryLock)
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies structural SCC indexing uses published metadata instead of reloading every cold graph body.
+/// A local input query needs only the root body; the unrelated mutual-recursion cycle still contributes two call edges
+/// to the structural index, proving that avoiding body reads does not silently omit other installed functions.
+TEST(GlobalDfgServiceBodyResidency, CallComponentIndexDoesNotReloadUnrelatedBodies) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-body-free-components-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto counting_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = counting_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t root_entry = 0x82000U;
+    constexpr std::uint64_t first_cycle_entry = 0x82100U;
+    constexpr std::uint64_t second_cycle_entry = 0x82200U;
+    const auto register_input = storage("register", 0x08U, 8U);
+    const auto local_sink = storage("unique", 0x40U, 8U);
+    FlowInfo first_to_second{FlowKind::call, Address{AddressSpaceId{"ram"}, second_cycle_entry},
+                             std::nullopt, true, false};
+    FlowInfo second_to_first{FlowKind::call, Address{AddressSpaceId{"ram"}, first_cycle_entry},
+                             std::nullopt, true, false};
+    const auto inputs = std::vector<GlobalDfgFunctionInput>{
+        function_input("body_free_component_root", "ram", root_entry,
+                       {one_operation_instruction("body_free_component_root", "ram", root_entry,
+                                                  operation(PcodeOpcode::copy, local_sink, {register_input}))}),
+        function_input("body_free_cycle_A", "ram", first_cycle_entry,
+                       {one_operation_instruction("body_free_cycle_A", "ram", first_cycle_entry,
+                                                  operation(PcodeOpcode::call, std::nullopt,
+                                                            {storage("const", second_cycle_entry)}),
+                                                  first_to_second),
+                        one_operation_instruction("body_free_cycle_A", "ram", first_cycle_entry + 1U,
+                                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                                            {storage("const", 0U)}),
+                                                  return_flow())}),
+        function_input("body_free_cycle_B", "ram", second_cycle_entry,
+                       {one_operation_instruction("body_free_cycle_B", "ram", second_cycle_entry,
+                                                  operation(PcodeOpcode::call, std::nullopt,
+                                                            {storage("const", first_cycle_entry)}),
+                                                  second_to_first),
+                        one_operation_instruction("body_free_cycle_B", "ram", second_cycle_entry + 1U,
+                                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                                            {storage("const", 0U)}),
+                                                  return_flow())})};
+    {
+        const auto published = service.build_functions(inputs);
+        ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+        ASSERT_EQ(published->size(), inputs.size());
+    }
+
+    const auto summary = service.effective_may_read_input(inputs.front().function.key, register_input);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::may);
+    EXPECT_EQ(counting_store->read_attempt_count(), 1U)
+        << "The query should load its requested root only; constructing recursive SCC labels is body-free.";
+
+    const auto captured_spans = spans.spans();
+    const auto component_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.index_call_components";
+    });
+    ASSERT_NE(component_span, captured_spans.end());
+    /// Reads one integer span statistic while distinguishing an absent or mistyped attribute from zero.
+    /// @param key Stable low-cardinality attribute name emitted by the SCC index builder.
+    /// @return Captured integer value, or no value when the span did not publish the requested statistic.
+    const auto integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find_if(component_span->attributes, [&](const telemetry::Field& candidate) {
+            return candidate.key == key;
+        });
+        if (field == component_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+    };
+    EXPECT_EQ(integer_attribute("recode.global_dfg.function_count"), 3);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.call_edge_count"), 2);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.call_component_count"), 2);
+    EXPECT_EQ(integer_attribute("recode.global_dfg.reachable_call_site_count"), 2);
+    EXPECT_TRUE(std::ranges::any_of(component_span->attributes, [](const telemetry::Field& field) {
+        const auto* value = std::get_if<bool>(&field.value);
+        return field.key == "recode.global_dfg.call_index.body_free" && value && *value;
+    }));
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies approximate LRU admission evicts an unpinned older body and reloads it from its exact immutable record.
 TEST(GlobalDfgServiceBodyResidency, ByteBudgetEvictsAndReloadsExactOlderRevision) {
     telemetry::SpanCaptureScope spans;
