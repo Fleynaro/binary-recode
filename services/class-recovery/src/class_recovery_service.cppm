@@ -459,15 +459,42 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 
             bool route_complete = source_function < model.functions.size() &&
                                   !alternative.invocation_routes.empty();
+            bool has_untyped_guard_context{};
             for (std::size_t route_index = 0U;
                  route_index < alternative.invocation_routes.size(); ++route_index) {
                 auto& route = alternative.invocation_routes[route_index];
                 route.argument_relation_indexes.clear();
                 route.caller_guard_field_bindings.clear();
+                route.caller_context_id.reset();
                 route.binding_complete = false;
                 if (!route.call_occurrence || *route.call_occurrence >= model.occurrences.size()) {
                     route_complete = false;
                     continue;
+                }
+                const auto caller_function = model.occurrences[*route.call_occurrence].function_index;
+                // Bind the call's local path before the no-write shortcut: preserved memory still has a caller
+                // context, and dropping it would make a guarded call route look unconditionally reachable.
+                if (const auto context = callsite_contexts.find(*route.call_occurrence);
+                    context != callsite_contexts.end() && context->second < model.contexts.size() &&
+                    model.contexts[context->second].function_index == caller_function)
+                    route.caller_context_id = context->second;
+                if (!route.caller_context_id && route.guard != "true" && route.guard != "unknown") {
+                    // Textual resolver guards are useful for display, but cannot substitute for a durable typed path.
+                    model.complete = false;
+                    route_complete = false;
+                    has_untyped_guard_context = true;
+                    const auto duplicate_frontier = std::ranges::find_if(
+                        model.frontiers, [&](const SemanticFrontier& frontier) {
+                            return frontier.reason == "memory_state_invocation_caller_context_unavailable" &&
+                                   frontier.occurrence == route.call_occurrence &&
+                                   frontier.object_group == fact.owner_group;
+                        });
+                    if (duplicate_frontier == model.frontiers.end())
+                        model.frontiers.push_back(SemanticFrontier{
+                            "memory_state_invocation_caller_context_unavailable", route.call_occurrence,
+                            fact.owner_group,
+                            "The guarded memory route has no durable typed context for its caller CFG path; "
+                            "only the resolver's textual invocation guard is available."});
                 }
                 const bool has_caller_memory_base = route.caller_memory_base.has_value();
                 const bool has_callee_memory_base = route.callee_memory_base.has_value();
@@ -485,7 +512,6 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                     route_complete = false;
                     continue;
                 }
-                const auto caller_function = model.occurrences[*route.call_occurrence].function_index;
                 const auto expected_callee_function = route_index + 1U < alternative.invocation_routes.size()
                     ? (alternative.invocation_routes[route_index + 1U].call_occurrence &&
                                *alternative.invocation_routes[route_index + 1U].call_occurrence <
@@ -526,12 +552,6 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                     if (has_exact_memory_argument)
                         route.argument_relation_indexes.push_back(relation_index);
                 }
-                // The call operation itself has one local CFG path context, independent of how many ABI inputs
-                // resolve through distinct value alternatives. Bind by exact operation identity, never by text.
-                if (const auto context = callsite_contexts.find(*route.call_occurrence);
-                    context != callsite_contexts.end() && context->second < model.contexts.size() &&
-                    model.contexts[context->second].function_index == caller_function)
-                    route.caller_context_id = context->second;
                 if (route.caller_context_id && exact_memory_range_binding) {
                     const auto& caller_context = model.contexts[*route.caller_context_id];
                     // Preserve guard provenance as a scoped proof link: the exact caller root-to-memory-base match
@@ -596,22 +616,6 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                                     route.caller_guard_field_bindings.end()),
                         route.caller_guard_field_bindings.end());
                 }
-                if (!route.caller_context_id && route.guard != "true" && route.guard != "unknown") {
-                    // The resolver guard remains useful text, but a missing caller CFG handle must stay explicit.
-                    model.complete = false;
-                    const auto duplicate_frontier = std::ranges::find_if(
-                        model.frontiers, [&](const SemanticFrontier& frontier) {
-                            return frontier.reason == "memory_state_invocation_caller_context_unavailable" &&
-                                   frontier.occurrence == route.call_occurrence &&
-                                   frontier.object_group == fact.owner_group;
-                        });
-                    if (duplicate_frontier == model.frontiers.end())
-                        model.frontiers.push_back(SemanticFrontier{
-                            "memory_state_invocation_caller_context_unavailable", route.call_occurrence,
-                            fact.owner_group,
-                            "The guarded memory route has no durable typed context for its caller CFG path; "
-                            "only the resolver's textual invocation guard is available."});
-                }
                 // An unrelated scalar argument relation cannot prove that this memory object crosses the call.
                 // Require the resolver's exact full-width address-range substitution; argument rows remain supplemental.
                 route.binding_complete = exact_memory_range_binding;
@@ -628,14 +632,18 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                 alternative.invocation_routes, [](const SemanticMemoryInvocationRoute& route) {
                     return route.call_occurrence.has_value();
                 });
+            const auto incomplete_explanation = has_untyped_guard_context
+                ? "A cross-function current-memory STORE route has a textual invocation guard but no durable typed "
+                  "caller CFG context."
+                : "A cross-function current-memory STORE route retained its call guard, but one or more exact "
+                  "caller-to-callee argument substitutions could not be rebound.";
             model.frontiers.push_back(SemanticFrontier{
                 "memory_state_invocation_binding_incomplete",
                 frontier_occurrence == alternative.invocation_routes.end()
                     ? std::optional<std::uint32_t>{fact.access_operation_occurrence}
                     : frontier_occurrence->call_occurrence,
                 fact.owner_group,
-                "A cross-function current-memory STORE route retained its call guard, but one or more exact "
-                "caller-to-callee argument substitutions could not be rebound."});
+                incomplete_explanation});
         }
     }
     return incomplete_alternative_count;

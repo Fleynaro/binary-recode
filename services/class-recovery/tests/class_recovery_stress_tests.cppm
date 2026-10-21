@@ -5603,23 +5603,76 @@ TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknown
     ASSERT_EQ(known_model.frontiers.size(), 1U);
     EXPECT_EQ(known_model.frontiers.front().reason, "unknown_memory_endianness");
     bool saw_complete_no_write_hop{};
+    std::set<std::uint32_t> no_write_call_occurrences;
+    std::set<std::uint32_t> no_write_caller_contexts;
     for (const auto& state : known_model.memory_state_facts) {
         for (const auto& alternative : state.alternatives) {
             if (alternative.invocation_routes.empty())
                 continue;
             EXPECT_TRUE(alternative.invocation_routes_complete)
                 << "A memory route through the known no-write leaf must remain complete without a pointer binding.";
-            saw_complete_no_write_hop = saw_complete_no_write_hop || std::ranges::any_of(
-                alternative.invocation_routes, [](const SemanticMemoryInvocationRoute& route) {
-                    return route.binding_complete &&
-                           !(route.caller_memory_base && route.callee_memory_base) &&
-                           route.argument_relation_indexes.empty();
-                });
+            for (const auto& route : alternative.invocation_routes) {
+                if (!route.binding_complete || (route.caller_memory_base && route.callee_memory_base) ||
+                    !route.argument_relation_indexes.empty())
+                    continue;
+                saw_complete_no_write_hop = true;
+                // Even a proven no-write call can execute only under one branch of the caller. Retain that typed
+                // path context so the preserved-memory alternative is not misread as globally unconditional.
+                ASSERT_TRUE(route.call_occurrence);
+                ASSERT_TRUE(route.caller_context_id)
+                    << "The no-write shortcut must preserve the callsite's typed caller path context.";
+                ASSERT_LT(*route.call_occurrence, known_model.occurrences.size());
+                ASSERT_LT(*route.caller_context_id, known_model.contexts.size());
+                const auto& caller_occurrence = known_model.occurrences[*route.call_occurrence];
+                const auto& caller_context = known_model.contexts[*route.caller_context_id];
+                EXPECT_EQ(caller_context.function_index, caller_occurrence.function_index);
+                EXPECT_TRUE(std::ranges::any_of(caller_context.guard_alternatives,
+                    [](const SemanticGuardAlternative& guard) { return !guard.predicates.empty(); }))
+                    << "The callsite context must retain its branch predicate, not only the resolver's guard text.";
+                const auto call_operation = std::ranges::find(caller_graph->operations, caller_occurrence.local_id,
+                                                              &GlobalDfgOperation::id);
+                ASSERT_NE(call_operation, caller_graph->operations.end());
+                const auto relative_call_address = call_operation->instruction_address.offset - caller_entry;
+                const auto expected_tag = relative_call_address == 7U ? 1U :
+                                          relative_call_address == 9U ? 2U : 0U;
+                ASSERT_NE(expected_tag, 0U)
+                    << "The fixture's two guarded direct calls have stable independent instruction addresses.";
+                // Resolve guard operands back to the fixture graph so each route is checked against its own tag.
+                const auto operand_is_expected_constant = [&](std::uint32_t occurrence_index) {
+                    if (occurrence_index >= known_model.occurrences.size())
+                        return false;
+                    const auto& occurrence = known_model.occurrences[occurrence_index];
+                    if (occurrence.function_index != caller_occurrence.function_index)
+                        return false;
+                    const auto value = std::ranges::find(caller_graph->values, occurrence.local_id,
+                                                         &GlobalDfgValue::id);
+                    return value != caller_graph->values.end() &&
+                           value->constant_value == std::optional<std::uint64_t>{expected_tag};
+                };
+                const auto has_expected_tag_guard = std::ranges::any_of(
+                    caller_context.guard_alternatives, [&](const SemanticGuardAlternative& guard) {
+                        return std::ranges::any_of(guard.predicates, [&](const SemanticGuardPredicate& predicate) {
+                            return predicate.predicate == GlobalDfgPredicateOperator::equal &&
+                                   (operand_is_expected_constant(predicate.left_occurrence) ||
+                                    (predicate.right_occurrence &&
+                                     operand_is_expected_constant(*predicate.right_occurrence)));
+                        });
+                    });
+                EXPECT_TRUE(has_expected_tag_guard)
+                    << "Each no-write route must retain the exact kind == " << expected_tag
+                    << " predicate from its own caller branch.";
+                no_write_call_occurrences.insert(*route.call_occurrence);
+                no_write_caller_contexts.insert(*route.caller_context_id);
+            }
         }
     }
     EXPECT_TRUE(saw_complete_no_write_hop)
         << "The model must record that the exact no-write leaf, rather than an invented pointer substitution, "
            "preserves caller memory.";
+    EXPECT_EQ(no_write_call_occurrences.size(), 2U)
+        << "Both mutually exclusive direct no-write calls must retain their exact callsite route.";
+    EXPECT_EQ(no_write_caller_contexts.size(), 2U)
+        << "The two guard alternatives must remain separate caller contexts across no-write resolution.";
     for (const auto offset : {0x20, 0x28, 0x30}) {
         EXPECT_TRUE(std::ranges::any_of(known_model.fields, [&](const SemanticFieldObservation& field) {
             return !field.is_write && field.byte_offset == offset && field.access_width_bytes == 8U;
@@ -5790,6 +5843,14 @@ TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknown
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build";
     })) << "Both semantic generations remain observable as normal aggregate build spans.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_state_invocation_typed_context_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) >= 2;
+               });
+    })) << "The build span reports the typed caller contexts retained by these memory routes.";
 }
 
 /// Verifies a branch-dependent pointer alias preserves competing current-tag stores instead of selecting one.

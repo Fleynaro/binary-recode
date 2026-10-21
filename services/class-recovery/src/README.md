@@ -36,7 +36,8 @@ semantic model.
   exact computed STORE operands retain full source-to-memory mappings, and branch alternatives remain distinct. Its
   path-complete byte-state contract accepts either a common known constant or an exhaustive set of exact mapped
   routes. Query count is bounded by `maximum_value_flow_queries` and unresolved same-space writes remain frontiers.
-  Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; unsupported
+  Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; proven
+  no-write calls also retain the exact caller-side CFG context before their memory-preservation shortcut. Unsupported
   address expressions remain incomplete rather than being treated as object identity.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
   INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed

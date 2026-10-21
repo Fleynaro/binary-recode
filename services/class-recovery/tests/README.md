@@ -81,8 +81,9 @@ documentation-only oracles and are never passed to the analyzer.
   base. A caller guard-field proof is emitted when the field's caller object root has the exact routed caller storage;
   a matching ABI row is optional corroboration. The snapshot and report keep this evidence in caller scope and do not
   inject the guard into the callee's local context. A separate no-write-call case proves that a known direct leaf with no
-  memory writes preserves caller memory without inventing a pointer substitution, while an unresolved indirect target
-  remains partial. Current schema-v44 round-trip preserves the route and its scoped guard-field proof. Its semantic report adds a focused
+  memory writes preserves caller memory without inventing a pointer substitution and retains each guarded callsite's
+  typed caller context, while an unresolved indirect target remains partial. Current schema-v44 round-trip preserves
+  the route and its scoped guard-field proof. Its semantic report adds a focused
   interprocedural current-memory route table beside the ordinary field/CFG and raw Global DFG reports.
   `ClassRecoveryMemoryStateIntegration.ComposesNestedCalleeStoreFragmentsAcrossRoute` checks that a relay STORE and
   a nested leaf STORE compose into one complete four-byte memory value after the leaf overwrites the relay's middle
