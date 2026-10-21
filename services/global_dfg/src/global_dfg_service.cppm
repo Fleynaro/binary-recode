@@ -8887,11 +8887,15 @@ private:
             result.incomplete_reason = "visited_state_budget";
         else if (hit_alias_budget)
             result.incomplete_reason = "alias_candidate_budget";
-        else if (saw_unresolved_call)
-            result.incomplete_reason = "unknown_call_or_memory_history";
-        else if (saw_exceptional_transfer)
+        else if (saw_unresolved_call) {
+            // Keep the two memory-model barriers intact when a known callee reports them, but do not leak a
+            // callee-internal target classification in place of this caller query's stable call-history reason.
+            if (result.incomplete_reason != "volatile_memory_access" &&
+                result.incomplete_reason != "atomic_memory_access")
+                result.incomplete_reason = "unknown_call_or_memory_history";
+        } else if (saw_exceptional_transfer && result.incomplete_reason.empty())
             result.incomplete_reason = "exceptional_control_transfer";
-        else if (graph.cfg_incomplete)
+        else if (graph.cfg_incomplete && result.incomplete_reason.empty())
             result.incomplete_reason = "incomplete_local_cfg";
         else if (reached_memory_entry && result.incomplete_reason.empty())
             // Only an encountered call sets saw_unresolved_call above. The mere existence of a later or

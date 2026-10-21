@@ -285,13 +285,17 @@ guarded_shared_callee_memory_state_fixture(
 /// @param caller_entry Stable caller code address used to scope local SSA and operation identities.
 /// @param writer_entry Direct writer address embedded in the caller's CALL operation.
 /// @param profile Established ABI profile used to bind the caller's object pointer to the callee's RCX entry.
+/// @param caller_name Optional caller label retained in the stable fixture identity and reports.
+/// @param writer_name Optional writer label retained in the stable fixture identity and reports.
 /// @return Caller and writer bodies whose exact four-byte memory route crosses one direct call boundary.
 /// @pre Both function bodies are installed and the callsite target is published as complete before model building.
 /// @post The caller read is address-equal to the callee's STORE and has one exact interprocedural source route.
 [[nodiscard]] std::pair<GlobalDfgFunctionInput, GlobalDfgFunctionInput>
 ordinary_field_store_across_direct_call_fixture(
     std::uint64_t caller_entry, std::uint64_t writer_entry,
-    const recode::core::AbiCallingConventionProfile& profile) {
+    const recode::core::AbiCallingConventionProfile& profile,
+    std::string caller_name = "ordinary_memory_route_caller",
+    std::string writer_name = "ordinary_memory_route_writer") {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
     using recode::services::global_dfg::tests::memory_space;
@@ -300,8 +304,6 @@ ordinary_field_store_across_direct_call_fixture(
     using recode::services::global_dfg::tests::return_flow;
     using recode::services::global_dfg::tests::storage;
 
-    const std::string caller_name{"ordinary_memory_route_caller"};
-    const std::string writer_name{"ordinary_memory_route_writer"};
     const auto object = storage("register", 0x38U, 8U);
     const auto rcx = storage("register", 0x08U, 8U);
     const auto payload_address = storage("unique", caller_entry + 0x100U, 8U);
@@ -1834,6 +1836,210 @@ TEST(ClassRecoveryMemoryStateIntegration, ProjectsOrdinaryFieldStoreAcrossDirect
                        std::get<std::int64_t>(attribute.value) > 0;
             });
     })) << "The memory-projection span must include the interprocedural field query.";
+}
+
+/// Verifies callee volatile and atomic field writes invalidate caller-seeded current-memory proofs.
+/// The paired cases must preserve their distinct uncertainty reasons across a complete direct-call route.
+TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralVolatileAndAtomicWritesOpen) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+
+    /// Describes one externally mutable or concurrently visible callee write.
+    struct AccessCase final {
+        /// Stable caller entry used to scope the fixture's local identities.
+        std::uint64_t caller_entry{};
+        /// Stable writer entry encoded in the caller's direct CALL.
+        std::uint64_t writer_entry{};
+        /// Whether the writer's STORE is externally observable and mutable.
+        bool is_volatile{};
+        /// Whether the writer's STORE requires an unmodeled concurrency order.
+        bool is_atomic{};
+        /// Incomplete-state reason the raw resolver must preserve.
+        std::string_view expected_reason;
+        /// Constant value that must not become a must-current post-call fact.
+        std::uint64_t written_value{};
+    };
+    const std::array access_cases{
+        AccessCase{0x82D000U, 0x82D800U, true, false, "volatile_memory_access", 0xA1B2C3D4U},
+        AccessCase{0x82E000U, 0x82E800U, false, true, "atomic_memory_access", 0xD4C3B2A1U},
+    };
+    std::vector<SemanticReportFunction> report_functions;
+    std::vector<std::string> raw_observations;
+
+    for (const auto& access_case : access_cases) {
+        auto [caller, writer] = ordinary_field_store_across_direct_call_fixture(
+            access_case.caller_entry, access_case.writer_entry, **profile_result,
+            access_case.is_atomic ? "atomic_memory_reader" : "volatile_memory_reader",
+            access_case.is_atomic ? "atomic_memory_writer" : "volatile_memory_writer");
+        using recode::services::global_dfg::tests::memory_space;
+        using recode::services::global_dfg::tests::operation;
+        using recode::services::global_dfg::tests::storage;
+        const auto receiver = storage("register", 0x38U, 8U);
+        const auto seed_address = storage("unique", access_case.caller_entry + 0x120U, 8U);
+        auto& caller_entry_operations = caller.instructions.front().pcode.operations;
+        caller_entry_operations.push_back(operation(
+            PcodeOpcode::int_add, seed_address, {receiver, storage("const", 0x10U, 8U)}));
+        caller_entry_operations.push_back(operation(
+            PcodeOpcode::store, std::nullopt,
+            {storage("const", 1U, 8U), seed_address,
+             storage("const", access_case.written_value ^ 0xffffffffU, 4U)},
+            memory_space("ram")));
+        ASSERT_FALSE(writer.instructions.empty());
+        ASSERT_GE(writer.instructions.front().pcode.operations.size(), 2U);
+        auto& source_store = writer.instructions.front().pcode.operations[1];
+        ASSERT_EQ(source_store.opcode, PcodeOpcode::store);
+        ASSERT_GE(source_store.inputs.size(), 3U);
+        source_store.inputs[2] = storage("const", access_case.written_value, 4U);
+        source_store.volatile_access = access_case.is_volatile;
+        source_store.atomic_access = access_case.is_atomic;
+
+        const auto writer_graph_result = global_dfg->build_function(writer);
+        ASSERT_TRUE(writer_graph_result) << writer_graph_result.error().message;
+        const auto caller_graph_result = global_dfg->build_function(caller);
+        ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+        const auto& writer_graph = *writer_graph_result;
+        const auto& caller_graph = *caller_graph_result;
+        ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+        ASSERT_TRUE(global_dfg->update_call_targets(
+            caller_graph->call_boundaries.front().id, {writer.function.key}, false));
+        const auto caller_call_operation = caller_graph->call_boundaries.front().operation;
+
+        const auto writer_access = std::ranges::find_if(writer_graph->memory_accesses,
+            [](const GlobalDfgMemoryAccess& access) { return access.is_write; });
+        ASSERT_NE(writer_access, writer_graph->memory_accesses.end());
+        EXPECT_EQ(writer_access->normalized_offset, std::optional<std::int64_t>{0x10});
+        EXPECT_EQ(writer_access->size_bytes, 4U);
+        EXPECT_EQ(writer_access->volatile_access, access_case.is_volatile);
+        EXPECT_EQ(writer_access->atomic_access, access_case.is_atomic);
+
+        const auto caller_load = std::ranges::find_if(caller_graph->memory_accesses,
+            [](const GlobalDfgMemoryAccess& access) {
+                return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+            });
+        ASSERT_NE(caller_load, caller_graph->memory_accesses.end());
+        EXPECT_TRUE(std::ranges::any_of(caller_graph->memory_accesses,
+            [](const GlobalDfgMemoryAccess& access) {
+                return access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+            })) << "The caller must establish a known prior value before entering the annotated writer.";
+        GlobalDfgLocation memory_query{StorageLocation{"unique", 0U, caller_load->size_bytes},
+                                       true, caller_load->memory_space};
+        memory_query.memory_base = caller_load->normalized_base;
+        memory_query.memory_offset = caller_load->normalized_offset;
+        const auto raw_state = global_dfg->resolve_value_at(
+            caller.function.key,
+            GlobalDfgProgramPoint{caller_load->operation, GlobalDfgPointPosition::before,
+                                  caller_graph->graph_version},
+            memory_query);
+        ASSERT_TRUE(raw_state) << raw_state.error().message;
+        EXPECT_TRUE(raw_state->has_unresolved_remainder);
+        EXPECT_EQ(raw_state->incomplete_reason, access_case.expected_reason);
+        EXPECT_FALSE(std::ranges::any_of(raw_state->alternatives, [&](const auto& alternative) {
+            const auto stable_value = alternative.value.constant_value;
+            return alternative.certainty == GlobalDfgProofState::must && stable_value &&
+                   (*stable_value == access_case.written_value ||
+                    *stable_value == (access_case.written_value ^ 0xffffffffU));
+        })) << "An annotated callee write cannot become an exact stable current value.";
+        EXPECT_TRUE(std::ranges::any_of(raw_state->alternatives, [&](const auto& alternative) {
+            return std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& node) {
+                return node.function == caller.function.key && node.is_operation &&
+                       node.id == caller_call_operation;
+            });
+        })) << "The unresolved effect must retain the exact caller CALL as provenance.";
+        raw_observations.push_back(std::format(
+            "{} writer at 0x{:x}: post-call LOAD has {} alternatives, unresolved={}, reason={}; "
+            "caller CALL provenance retained.",
+            access_case.is_atomic ? "Atomic" : "Volatile", access_case.writer_entry,
+            raw_state->alternatives.size(), raw_state->has_unresolved_remainder, raw_state->incomplete_reason));
+
+        const auto writer_store = find_graph_operation(*writer_graph, PcodeOpcode::store);
+        ASSERT_NE(writer_store, nullptr);
+        const auto model_result = service->build(
+            *global_dfg, access_case.is_atomic ? "atomic-callee-memory-state-v1" : "volatile-callee-memory-state-v1");
+        ASSERT_TRUE(model_result) << model_result.error().message;
+        const auto& model = **model_result;
+        const auto load_occurrence = find_model_occurrence(
+            model, caller.function.key, SemanticNodeKind::operation, caller_load->operation);
+        ASSERT_TRUE(load_occurrence);
+        const auto state_fact = std::ranges::find_if(model.memory_state_facts,
+            [&](const SemanticMemoryStateFact& fact) {
+                return fact.access_operation_occurrence == *load_occurrence;
+            });
+        // An all-Unknown memory result is represented by its explicit frontier; do not invent a source row merely
+        // to make the state-fact table nonempty. If a future resolver keeps known MAY alternatives, audit them here.
+        if (state_fact != model.memory_state_facts.end()) {
+            EXPECT_FALSE(state_fact->complete);
+            EXPECT_NE(state_fact->strength, SemanticEvidenceStrength::must);
+            EXPECT_FALSE(std::ranges::any_of(state_fact->alternatives, [&](const auto& alternative) {
+                return alternative.strength == SemanticEvidenceStrength::must &&
+                       alternative.constant_value == access_case.written_value;
+            }));
+        }
+        const auto state_frontier = std::ranges::find_if(model.frontiers, [&](const SemanticFrontier& frontier) {
+            return frontier.occurrence == *load_occurrence && frontier.reason == access_case.expected_reason;
+        });
+        ASSERT_NE(state_frontier, model.frontiers.end())
+            << "The semantic frontier should explain why this call route cannot prove a stable field value. "
+            << "facts=" << model.memory_state_facts.size() << ", fields=" << model.fields.size()
+            << ", frontiers=" << model.frontiers.size();
+
+        report_functions.push_back(SemanticReportFunction{
+            caller, caller_graph,
+            std::format("unsigned int read_after_{}_write(Record *p) {{\n"
+                        "    p->payload = 0x{:08x};\n"
+                        "    write_{}(p);\n"
+                        "    return p->payload;\n"
+                        "}}",
+                        access_case.is_atomic ? "atomic" : "volatile",
+                        access_case.written_value ^ 0xffffffffU,
+                        access_case.is_atomic ? "atomic" : "volatile")});
+        report_functions.push_back(SemanticReportFunction{
+            writer, writer_graph,
+            std::format("void write_{}(Record *p) {{\n"
+                        "    p->payload = 0x{:08x}; // {} STORE\n"
+                        "}}",
+                        access_case.is_atomic ? "atomic" : "volatile", access_case.written_value,
+                        access_case.is_atomic ? "atomic" : "volatile")});
+        EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.query.resolve_value_at" &&
+                   std::ranges::any_of(span.attributes, [&](const telemetry::Field& field) {
+                       return field.key == "recode.global_dfg.incomplete_reason" &&
+                              std::holds_alternative<std::string>(field.value) &&
+                              std::get<std::string>(field.value) == access_case.expected_reason;
+                   });
+        })) << "The raw query span must expose the reason its current-memory proof stopped.";
+    }
+
+    const auto final_model_result = service->build(*global_dfg, "interprocedural-volatile-atomic-memory-v1");
+    ASSERT_TRUE(final_model_result) << final_model_result.error().message;
+    const auto& final_model = **final_model_result;
+    EXPECT_FALSE(final_model.complete);
+    for (const auto& expected_reason : {"volatile_memory_access", "atomic_memory_access"})
+        EXPECT_TRUE(std::ranges::any_of(final_model.frontiers, [&](const SemanticFrontier& frontier) {
+            return frontier.reason == expected_reason;
+        }));
+
+    verify_semantic_reports(
+        *global_dfg, "InterproceduralVolatileAndAtomicMemoryBarriers",
+        "Each caller seeds Record::payload, calls a direct writer whose STORE is annotated volatile or atomic, and "
+        "reads the same field after return. The current-memory route must retain the matching incomplete reason and "
+        "must not promote the callee's written constant to a stable exact value.",
+        report_functions, final_model,
+        {"Both direct writer targets and receiver-relative +0x10 dword accesses are machine-backed.",
+         "The volatile and atomic STORE annotations remain distinct in their callee graphs and paired reports."},
+        {"The caller LOAD retains an explicit semantic frontier with its specific volatility or concurrency reason."},
+        {"Either annotated callee STORE is reported as a must-current exact value after returning to the caller.",
+         "Volatile and atomic uncertainty collapse into one generic or missing reason."},
+        {}, {}, std::move(raw_observations), std::numeric_limits<std::size_t>::max(), {}, true);
+
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               (log.message == "Program Semantic Model build completed" ||
+                log.message == "Program Semantic Model build has frontiers");
+    })) << "The semantic build must retain a structured lifecycle log while reporting these effect frontiers.";
 }
 
 /// Verifies the exact ordinary-memory source route survives a reader -> relay -> writer call chain.
