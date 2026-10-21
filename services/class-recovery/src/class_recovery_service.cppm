@@ -35,55 +35,54 @@ using recode::services::class_recovery::project_memory_component_constant_value;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 
-/// Stores function-local Global DFG facts in slots indexed by their dense, one-based builder IDs.
-/// FunctionWork is retained across many semantic stages, so this replaces one tree node and allocation per fact with
-/// compact contiguous slots while preserving the map-like lookup interface used by those stages.
-/// @tparam T Copyable fact stored for one operation or SSA value ID.
-/// @invariants Slot zero is unused; every accepted key is in [1, maximum_key] and can occur only once.
-template <typename T>
-class DenseGlobalDfgIdMap final {
+/// Maps a function's one-based dense Global DFG IDs to a contiguous range of model occurrence indexes.
+/// The builder assigns operation and SSA-value IDs in vector append order, so retaining one base and one count per
+/// namespace avoids allocating any per-node lookup slots while later stages keep their familiar map-like queries.
+/// @invariants Nonempty IDs are exactly [1, count], and their mapped occurrence indexes fit the model's 32-bit index.
+class DenseGlobalDfgOccurrenceIndex final {
 public:
-    /// Provides a non-owning key/value view so iteration and lookup never copy large anchor strings.
+    /// Provides one graph-local ID and its model occurrence as a small value returned by lookup or iteration.
     struct EntryView final {
         /// One-based Global DFG identifier that selected this slot.
         GlobalDfgId first{};
-        /// Immutable fact stored in the selected slot for the lifetime of its owning index.
-        const T& second;
+        /// Zero-based occurrence row in the staged semantic model.
+        std::uint32_t second{};
     };
 
     /// Keeps an EntryView alive for the duration of `iterator->member` access.
     struct ArrowProxy final {
-        /// Reference view returned by this proxy's pointer-like access operator.
+        /// Value view returned by this proxy's pointer-like access operator.
         EntryView entry;
 
-        /// Returns the stored reference view without copying its potentially large fact.
+        /// Returns the stored value view without retaining iterator state in the proxy.
         /// @return Pointer to this proxy's stable EntryView member.
         [[nodiscard]] const EntryView* operator->() const noexcept { return &entry; }
     };
 
-    /// Forward iterator over occupied one-based slots in ascending stable-ID order.
+    /// Forward iterator over every local ID in ascending builder order without allocating node state.
     class const_iterator final {
     public:
         /// Default-constructs an iterator that compares equal only to another default iterator.
         const_iterator() = default;
 
-        /// Returns a non-owning view of the current occupied slot.
-        /// @return Key and immutable value reference for this slot.
+        /// Returns the current local ID and its deterministic occurrence index.
+        /// @return Local ID and its model occurrence index.
         /// @pre The iterator is not equal to its owning index's end iterator.
-        [[nodiscard]] EntryView operator*() const { return EntryView{static_cast<GlobalDfgId>(index_),
-                                                                      *owner_->slots_[index_]}; }
+        [[nodiscard]] EntryView operator*() const {
+            return EntryView{static_cast<GlobalDfgId>(offset_ + 1U),
+                            static_cast<std::uint32_t>(static_cast<std::size_t>(owner_->first_occurrence_) + offset_)};
+        }
 
         /// Returns an arrow proxy for direct `.first` and `.second` member access.
         /// @return Proxy whose EntryView remains valid for the full member-access expression.
         /// @pre The iterator is not equal to its owning index's end iterator.
         [[nodiscard]] ArrowProxy operator->() const { return ArrowProxy{operator*()}; }
 
-        /// Advances to the next occupied ID slot, skipping holes without allocating iterator state.
+        /// Advances to the next dense ID without scanning or allocating iterator state.
         /// @return This iterator after advancement.
         /// @pre The iterator is not equal to its owning index's end iterator.
         const_iterator& operator++() {
-            ++index_;
-            skip_empty_slots();
+            ++offset_;
             return *this;
         }
 
@@ -96,119 +95,100 @@ public:
             return previous;
         }
 
-        /// Compares the owning index and current slot position.
+        /// Compares the owning index and current dense offset.
         /// @param other Iterator position being compared.
         /// @return True only when both iterators identify the same position in the same index.
         [[nodiscard]] bool operator==(const const_iterator& other) const noexcept {
-            return owner_ == other.owner_ && index_ == other.index_;
+            return owner_ == other.owner_ && offset_ == other.offset_;
         }
 
     private:
-        friend class DenseGlobalDfgIdMap<T>;
+        friend class DenseGlobalDfgOccurrenceIndex;
 
-        /// Creates an iterator and normalizes its position to the next occupied slot.
-        /// @param owner Index whose slots remain alive during iteration.
-        /// @param index Candidate slot position, including the one-past-end position.
-        const_iterator(const DenseGlobalDfgIdMap<T>* owner, std::size_t index) : owner_{owner}, index_{index} {
-            skip_empty_slots();
-        }
+        /// Creates an iterator at one local ID offset or the one-past-end position.
+        /// @param owner Index whose range descriptor remains alive during iteration.
+        /// @param offset Zero-based local ID position, including the one-past-end position.
+        const_iterator(const DenseGlobalDfgOccurrenceIndex* owner, std::size_t offset)
+            : owner_{owner}, offset_{offset} {}
 
-        /// Skips unoccupied slots while preserving the canonical end position.
-        /// @return No value; updates index_ to an occupied slot or the owner's one-past-end slot.
-        void skip_empty_slots() {
-            if (!owner_)
-                return;
-            while (index_ < owner_->slots_.size() && !owner_->slots_[index_])
-                ++index_;
-        }
-
-        /// Index owning the referenced slot, or null for a default iterator.
-        const DenseGlobalDfgIdMap<T>* owner_{};
-        /// Current one-based slot or the one-past-end position.
-        std::size_t index_{};
+        /// Index whose compact base/count descriptor determines the yielded occurrence.
+        const DenseGlobalDfgOccurrenceIndex* owner_{};
+        /// Zero-based local ID position or the one-past-end position.
+        std::size_t offset_{};
     };
 
-    /// Creates an empty index with the reserved slot-zero sentinel.
-    DenseGlobalDfgIdMap() : slots_(1U) {}
+    /// Creates an empty descriptor whose lookups all return end().
+    DenseGlobalDfgOccurrenceIndex() = default;
 
-    /// Sizes the slot array to the largest ID expected from one graph body.
-    /// @param maximum_key Largest accepted one-based Global DFG ID.
-    /// @return True when the slot count is representable by this vector implementation.
-    /// @sideeffects Replaces the current slots and clears all prior values.
-    [[nodiscard]] bool reset(std::size_t maximum_key) {
-        if (maximum_key == std::numeric_limits<std::size_t>::max() || maximum_key >= slots_.max_size())
+    /// Installs a checked contiguous ID-to-occurrence mapping without per-node allocation.
+    /// @param first_occurrence Zero-based model occurrence corresponding to local ID one.
+    /// @param count Number of dense one-based local IDs in this namespace.
+    /// @return True when every mapped occurrence fits the model's durable 32-bit index.
+    /// @sideeffects Replaces this descriptor; an empty range remains safely unqueryable.
+    [[nodiscard]] bool reset(std::size_t first_occurrence, std::size_t count) noexcept {
+        constexpr auto maximum = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        if (count > maximum)
             return false;
-        std::vector<std::optional<T>> replacement(maximum_key + 1U);
-        slots_.swap(replacement);
-        size_ = 0U;
+        if (count == 0U) {
+            first_occurrence_ = 0U;
+            count_ = 0U;
+            return true;
+        }
+        if (first_occurrence > maximum || count - 1U > maximum - first_occurrence)
+            return false;
+        first_occurrence_ = static_cast<std::uint32_t>(first_occurrence);
+        count_ = static_cast<std::uint32_t>(count);
         return true;
     }
 
-    /// Inserts a fact at its exact dense ID without shifting any existing occurrence handles.
-    /// @param key One-based local operation or value identity from the graph builder.
-    /// @param value Fact to own at that slot.
-    /// @return Iterator to the existing or inserted slot and whether insertion occurred.
-    /// @sideeffects Moves value into one empty slot; invalid or duplicate keys are rejected.
-    [[nodiscard]] std::pair<const_iterator, bool> emplace(GlobalDfgId key, T value) {
-        if (key == 0U || key >= slots_.size())
-            return {end(), false};
-        auto& slot = slots_[static_cast<std::size_t>(key)];
-        if (slot)
-            return {const_iterator{this, static_cast<std::size_t>(key)}, false};
-        slot.emplace(std::move(value));
-        ++size_;
-        return {const_iterator{this, static_cast<std::size_t>(key)}, true};
-    }
-
-    /// Finds one exact graph-local ID without scanning or copying its stored fact.
+    /// Finds one exact graph-local ID and computes its occurrence using the checked range base.
     /// @param key One-based local ID being queried.
-    /// @return Iterator to the fact, or end when the ID is zero, out of range, or absent.
+    /// @return Iterator to the key/value pair, or end for zero or out-of-range IDs.
     [[nodiscard]] const_iterator find(GlobalDfgId key) const noexcept {
-        if (key == 0U || key >= slots_.size())
+        if (key == 0U || key > count_)
             return end();
-        const auto index = static_cast<std::size_t>(key);
-        return slots_[index] ? const_iterator{this, index} : end();
+        return const_iterator{this, static_cast<std::size_t>(key - 1U)};
     }
 
-    /// Returns the canonical iterator after the largest accepted ID slot.
+    /// Returns the canonical iterator after the last dense local ID.
     /// @return One-past-end iterator for this index.
-    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, slots_.size()}; }
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, count_}; }
 
-    /// Returns the first occupied ID, skipping the unused zero slot and any sparse holes.
+    /// Returns the first local ID, or end for an empty namespace.
     /// @return Iterator to the first fact or end when no values are stored.
-    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 1U}; }
+    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 0U}; }
 
     /// Checks whether one exact ID has an associated fact.
     /// @param key One-based local ID being queried.
     /// @return True when find(key) identifies an occupied slot.
     [[nodiscard]] bool contains(GlobalDfgId key) const noexcept { return find(key) != end(); }
 
-    /// Accesses one required fact or reports a violated dense-index invariant.
+    /// Accesses one required occurrence or reports a violated dense-range invariant.
     /// @param key One-based local ID whose fact must exist.
-    /// @return Immutable stored fact.
+    /// @return Zero-based model occurrence index.
     /// @errors Throws std::out_of_range when key is absent or outside the configured graph range.
-    [[nodiscard]] const T& at(GlobalDfgId key) const {
+    [[nodiscard]] std::uint32_t at(GlobalDfgId key) const {
         const auto found = find(key);
         if (found == end())
-            throw std::out_of_range{"Global DFG ID is not present in the dense function index"};
-        return found->second;
+            throw std::out_of_range{"Global DFG ID is not present in the occurrence range"};
+        return (*found).second;
     }
 
-    /// Reports the number of populated slots.
-    /// @return Count of inserted facts, excluding empty holes and slot zero.
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    /// Reports the number of represented local IDs.
+    /// @return Dense namespace size.
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
-    /// Estimates only contiguous slot storage, excluding allocator metadata and separately allocated string bytes.
-    /// @return Number of bytes occupied by vector capacity for this index's optional slots.
-    [[nodiscard]] std::size_t estimated_slot_bytes() const noexcept {
-        return slots_.capacity() * sizeof(std::optional<T>);
+    /// Estimates the fixed descriptor footprint, including its two range scalars and any ABI padding.
+    /// @return Size of this non-allocating base/count descriptor.
+    [[nodiscard]] static constexpr std::size_t estimated_descriptor_bytes() noexcept {
+        return sizeof(DenseGlobalDfgOccurrenceIndex);
     }
 
 private:
-    /// Contiguous optional facts indexed directly by their one-based local IDs.
-    std::vector<std::optional<T>> slots_;
-    /// Number of occupied slots retained for constant-time size reporting.
-    std::size_t size_{};
+    /// Model occurrence mapped from local ID one; unused when count_ is zero.
+    std::uint32_t first_occurrence_{};
+    /// Number of accepted local IDs; zero also represents an uninitialized descriptor.
+    std::uint32_t count_{};
 };
 
 /// Holds one pre-call value selected for a stack-pointer call effect without erasing resolver uncertainty.
@@ -235,10 +215,10 @@ struct FunctionWork final {
     std::optional<std::uint64_t> module_relative_entry;
     /// Canonical graph-content digest that rejects stale source references.
     std::string content_id;
-    /// Map from each local SSA value to its compact model occurrence.
-    DenseGlobalDfgIdMap<std::uint32_t> value_occurrences;
-    /// Map from each local P-code operation to its compact model occurrence.
-    DenseGlobalDfgIdMap<std::uint32_t> operation_occurrences;
+    /// Base/count descriptor mapping local SSA value IDs to compact model occurrences.
+    DenseGlobalDfgOccurrenceIndex value_occurrences;
+    /// Base/count descriptor mapping local P-code operation IDs to compact model occurrences.
+    DenseGlobalDfgOccurrenceIndex operation_occurrences;
     /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
     /// Map from each function-local memory access to its corresponding field row, when recovered.
@@ -3819,14 +3799,14 @@ struct DurableNodeIdentityMaterial final {
 /// @param graph Local graph containing the value and its nonrecursive defining coordinates.
 /// @param value SSA value whose stable definition role is being encoded.
 /// @param node_index_by_occurrence Operation identities appended before this value and aligned with occurrence IDs.
-/// @param operation_occurrences Dense graph-local map from an operation ID to its model occurrence index.
+/// @param operation_occurrences Dense graph-local range mapping operation IDs to model occurrence indexes.
 /// @param source_manifest Validated module mappings used to normalize PHI block coordinates.
 /// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
 /// @return Stable value digest, compact node descriptor, and identity stability classification.
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_value_identity(
     std::string_view function_anchor, const GlobalDfgLocalGraph& graph, const GlobalDfgValue& value,
     const std::vector<SemanticNodeIndexEntry>& node_index_by_occurrence,
-    const DenseGlobalDfgIdMap<std::uint32_t>& operation_occurrences,
+    const DenseGlobalDfgOccurrenceIndex& operation_occurrences,
     const SemanticProgramSourceManifest& source_manifest,
     const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
     std::string node_material{"value"};
@@ -7123,16 +7103,6 @@ public:
             }
             FunctionWork item;
             item.graph = make_function_work_graph_projection(graph);
-            if (!item.value_occurrences.reset(graph.values.size()) ||
-                !item.operation_occurrences.reset(graph.operations.size())) {
-                const auto error = Error::make(
-                    DiagnosticCode::resource_unavailable,
-                    "Function graph IDs exceed the supported dense semantic-index range",
-                    "Rebuild the graph with the current Global DFG builder or lower the per-function graph limit.");
-                graph_handoff_span.fail(error, "dense_function_index_range");
-                span.fail(error, "dense_function_index_range");
-                return std::unexpected(error);
-            }
             item.unique_storage_slots = make_unique_storage_slots(graph);
             item.function_anchor_material = make_function_anchor_material(graph.function, canonical_source_manifest);
             item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest);
@@ -7428,6 +7398,19 @@ public:
 
             // Operation identities are indexed before values because SSA outputs refer back to their defining operation.
             const auto& unique_slots = item.unique_storage_slots;
+            const auto operation_occurrence_base = model->occurrences.size();
+            if (graph.operations.size() > std::numeric_limits<std::size_t>::max() - operation_occurrence_base ||
+                !item.operation_occurrences.reset(operation_occurrence_base, graph.operations.size()) ||
+                !item.value_occurrences.reset(operation_occurrence_base + graph.operations.size(),
+                                              graph.values.size())) {
+                const auto error = Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Function graph occurrence ranges exceed the supported durable semantic-index range",
+                    "Rebuild the graph with the canonical Global DFG ID allocator or lower the per-function graph limit.");
+                identity_span.fail(error, "dense_function_occurrence_range");
+                span.fail(error, "dense_function_occurrence_range");
+                return std::unexpected(error);
+            }
             for (const auto& operation : graph.operations) {
                 ++identity_scan_work_items;
                 if (identity_scan_work_items % identity_scan_cancellation_interval == 0U) {
@@ -7450,13 +7433,14 @@ public:
                                               "build_operation_identity", error);
                     return std::unexpected(error);
                 }
-                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 // Builder IDs are contiguous and one-based; reject malformed/custom graph identities instead of
                 // silently losing the durable mapping that later cross-function evidence depends on.
-                if (!item.operation_occurrences.emplace(operation.id, occurrence).second) {
+                const auto occurrence = item.operation_occurrences.find(operation.id);
+                if (occurrence == item.operation_occurrences.end() ||
+                    occurrence->second != model->occurrences.size()) {
                     const auto error = Error::make(
                         DiagnosticCode::invalid_argument,
-                        "Function graph operation IDs cannot be indexed uniquely",
+                        "Function graph operation IDs are not the canonical dense append-order sequence",
                         "Rebuild the local graph with the canonical Global DFG operation-ID allocator.");
                     identity_span.fail(error, "invalid_dense_operation_occurrence_id");
                     span.fail(error, "invalid_dense_operation_occurrence_id");
@@ -7465,7 +7449,7 @@ public:
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::operation, operation.id});
                 model->node_index.push_back(SemanticNodeIndexEntry{
-                    item.function_index, SemanticNodeKind::operation, operation.id, occurrence,
+                    item.function_index, SemanticNodeKind::operation, operation.id, occurrence->second,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
                 ++model->statistics.operations_scanned;
                 ++consumed_work;
@@ -7476,11 +7460,12 @@ public:
                     if (const auto error = identity_scan_cancelled())
                         return std::unexpected(*error);
                 }
-                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
-                if (!item.value_occurrences.emplace(value.id, occurrence).second) {
+                const auto occurrence = item.value_occurrences.find(value.id);
+                if (occurrence == item.value_occurrences.end() ||
+                    occurrence->second != model->occurrences.size()) {
                     const auto error = Error::make(
                         DiagnosticCode::invalid_argument,
-                        "Function graph contains a duplicate or non-dense SSA value ID",
+                        "Function graph SSA value IDs are not the canonical dense append-order sequence",
                         "Rebuild the local graph with the canonical Global DFG value-ID allocator.");
                     identity_span.fail(error, "invalid_dense_value_id");
                     span.fail(error, "invalid_dense_value_id");
@@ -7506,7 +7491,7 @@ public:
                     return std::unexpected(error);
                 }
                 model->node_index.push_back(SemanticNodeIndexEntry{
-                    item.function_index, SemanticNodeKind::value, value.id, occurrence,
+                    item.function_index, SemanticNodeKind::value, value.id, occurrence->second,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
                 ++model->statistics.values_scanned;
                 ++consumed_work;
@@ -7691,22 +7676,23 @@ public:
                                 static_cast<std::int64_t>(model->cfg_edge_identities.size()));
         identity_span.attribute("class_recovery.identity_global_storage_count",
                                 static_cast<std::int64_t>(model->global_storage_identities.size()));
-        std::uint64_t dense_index_slot_bytes{};
+        std::uint64_t occurrence_index_descriptor_bytes{};
         for (const auto& item : work) {
-            for (const auto bytes : {item.value_occurrences.estimated_slot_bytes(),
-                                     item.operation_occurrences.estimated_slot_bytes()}) {
+            for (const auto bytes : {item.value_occurrences.estimated_descriptor_bytes(),
+                                     item.operation_occurrences.estimated_descriptor_bytes()}) {
                 const auto bounded_bytes = static_cast<std::uint64_t>(bytes);
-                dense_index_slot_bytes = bounded_bytes >
-                                                 std::numeric_limits<std::uint64_t>::max() - dense_index_slot_bytes
-                                             ? std::numeric_limits<std::uint64_t>::max()
-                                             : dense_index_slot_bytes + bounded_bytes;
+                occurrence_index_descriptor_bytes =
+                    bounded_bytes > std::numeric_limits<std::uint64_t>::max() - occurrence_index_descriptor_bytes
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : occurrence_index_descriptor_bytes + bounded_bytes;
             }
         }
-        // This counter covers contiguous slot arrays only; anchor-string payloads and allocator metadata are separate.
+        // Each index now contains only a fixed base/count descriptor; the metric no longer scales with local node count.
         identity_span.attribute(
-            "class_recovery.identity_dense_index_slot_bytes",
+            "class_recovery.identity_occurrence_index_descriptor_bytes",
             static_cast<std::int64_t>(std::min<std::uint64_t>(
-                dense_index_slot_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+                occurrence_index_descriptor_bytes,
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         identity_span.result("ok");
 
         // Local graph uncertainty is a model frontier even when every observed LOAD/STORE can be normalized.

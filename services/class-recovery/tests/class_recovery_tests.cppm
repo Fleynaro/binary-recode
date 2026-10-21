@@ -6094,6 +6094,13 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
     ASSERT_TRUE(operation_occurrence);
     ASSERT_TRUE(value_occurrence);
     ASSERT_NE(*operation_occurrence, *value_occurrence);
+    EXPECT_EQ(*operation_occurrence,
+              static_cast<std::uint32_t>(operation - (*graph)->operations.begin()))
+        << "Operation IDs must map through their checked append-order occurrence range.";
+    EXPECT_EQ(*value_occurrence,
+              static_cast<std::uint32_t>((*graph)->operations.size() +
+                                         static_cast<std::size_t>(value - (*graph)->values.begin())))
+        << "Value IDs must map after the operation occurrence range without per-value index slots.";
 
     const auto operation_reference = stable_node_reference(model, *operation_occurrence);
     const auto value_reference = stable_node_reference(model, *value_occurrence);
@@ -6116,14 +6123,14 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
     const auto identity_span = std::ranges::find(captured_spans, "class_recovery.build_durable_identity_index",
                                                  &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(identity_span, captured_spans.end());
-    const auto dense_index_bytes = std::ranges::find_if(identity_span->attributes, [](const telemetry::Field& field) {
-        return field.key == "class_recovery.identity_dense_index_slot_bytes";
+    const auto occurrence_index_bytes = std::ranges::find_if(identity_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.identity_occurrence_index_descriptor_bytes";
     });
-    ASSERT_NE(dense_index_bytes, identity_span->attributes.end());
-    const auto* measured_bytes = std::get_if<std::int64_t>(&dense_index_bytes->value);
+    ASSERT_NE(occurrence_index_bytes, identity_span->attributes.end());
+    const auto* measured_bytes = std::get_if<std::int64_t>(&occurrence_index_bytes->value);
     ASSERT_NE(measured_bytes, nullptr);
-    EXPECT_GT(*measured_bytes, 0)
-        << "The identity build must expose the compact local-ID slot storage for future corpus-scale measurements.";
+    EXPECT_EQ(*measured_bytes, static_cast<std::int64_t>(4U * sizeof(std::uint32_t)))
+        << "One function retains exactly two fixed base/count descriptors, regardless of its local node count.";
 }
 
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
