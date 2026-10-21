@@ -152,6 +152,9 @@ semantic model.
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
+- Semantic use-role extraction polls the caller cancellation callback every 256 operation, field, and relation rows.
+  The `class_recovery.derive_use_observations` span reports bounded scan counts and the cancellation stage; a cancelled
+  pass returns a typed error and cannot publish the partial staging model.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

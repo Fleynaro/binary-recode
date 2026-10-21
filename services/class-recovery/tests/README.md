@@ -486,7 +486,10 @@ documentation-only oracles and are never passed to the analyzer.
   graph identity. The cancellation mutation cancels a rebuild after the first graph enters the staging node scan,
   re-enters the paged Global DFG inventory from the caller-owned callback, checks the typed failure and stage span,
   and proves a held prior generation still answers queries and serializes
-  byte-for-byte identically. The cache-reload mutation restores both portable source graphs and the semantic snapshot
+  byte-for-byte identically. A large-function cancellation case also stops semantic use-role extraction after its
+  first 256-operation batch and verifies the bounded stage counters, callback re-entry, and unchanged prior snapshot.
+  It intentionally omits a full DFG Mermaid report because the stress graph exceeds the validator's 500-edge limit;
+  this test checks cancellation lifecycle rather than graph semantics. The cache-reload mutation restores both portable source graphs and the semantic snapshot
   in fresh services, checks stable-content identity and lookup, then replaces one body to prove the old handle does not
   bind to recycled local IDs. The mutation-order replay installs caller and target in opposite orders, adds and removes
   the same layout hypothesis, removes the target, and reloads the final source snapshot before comparing canonical

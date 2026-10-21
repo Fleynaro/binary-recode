@@ -2634,6 +2634,84 @@ TEST(ClassRecoveryMutationTest, LargeFunctionCancellationIsPolledInsideNodeScan)
     })) << "The public build span should identify the exact stage that observed the cancellation.";
 }
 
+/// Cancels semantic value-use extraction after one bounded operation batch and retains the earlier immutable model.
+/// Its callback re-enters the source inventory so cancellation is proven to run without holding the DFG service lock.
+TEST(ClassRecoveryMutationTest, LargeFunctionCancellationIsPolledInsideValueUseScan) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x92ba00U;
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(130U);
+    for (std::uint64_t index = 0U; index < 130U; ++index)
+        offsets.push_back(index * 4U);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto input = mutation_replay_reader("large_cancel_use_scan", entry, offsets);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_GE((*graph)->operations.size(), 256U)
+        << "The machine fixture must cross the value-use operation polling interval.";
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto baseline = semantic_service->build(*global_dfg, "large-function-use-cancel-v1");
+    ASSERT_TRUE(baseline) << baseline.error().message;
+    const auto baseline_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(baseline_encoding) << baseline_encoding.error().message;
+
+    constexpr std::uint64_t cancellation_poll_interval = 256U;
+    const auto identity_scan_records = 2U * static_cast<std::uint64_t>((*graph)->operations.size()) +
+                                      static_cast<std::uint64_t>((*graph)->values.size());
+    const auto identity_scan_polls = identity_scan_records / cancellation_poll_interval;
+    // The fixed checkpoints precede discovery, follow inventory, begin identity scanning, enter dispatch
+    // feedback, and validate before publication. Identity polls are derived from exact scan size; the next poll is
+    // use-role batch one.
+    const auto cancel_on_check = 6U + identity_scan_polls;
+    std::uint64_t cancellation_checks{};
+    bool cancellation_callback_reentered_global_dfg{};
+    ClassRecoveryBuildPolicy policy;
+    policy.is_cancelled = [&] {
+        ++cancellation_checks;
+        if (cancellation_checks == cancel_on_check) {
+            GlobalDfgFunctionInventoryPageRequest request;
+            request.limit = 1U;
+            cancellation_callback_reentered_global_dfg =
+                static_cast<bool>(global_dfg->get_function_inventory_page(request));
+        }
+        return cancellation_checks == cancel_on_check;
+    };
+
+    const auto cancelled_build = semantic_service->build(*global_dfg, "large-function-use-cancel-v1", policy);
+    ASSERT_FALSE(cancelled_build);
+    EXPECT_EQ(cancelled_build.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_EQ(cancellation_checks, cancel_on_check)
+        << "Cancellation should be observed at the first 256-operation value-use boundary.";
+    EXPECT_TRUE(cancellation_callback_reentered_global_dfg)
+        << "Caller-owned cancellation can re-enter a bounded source inventory query.";
+    const auto unchanged_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(unchanged_encoding) << unchanged_encoding.error().message;
+    EXPECT_EQ(*unchanged_encoding, *baseline_encoding)
+        << "Cancelled role extraction must not mutate a previously returned immutable model.";
+
+    const auto use_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& candidate) {
+        return candidate.name == "class_recovery.derive_use_observations" && candidate.outcome == "error";
+    });
+    std::string recorded_build_stage;
+    for (const auto& candidate : spans.spans())
+        for (const auto& attribute : candidate.attributes)
+            if (candidate.name == "class_recovery.build" && attribute.key == "recode.error.stage")
+                if (const auto* value = std::get_if<std::string>(&attribute.value))
+                    recorded_build_stage = *value;
+    ASSERT_NE(use_span, spans.spans().end())
+        << "Cancellation was observed at " << recorded_build_stage << " after callback " << cancel_on_check
+        << "; expected the value-use scan's first bounded operation batch.";
+    EXPECT_TRUE(std::ranges::any_of(use_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.use_observation.operations_scanned" &&
+               std::get_if<std::int64_t>(&field.value) != nullptr && std::get<std::int64_t>(field.value) == 256;
+    })) << "The stage span should expose the exact bounded operation batch.";
+    EXPECT_TRUE(std::ranges::any_of(use_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.error.stage" && std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "cancelled_during_use_observation_scan";
+    })) << "The stage span should name the cancellation checkpoint.";
+}
+
 /// Reloads both source graphs and semantic facts, then proves content anchors survive exact reconstruction only.
 /// The snapshot round trip creates new process-local graph revisions; a later body change deliberately reuses the
 /// same function address and local ID shape so the old content-qualified reference must stop resolving.

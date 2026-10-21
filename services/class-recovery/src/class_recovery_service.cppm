@@ -713,24 +713,52 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     return key(left) < key(right);
 }
 
+/// Summarizes bounded role extraction so the build boundary can distinguish resource limits from cancellation.
+struct SemanticUseObservationBuildResult final {
+    /// True when the configured semantic evidence budget omitted operation, field, or relation rows.
+    bool budget_exhausted{};
+    /// Stable scan stage that observed cancellation; absent when every attempted phase reached its end.
+    std::optional<std::string> cancellation_stage;
+    /// Number of machine operations visited before completion, budget stop, or cancellation.
+    std::uint64_t operations_scanned{};
+    /// Number of field observations visited before completion, budget stop, or cancellation.
+    std::uint64_t fields_scanned{};
+    /// Number of canonical relations visited before completion, budget stop, or cancellation.
+    std::uint64_t relations_scanned{};
+};
+
 /// Collects explicit value-use roles after relation canonicalization so every derived row can retain a compact link.
 /// @param model Staging model with final occurrences, field observations, and canonical relation rows.
 /// @param work Deterministically ordered graph work records whose operation/value maps own those occurrences.
 /// @param maximum_observations Hard bound shared with the existing semantic work-item budget.
-/// @return True only when a new role row was omitted after the configured bound was reached.
+/// @param is_cancelled Caller-owned cancellation probe, polled at bounded intervals without a source-service lock.
+/// @return Budget outcome, cancellation stage, and bounded scan counts for telemetry.
 /// @post Local operands and resolved memory, call, control, PHI, and callback uses are preserved independently.
-[[nodiscard]] bool derive_semantic_use_observations(
-    ProgramSemanticModel& model, std::span<const FunctionWork> work, std::uint64_t maximum_observations) {
+[[nodiscard]] SemanticUseObservationBuildResult derive_semantic_use_observations(
+    ProgramSemanticModel& model, std::span<const FunctionWork> work, std::uint64_t maximum_observations,
+    const std::function<bool()>& is_cancelled) {
+    constexpr std::uint64_t cancellation_poll_interval = 256U;
     constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
     bool observation_budget_exhausted{};
     bool relation_budget_exhausted{};
     std::optional<std::uint32_t> first_omitted_occurrence;
+    SemanticUseObservationBuildResult result;
     model.pending_use_observation_relation_index.reset();
     model.pending_use_observation_drain_restores_completeness = false;
     std::vector<const FunctionWork*> function_work(model.functions.size());
     for (const auto& item : work)
         if (item.function_index < function_work.size())
             function_work[item.function_index] = &item;
+
+    /// Polls only at deterministic batch boundaries so each callback runs outside a Global DFG query's lock scope.
+    /// @param stage Stable stage name recorded if the caller requests cancellation.
+    /// @return True when cancellation was requested and the partial staging result must be discarded.
+    const auto cancellation_requested = [&](std::string_view stage) {
+        if (!is_cancelled || !is_cancelled())
+            return false;
+        result.cancellation_stage = std::string{stage};
+        return true;
+    };
 
     /// Returns the exact storage width of a value occurrence without treating operations as values.
     /// @param occurrence Dense source occurrence to resolve through its function-local value directory.
@@ -834,6 +862,10 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
         for (const auto& operation : graph.operations) {
             if (observation_budget_exhausted)
                 break;
+            ++result.operations_scanned;
+            if (result.operations_scanned % cancellation_poll_interval == 0U &&
+                cancellation_requested("cancelled_during_use_observation_scan"))
+                return result;
             const auto provenance = item.operation_occurrences.find(operation.id);
             if (provenance == item.operation_occurrences.end())
                 continue;
@@ -919,6 +951,10 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     for (const auto& field : model.fields) {
         if (observation_budget_exhausted)
             break;
+        ++result.fields_scanned;
+        if (result.fields_scanned % cancellation_poll_interval == 0U &&
+            cancellation_requested("cancelled_during_use_field_scan"))
+            return result;
         if (!field.content_occurrence)
             continue;
         append(*field.content_occurrence, field.operation_occurrence,
@@ -929,6 +965,10 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 
     // Relations are value-owned facts, so an omitted boundary role can resume without reacquiring graph bodies.
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
+        ++result.relations_scanned;
+        if (result.relations_scanned % cancellation_poll_interval == 0U &&
+            cancellation_requested("cancelled_during_use_relation_scan"))
+            return result;
         if (model.use_observations.size() >= maximum_observations) {
             model.pending_use_observation_relation_index = relation_index;
             relation_budget_exhausted = true;
@@ -969,7 +1009,8 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
             "use_observation_relation_budget", std::nullopt, std::nullopt,
             "The bounded relation-role scan stopped at a canonical relation cursor and can resume from the snapshot."});
     }
-    return observation_budget_exhausted || relation_budget_exhausted;
+    result.budget_exhausted = observation_budget_exhausted || relation_budget_exhausted;
+    return result;
 }
 
 /// Assigns each object view to a compact observed-layout signature without merging its object or type identity.
@@ -13223,8 +13264,40 @@ public:
             bind_memory_state_invocation_routes(*model, work, callsite_contexts);
         // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
         // relation-table indexes that must remain stable in snapshots and offline client queries.
-        const auto use_observation_budget_exhausted = derive_semantic_use_observations(
-            *model, work, std::min(policy.maximum_work_items, policy.maximum_occurrences));
+        telemetry::Span use_observation_span{"class_recovery.derive_use_observations",
+                                              telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "class_recovery"};
+        const auto use_observation_count_before = model->use_observations.size();
+        const auto use_observation_result = derive_semantic_use_observations(
+            *model, work, std::min(policy.maximum_work_items, policy.maximum_occurrences), policy.is_cancelled);
+        use_observation_span.attribute("class_recovery.use_observation.operations_scanned",
+                                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                           use_observation_result.operations_scanned,
+                                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        use_observation_span.attribute("class_recovery.use_observation.fields_scanned",
+                                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                           use_observation_result.fields_scanned,
+                                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        use_observation_span.attribute("class_recovery.use_observation.relations_scanned",
+                                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                           use_observation_result.relations_scanned,
+                                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        use_observation_span.attribute("class_recovery.use_observation.rows_added",
+                                       static_cast<std::int64_t>(std::min<std::size_t>(
+                                           model->use_observations.size() - use_observation_count_before,
+                                           static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        if (use_observation_result.cancellation_stage) {
+            const auto error = Error::make(
+                DiagnosticCode::cancelled,
+                "Class recovery was cancelled while deriving semantic use observations");
+            use_observation_span.fail(error, *use_observation_result.cancellation_stage);
+            span.fail(error, *use_observation_result.cancellation_stage);
+            telemetry::log_diagnostic(telemetry::Severity::info, "class_recovery",
+                                      *use_observation_result.cancellation_stage, error);
+            return std::unexpected(error);
+        }
+        const bool use_observation_budget_exhausted = use_observation_result.budget_exhausted;
+        use_observation_span.result(use_observation_budget_exhausted ? "budget_exhausted" : "complete");
         // Region and escape rows are derived after context-qualified memory and call roles are final, so the index
         // preserves the difference between a published pointer value and the global/TLS slot that stores it.
         const auto points_to_budget_exhausted = derive_abstract_memory_facts(

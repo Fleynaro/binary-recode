@@ -1456,6 +1456,8 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 
 2026-10-19 continuation: the durable node-identity scan now polls caller cancellation every 256 operation/value records in addition to its function-boundary checks. A large single-function regression cancels during that scan and re-enters the metadata inventory from the callback, while the existing between-function cancellation case still verifies typed failure and immutable prior-model behavior. This improves responsiveness but does not close graph residency: a source-revision-pinned compact handoff and repository body-release contract are still required.
 
+2026-10-21 continuation: semantic use-role extraction now polls cancellation every 256 operation, field, and relation rows and reports scan counts plus the exact cancellation stage on its dedicated span. `LargeFunctionCancellationIsPolledInsideValueUseScan` computes a deterministic callback checkpoint from the graph's identity-scan size, cancels at the first use-role operation batch, re-enters the paged inventory API, and proves the prior semantic snapshot is unchanged. It does not close bounded graph residency: `FunctionWork` still retains source graph handles across stages, and repository body eviction/reacquisition remains required for the P2 gate.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.

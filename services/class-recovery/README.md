@@ -68,6 +68,8 @@ C++ inheritance.
   is the required machine-only integration-test matrix.
 - [Core public contract](../../core/contracts/class_recovery.cppm) defines stable node references, model records,
   build policy, query APIs, and persistence boundaries.
+- Build cancellation is polled inside large semantic-use scans every 256 operation, field, or relation rows. A
+  cancelled staging model is discarded; the use-observation span records the exact stage and bounded scan counts.
 - [Source modules](src/README.md) document the service implementation and its relation to Global DFG.
 - [Tests](tests/README.md) document unit and whole-program fixture coverage. The S1.11 affine-array case combines a
   16-byte shift-scaled record, an exact strength-reduced 20-byte stride, a wrapped-shift negative case, a
