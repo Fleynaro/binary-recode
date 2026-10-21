@@ -1424,6 +1424,153 @@ TEST(GlobalDfgServiceBodyResidency, ContextualAccessRootAndCallerReloadOutsideSe
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies discriminator analysis reloads cold contextual callers without holding the global query snapshot lock.
+/// The selected caller supplies a guarded tag check for the target's unconditional field access; publication during
+/// the blocked caller load must complete, reject the old evidence snapshot, and allow a fresh analysis afterward.
+TEST(GlobalDfgServiceBodyResidency, DiscriminatorCallerReloadRunsOutsideServiceLock) {
+    constexpr std::uint64_t target_entry = 0x82400U;
+    constexpr std::uint64_t caller_entry = 0x82410U;
+    constexpr std::uint64_t publication_entry = 0x82420U;
+    const auto object = storage("register", 0x08U, 8U);
+    const auto target_address = storage("unique", 0x20U, 8U);
+    const auto field_value = storage("unique", 0x28U, 4U);
+    const auto call_flow = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, target_entry},
+                                    std::nullopt, true, false};
+    auto target = function_input(
+        "discriminator_lock_target", "ram", target_entry,
+        {one_operation_instruction("discriminator_lock_target", "ram", target_entry,
+                                   operation(PcodeOpcode::int_add, target_address,
+                                             {object, storage("const", 0x30U)})),
+         one_operation_instruction("discriminator_lock_target", "ram", target_entry + 1U,
+                                   operation(PcodeOpcode::load, field_value,
+                                             {storage("const", 1U), target_address}, memory_space("ram"))),
+         one_operation_instruction("discriminator_lock_target", "ram", target_entry + 2U,
+                                   operation(PcodeOpcode::copy, storage("register", 0U, 4U), {field_value})),
+         one_operation_instruction("discriminator_lock_target", "ram", target_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+
+    /// Builds the caller whose object discriminator controls whether the field-reading target is invoked.
+    /// @param name Stable function name embedded in instruction identities.
+    /// @param entry Caller entry address used by its call boundary and fixture instructions.
+    /// @param tag Discriminator constant checked before the target call.
+    /// @return Caller input with one exact tag LOAD, comparison, guarded call, and return.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint64_t tag) {
+        const auto tag_address = storage("unique", 0x40U, 8U);
+        const auto tag_value = storage("unique", 0x48U, 4U);
+        const auto condition = storage("unique", 0x50U, 1U);
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_add, tag_address,
+                                                 {object, storage("const", 4U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::load, tag_value,
+                                                 {storage("const", 1U), tag_address}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_equal, condition,
+                                                 {tag_value, storage("const", tag, 4U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 5U), condition}),
+                                       conditional_flow("ram", entry + 5U)),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow()),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", target_entry, 8U)}), call_flow),
+             one_operation_instruction(name, "ram", entry + 6U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+    auto caller = make_caller("discriminator_lock_caller", caller_entry, 1U);
+    auto publication = function_input(
+        "discriminator_lock_publication", "ram", publication_entry,
+        {one_operation_instruction("discriminator_lock_publication", "ram", publication_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+
+    const auto store_root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-discriminator-lock-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(store_root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+    std::uint64_t target_revision{};
+    GlobalDfgId field_access{};
+    {
+        const auto built = service.build_function(target);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        target_revision = (*built)->graph_version;
+        const auto access = std::ranges::find_if((*built)->memory_accesses, [](const auto& candidate) {
+            return !candidate.is_write && candidate.normalized_offset == 0x30;
+        });
+        ASSERT_NE(access, (*built)->memory_accesses.end());
+        field_access = access->id;
+    }
+    ASSERT_TRUE(service.build_function(caller));
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+    const auto pinned_target = service.get_local_graph(target.function.key, target_revision);
+    ASSERT_TRUE(pinned_target) << pinned_target.error().message;
+
+    telemetry::SpanCaptureScope spans;
+    blocking_store->block_next_read();
+    const auto query_context = telemetry::capture_context();
+    auto analysis = std::async(std::launch::async, [&, query_context] {
+        telemetry::ContextScope context_scope{query_context};
+        return service.analyze_discriminator(
+            GlobalDfgObjectFamilyCandidate{target.function.key, object, 0x30, 0x34});
+    });
+    const bool caller_read_blocked = blocking_store->wait_until_read_blocked(std::chrono::seconds{2});
+    auto publication_result = std::async(std::launch::async, [&] {
+        return service.build_function(publication);
+    });
+    const bool publication_completed =
+        publication_result.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_analysis = analysis.get();
+    const auto published = publication_result.get();
+    EXPECT_TRUE(caller_read_blocked)
+        << "The target body is pinned, so discriminator analysis should block on its cold caller body.";
+    EXPECT_TRUE(publication_completed)
+        << "A cold contextual caller must not hold the service lock during discriminator analysis.";
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(stale_analysis.incomplete);
+    EXPECT_EQ(stale_analysis.incomplete_reason, "target_snapshot_changed_during_body_reload");
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    }));
+    EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    }));
+    const auto read_identities = blocking_store->read_function_identities();
+    EXPECT_TRUE(std::ranges::contains(read_identities,
+                                     caller.function.key.entity.value() + "@ram:" +
+                                         std::to_string(caller_entry)));
+
+    const auto fresh_analysis = service.analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{target.function.key, object, 0x30, 0x34});
+    EXPECT_FALSE(fresh_analysis.incomplete) << fresh_analysis.incomplete_reason;
+    ASSERT_EQ(fresh_analysis.evidence.size(), 1U);
+    EXPECT_TRUE(fresh_analysis.evidence.front().contextual);
+    EXPECT_TRUE(fresh_analysis.evidence.front().same_object_proven);
+    EXPECT_EQ(fresh_analysis.evidence.front().discriminator_value, 1U);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(store_root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies ABI argument filtering reads a cold target's copied catalog facts instead of reloading its graph body.
 /// A pinned caller and zero-byte cache isolate the target lookup; a register excluded by the target profile must
 /// remain explicitly unresolved while the body store receives no read request.

@@ -67,8 +67,11 @@ without an active public-query lock and some multi-target/effect paths still nee
 search now acquires its root before taking the query lock and reloads each reverse-indexed caller through the same
 exact-revision handoff; publication during either wait rejects the old query epoch. Positive reverse-summary cache
 seeding uses the body-free function identity and revision catalog instead of reloading every caller in the closure;
-zero-cache regressions verify unrelated caller bodies stay cold. Compatibility handles, whole-inventory snapshots,
-and repository record collection remain outside the byte-budgeted graph-body cache. These remain P2 follow-up work.
+zero-cache regressions verify unrelated caller bodies stay cold. Discriminator analysis now forwards the same handoff
+through stale-tag memory resolution, provenance call routes, and reverse caller guard analysis, returning explicit
+partial evidence if publication changes the snapshot during any of those reads. Compatibility handles,
+whole-inventory snapshots, and repository record collection remain outside the byte-budgeted graph-body cache. These
+remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together

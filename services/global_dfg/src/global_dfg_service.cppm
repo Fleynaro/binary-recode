@@ -6341,6 +6341,7 @@ public:
         const auto& graph_body = **graph;
         std::size_t examined = 0U;
         std::size_t infeasible_guarded_accesses = 0U;
+        try {
         for (const auto& field_access : graph_body.memory_accesses) {
             if (examined++ >= policy.maximum_visited_states) {
                 result.incomplete = true;
@@ -6464,7 +6465,7 @@ public:
                             state_location.memory_offset = tag_access->normalized_offset;
                             std::set<std::string> active_calls;
                             const auto state = resolve_memory_locked(graph_body, *point, state_location, policy, false,
-                                                                     active_calls, 0U, 0U);
+                                                                     active_calls, 0U, 0U, &lock);
                             current_store_state_available = state && !state->alternatives.empty();
                             current_store_state_complete = current_store_state_available &&
                                                            !state->has_unresolved_remainder;
@@ -6496,10 +6497,10 @@ public:
                                             reference.graph_version == graph_body.graph_version) {
                                             store_graph = &graph_body;
                                         } else {
-                                            const auto installed_store_graph =
-                                                functions_.find(function_key(reference.function));
-                                            if (installed_store_graph == functions_.end() ||
-                                                installed_store_graph->second->graph_version != reference.graph_version)
+                                            const auto installed_store_graph = acquire_query_graph_body_locked(
+                                                function_key(reference.function), policy, &lock);
+                                            if (!installed_store_graph ||
+                                                installed_store_graph->graph_version != reference.graph_version)
                                                 continue;
                                             // Nested memory alternatives unwind their call guards from the innermost
                                             // frame outward. Validate the complete route from this root caller to
@@ -6512,7 +6513,15 @@ public:
                                                  exact_invocation_route && route_index > 0U; --route_index) {
                                                 const auto& route_guard =
                                                     alternative.call_context_guards[route_index - 1U];
-                                                const auto call = locate_call_locked(route_guard.call_site);
+                                                const auto call_result = locate_call_locked(
+                                                    route_guard.call_site, policy, &lock);
+                                                if (!call_result) {
+                                                    if (call_result.error().code == DiagnosticCode::conflict)
+                                                        throw QueryTargetSnapshotChanged{};
+                                                    exact_invocation_route = false;
+                                                    break;
+                                                }
+                                                const auto& call = *call_result;
                                                 if (!call.graph || !call.boundary ||
                                                     function_key(call.graph->function) != expected_caller) {
                                                     exact_invocation_route = false;
@@ -6537,8 +6546,16 @@ public:
                                                 // the last hop must land in the graph that owns the reaching STORE.
                                                 std::string expected_callee;
                                                 if (route_index > 1U) {
-                                                    const auto next_call = locate_call_locked(
-                                                        alternative.call_context_guards[route_index - 2U].call_site);
+                                                    const auto next_call_result = locate_call_locked(
+                                                        alternative.call_context_guards[route_index - 2U].call_site,
+                                                        policy, &lock);
+                                                    if (!next_call_result) {
+                                                        if (next_call_result.error().code == DiagnosticCode::conflict)
+                                                            throw QueryTargetSnapshotChanged{};
+                                                        exact_invocation_route = false;
+                                                        break;
+                                                    }
+                                                    const auto& next_call = *next_call_result;
                                                     if (!next_call.graph || !next_call.boundary) {
                                                         exact_invocation_route = false;
                                                         break;
@@ -6563,7 +6580,7 @@ public:
                                             if (!exact_invocation_route ||
                                                 expected_caller != function_key(reference.function))
                                                 continue;
-                                            store_graph = installed_store_graph->second.get();
+                                            store_graph = installed_store_graph.get();
                                         }
                                         const auto operation = find_operation(*store_graph, reference.id);
                                         if (operation == store_graph->operations.end() ||
@@ -6607,8 +6624,9 @@ public:
                                           state_call_context_guards] :
                              reaching_store_alternatives) {
                              const auto store_graph = store_reference.function == graph_body.function
-                                ? std::shared_ptr<const GlobalDfgLocalGraph>{*graph}
-                                : functions_.at(function_key(store_reference.function));
+                                ? *graph
+                                : acquire_query_graph_body_locked(function_key(store_reference.function), policy,
+                                                                  &lock);
                             if (!store_graph || store_graph->graph_version != store_reference.graph_version)
                                 continue;
                             const auto store_operation = find_operation(*store_graph, store_reference.id);
@@ -6690,15 +6708,24 @@ public:
             // A locally unconditional access may still have caller-specific tag evidence. Translate only when the
             // callee's base register resolves to the exact caller storage that its guarded tag LOAD used.
             if (field_access.normalized_base) {
-                 const auto callers = incoming_calls_.find(function_key(graph_body.function));
-                if (callers != incoming_calls_.end()) {
-                    for (const auto& site : callers->second) {
+                const auto callers = incoming_calls_.find(function_key(graph_body.function));
+                const auto caller_sites = callers == incoming_calls_.end()
+                                              ? std::vector<std::string>{}
+                                              : callers->second;
+                for (const auto& site : caller_sites) {
                         if (examined++ >= policy.maximum_visited_states) {
                             result.incomplete = true;
                             result.incomplete_reason = "discriminator_visited_state_budget";
                             break;
                         }
-                        const auto call = locate_call_locked(site);
+                        const auto call_result = locate_call_locked(site, policy, &lock);
+                        if (!call_result) {
+                            if (call_result.error().code == DiagnosticCode::conflict)
+                                throw QueryTargetSnapshotChanged{};
+                            result.incomplete = true;
+                            continue;
+                        }
+                        auto call = std::move(*call_result);
                         if (!call.boundary || !call.graph)
                             continue;
                         const auto [targets, residual, target_revision] =
@@ -6716,8 +6743,15 @@ public:
 
                         std::set<std::string> active_calls;
                         const auto mapped_base = resolve_call_input_locked(
-                            call, GlobalDfgLocation{*field_access.normalized_base, false, {}}, policy, active_calls, 0U);
-                        if (!mapped_base || mapped_base->has_unresolved_remainder) {
+                            call, GlobalDfgLocation{*field_access.normalized_base, false, {}}, policy, active_calls, 0U,
+                            &lock);
+                        if (!mapped_base) {
+                            if (mapped_base.error().code == DiagnosticCode::conflict)
+                                throw QueryTargetSnapshotChanged{};
+                            result.incomplete = true;
+                            continue;
+                        }
+                        if (mapped_base->has_unresolved_remainder) {
                             result.incomplete = true;
                             continue;
                         }
@@ -6818,9 +6852,13 @@ public:
                                 }
                             }
                         }
-                    }
                 }
             }
+        }
+        } catch (const QueryTargetSnapshotChanged&) {
+            // Preserve evidence already proved in this invocation but make the snapshot break explicit to callers.
+            result.incomplete = true;
+            result.incomplete_reason = "target_snapshot_changed_during_body_reload";
         }
 
         // Repeated access to the same byte range under distinct caller tag values is layout evidence only.

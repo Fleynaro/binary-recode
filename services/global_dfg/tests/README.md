@@ -134,6 +134,10 @@ revision is returned afterward.
   body-store wait; after release, the query returns a typed conflict instead of combining the earlier graph snapshot
   with newer call-site facts. A fresh query still returns the expected caller context and reload spans confirm the
   service lock was released.
+- `GlobalDfgServiceBodyResidency.DiscriminatorCallerReloadRunsOutsideServiceLock` pins a target's local field graph,
+  then blocks discriminator analysis while it reloads the guarded caller that supplies the object tag. Concurrent
+  publication must complete before release; the query reports incomplete evidence for that changed epoch, and a fresh
+  analysis recovers the same-object tag proof with every reload marked as service-lock released.
 - `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing
