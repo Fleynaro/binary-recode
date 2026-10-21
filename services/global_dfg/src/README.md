@@ -61,8 +61,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   drops partial transitions if a publication changes the target snapshot during reload. Public tail-stack call-input
   expansion also reloads cold incoming callers outside the lock and rejects a changed target epoch. Public value and
   call-input/output resolvers propagate the same handoff through memory-preservation worklists, callee memory effects,
-  return relays, and exit-state queries. Value-flow-originated nested memory queries, recursive-return SCC proof-member
-  walks, and summary paths without an active public-query lock still need review and remain follow-up work. Its
+  return relays, and exit-state queries. Transparent value-flow now propagates the active lock through nested slice
+  input, memory, and exit resolvers and its reverse caller LOAD resolver; its cold nested writer reload is covered by a
+  blocked-store regression. Recursive-return SCC proof-member walks and summary paths without an active public-query
+  lock still need review and remain follow-up work. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the

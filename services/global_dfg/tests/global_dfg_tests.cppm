@@ -1030,6 +1030,165 @@ TEST(GlobalDfgServiceBodyResidency, PreservedValueFlowReloadsColdBodiesOutsideSe
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies reverse memory-consumer discovery forwards the active value-flow lock into recursive memory resolution.
+/// The caller LOAD observes a nested writer below the queried function; a blocked writer reload must not prevent
+/// unrelated publication, and the traversal must discard its partial graph when that publication changes the epoch.
+TEST(GlobalDfgServiceBodyResidency, ValueFlowMemoryConsumersReloadNestedWritersOutsideServiceLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-value-flow-memory-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t writer_entry = 0x82140U;
+    constexpr std::uint64_t queried_entry = 0x82150U;
+    constexpr std::uint64_t caller_entry = 0x82160U;
+    constexpr std::uint64_t unrelated_entry = 0x82170U;
+    constexpr std::uint64_t memory_address = 0x6400U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto memory_output = storage("unique", 0x40U, 4U);
+    const auto writer_name = std::string{"value_flow_nested_memory_writer"};
+    const auto queried_name = std::string{"value_flow_memory_query_target"};
+    const auto caller_name = std::string{"value_flow_memory_consumer"};
+    const auto writer_call = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writer_entry},
+                                      std::nullopt, true, false};
+    const auto queried_call = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, queried_entry},
+                                       std::nullopt, true, false};
+
+    // The nested target owns the only concrete write; it is deliberately left cold after publication.
+    auto writer_input = function_input(
+        writer_name, "ram", writer_entry,
+        {one_operation_instruction(writer_name, "ram", writer_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address, 8U),
+                                              storage("const", 0x9234U, 4U)}, memory_space("ram"))),
+         one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    {
+        const auto built = service.build_function(writer_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    }
+
+    // The queried function calls the writer but returns an independent value, so forward value flow does not
+    // need to resolve this memory effect before reverse caller-load discovery reaches the nested call chain.
+    const auto queried_input = function_input(
+        queried_name, "ram", queried_entry,
+        {one_operation_instruction(queried_name, "ram", queried_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", writer_entry, 8U)}), writer_call),
+         one_operation_instruction(queried_name, "ram", queried_entry + 1U,
+                                   operation(PcodeOpcode::copy, rax, {storage("const", 0x55U, 8U)})),
+         one_operation_instruction(queried_name, "ram", queried_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {rax}), return_flow())});
+    const auto queried_graph = service.build_function(queried_input);
+    ASSERT_TRUE(queried_graph) << (queried_graph ? std::string{} : queried_graph.error().message);
+    const auto independent_value = std::ranges::find_if((*queried_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::copy && candidate.low_pcode.output.has_value();
+    });
+    ASSERT_NE(independent_value, (*queried_graph)->operations.end());
+    ASSERT_TRUE(independent_value->output);
+
+    // This caller reaches the queried function and then reads the global range whose writer is nested beneath it.
+    const auto caller_input = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", queried_entry, 8U)}), queried_call),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::load, memory_output,
+                                             {storage("const", 1U, 8U),
+                                              storage("const", memory_address, 8U)}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {memory_output}), return_flow())});
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const GlobalDfgValueFlowOrigin origin{queried_input.function.key, *independent_value->output,
+                                          (*queried_graph)->graph_version, {{0U, 64U}}};
+    const auto publication_input = function_input(
+        "value_flow_memory_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("value_flow_memory_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto blocked_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.forward_value_flow(origin);
+    });
+    const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(blocked_query.get());
+        FAIL() << "Reverse value-flow memory discovery did not reload the nested writer body.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_flow = blocked_query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_release)
+        << "A nested memory writer reload must not retain the service lock needed by graph publication.";
+    EXPECT_TRUE(stale_flow.incomplete);
+    EXPECT_EQ(stale_flow.incomplete_reason, "stale_target_snapshot")
+        << "Transparent value flow must discard partial memory routes after an epoch change.";
+
+    const auto reload_spans = spans.spans();
+    std::string reload_lock_states;
+    for (const auto& span : reload_spans) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            continue;
+        const auto released = std::ranges::find_if(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.graph_body.service_lock_released";
+        });
+        reload_lock_states += "revision=";
+        const auto version = std::ranges::find_if(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.graph_version";
+        });
+        if (version != span.attributes.end()) {
+            if (const auto* value = std::get_if<std::int64_t>(&version->value))
+                reload_lock_states += std::to_string(*value);
+        }
+        reload_lock_states += released == span.attributes.end() ? ":missing;" : ":";
+        if (released != span.attributes.end()) {
+            if (const auto* value = std::get_if<bool>(&released->value))
+                reload_lock_states += *value ? "released;" : "held;";
+        }
+    }
+    EXPECT_TRUE(std::ranges::any_of(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    }));
+    EXPECT_TRUE(std::ranges::all_of(reload_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every body acquired during nested transparent memory resolution must report an unlocked service snapshot. "
+         << "Reload states: " << reload_lock_states;
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies memory resolution can reload a cold callee through a CALL without holding the service snapshot lock.
 /// The exact STORE must remain visible on a stable query, while concurrent publication during a cold reload must
 /// complete and cause the in-flight query to reject the mixed target snapshot.

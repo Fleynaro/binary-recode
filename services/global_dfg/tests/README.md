@@ -130,6 +130,10 @@ revision is returned afterward.
   flow at a pre-call register definition, verifies an exact ABI-preserved mapping reaches its call-effect value, and
   then blocks a cold body reload while unrelated publication proceeds. The traversal discards its partial result when
   that publication changes the target snapshot.
+- `GlobalDfgServiceBodyResidency.ValueFlowMemoryConsumersReloadNestedWritersOutsideServiceLock` starts value flow in
+  a function with an incoming caller whose LOAD observes a store through a nested callee. It blocks that cold nested
+  writer reload, verifies unrelated publication can complete, and requires stale-snapshot handling with every reload
+  span marked as running outside the service lock.
 - `GlobalDfgServiceBodyResidency.CallComponentIndexDoesNotReloadUnrelatedBodies` builds an unrelated two-function
   recursive component under a zero-byte graph cache, then verifies an input query reloads only its requested root while
   the SCC index still reports the complete body-free function and call-edge inventory.

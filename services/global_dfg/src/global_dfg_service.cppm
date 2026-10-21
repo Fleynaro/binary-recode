@@ -16626,7 +16626,7 @@ private:
                         std::set<std::string> active_calls;
                         auto incoming = resolve_call_input_locked(
                             nested_call, GlobalDfgLocation{*current.storage, false, {}}, policy, active_calls,
-                            current.call_depth + 1U);
+                            current.call_depth + 1U, query_lock);
                         if (!incoming) {
                             result.incomplete = true;
                             continue;
@@ -16721,7 +16721,8 @@ private:
                     }
                     std::set<std::string> active_calls;
                     auto inputs = resolve_call_input_locked(call, GlobalDfgLocation{*current.storage, false, {}},
-                                                            policy, active_calls, current.call_depth + 1U);
+                                                            policy, active_calls, current.call_depth + 1U,
+                                                            query_lock);
                     if (!inputs) {
                         result.incomplete = true;
                         continue;
@@ -16819,8 +16820,7 @@ private:
                             std::set<std::string> active_calls;
                             auto contents = resolve_local_locked(
                                 graph, GlobalDfgProgramPoint{operation->id, GlobalDfgPointPosition::before},
-                                memory_location, policy, active_calls,
-                                current.call_depth);
+                                memory_location, policy, active_calls, current.call_depth, query_lock);
                             if (!contents) {
                                 result.incomplete = true;
                             } else {
@@ -16890,7 +16890,7 @@ private:
                                     std::set<std::string> active_calls;
                                     auto inputs = resolve_call_input_locked(
                                         caller, GlobalDfgLocation{*stack_location, false, {}}, policy,
-                                        active_calls, current.call_depth + 1U);
+                                        active_calls, current.call_depth + 1U, query_lock);
                                     if (!inputs) {
                                         result.incomplete = true;
                                         continue;
@@ -16993,7 +16993,7 @@ private:
                             auto contents = resolve_local_locked(
                                 graph, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
                                 GlobalDfgLocation{load_address, true, later.memory_space}, policy, active_calls,
-                                current.call_depth);
+                                current.call_depth, query_lock);
                             if (!contents) {
                                 result.incomplete = true;
                                 continue;
@@ -17044,7 +17044,7 @@ private:
                                         std::set<std::string> active_calls;
                                         auto inputs = resolve_call_input_locked(
                                             outgoing_call, GlobalDfgLocation{*stack_location, false, {}}, policy,
-                                            active_calls, current.call_depth + 1U);
+                                            active_calls, current.call_depth + 1U, query_lock);
                                         if (!inputs) {
                                             result.incomplete = true;
                                             continue;
@@ -17257,7 +17257,7 @@ private:
                                     std::set<std::string> input_calls;
                                     auto mapped = resolve_call_input_locked(
                                         caller_call, GlobalDfgLocation{read_storage, false, {}}, policy, input_calls,
-                                        current.call_depth + 1U);
+                                        current.call_depth + 1U, query_lock);
                                     if (!mapped) {
                                         result.incomplete = true;
                                         continue;
@@ -17340,7 +17340,7 @@ private:
                             auto exit_state = resolve_local_locked(
                                 graph, GlobalDfgProgramPoint{last_operation, GlobalDfgPointPosition::after},
                                 GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
-                                current.call_depth);
+                                current.call_depth, query_lock);
                             if (!exit_state) {
                                 result.incomplete = true;
                                 continue;
@@ -17516,7 +17516,7 @@ private:
                                     std::set<std::string> active_return_calls;
                                     const auto relay_exit = resolve_function_exit_locked(
                                         *located.graph, returned_location, policy, active_return_calls,
-                                        current.call_depth + 1U);
+                                        current.call_depth + 1U, query_lock);
                                     if (relay_exit.visited_states >
                                         policy.maximum_visited_states -
                                             std::min(result.visited_states, policy.maximum_visited_states)) {
@@ -17666,7 +17666,7 @@ private:
                                             std::set<std::string> outer_active_calls;
                                             const auto outer_exit = resolve_function_exit_locked(
                                                 *outer_call.graph, returned_location, policy, outer_active_calls,
-                                                relay.depth + 1U);
+                                                relay.depth + 1U, query_lock);
                                             if (outer_exit.visited_states >
                                                 policy.maximum_visited_states -
                                                     std::min(result.visited_states,
@@ -17832,7 +17832,7 @@ private:
                                                           GlobalDfgPointPosition::before,
                                                           call.graph->graph_version},
                                     GlobalDfgLocation{*value->storage, false, {}}, caller_policy,
-                                    active_calls, current.call_depth);
+                                    active_calls, current.call_depth, query_lock);
                                 if (!caller_state) {
                                     result.incomplete = true;
                                     if (result.incomplete_reason.empty())
@@ -17891,7 +17891,7 @@ private:
                                 active_calls.insert(*value->call_site);
                                 exit_state = resolve_call_output_locked(
                                     tail_call, GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
-                                    current.call_depth + 1U);
+                                    current.call_depth + 1U, query_lock);
                                 const auto remaining_states = policy.maximum_visited_states -
                                     std::min(result.visited_states, policy.maximum_visited_states);
                                 if (exit_state->visited_states > remaining_states) {
@@ -17907,7 +17907,7 @@ private:
                                     *target->second,
                                     GlobalDfgProgramPoint{last_operation, GlobalDfgPointPosition::after},
                                     GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
-                                    current.call_depth + 1U);
+                                    current.call_depth + 1U, query_lock);
                                 if (!local_exit) {
                                     result.incomplete = true;
                                     continue;
@@ -18484,16 +18484,15 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         if (*resident)
             return functions_.find(stable_key);
 
-        const auto pinned_snapshot = result.target_snapshot_version;
-        query_lock->unlock();
-        const auto reloaded = functions_.acquire_by_key(stable_key, metadata->graph_version);
-        query_lock->lock();
-        if (target_snapshot_version_ != pinned_snapshot ||
-            query_overlay_validation_error_locked(policy.query).has_value())
+        // A suspended value-flow cursor may keep using an already resident referenced revision after unrelated
+        // publication, but it must not cold-load new target facts into the cursor's earlier snapshot.
+        if (target_snapshot_version_ != result.target_snapshot_version)
             throw QueryTargetSnapshotChanged{};
-        if (!reloaded)
+        // Reuse the shared resolver handoff so every cold body path validates the same target and graph revisions.
+        const auto loaded = acquire_query_graph_body_locked(stable_key, policy.query, query_lock);
+        if (!loaded)
             return functions_.end();
-        // The returned iterator owns the graph pin, so an oversize body remains valid despite the zero-budget cache.
+        // Keep the returned handle alive through iterator construction; a zero-byte cache otherwise reloads it.
         return functions_.find(stable_key);
     };
     /// Resolves one stable call-site row through the same lock-releasing body-acquisition path as value states.
@@ -19421,7 +19420,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         auto resolution = resolve_local_locked(
             *owner->second, GlobalDfgProgramPoint{operation->id, GlobalDfgPointPosition::before,
                                                   owner->second->graph_version},
-            location, policy.query, active_calls, 0U);
+            location, policy.query, active_calls, 0U, query_lock);
         if (resolution) {
             flow->second.resolution = std::move(*resolution);
             flow->second.resolved = true;
@@ -19979,7 +19978,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                                 GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
                                                       graph.graph_version},
                                 GlobalDfgLocation{*effect.storage, false, {}}, policy.query, active_calls,
-                                current.call_chain.size());
+                                current.call_chain.size(), query_lock);
                             if (incoming)
                                 incoming_cache->second.first = *incoming;
                         }
