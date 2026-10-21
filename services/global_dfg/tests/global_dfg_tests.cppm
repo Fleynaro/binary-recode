@@ -1030,6 +1030,141 @@ TEST(GlobalDfgServiceBodyResidency, PreservedValueFlowReloadsColdBodiesOutsideSe
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies memory resolution can reload a cold callee through a CALL without holding the service snapshot lock.
+/// The exact STORE must remain visible on a stable query, while concurrent publication during a cold reload must
+/// complete and cause the in-flight query to reject the mixed target snapshot.
+TEST(GlobalDfgServiceBodyResidency, MemoryEffectCalleeReloadRunsOutsideServiceLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-memory-effect-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t caller_entry = 0x82010U;
+    constexpr std::uint64_t callee_entry = 0x82020U;
+    constexpr std::uint64_t unrelated_entry = 0x82030U;
+    constexpr std::uint64_t memory_address = 0x6300U;
+    constexpr std::uint32_t stored_value = 0x7a31U;
+    const auto call_flow = FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                    std::nullopt, true, false};
+    const auto callee_name = std::string{"cold_memory_effect_callee"};
+    auto callee_input = function_input(
+        callee_name, "ram", callee_entry,
+        {one_operation_instruction(callee_name, "ram", callee_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address, 8U),
+                                              storage("const", stored_value, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction(callee_name, "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller_name = std::string{"memory_effect_query_caller"};
+    const auto load_output = storage("unique", 0x40U, 4U);
+    auto caller_input = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U, 8U),
+                                              storage("const", memory_address, 8U)}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    // Releasing the callee builder handle leaves its exact body represented only by the durable repository.
+    {
+        const auto built_callee = service.build_function(callee_input);
+        ASSERT_TRUE(built_callee) << (built_callee ? std::string{} : built_callee.error().message);
+    }
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto load = std::ranges::find_if((*caller_graph)->operations, [&](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load &&
+               candidate.low_pcode.output == std::optional<StorageLocation>{load_output};
+    });
+    ASSERT_NE(load, (*caller_graph)->operations.end());
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U)
+        << "The caller remains pinned while its callee body is cold and must not need a store read during setup.";
+
+    /// Repeats the same exact pre-LOAD query so the stable and concurrently invalidated results are comparable.
+    /// @return Caller-memory alternatives or a conflict when the published target snapshot changes mid-query.
+    const auto query = [&] {
+        return service.resolve_value_at(
+            caller_input.function.key,
+            GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, (*caller_graph)->graph_version},
+            GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    };
+    const auto publication_input = function_input(
+        "memory_effect_unrelated_publication", "ram", unrelated_entry,
+        {one_operation_instruction("memory_effect_unrelated_publication", "ram", unrelated_entry,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto blocked_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return query();
+    });
+    const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(blocked_query.get());
+        FAIL() << "The cold memory-effect callee did not reach the controlled body-store read barrier.";
+        return;
+    }
+
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(publication_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_result = blocked_query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_release)
+        << "A blocked callee memory-body read must not retain the service lock needed for graph publication.";
+    ASSERT_FALSE(stale_result);
+    EXPECT_EQ(stale_result.error().code, DiagnosticCode::conflict)
+        << "The resolver must discard a result whose target snapshot changed during the cold body reload.";
+    const auto stable_result = query();
+    ASSERT_TRUE(stable_result) << (stable_result ? std::string{} : stable_result.error().message);
+    ASSERT_FALSE(stable_result->has_unresolved_remainder) << stable_result->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(stable_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind != GlobalDfgValueKind::unknown &&
+               std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& node) {
+                   return node.function == callee_input.function.key;
+               });
+    })) << "The call's memory effect must retain the callee STORE as provenance for the following LOAD.";
+    const auto reload_span_count = std::ranges::count_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.graph_body_reload";
+        });
+    EXPECT_GT(reload_span_count, 0U);
+    EXPECT_TRUE(std::ranges::all_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every cold graph-body reload in this test must explicitly report that the service lock was released.";
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies a tail-call input can expand through a cold incoming caller without holding the service snapshot lock.
 /// A blocked caller-body reload must allow unrelated publication to finish, then reject the stale query epoch.
 TEST(GlobalDfgServiceBodyResidency, TailInputCallerReloadRunsOutsideServiceLock) {

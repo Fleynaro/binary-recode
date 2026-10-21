@@ -116,6 +116,10 @@ revision is returned afterward.
 - `GlobalDfgServiceBodyResidency.ExactReturnTargetReloadDoesNotHoldQueryLock` blocks the cold body read for one
   exhaustive direct return target and verifies unrelated function publication finishes before the read is released;
   the query retries target selection if that publication advances the snapshot and still returns the callee SSA value.
+- `GlobalDfgServiceBodyResidency.MemoryEffectCalleeReloadRunsOutsideServiceLock` reads a memory location after a
+  direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
+  blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing
+  target snapshots; reload telemetry must report that the service lock was released.
 - `GlobalDfgServiceBodyResidency.CallInputConventionFilterUsesBodyFreeTargetMetadata` drops a target body under a
   zero-byte cache and asks for a register excluded by its ABI profile; the resolver returns the explicit unresolved
   convention result without reading the cold body store.
