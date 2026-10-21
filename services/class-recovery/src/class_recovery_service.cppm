@@ -2984,6 +2984,15 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     return std::string{model_id_prefix} + identity.finish();
 }
 
+/// Refreshes both content identity and its explicit whole-program memory-state epoch label.
+/// @param model Mutable completed generation whose deterministic identity inputs are already canonicalized.
+/// @return None; model_id is recomputed first, then the memory epoch is bound to that exact immutable generation.
+/// @sideeffects Replaces the model identity and its derived epoch label; callers rebuild query postings afterward.
+void refresh_semantic_model_identity(ProgramSemanticModel& model) {
+    model.model_id = make_semantic_model_identity(model);
+    model.memory_state_epoch_identity = semantic_memory_state_epoch_identity(model.model_id);
+}
+
 /// Adds a context and bit interval to a frontier only when existing semantic evidence has one unique match.
 /// @param model Staging model whose source facts and frontier rows are already complete.
 /// @post Ambiguous context or range alternatives remain unset instead of being collapsed into a false certainty.
@@ -13071,8 +13080,9 @@ public:
         // Publish and fingerprint the same final completeness state; intermediate scans may have accumulated a
         // frontier without yet clearing the optimistic seed flag.
         model->complete = model->complete && model->frontiers.empty();
-        model->model_id = make_semantic_model_identity(*model);
+        refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
+        span.attribute("class_recovery.memory_state_epoch.bound", true);
         span.attribute("class_recovery.function_count", static_cast<std::int64_t>(model->statistics.functions_scanned));
         const auto machine_profile_function_count = std::ranges::count_if(
             model->functions, [](const SemanticFunctionManifest& function) {
@@ -13412,6 +13422,9 @@ public:
                            }))));
         span.attribute("class_recovery.resume.additional_work_items",
                        telemetry_count(additional_work_items));
+        span.attribute("class_recovery.resume.memory_state_epoch_identity_valid",
+                       partial_model.memory_state_epoch_identity ==
+                           semantic_memory_state_epoch_identity(partial_model.model_id));
         span.attribute("class_recovery.resume.session_identity_present",
                        !partial_model.pending_dependency_session_identity.empty());
         span.attribute("class_recovery.resume.input_bit_demand_count",
@@ -13426,13 +13439,32 @@ public:
                            }))));
         span.attribute("class_recovery.resume.may_restore_completeness",
                        partial_model.pending_dependency_drain_restores_completeness);
-        if (additional_work_items == 0U || partial_model.model_id.empty() ||
-            make_semantic_model_identity(partial_model) != partial_model.model_id) {
+        if (additional_work_items == 0U || partial_model.model_id.empty()) {
             const auto error = Error::make(DiagnosticCode::invalid_argument,
                                            "Resuming dependencies requires a valid model and positive work budget");
             span.fail(error, "validate_resume_request");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_resume_request", error);
+            return std::unexpected(error);
+        }
+        // The epoch label is a compact generation-wide binding; checking it before queue handles prevents a stale
+        // memory-state fact index from being interpreted in a different immutable model generation.
+        if (partial_model.memory_state_epoch_identity !=
+            semantic_memory_state_epoch_identity(partial_model.model_id)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Resuming dependencies requires a memory-state epoch identity matching the immutable model generation");
+            span.fail(error, "validate_memory_state_epoch");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_memory_state_epoch", error);
+            return std::unexpected(error);
+        }
+        if (make_semantic_model_identity(partial_model) != partial_model.model_id) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Resuming dependencies requires a valid model content identity");
+            span.fail(error, "validate_resume_model_identity");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_resume_model_identity", error);
             return std::unexpected(error);
         }
         /// Rejects corrupt relation handles before the resumed worklist indexes any generation-owned table.
@@ -13884,7 +13916,7 @@ public:
         });
         resumed->escape_facts.erase(std::unique(resumed->escape_facts.begin(), resumed->escape_facts.end()),
                                     resumed->escape_facts.end());
-        resumed->model_id = make_semantic_model_identity(*resumed);
+        refresh_semantic_model_identity(*resumed);
         rebuild_semantic_query_index(*resumed);
         span.attribute("class_recovery.resume.processed_count", telemetry_count(processed_count));
         span.attribute("class_recovery.resume.pending_count",
@@ -13908,6 +13940,9 @@ public:
                        telemetry::Field{"points_to_fact_count",
                                         telemetry_count(static_cast<std::uint64_t>(resumed->points_to_facts.size()))},
                        telemetry::Field{"analysis_session_present", !session_identity.empty()},
+                       telemetry::Field{"memory_state_epoch_identity_valid",
+                                         resumed->memory_state_epoch_identity ==
+                                             semantic_memory_state_epoch_identity(resumed->model_id)},
                        telemetry::Field{"complete", resumed->complete}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(resumed)};
     }
@@ -13925,6 +13960,8 @@ public:
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.hypothesis_count", static_cast<std::int64_t>(hypotheses.size()));
         if (!query_index_matches_model(machine_model) ||
+            machine_model.memory_state_epoch_identity !=
+                semantic_memory_state_epoch_identity(machine_model.model_id) ||
             make_semantic_model_identity(machine_model) != machine_model.model_id) {
             const auto error = Error::make(DiagnosticCode::invalid_argument,
                                            "User hypotheses require a model with a matching query index");
@@ -14053,7 +14090,7 @@ public:
 
         // Fingerprint the active projection while retaining every source graph and target/image revision unchanged.
         derive_observed_layout_shapes(*projected);
-        projected->model_id = make_semantic_model_identity(*projected);
+        refresh_semantic_model_identity(*projected);
         rebuild_semantic_query_index(*projected);
         span.attribute("class_recovery.projected_field_count", static_cast<std::int64_t>(projected->fields.size()));
         span.attribute("class_recovery.projected_relation_count",
@@ -15778,7 +15815,7 @@ public:
         const auto stored_model_id = indexed_model->model_id;
         // Recompute after schema migration so upgraded handles and omitted legacy facts have an identity for the
         // decoded content, rather than retaining a digest for a different serialization-era row layout.
-        indexed_model->model_id = make_semantic_model_identity(*indexed_model);
+        refresh_semantic_model_identity(*indexed_model);
         const bool identity_recomputed = indexed_model->model_id != stored_model_id;
         span.attribute("class_recovery.identity_recomputed", identity_recomputed);
         rebuild_semantic_query_index(*indexed_model);

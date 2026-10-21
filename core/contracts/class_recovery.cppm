@@ -1070,7 +1070,7 @@ struct SemanticPendingDependency final {
     SemanticUseRole role{SemanticUseRole::operation_operand};
     /// Context to attach to the derived target membership, or UINT32_MAX when unconditional.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
-    /// Memory-state fact that defines this transfer's event epoch, when a memory relation has one.
+    /// Memory-state fact handle within the owning ProgramSemanticModel memory epoch, when a memory relation has one.
     std::optional<std::uint32_t> memory_epoch_fact_index;
     /// Zero-based position in this source membership's deterministic outgoing-transfer list. A present ordinal marks
     /// the compact cursor format; absence preserves legacy snapshots that stored one row per relation.
@@ -1893,6 +1893,9 @@ struct ProgramSemanticModel final {
     std::vector<SemanticFieldObservation> fields;
     /// Current memory values at selected access points, with separate reaching STORE alternatives.
     std::vector<SemanticMemoryStateFact> memory_state_facts;
+    /// Domain-separated identity of the immutable model generation that owns these whole-program memory facts.
+    /// It changes whenever the generation changes, so a resumed dependency cannot silently bind to another snapshot.
+    std::string memory_state_epoch_identity;
     /// Inclusion constraints from pointer values to possible memory regions.
     std::vector<SemanticPointsToFact> points_to_facts;
     /// Possible region publication, return, unknown-call, and callback escape routes.
@@ -1936,6 +1939,17 @@ struct ProgramSemanticModel final {
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
     std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 };
+
+/// Namespaces the content-addressed model generation as the whole-program memory-state epoch.
+/// @param model_id Stable identity of the immutable semantic generation, including its memory facts and pending work.
+/// @return Empty for an empty model identity; otherwise a versioned memory-epoch identifier scoped to this generation.
+/// @invariants The value identifies this persisted generation, embeds no graph pointer/handle, and is not a
+///             cross-build memory-equivalence digest; independent model builds may have different epoch labels.
+[[nodiscard]] inline std::string semantic_memory_state_epoch_identity(std::string_view model_id) {
+    if (model_id.empty())
+        return {};
+    return "psm-memory-state-epoch.v1/" + std::string{model_id};
+}
 
 /// Rebuilds deterministic compact query postings after model construction or snapshot reload.
 /// @param model Mutable staging model whose authoritative fact tables have already been validated.

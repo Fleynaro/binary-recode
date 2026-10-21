@@ -1466,12 +1466,12 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
 - [x] Bound retained pointer-inclusion work by keeping one deterministic outgoing-relation cursor per source membership,
   while preserving one-edge-at-a-time work accounting and snapshot identity.
 - [ ] Extend resumable work beyond pointer inclusion to other dependency families that can be safely reconstructed.
-- [ ] Qualify mutable-memory continuation with an explicit whole-program memory-state epoch identity.
+- [x] Qualify mutable-memory continuation with an explicit whole-program memory-state epoch identity.
 
 **Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass. The
-role contract, same-width CAST exact-bit relation, schema-v27 persistence, and bounded resumable pointer worklist pass
-focused Class Recovery tests and Mermaid report validation. Overall P3 remains open for additional resumable
-dependency families and an explicit whole-program memory-state epoch contract.
+role contract, same-width CAST exact-bit relation, schema-v27 persistence, bounded resumable pointer worklist, and
+whole-program memory-state epoch contract pass focused Class Recovery tests and Mermaid report validation. Overall P3
+remains open for additional resumable dependency families.
 
 2026-10-18 continuation: Added `SemanticUseRole` and durable `SemanticUseObservation` rows for local operands,
 LOAD/STORE address and contents, call targets, control-flow operands, and relation-backed call arguments, returns,
@@ -1516,8 +1516,20 @@ identity v25. Cursor ordinals are checked against the reconstructed deterministi
 dereferenced. A 48-branch COPY/LOAD integration fixture checks high fan-out, unique cursor membership, snapshot
 round-trip, bounded fixed-point draining, and points-to propagation to every branch; the 24-step chain regression
 continues to check stale/zero-budget failures, completeness restoration, and telemetry. The focused two-test filter and
-Mermaid validation pass. P3 remains open only for resumable dependency families beyond pointer inclusion and an explicit
-whole-program memory-state epoch identity.
+Mermaid validation pass. At that checkpoint P3 remained open for resumable dependency families beyond pointer inclusion
+and an explicit whole-program memory-state epoch identity.
+
+2026-10-21 continuation: Schema v43 makes the epoch explicit as a domain-separated label over the immutable semantic
+model ID. The model ID already content-addresses the complete memory-state fact table, source provenance, and pending
+dependency rows, so this gives every fact handle and cursor one persisted owning generation without copying a long
+epoch string into every bounded work item or comparing process-local Global DFG revision counters. This generation
+label may advance for non-memory semantic changes and is not a cross-build memory-table equivalence digest. Resume
+validates the epoch label before dereferencing relation and memory-fact handles, then refreshes it with the newly
+published model ID.
+Snapshots from schemas v2 through v42 migrate the field from their persisted model ID; schema v43 requires and validates it. The
+dependency-resume integration test checks current snapshot round-trip, stale epoch rejection, schema-v42 cursor-queue
+migration, and epoch refresh over repeated resumes. P3 remains open for resumable dependency families beyond pointer
+inclusion.
 ### P4 — Context and symbolic memory
 
 - [x] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.

@@ -582,8 +582,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 42U},
+    Json root{{"schema", 43U},
               {"model_id", model.model_id},
+              {"memory_state_epoch_identity", model.memory_state_epoch_identity},
               {"program_identity", model.program_identity},
               {"source_manifest",
                Json{{"target_architecture_identity", model.source_manifest.target_architecture_identity
@@ -2582,13 +2583,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 36U && root.value("schema", 0U) != 37U &&
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
                                   root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
-                                  root.value("schema", 0U) != 42U))
+                                  root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
         const auto schema = root.value("schema", 0U);
         ProgramSemanticModel model;
         model.model_id = root.at("model_id").get<std::string>();
+        if (schema >= 43U) {
+            if (!root.contains("memory_state_epoch_identity") ||
+                !root.at("memory_state_epoch_identity").is_string())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v43 semantic snapshots require a whole-program memory-state epoch identity"));
+            model.memory_state_epoch_identity = root.at("memory_state_epoch_identity").get<std::string>();
+            if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic snapshot memory-state epoch does not match its immutable model generation"));
+        } else {
+            // Older snapshots had only the content-addressed model ID; lift it into the explicit epoch contract.
+            model.memory_state_epoch_identity = semantic_memory_state_epoch_identity(model.model_id);
+        }
         model.program_identity = root.at("program_identity").get<std::string>();
         if (schema >= 19U) {
             if (!root.contains("source_manifest") || !root.at("source_manifest").is_object() ||
@@ -3739,6 +3755,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot requires stable model, program, and rule-set identities"));
+    if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Semantic snapshot memory-state epoch must identify the exact immutable model generation"));
     auto valid = snapshot_detail::validate_model_handles(model);
     if (!valid)
         return std::unexpected(valid.error());

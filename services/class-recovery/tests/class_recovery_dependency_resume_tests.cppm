@@ -40,17 +40,25 @@ namespace telemetry = recode::runtime::telemetry;
 /// @param entry Stable function address used for instruction and unique-space identities.
 /// @param adjustment_count Number of exact pointer adjustments; must exceed a small work budget.
 /// @param fanout_copy_count Number of parallel pointer copies and dereferences that stress retained adjacency state.
+/// @param seed_memory True to store a known field value before dereferences, creating real current-memory facts.
 /// @return Machine-only Low P-code function with no source-level type metadata.
 /// @invariants Each zero-displacement adjustment preserves the same address, and parallel copies share one source.
 [[nodiscard]] GlobalDfgFunctionInput pointer_adjustment_chain_fixture(std::uint64_t entry,
                                                                        std::size_t adjustment_count,
-                                                                       std::size_t fanout_copy_count = 0U) {
+                                                                       std::size_t fanout_copy_count = 0U,
+                                                                       bool seed_memory = false) {
     const std::string name{"resumable_pointer_adjustment_chain"};
     std::vector<recode::core::PcodeOp> operations;
     operations.reserve(adjustment_count + fanout_copy_count * 3U + 4U);
     auto source = storage("register", 0x08U, 8U);
     const auto root_pointer = source;
     std::optional<StorageLocation> accumulated_value;
+    if (seed_memory) {
+        // A real preceding STORE makes the later LOADs carry current-memory evidence in this resume fixture.
+        operations.push_back(operation(PcodeOpcode::store, std::nullopt,
+                                       {storage("const", 1U, 8U), root_pointer,
+                                        storage("const", 0x2aU, 4U)}, memory_space("ram")));
+    }
     for (std::size_t index = 0U; index < fanout_copy_count; ++index) {
         const auto branch = storage("unique", entry + 0x1000U + index * 0x10U, 8U);
         const auto loaded = storage("unique", entry + 0x1008U + index * 0x10U, 4U);
@@ -112,7 +120,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x91A000U;
     constexpr std::size_t adjustment_count = 24U;
-    auto input = pointer_adjustment_chain_fixture(entry, adjustment_count);
+    auto input = pointer_adjustment_chain_fixture(entry, adjustment_count, 0U, true);
     const auto profile = microsoft_x64_test_profile();
     ASSERT_TRUE(profile) << profile.error().message;
     ASSERT_TRUE(profile->has_value());
@@ -124,7 +132,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     ASSERT_TRUE(graph) << graph.error().message;
 
     ClassRecoveryBuildPolicy policy;
-    // This value clears graph and memory staging, but leaves the longer transfer queue for the delta API.
+    // Discovery finishes within this budget while the longer pointer-transfer queue remains for the delta API.
     policy.maximum_work_items = 60U;
     policy.allow_partial_results = true;
     const auto partial_result = semantic_service->build(*global_dfg, "pointer-worklist-resume-v1", policy);
@@ -136,6 +144,11 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << ", type_evidence=" << partial.type_evidence.size() << ", frontiers=" << partial.frontiers.size();
     ASSERT_FALSE(partial.pending_dependency_session_identity.empty());
     ASSERT_FALSE(partial.pending_dependencies.empty());
+    ASSERT_FALSE(partial.memory_state_facts.empty())
+        << "This fixture carries memory-state evidence alongside its resumable pointer-flow frontier.";
+    EXPECT_EQ(partial.memory_state_epoch_identity,
+              semantic_memory_state_epoch_identity(partial.model_id))
+        << "The queue and current memory facts must be owned by one durable whole-program epoch.";
     EXPECT_TRUE(std::ranges::all_of(partial.pending_dependencies, [](const SemanticPendingDependency& dependency) {
         return dependency.transfer_ordinal.has_value();
     })) << "Newly built snapshots must store adjacency cursors, not one retained row per outgoing relation.";
@@ -160,27 +173,69 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":42"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":43"), std::string::npos);
+    EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->pending_dependencies, partial.pending_dependencies);
     EXPECT_EQ((*decoded)->pending_dependency_session_identity, partial.pending_dependency_session_identity);
+    EXPECT_EQ((*decoded)->memory_state_epoch_identity, partial.memory_state_epoch_identity)
+        << "Snapshot reload must preserve the exact epoch that owns memory facts and queued handles.";
     EXPECT_EQ((*decoded)->pending_dependency_drain_restores_completeness,
               partial.pending_dependency_drain_restores_completeness);
+
+    // Schema v42 persisted cursor rows but had no explicit epoch field; decoding must safely lift its model ID.
+    auto schema_v42_snapshot = *encoded;
+    const auto current_schema_marker = std::string{"\"schema\":43"};
+    const auto current_schema_position = schema_v42_snapshot.find(current_schema_marker);
+    ASSERT_NE(current_schema_position, std::string::npos);
+    schema_v42_snapshot.replace(current_schema_position, current_schema_marker.size(), "\"schema\":42");
+    const auto epoch_property = std::string{"\"memory_state_epoch_identity\":\""} +
+                                partial.memory_state_epoch_identity + "\",";
+    const auto epoch_property_position = schema_v42_snapshot.find(epoch_property);
+    ASSERT_NE(epoch_property_position, std::string::npos);
+    schema_v42_snapshot.erase(epoch_property_position, epoch_property.size());
+    const auto migrated_schema_v42 = semantic_service->decode_snapshot(schema_v42_snapshot);
+    ASSERT_TRUE(migrated_schema_v42) << migrated_schema_v42.error().message;
+    EXPECT_EQ((*migrated_schema_v42)->memory_state_epoch_identity,
+              semantic_memory_state_epoch_identity((*migrated_schema_v42)->model_id));
+    auto tampered_epoch_snapshot = *encoded;
+    const auto tampered_epoch_property_position = tampered_epoch_snapshot.find(epoch_property);
+    ASSERT_NE(tampered_epoch_property_position, std::string::npos);
+    tampered_epoch_snapshot.replace(
+        tampered_epoch_property_position, epoch_property.size(),
+        "\"memory_state_epoch_identity\":\"psm-memory-state-epoch.v1/stale\",");
+    EXPECT_FALSE(semantic_service->decode_snapshot(tampered_epoch_snapshot))
+        << "A v43 snapshot must reject an epoch label detached from its content-addressed model ID.";
+
+    // The epoch is derived metadata, so a tampered label must fail its explicit contract even while handles remain valid.
+    auto stale_memory_epoch = **decoded;
+    stale_memory_epoch.memory_state_epoch_identity = "psm-memory-state-epoch.v1/stale";
+    const auto stale_epoch_resume = semantic_service->resume_pending_dependencies(stale_memory_epoch, 8U);
+    EXPECT_FALSE(stale_epoch_resume)
+        << "A resumable relation or memory-fact index must never be consumed under another generation's epoch.";
+
     const auto zero_budget = semantic_service->resume_pending_dependencies(**decoded, 0U);
     EXPECT_FALSE(zero_budget) << "A resumable delta pass must reject a zero work budget instead of spinning.";
     auto stale_generation = **decoded;
     stale_generation.model_id = "stale-semantic-generation";
+    stale_generation.memory_state_epoch_identity =
+        semantic_memory_state_epoch_identity(stale_generation.model_id);
     const auto stale_resume = semantic_service->resume_pending_dependencies(stale_generation, 8U);
     EXPECT_FALSE(stale_resume) << "A stale model digest must not resume relation handles from another generation.";
 
     auto current = *decoded;
     std::size_t resume_passes{};
     while (!current->pending_dependencies.empty() && resume_passes < 64U) {
+        const auto previous_memory_epoch = current->memory_state_epoch_identity;
         const auto resumed = semantic_service->resume_pending_dependencies(*current, 8U);
         ASSERT_TRUE(resumed) << resumed.error().message;
         ASSERT_NE((*resumed)->model_id, current->model_id)
             << "A delta pass must publish a new immutable generation even when more work remains.";
+        EXPECT_EQ((*resumed)->memory_state_epoch_identity,
+                  semantic_memory_state_epoch_identity((*resumed)->model_id));
+        EXPECT_NE((*resumed)->memory_state_epoch_identity, previous_memory_epoch)
+            << "Each resumed snapshot must bind remaining cursors to its newly published whole-program state.";
         current = *resumed;
         ++resume_passes;
     }
@@ -219,6 +274,10 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
                    return attribute.key == "class_recovery.resume.processed_count" &&
                           std::holds_alternative<std::int64_t>(attribute.value) &&
                           std::get<std::int64_t>(attribute.value) > 0;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.resume.memory_state_epoch_identity_valid" &&
+                          std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
                });
     })) << "Every resumable delta pass must expose its bounded processed-work count.";
 }

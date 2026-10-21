@@ -195,8 +195,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v42 while
-retaining read compatibility with schemas v2-v42. Schema v41 introduced value-only resumable pointer-dependency rows,
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v43 while
+retaining read compatibility with schemas v2-v43. Schema v41 introduced value-only resumable pointer-dependency rows,
 including source membership, relation and destination handles, demanded bits, use role, context, optional current-memory
 epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Schema
 v42 adds a deterministic outgoing-transfer ordinal so each pending source membership retains one adjacency cursor
@@ -204,7 +204,12 @@ instead of one row for every outgoing edge. Older snapshots migrate with an empt
 schema-v41 queues retain their legacy edge-per-row identity and resume semantics. `resume_pending_dependencies` accepts
 a positive delta-work budget and returns a new immutable generation; cursor rows survive snapshot round-trips and do not
 retain graph pointers or process-local graph handles. The work budget bounds processed deltas, and high-fanout queue
-storage scales with pending source memberships rather than their outgoing relation count.
+storage scales with pending source memberships rather than their outgoing relation count. Schema v43 adds a
+domain-separated `memory_state_epoch_identity` derived from the full immutable model ID. Every memory-state fact handle
+and resumable dependency is interpreted only within that owning generation; resume validates the epoch before reading
+queue handles and refreshes it with each new immutable generation. The label is a snapshot-generation binding rather
+than a standalone memory-table digest, so it may advance for non-memory semantic changes and need not match an
+independent rebuild. Schemas v2-v42 are migrated by deriving the explicit epoch label from their persisted model ID.
 Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
