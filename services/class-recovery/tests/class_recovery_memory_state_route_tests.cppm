@@ -45,6 +45,32 @@ namespace telemetry = recode::runtime::telemetry;
     return found == graph.operations.end() ? nullptr : &*found;
 }
 
+/// Finds one exact operation definition when several operations share an opcode.
+/// @param graph Immutable local graph produced from the fixture's Low P-code input.
+/// @param opcode Required machine operation kind.
+/// @param output Exact output storage used to select the intended definition.
+/// @return Matching operation pointer, or null when the graph has no such definition.
+[[nodiscard]] const GlobalDfgOperation* find_graph_operation(
+    const GlobalDfgLocalGraph& graph, PcodeOpcode opcode, const StorageLocation& output) {
+    const auto found = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == opcode && operation.low_pcode.output == output;
+    });
+    return found == graph.operations.end() ? nullptr : &*found;
+}
+
+/// Finds a local SSA value by its exact category and byte-range storage identity.
+/// @param graph Immutable local graph produced from the fixture's Low P-code input.
+/// @param kind Required local value category, such as an operation output.
+/// @param storage Exact address space, offset, and byte width to match.
+/// @return Matching value pointer, or null when the graph has no such value.
+[[nodiscard]] const GlobalDfgValue* find_graph_value(
+    const GlobalDfgLocalGraph& graph, GlobalDfgValueKind kind, const StorageLocation& storage) {
+    const auto found = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.kind == kind && value.storage == storage;
+    });
+    return found == graph.values.end() ? nullptr : &*found;
+}
+
 /// Maps one function-local graph identity to its durable semantic-model occurrence.
 /// @param model Published model that owns the occurrence table.
 /// @param function Exact function identity whose local graph contains the requested node.
@@ -1027,7 +1053,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
@@ -1437,7 +1463,13 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
             traversed_callee_store_guards.insert(transition.guard);
         }
     }
-    EXPECT_FALSE(backward_memory_flow.incomplete) << backward_memory_flow.incomplete_reason;
+    // Exact byte sources coexist with an open address dependency: the traversal reaches the caller's preserved RSP
+    // call-effect input, whose symbolic entry value is not materialized as a scalar producer node.
+    EXPECT_TRUE(backward_memory_flow.incomplete);
+    EXPECT_EQ(backward_memory_flow.incomplete_reason, "preserved_input_lookup_incomplete");
+    EXPECT_TRUE(std::ranges::any_of(backward_memory_flow.frontiers, [](const GlobalDfgTraversalFrontier& frontier) {
+        return frontier.reason == "preserved_input_lookup_incomplete";
+    })) << "The value-flow report must expose the preserved-register boundary while retaining every known byte route.";
     EXPECT_EQ(traversed_callee_store_ranges.size(), 2U)
         << "Transparent backward value flow must expose both guarded callee byte sources through the call. ";
     EXPECT_EQ(traversed_callee_store_guards.size(), 2U)
@@ -1526,8 +1558,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
     ASSERT_EQ(callee_origin_destinations.size(), 2U);
     EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.begin()->second), 0U);
     EXPECT_EQ(callee_origin_destinations.at(callee_store_by_offset.rbegin()->second), 16U);
-    // Both public traversal directions must report successful aggregate span counts for the routes asserted above.
-    const auto has_complete_value_flow_span = [&](std::string_view span_name) {
+    // Both directions emit transitions, but only backward flow reaches the unresolved symbolic caller RSP input.
+    const auto has_value_flow_span = [&](std::string_view span_name, bool expected_incomplete) {
         return std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
             if (span.name != span_name)
                 return false;
@@ -1536,15 +1568,20 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsInterproceduralBranchWriteAlterna
                        std::holds_alternative<std::int64_t>(field.value) &&
                        std::get<std::int64_t>(field.value) > 0;
             });
-            const bool reports_complete = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const bool reports_incomplete_flag = std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
                 return field.key == "recode.global_dfg.incomplete" &&
-                       std::holds_alternative<bool>(field.value) && !std::get<bool>(field.value);
+                       std::holds_alternative<bool>(field.value);
             });
-            return has_transitions && reports_complete;
+            if (!has_transitions || !reports_incomplete_flag)
+                return false;
+            const auto incomplete = std::ranges::find(span.attributes, "recode.global_dfg.incomplete",
+                                                       &telemetry::Field::key);
+            return std::get<bool>(incomplete->value) == expected_incomplete;
         });
     };
-    EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.backward_value_flow"));
-    EXPECT_TRUE(has_complete_value_flow_span("global_dfg.query.forward_value_flow"));
+    EXPECT_TRUE(has_value_flow_span("global_dfg.query.backward_value_flow", true))
+        << "Backward flow reports its explicit preserved-input frontier beside all known callee byte transitions.";
+    EXPECT_TRUE(has_value_flow_span("global_dfg.query.forward_value_flow", false));
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.value_flow.reverse_memory_consumers" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
@@ -3125,6 +3162,263 @@ TEST(ClassRecoveryMemoryStateIntegration, LoopCarriedCalleeWriteKeepsZeroAndRepe
         {},
         {{caller.function.key, *caller_load->content_value, false, caller_graph->graph_version}},
         std::move(raw_query_observations));
+}
+
+/// Verifies a trusted external no-write contract closes PSM memory queries and survives overlay export and reload.
+/// The same machine graph first builds without the fact, so the known memory value is retained as unresolved by default.
+TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreservesAndExportsCurrentState) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t caller_entry = 0x82A000U;
+    constexpr std::uint64_t external_target = 0x82B000U;
+    const std::string function_name{"external_memory_no_write_reader"};
+    const auto receiver = recode::services::global_dfg::tests::storage("register", 0x08U, 8U);
+    const auto field_address = recode::services::global_dfg::tests::storage("unique", caller_entry + 0x100U, 8U);
+    const auto read_value = recode::services::global_dfg::tests::storage("unique", 0x20U, 4U);
+    const auto return_value = recode::services::global_dfg::tests::storage("register", 0x00U, 4U);
+    auto input = recode::services::global_dfg::tests::function_input(
+        function_name, "ram", caller_entry,
+        {recode::services::global_dfg::tests::one_operation_instruction(
+             function_name, "ram", caller_entry,
+             recode::services::global_dfg::tests::operation(
+                 PcodeOpcode::int_add, field_address,
+                 {receiver, recode::services::global_dfg::tests::storage("const", 0x10U, 8U)})),
+          recode::services::global_dfg::tests::one_operation_instruction(
+              function_name, "ram", caller_entry + 1U,
+             recode::services::global_dfg::tests::operation(
+                 PcodeOpcode::store, std::nullopt,
+                 {recode::services::global_dfg::tests::storage("const", 1U),
+                  field_address,
+                  recode::services::global_dfg::tests::storage("const", 0x5a6b7c8dU, 4U)},
+                 recode::services::global_dfg::tests::memory_space("ram"))),
+         recode::services::global_dfg::tests::one_operation_instruction(
+              function_name, "ram", caller_entry + 2U,
+             recode::services::global_dfg::tests::operation(
+                 PcodeOpcode::call, std::nullopt,
+                 {recode::services::global_dfg::tests::storage("const", external_target, 8U)}),
+             recode::core::FlowInfo{recode::core::FlowKind::call,
+                                    recode::core::Address{AddressSpaceId{"ram"}, external_target},
+                                    std::nullopt, true, false}),
+         recode::services::global_dfg::tests::one_operation_instruction(
+              function_name, "ram", caller_entry + 3U,
+             recode::services::global_dfg::tests::operation(
+                 PcodeOpcode::load, read_value,
+                 {recode::services::global_dfg::tests::storage("const", 1U),
+                   field_address},
+                 recode::services::global_dfg::tests::memory_space("ram"))),
+         recode::services::global_dfg::tests::one_operation_instruction(
+              function_name, "ram", caller_entry + 4U,
+             recode::services::global_dfg::tests::operation(PcodeOpcode::copy, return_value, {read_value})),
+         recode::services::global_dfg::tests::one_operation_instruction(
+              function_name, "ram", caller_entry + 5U,
+             recode::services::global_dfg::tests::operation(PcodeOpcode::return_op, std::nullopt, {return_value}),
+             recode::services::global_dfg::tests::return_flow())});
+    input.memory_big_endian = false;
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = *graph_result;
+    ASSERT_EQ(graph->call_boundaries.size(), 1U);
+    ASSERT_EQ(graph->call_boundaries.front().direct_target,
+              std::optional<std::uint64_t>{external_target});
+    const auto load = find_graph_operation(*graph, PcodeOpcode::load, read_value);
+    ASSERT_NE(load, nullptr);
+    const auto store = find_graph_operation(*graph, PcodeOpcode::store);
+    ASSERT_NE(store, nullptr);
+    const auto load_access = std::ranges::find(graph->memory_accesses, load->id,
+                                                &GlobalDfgMemoryAccess::operation);
+    ASSERT_NE(load_access, graph->memory_accesses.end());
+    ASSERT_TRUE(load_access->normalized_base);
+    ASSERT_TRUE(load_access->normalized_offset);
+
+    // The default generation has no provider effect fact and therefore must retain an open memory frontier.
+    const auto open_model_result = service->build(*global_dfg, "external-memory-no-write-model-v1");
+    ASSERT_TRUE(open_model_result) << open_model_result.error().message;
+    GlobalDfgLocation memory_location{StorageLocation{"unique", 0U, load_access->size_bytes},
+                                      true, load_access->memory_space};
+    memory_location.memory_base = load_access->normalized_base;
+    memory_location.memory_offset = load_access->normalized_offset;
+    GlobalDfgQueryPolicy open_policy;
+    open_policy.expected_graph_version = graph->graph_version;
+    open_policy.expected_target_snapshot_version =
+        global_dfg->get_function_inventory_snapshot().target_snapshot_version;
+    const auto open_memory = global_dfg->resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version},
+        memory_location, open_policy);
+    ASSERT_TRUE(open_memory) << open_memory.error().message;
+    EXPECT_TRUE(open_memory->has_unresolved_remainder)
+        << "An absent direct callee remains a possible memory writer until a trusted contract is supplied.";
+    EXPECT_FALSE(std::ranges::any_of(open_memory->alternatives, [](const GlobalDfgResolutionAlternative& alternative) {
+        return alternative.value.constant_value == 0x5a6b7c8dU &&
+               alternative.certainty == GlobalDfgProofState::must;
+    })) << "The prior STORE cannot be reported as a complete MUST result across an uncontracted external call.";
+
+    ClassRecoveryBuildPolicy policy;
+    policy.external_memory_no_write_contracts.push_back(SemanticExternalMemoryNoWriteContract{
+        "vendor-helper-no-memory-writes-v1",
+        recode::core::Address{AddressSpaceId{"ram"}, external_target}});
+    const auto model_result = service->build(*global_dfg, "external-memory-no-write-model-v1", policy);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.external_memory_no_write_contracts.size(), 1U);
+    EXPECT_EQ(model.external_memory_no_write_contracts.front(), policy.external_memory_no_write_contracts.front());
+    EXPECT_NE(model.model_id, (*open_model_result)->model_id)
+        << "The explicit memory-effect input must contribute to the durable semantic generation identity.";
+    auto direct_contract_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    direct_contract_overlay->session_identity = "external-memory-contract-direct-query-v1";
+    direct_contract_overlay->source_target_snapshot_version =
+        global_dfg->get_function_inventory_snapshot().target_snapshot_version;
+    direct_contract_overlay->epoch = 1U;
+    direct_contract_overlay->no_write_call_targets.push_back(
+        policy.external_memory_no_write_contracts.front().target_entry);
+    GlobalDfgQueryPolicy direct_contract_policy;
+    direct_contract_policy.expected_graph_version = graph->graph_version;
+    direct_contract_policy.expected_target_snapshot_version =
+        global_dfg->get_function_inventory_snapshot().target_snapshot_version;
+    direct_contract_policy.memory_region_overlay = direct_contract_overlay;
+    ClassRecoveryBuildPolicy unowned_overlay_policy;
+    unowned_overlay_policy.query.memory_region_overlay = direct_contract_overlay;
+    const auto unowned_overlay_model = service->build(
+        *global_dfg, "external-memory-no-write-overlay-without-contract-v1", unowned_overlay_policy);
+    ASSERT_FALSE(unowned_overlay_model)
+        << "A query overlay must not inject an effect fact that the persisted semantic model cannot identify.";
+    EXPECT_EQ(unowned_overlay_model.error().code, recode::core::DiagnosticCode::invalid_argument);
+    EXPECT_NE(unowned_overlay_model.error().message.find("matching typed Program Semantic Model contracts"),
+              std::string::npos);
+
+    const auto directly_contracted_memory = global_dfg->resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version},
+        memory_location, direct_contract_policy);
+    ASSERT_TRUE(directly_contracted_memory) << directly_contracted_memory.error().message;
+    EXPECT_FALSE(directly_contracted_memory->has_unresolved_remainder)
+        << directly_contracted_memory->incomplete_reason;
+    ASSERT_EQ(directly_contracted_memory->alternatives.size(), 1U);
+    EXPECT_EQ(directly_contracted_memory->alternatives.front().value.constant_value, 0x5a6b7c8dU);
+    const auto load_occurrence = find_model_occurrence(model, input.function.key, SemanticNodeKind::operation, load->id);
+    ASSERT_TRUE(load_occurrence);
+    const auto fact = std::ranges::find_if(model.memory_state_facts, [&](const SemanticMemoryStateFact& candidate) {
+        return candidate.access_operation_occurrence == *load_occurrence;
+    });
+    std::string state_diagnostics;
+    for (const auto& frontier : model.frontiers)
+        state_diagnostics += std::format("frontier {}: {}; ", frontier.reason, frontier.explanation);
+    for (const auto& span : spans.spans()) {
+        if (span.name != "class_recovery.memory_state_projection")
+            continue;
+        for (const auto& attribute : span.attributes)
+            if (attribute.key.starts_with("class_recovery.memory_state_"))
+                state_diagnostics += std::format("{}={}; ", attribute.key,
+                    std::holds_alternative<std::int64_t>(attribute.value)
+                        ? std::to_string(std::get<std::int64_t>(attribute.value))
+                        : std::string{"non-integer"});
+    }
+    ASSERT_NE(fact, model.memory_state_facts.end())
+        << "Expected a current-memory fact for the contracted receiver-field LOAD; fields="
+        << model.fields.size() << ", memory facts=" << model.memory_state_facts.size()
+        << ", diagnostics=" << state_diagnostics;
+    ASSERT_TRUE(fact->complete) << "PSM queries must use the scoped no-write contract while resolving current memory.";
+    EXPECT_EQ(fact->strength, SemanticEvidenceStrength::must);
+    ASSERT_EQ(fact->alternatives.size(), 1U);
+    EXPECT_EQ(fact->alternatives.front().constant_value, 0x5a6b7c8dU);
+    ASSERT_EQ(fact->alternatives.front().sources.size(), 1U);
+    const auto store_occurrence = find_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, store->id);
+    ASSERT_TRUE(store_occurrence);
+    EXPECT_EQ(fact->alternatives.front().sources.front().source_operation_occurrence, *store_occurrence);
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->external_memory_no_write_contracts.size(), 1U);
+    EXPECT_EQ((*decoded)->external_memory_no_write_contracts.front(), model.external_memory_no_write_contracts.front());
+    EXPECT_EQ((*decoded)->model_id, model.model_id);
+
+    // Schema 44 predates this optional table, so the empty-contract generation must still migrate cleanly.
+    const auto open_encoded = service->encode_snapshot(**open_model_result);
+    ASSERT_TRUE(open_encoded) << open_encoded.error().message;
+    auto schema_44 = *open_encoded;
+    const auto schema_marker = schema_44.find("\"schema\":45");
+    const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
+    ASSERT_NE(schema_marker, std::string::npos);
+    ASSERT_NE(empty_contracts, std::string::npos);
+    schema_44.replace(schema_marker, std::string_view{"\"schema\":45"}.size(), "\"schema\":44");
+    schema_44.erase(empty_contracts, std::string_view{",\"external_memory_no_write_contracts\":[]"}.size());
+    const auto migrated = service->decode_snapshot(schema_44);
+    ASSERT_TRUE(migrated) << migrated.error().message;
+    EXPECT_TRUE((*migrated)->external_memory_no_write_contracts.empty());
+    EXPECT_EQ((*migrated)->model_id, (*open_model_result)->model_id);
+
+    const auto exported_overlay = service->create_memory_region_overlay(model, *global_dfg,
+                                                                          "external-memory-contract-report-v1");
+    ASSERT_TRUE(exported_overlay) << exported_overlay.error().message;
+    ASSERT_EQ((*exported_overlay)->no_write_call_targets.size(), 1U);
+    EXPECT_EQ((*exported_overlay)->no_write_call_targets.front(), policy.external_memory_no_write_contracts.front().target_entry);
+    GlobalDfgQueryPolicy exported_policy;
+    exported_policy.expected_graph_version = graph->graph_version;
+    exported_policy.expected_target_snapshot_version = global_dfg->get_function_inventory_snapshot().target_snapshot_version;
+    exported_policy.memory_region_overlay = *exported_overlay;
+    const auto exported_memory = global_dfg->resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before, graph->graph_version},
+        memory_location, exported_policy);
+    ASSERT_TRUE(exported_memory) << exported_memory.error().message;
+    EXPECT_FALSE(exported_memory->has_unresolved_remainder) << exported_memory->incomplete_reason;
+    ASSERT_EQ(exported_memory->alternatives.size(), 1U);
+    EXPECT_EQ(exported_memory->alternatives.front().value.constant_value, 0x5a6b7c8dU);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.external_memory_no_write_contract_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) == 1;
+            });
+    })) << "The PSM build span must report how many trusted external memory contracts it applies.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.create_memory_region_overlay" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.memory_overlay.no_write_target_count" &&
+                       std::holds_alternative<std::int64_t>(attribute.value) &&
+                       std::get<std::int64_t>(attribute.value) == 1;
+            });
+    })) << "The exported query overlay span must report its memory no-write target count.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Materialized an isolated Global DFG memory-region overlay" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "no_write_target_count" && std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    })) << "The structured lifecycle log must identify how many no-write targets were exported.";
+
+    const auto loaded_value = find_graph_value(*graph, GlobalDfgValueKind::operation_output, read_value);
+    ASSERT_NE(loaded_value, nullptr);
+    verify_semantic_reports(
+        *global_dfg, "ExternalMemoryNoWriteContractPreservesCurrentState",
+         "A function stores 0x5a6b7c8d to receiver field +0x10, calls an unavailable exact direct target, and reads "
+         "the field again. The default semantic generation keeps the call as an open writer; an explicit "
+         "provider-owned contract proves only that target performs no program-memory writes and lets the prior "
+         "STORE remain current.",
+        {{input, graph,
+          "uint32_t read_after_no_memory_write(uint8_t *receiver) {\n"
+          "    *(uint32_t *)(receiver + 0x10) = 0x5a6b7c8d;\n"
+          "    vendor_helper();\n"
+          "    return *(uint32_t *)(receiver + 0x10);\n"
+          "}"}},
+        model,
+        {"Without a provider fact, the absent direct target keeps the post-call receiver-field read incomplete.",
+         "The contracted model retains the exact earlier STORE as a complete MUST memory-state source.",
+         "The contract is serialized with stable model identity and exported into the session's Global DFG memory overlay."},
+        {"The target may still have register, return, exception, or object-lifetime effects outside this memory claim."},
+        {"The no-write fact closes indirect or unrelated target effects.",
+         "A contract silently overrides an installed body at the same target address."},
+        {},
+        {{input.function.key, loaded_value->id, false, graph->graph_version}},
+        {"The raw post-call point query resolves 0x5a6b7c8d as one MUST value after the exported overlay is applied."},
+        std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 } // namespace recode::services::class_recovery::memory_state_route_tests

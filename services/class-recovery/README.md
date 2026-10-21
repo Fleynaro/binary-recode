@@ -124,6 +124,12 @@ across opaque registration and dispatch calls. It validates exact callsite graph
 the registered callback code pointer before adding separate hypothesis-strength context-capture and event-binding
 relations. Opaque effects remain incomplete, and no synchronous callback frame is fabricated.
 
+`ClassRecoveryBuildPolicy::external_memory_no_write_contracts` accepts provider-owned, versioned facts for exact
+external code addresses. During a build these facts close only memory-write uncertainty for matching absent direct
+calls; installed bodies take precedence, and indirect or residual targets remain open. The contracts are included in
+the durable model identity and schema-v45 snapshots, and `create_memory_region_overlay` exports them for later Global
+DFG queries. They do not claim register preservation, return values, exceptions, object lifetime, or any other effect.
+
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
 data-pointer interpretation, the model also emits a normalized `subobject` adjusted-view relation; a negative
 adjustment is oriented from the lower-address endpoint to the higher-address view. This relation retains its
@@ -195,7 +201,7 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v44 while
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v45 while
 retaining read compatibility with schemas v2-v44. Schema v41 introduced value-only resumable pointer-dependency rows,
 including source membership, relation and destination handles, demanded bits, use role, context, optional current-memory
 epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Schema

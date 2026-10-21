@@ -582,7 +582,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 44U},
+    Json root{{"schema", 45U},
               {"model_id", model.model_id},
               {"memory_state_epoch_identity", model.memory_state_epoch_identity},
               {"program_identity", model.program_identity},
@@ -624,6 +624,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                           {"entry", contract.target_entry.offset},
                                           {"may_end_any_object_lifetime",
                                            contract.may_end_any_object_lifetime}});
+    auto& memory_no_write_contracts = root["external_memory_no_write_contracts"] = Json::array();
+    for (const auto& contract : model.external_memory_no_write_contracts)
+        memory_no_write_contracts.push_back(Json{{"id", contract.contract_id},
+                                                  {"space", contract.target_entry.space.name()},
+                                                  {"entry", contract.target_entry.offset}});
     auto& functions = root["functions"] = Json::array();
     for (const auto& function : model.functions) {
         Json source_body_ranges = Json::array();
@@ -1299,6 +1304,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 DiagnosticCode::invalid_argument,
                 "Semantic snapshot contains duplicate, invalid, or non-canonical lifetime contracts"));
         previous_lifetime_contract = current;
+    }
+    if (model.external_memory_no_write_contracts.size() >
+        semantic_external_memory_no_write_contract_limit)
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Semantic snapshot exceeds the external memory no-write contract limit"));
+    std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_memory_no_write_contract;
+    std::set<std::string, std::less<>> memory_no_write_contract_ids;
+    std::set<std::pair<std::string, std::uint64_t>> memory_no_write_contract_targets;
+    for (const auto& contract : model.external_memory_no_write_contracts) {
+        const auto current = std::tuple{contract.target_entry.space.name(), contract.target_entry.offset,
+                                        contract.contract_id};
+        if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
+            contract.target_entry.space.name().empty() ||
+            (previous_memory_no_write_contract && *previous_memory_no_write_contract >= current) ||
+            !memory_no_write_contract_ids.insert(contract.contract_id).second ||
+            !memory_no_write_contract_targets.emplace(contract.target_entry.space.name(),
+                                                      contract.target_entry.offset).second)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic snapshot contains duplicate, invalid, or non-canonical memory no-write contracts"));
+        previous_memory_no_write_contract = current;
     }
     for (const auto& occurrence : model.occurrences) {
         if (occurrence.function_index >= model.functions.size())
@@ -2604,7 +2631,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
                                   root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
                                   root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U &&
-                                  root.value("schema", 0U) != 44U))
+                                  root.value("schema", 0U) != 44U && root.value("schema", 0U) != 45U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2767,6 +2794,19 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
                                           row.at("entry").get<std::uint64_t>()},
                     row.at("may_end_any_object_lifetime").get<bool>()});
+            }
+        }
+        if (schema >= 45U) {
+            if (!root.contains("external_memory_no_write_contracts") ||
+                !root.at("external_memory_no_write_contracts").is_array())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v45 semantic snapshots require the external memory no-write contract table"));
+            for (const auto& row : root.at("external_memory_no_write_contracts")) {
+                model.external_memory_no_write_contracts.push_back(SemanticExternalMemoryNoWriteContract{
+                    row.at("id").get<std::string>(),
+                    recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                                          row.at("entry").get<std::uint64_t>()}});
             }
         }
         if (schema >= 16U) {

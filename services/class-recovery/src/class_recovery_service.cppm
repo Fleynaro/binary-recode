@@ -2564,6 +2564,14 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             identity.integer(contract.may_end_any_object_lifetime ? 1U : 0U);
         }
     }
+    if (!model.external_memory_no_write_contracts.empty()) {
+        identity.component("external-memory-no-write-contracts.v1");
+        identity.integer(model.external_memory_no_write_contracts.size());
+        for (const auto& contract : model.external_memory_no_write_contracts) {
+            identity.component(contract.contract_id);
+            append_source_address_identity(identity, model.source_manifest, contract.target_entry);
+        }
+    }
     const auto append_range = [&](const std::optional<SemanticBitRange>& range) {
         if (!range) {
             identity.integer(0U);
@@ -6359,6 +6367,8 @@ public:
                        static_cast<std::int64_t>(policy.initial_analysis_call_targets.size()));
         span.attribute("class_recovery.external_lifetime_contract_count",
                        static_cast<std::int64_t>(policy.external_lifetime_effect_contracts.size()));
+        span.attribute("class_recovery.external_memory_no_write_contract_count",
+                       static_cast<std::int64_t>(policy.external_memory_no_write_contracts.size()));
         span.attribute("class_recovery.external_callback_contract_count",
                        static_cast<std::int64_t>(policy.external_callback_relation_contracts.size()));
         if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
@@ -6381,6 +6391,16 @@ public:
             span.fail(error, "external_lifetime_contract_budget");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_external_lifetime_contracts", error);
+            return std::unexpected(error);
+        }
+        if (policy.external_memory_no_write_contracts.size() >
+            semantic_external_memory_no_write_contract_limit) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "External memory no-write contracts exceed the configured contract limit");
+            span.fail(error, "external_memory_no_write_contract_budget");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_external_memory_no_write_contracts", error);
             return std::unexpected(error);
         }
         if (policy.external_callback_relation_contracts.size() > semantic_external_callback_contract_limit) {
@@ -6462,6 +6482,47 @@ public:
                 return std::unexpected(error);
             }
         }
+        std::map<Address, const SemanticExternalMemoryNoWriteContract*> external_memory_no_write_contracts_by_target;
+        std::set<std::string, std::less<>> external_memory_no_write_contract_ids;
+        for (const auto& contract : policy.external_memory_no_write_contracts) {
+            if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
+                contract.target_entry.space.name().empty() ||
+                !external_memory_no_write_contract_ids.insert(contract.contract_id).second ||
+                !external_memory_no_write_contracts_by_target.emplace(contract.target_entry, &contract).second) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External memory no-write contracts require unique IDs, exact addresses, and one row per target");
+                span.fail(error, "invalid_external_memory_no_write_contract");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_external_memory_no_write_contracts", error);
+                return std::unexpected(error);
+            }
+        }
+        auto canonical_external_memory_no_write_contracts = policy.external_memory_no_write_contracts;
+        std::ranges::sort(canonical_external_memory_no_write_contracts, [](const auto& left, const auto& right) {
+            return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
+                   std::tuple{right.target_entry.space.name(), right.target_entry.offset, right.contract_id};
+        });
+        if (policy.query.memory_region_overlay) {
+            // A raw query overlay can carry effect facts that would otherwise disappear from the durable semantic
+            // model identity. Require each such fact to have a typed PSM owner before it can influence analysis.
+            const auto has_typed_owner = [&](const Address& target) {
+                return external_memory_no_write_contracts_by_target.contains(target);
+            };
+            const auto unowned_target = std::ranges::find_if(
+                policy.query.memory_region_overlay->no_write_call_targets,
+                [&](const Address& target) { return !has_typed_owner(target); });
+            if (unowned_target != policy.query.memory_region_overlay->no_write_call_targets.end()) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External no-write targets in a query overlay require matching typed Program Semantic Model contracts",
+                    "Add a SemanticExternalMemoryNoWriteContract for each target, or remove the unowned target from the overlay.");
+                span.fail(error, "unowned_external_memory_no_write_target");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_external_memory_no_write_contracts", error);
+                return std::unexpected(error);
+            }
+        }
         if (policy.is_cancelled && policy.is_cancelled()) {
             const auto error = Error::make(DiagnosticCode::cancelled,
                                            "Class recovery was cancelled before graph discovery");
@@ -6539,6 +6600,66 @@ public:
             return std::unexpected(error);
         }
 
+        // Compose trusted external effects into a private overlay so queries in this generation share one immutable
+        // view without rewriting a caller-owned region overlay or Global DFG's default target registry.
+        std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> query_memory_overlay =
+            policy.query.memory_region_overlay;
+        if (!canonical_external_memory_no_write_contracts.empty()) {
+            auto composed_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+            if (policy.query.memory_region_overlay) {
+                *composed_overlay = *policy.query.memory_region_overlay;
+                if (composed_overlay->session_identity.empty() || composed_overlay->epoch == 0U ||
+                    composed_overlay->source_target_snapshot_version != inventory.target_snapshot_version) {
+                    const auto code = composed_overlay->source_target_snapshot_version !=
+                                              inventory.target_snapshot_version
+                                          ? DiagnosticCode::conflict
+                                          : DiagnosticCode::invalid_argument;
+                    const auto error = Error::make(
+                        code,
+                        "The supplied memory overlay cannot be composed with external memory effect contracts",
+                        "Rebuild the overlay against the current Global DFG snapshot with a nonempty session identity "
+                        "and positive epoch.");
+                    span.fail(error, "validate_composed_memory_overlay");
+                    return std::unexpected(error);
+                }
+            } else {
+                composed_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
+                composed_overlay->epoch = 1U;
+            }
+            std::string identity_material{"program-semantic-model.external-memory-no-write-overlay.v1"};
+            if (policy.query.memory_region_overlay) {
+                append_component(identity_material, policy.query.memory_region_overlay->session_identity);
+                append_integer(identity_material, policy.query.memory_region_overlay->epoch);
+            }
+            for (const auto& contract : canonical_external_memory_no_write_contracts) {
+                composed_overlay->no_write_call_targets.push_back(contract.target_entry);
+                append_component(identity_material, contract.contract_id);
+                append_component(identity_material, contract.target_entry.space.name());
+                append_integer(identity_material, contract.target_entry.offset);
+            }
+            std::ranges::sort(composed_overlay->no_write_call_targets, [](const Address& left, const Address& right) {
+                return std::tuple{left.space.name(), left.offset} < std::tuple{right.space.name(), right.offset};
+            });
+            composed_overlay->no_write_call_targets.erase(
+                std::unique(composed_overlay->no_write_call_targets.begin(),
+                            composed_overlay->no_write_call_targets.end()),
+                composed_overlay->no_write_call_targets.end());
+            if (composed_overlay->no_write_call_targets.size() >
+                global_dfg_query_no_write_call_target_limit) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Composed Global DFG memory overlay exceeds the exact no-write target limit",
+                    "Reduce the base overlay or external effect-contract set before building the semantic model.");
+                span.fail(error, "composed_memory_overlay_target_budget");
+                return std::unexpected(error);
+            }
+            composed_overlay->session_identity =
+                "psm-memory-effect-overlay-sha256-v1-" + recode::core::hypothesis_digest_hex(identity_material);
+            query_memory_overlay = std::move(composed_overlay);
+            span.attribute("class_recovery.query_environment.no_write_memory_target_count",
+                           static_cast<std::int64_t>(query_memory_overlay->no_write_call_targets.size()));
+        }
+
         /// Creates a stable immutable view that all service queries in one staging epoch must share.
         /// @param target_overlay Optional analysis-local CALLIND target rows for the current feedback epoch.
         /// @param memory_overlay Optional semantic memory coordinates derived from this same source snapshot.
@@ -6570,7 +6691,7 @@ public:
             return std::shared_ptr<const GlobalDfgQueryTargetEnvironment>{std::move(environment)};
         };
         auto query_environment = make_query_environment(policy.query.analysis_target_overlay,
-                                                        policy.query.memory_region_overlay);
+                                                        query_memory_overlay);
         /// Applies a pinned source environment while retaining a query's root-function body precondition.
         /// @param query Mutable traversal or value-flow query policy to bind to this build snapshot.
         /// @param graph_version Exact local body revision that owns the query root.
@@ -6854,6 +6975,7 @@ public:
             return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
                    std::tuple{right.target_entry.space.name(), right.target_entry.offset, right.contract_id};
         });
+        model->external_memory_no_write_contracts = canonical_external_memory_no_write_contracts;
         model->target_snapshot_version = inventory.target_snapshot_version;
         model->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
         // Start with a closed-world result; every omitted body, unresolved source, or bounded query clears this flag.
@@ -9861,7 +9983,7 @@ public:
                 "psm-target-view-sha256-v2-" + recode::core::hypothesis_digest_hex(overlay_identity);
         };
         refresh_overlay_identity(*analysis_target_overlay);
-        query_environment = make_query_environment(analysis_target_overlay, policy.query.memory_region_overlay);
+        query_environment = make_query_environment(analysis_target_overlay, query_memory_overlay);
         span.attribute("class_recovery.query_environment.has_analysis_target_overlay", true);
         span.attribute("class_recovery.query_environment.analysis_target_overlay_epoch",
                        static_cast<std::int64_t>(analysis_target_overlay->epoch));
@@ -9963,8 +10085,7 @@ public:
                 rebuild_global_dfg_query_target_reverse_index(*next_overlay);
                 analysis_target_overlay = std::move(next_overlay);
                 refresh_overlay_identity(*analysis_target_overlay);
-                query_environment = make_query_environment(analysis_target_overlay,
-                                                           policy.query.memory_region_overlay);
+                query_environment = make_query_environment(analysis_target_overlay, query_memory_overlay);
                 span.attribute("class_recovery.query_environment.analysis_target_overlay_epoch",
                                static_cast<std::int64_t>(analysis_target_overlay->epoch));
                 if (round + 1U == policy.maximum_static_dispatch_feedback_rounds)
@@ -15280,12 +15401,12 @@ public:
         return result;
     }
 
-    /// Builds a bounded Global DFG memory view from exact process-global and explicit TLS-template fields.
+    /// Builds a bounded Global DFG memory view from exact global/TLS fields and persisted external no-write facts.
     /// @param model Immutable semantic generation that supplies stable abstract-region and field coordinates.
     /// @param global_dfg Current graph service whose exact body revisions will own access references.
     /// @param session_identity Nonempty caller-provided analysis-session identity for cache isolation.
-    /// @return Immutable overlay containing only must-strength process-global or TLS-template ranges. TLS rows name
-    ///         the per-thread template and do not identify one concrete runtime thread instance.
+    /// @return Immutable overlay containing must-strength process-global/TLS ranges and exact memory no-write targets.
+    ///         TLS rows name the per-thread template and do not identify one concrete runtime thread instance.
     /// @errors Returns invalid_argument for malformed model/session inputs, conflict for stale graph snapshots or
     ///         content revisions, and any graph-lease error returned by Global DFG.
     [[nodiscard]] Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>
@@ -15416,7 +15537,24 @@ public:
         }
 
         auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
-        overlay->session_identity = std::string{session_identity};
+        if (model.external_memory_no_write_contracts.empty()) {
+            overlay->session_identity = std::string{session_identity};
+        } else {
+            // Include the immutable model generation so equal caller session labels cannot alias different effect facts.
+            std::string identity_material{"program-semantic-model.exported-memory-effects.v1"};
+            append_component(identity_material, session_identity);
+            append_component(identity_material, model.model_id);
+            overlay->session_identity =
+                "psm-memory-effect-overlay-sha256-v1-" + recode::core::hypothesis_digest_hex(identity_material);
+            for (const auto& contract : model.external_memory_no_write_contracts)
+                overlay->no_write_call_targets.push_back(contract.target_entry);
+            std::ranges::sort(overlay->no_write_call_targets, [](const Address& left, const Address& right) {
+                return std::tuple{left.space.name(), left.offset} < std::tuple{right.space.name(), right.offset};
+            });
+            overlay->no_write_call_targets.erase(
+                std::unique(overlay->no_write_call_targets.begin(), overlay->no_write_call_targets.end()),
+                overlay->no_write_call_targets.end());
+        }
         overlay->source_target_snapshot_version = inventory.target_snapshot_version;
         overlay->epoch = 1U;
         overlay->ranges_by_access = std::move(ranges_by_access);
@@ -15428,6 +15566,8 @@ public:
                        static_cast<std::int64_t>(overlay->ranges_by_access.size()));
         span.attribute("class_recovery.memory_overlay.ambiguous_access_count",
                        static_cast<std::int64_t>(ambiguous_accesses.size()));
+        span.attribute("class_recovery.memory_overlay.no_write_target_count",
+                       static_cast<std::int64_t>(overlay->no_write_call_targets.size()));
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery",
             "Materialized an isolated Global DFG memory-region overlay",
@@ -15438,7 +15578,9 @@ public:
                        telemetry::Field{"binding_count",
                                         static_cast<std::int64_t>(overlay->ranges_by_access.size())},
                        telemetry::Field{"ambiguous_access_count",
-                                        static_cast<std::int64_t>(ambiguous_accesses.size())}});
+                                        static_cast<std::int64_t>(ambiguous_accesses.size())},
+                       telemetry::Field{"no_write_target_count",
+                                        static_cast<std::int64_t>(overlay->no_write_call_targets.size())}});
         span.result("ok");
         return std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>{std::move(overlay)};
     }

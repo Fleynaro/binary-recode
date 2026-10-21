@@ -1664,7 +1664,10 @@ inline void rebuild_global_dfg_query_target_reverse_index(GlobalDfgQueryAnalysis
     }
 }
 
-/// Supplies immutable abstract-region coordinates to Global DFG memory queries without changing installed graphs.
+/// Bounds exact direct-call target addresses that a query overlay can prove memory-write-free.
+inline constexpr std::size_t global_dfg_query_no_write_call_target_limit{65536U};
+
+/// Carries query-scoped region coordinates and memory no-write effects without changing installed graphs.
 /// Coordinates are keyed by function, graph revision, and access identity so a stale local operation can never reuse
 /// the memory meaning from a replaced body. A producer should publish a coordinate only when its region support is
 /// retained; incomplete or non-singleton targets must keep `complete_single_target` false.

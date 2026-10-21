@@ -4155,7 +4155,7 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
 
     const auto encoded = service->encode_snapshot(**may_end_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->external_lifetime_effect_contracts.size(), 1U);

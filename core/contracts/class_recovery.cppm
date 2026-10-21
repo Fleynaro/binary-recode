@@ -1776,6 +1776,20 @@ struct SemanticExternalLifetimeEffectContract final {
                            const SemanticExternalLifetimeEffectContract&) = default;
 };
 
+/// Declares that one exact external code target performs no writes to program memory.
+/// The statement closes only memory-write uncertainty for that direct target. Register clobbers, return values,
+/// exceptions, object lifetimes, indirect calls, and residual targets remain governed by their own contracts.
+struct SemanticExternalMemoryNoWriteContract final {
+    /// Stable provider-owned identity for this versioned effect statement.
+    std::string contract_id;
+    /// Exact code address that identifies the external target in the current machine image.
+    Address target_entry;
+
+    /// Compares the complete provider statement for canonicalization and snapshot validation.
+    friend bool operator==(const SemanticExternalMemoryNoWriteContract&,
+                           const SemanticExternalMemoryNoWriteContract&) = default;
+};
+
 /// Installs one narrowly scoped environment relation across opaque registration and event-dispatch calls.
 /// Registration does not imply that the callback runs synchronously. This contract only relates one selected
 /// registration's callback/context ABI inputs and one selected dispatch's event input to the callback's ABI entries;
@@ -1807,6 +1821,10 @@ struct SemanticExternalCallbackRelationContract final {
 
 /// Bounds trusted external lifetime summaries so malformed clients cannot inflate build or snapshot state.
 inline constexpr std::size_t semantic_external_lifetime_contract_limit{65536U};
+
+/// Bounds trusted external memory no-write facts retained in one model generation.
+inline constexpr std::size_t semantic_external_memory_no_write_contract_limit{
+    global_dfg_query_no_write_call_target_limit};
 
 /// Bounds explicit callback relations before call-input resolution or model publication.
 inline constexpr std::size_t semantic_external_callback_contract_limit{65536U};
@@ -1941,6 +1959,8 @@ struct ProgramSemanticModel final {
     std::string rule_set_version{"program-semantic-model.rules.v28"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
+    /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.
+    std::vector<SemanticExternalMemoryNoWriteContract> external_memory_no_write_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
     std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 };
@@ -2305,6 +2325,8 @@ struct ClassRecoveryBuildPolicy final {
     GlobalDfgQueryPolicy query;
     /// Complete lifetime-effect summaries for exact external code addresses; other external effects remain unknown.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
+    /// Exact external code targets proven to perform no memory writes; other effects remain unknown.
+    std::vector<SemanticExternalMemoryNoWriteContract> external_memory_no_write_contracts;
     /// Explicit, per-registration relations for callbacks invoked later by opaque external dispatchers.
     std::vector<SemanticExternalCallbackRelationContract> external_callback_relation_contracts;
     /// True to return a partial model with explicit frontiers when a work budget is reached.
@@ -2701,13 +2723,13 @@ public:
         const ProgramSemanticModel& model, std::uint32_t left_field_index,
         std::uint32_t right_field_index) const = 0;
 
-    /// Materializes a session-local Global DFG overlay from exact process-global and explicit TLS-template fields.
+    /// Materializes a session-local Global DFG overlay from exact process-global/TLS fields and trusted no-write facts.
     /// @param model Immutable semantic generation supplying stable region identities and field coordinates.
     /// @param global_dfg Current graph service whose matching body revisions will own the returned access handles.
     /// @param session_identity Nonempty analysis-session identifier used to isolate query caches and telemetry.
-    /// @return Immutable overlay bound to the model's target snapshot; ambiguous, dynamic, stack-frame, or open
-    ///         addresses are omitted so Global DFG keeps their ordinary conservative behavior. TLS coordinates name
-    ///         a per-thread template, not one concrete thread's runtime instance.
+    /// @return Immutable overlay bound to the model's target snapshot. Ambiguous, dynamic, stack-frame, or open field
+    ///         addresses are omitted; exact external memory no-write contracts are included as direct-call facts.
+    ///         TLS coordinates name a per-thread template, not one concrete thread's runtime instance.
     /// @errors Returns invalid_argument for a stale/malformed model or empty session identity, conflict when the
     ///         model and graph service revisions differ, and propagates graph-lease acquisition failures.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>

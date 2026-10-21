@@ -241,7 +241,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
     EXPECT_NE(encoded->find("\"pending_use_observation_relation_index\":null"), std::string::npos);
     EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
@@ -255,7 +255,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     // Schema v42 persisted pointer cursors but had neither the explicit memory epoch nor relation-use cursor.
     auto schema_v42_snapshot = *encoded;
-    const auto current_schema_marker = std::string{"\"schema\":44"};
+    const auto current_schema_marker = std::string{"\"schema\":45"};
     const auto current_schema_position = schema_v42_snapshot.find(current_schema_marker);
     ASSERT_NE(current_schema_position, std::string::npos);
     schema_v42_snapshot.replace(current_schema_position, current_schema_marker.size(), "\"schema\":42");
@@ -273,10 +273,10 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
               semantic_memory_state_epoch_identity((*migrated_schema_v42)->model_id));
     // Schema v43 already bound memory facts to the model generation but had no relation-use continuation cursor.
     auto schema_v43_snapshot = *encoded;
-    const auto schema_v44_marker = std::string{"\"schema\":44"};
-    const auto schema_v44_position = schema_v43_snapshot.find(schema_v44_marker);
-    ASSERT_NE(schema_v44_position, std::string::npos);
-    schema_v43_snapshot.replace(schema_v44_position, schema_v44_marker.size(), "\"schema\":43");
+    const auto schema_v45_marker = std::string{"\"schema\":45"};
+    const auto schema_v45_position = schema_v43_snapshot.find(schema_v45_marker);
+    ASSERT_NE(schema_v45_position, std::string::npos);
+    schema_v43_snapshot.replace(schema_v45_position, schema_v45_marker.size(), "\"schema\":43");
     ASSERT_TRUE(erase_snapshot_scalar_property(schema_v43_snapshot, "pending_use_observation_relation_index"));
     ASSERT_TRUE(erase_snapshot_scalar_property(
         schema_v43_snapshot, "pending_use_observation_drain_restores_completeness"));
@@ -292,7 +292,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         tampered_epoch_property_position, epoch_property.size(),
         "\"memory_state_epoch_identity\":\"psm-memory-state-epoch.v1/stale\",");
     EXPECT_FALSE(semantic_service->decode_snapshot(tampered_epoch_snapshot))
-        << "A v44 snapshot must reject an epoch label detached from its content-addressed model ID.";
+        << "A v45 snapshot must reject an epoch label detached from its content-addressed model ID.";
 
     // The epoch is derived metadata, so a tampered label must fail its explicit contract even while handles remain valid.
     auto stale_memory_epoch = **decoded;
@@ -407,7 +407,7 @@ TEST(ProgramSemanticModelDependencyResume, RelationUseCursorSurvivesSnapshotAndD
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->pending_use_observation_relation_index,

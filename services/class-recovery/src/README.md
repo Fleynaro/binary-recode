@@ -39,6 +39,11 @@ semantic model.
   Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; proven
   no-write calls also retain the exact caller-side CFG context before their memory-preservation shortcut. Unsupported
   address expressions remain incomplete rather than being treated as object identity.
+  `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` supplies versioned, exact-address provider facts for
+  absent direct callees. The build composes them into its private Global DFG query environment, stores them in the
+  immutable model identity and schema-v45 snapshot, and `create_memory_region_overlay` exports them to later queries.
+  The claim affects only memory writes: installed bodies override it, and register, return, exception, lifetime,
+  indirect-call, and residual-target effects remain independent and conservative.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
   INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed
   in that lane. Computed arithmetic remains a dependency boundary and never becomes an exact copy. Structured

@@ -800,7 +800,7 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
 
     const auto encoded = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":44"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_LT(model.fields[*self_first].owner_group, (*decoded)->object_groups.size());

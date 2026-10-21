@@ -6818,7 +6818,8 @@ private:
             return Error::make(DiagnosticCode::invalid_argument,
                                "Analysis memory overlay has no session identity or positive epoch",
                                "Create an immutable memory overlay with a stable session identity and nonzero epoch.");
-        if (memory_overlay && (memory_overlay->no_write_call_targets.size() > 65536U ||
+        if (memory_overlay && (memory_overlay->no_write_call_targets.size() >
+                                   global_dfg_query_no_write_call_target_limit ||
             std::ranges::any_of(memory_overlay->no_write_call_targets, [](const Address& target) {
                 return target.space.name().empty();
             })))
