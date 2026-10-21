@@ -1030,6 +1030,147 @@ TEST(GlobalDfgServiceBodyResidency, PreservedValueFlowReloadsColdBodiesOutsideSe
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies a tail-call input can expand through a cold incoming caller without holding the service snapshot lock.
+/// A blocked caller-body reload must allow unrelated publication to finish, then reject the stale query epoch.
+TEST(GlobalDfgServiceBodyResidency, TailInputCallerReloadRunsOutsideServiceLock) {
+    telemetry::SpanCaptureScope spans;
+    const auto sequence = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-tail-input-reload-" + sequence);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto blocking_store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = blocking_store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t transit_entry = 0x81fd0U;
+    constexpr std::uint64_t caller_entry = 0x81fe0U;
+    constexpr std::uint64_t external_tail_target = 0x81ff0U;
+    /// Builds the established frame contract needed to map an entry stack slot through a normal or tail transfer.
+    /// @param profile_id Stable fixture label that distinguishes the two independent function frame profiles.
+    /// @return Established RSP-based profile with an eight-byte normal-call return-address width.
+    const auto make_stack_profile = [](std::string profile_id) {
+        GlobalDfgMachineEffectProfile profile;
+        profile.id = std::move(profile_id);
+        profile.return_address_size = 8U;
+        profile.stack_pointer = storage("register", 0x20U, 8U);
+        profile.convention_is_established = true;
+        return profile;
+    };
+
+    const std::string transit_name{"tail_input_transit"};
+    const auto tail_flow = branch_flow("ram", external_tail_target);
+    auto transit_input = function_input(
+        transit_name, "ram", transit_entry,
+        {one_operation_instruction(transit_name, "ram", transit_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", external_tail_target)}),
+                                   tail_flow)},
+        make_stack_profile("tail-input-transit-frame"));
+    std::shared_ptr<const GlobalDfgLocalGraph> transit_graph;
+    {
+        const auto built = service.build_function(transit_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        transit_graph = *built; // This explicit client pin keeps only the query's root frame resident.
+    }
+    ASSERT_EQ(transit_graph->call_boundaries.size(), 1U);
+    ASSERT_EQ(transit_graph->call_boundaries.front().kind, GlobalDfgCallKind::tail);
+    const auto tail_site = transit_graph->call_boundaries.front().id;
+
+    const std::string caller_name{"tail_input_outer_caller"};
+    const FlowInfo caller_to_transit{FlowKind::call, Address{AddressSpaceId{"ram"}, transit_entry},
+                                     std::nullopt, true, false};
+    auto caller_input = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", transit_entry, 8U)}),
+                                   caller_to_transit),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())},
+        make_stack_profile("tail-input-caller-frame"));
+    std::string caller_site;
+    {
+        const auto built = service.build_function(caller_input);
+        ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+        const auto direct_call = std::ranges::find(
+            (*built)->call_boundaries, transit_entry, &GlobalDfgCallBoundary::direct_target);
+        ASSERT_NE(direct_call, (*built)->call_boundaries.end());
+        caller_site = direct_call->id;
+    }
+    ASSERT_EQ(blocking_store->read_attempt_count(), 0U);
+
+    const GlobalDfgLocation requested_stack_input{storage("stack", 0x28U), false, {}};
+    const auto resolved = service.resolve_call_input(tail_site, requested_stack_input);
+    ASSERT_TRUE(resolved) << (resolved ? std::string{} : resolved.error().message);
+    ASSERT_FALSE(resolved->has_unresolved_remainder) << resolved->incomplete_reason;
+    ASSERT_EQ(resolved->alternatives.size(), 1U);
+    EXPECT_EQ(resolved->alternatives.front().value.kind, GlobalDfgValueKind::local_entry);
+    ASSERT_TRUE(resolved->alternatives.front().value.function);
+    EXPECT_EQ(*resolved->alternatives.front().value.function, caller_input.function.key);
+    EXPECT_EQ(resolved->alternatives.front().value.storage, storage("stack", 0x20U));
+    EXPECT_GT(blocking_store->read_attempt_count(), 0U)
+        << "Tail-input expansion must load the caller body to resolve the transit entry value.";
+
+    const auto unrelated_input = function_input(
+        "tail_input_unrelated_publication", "ram", 0x82000U,
+        {one_operation_instruction("tail_input_unrelated_publication", "ram", 0x82000U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x48U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    blocking_store->block_next_read();
+    const auto propagated_context = telemetry::capture_context();
+    auto blocked_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_input(tail_site, requested_stack_input);
+    });
+    const bool read_reached_barrier = blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!read_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(blocked_query.get());
+        FAIL() << "A cold incoming caller body did not reach the tail-input storage barrier.";
+        return;
+    }
+    std::promise<void> publication_started;
+    auto publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        publication_started.set_value();
+        return service.build_function(unrelated_input);
+    });
+    publication_started.get_future().wait();
+    const bool publication_finished_before_reload_release =
+        publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_query = blocked_query.get();
+    const auto published = publisher.get();
+    ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+    EXPECT_TRUE(publication_finished_before_reload_release)
+        << "A cold tail-input caller reload must not hold the graph-state lock needed by publication.";
+    ASSERT_FALSE(stale_query);
+    EXPECT_EQ(stale_query.error().code, DiagnosticCode::conflict)
+        << "A query cannot combine tail-call and caller facts after publication advances its target epoch.";
+
+    const auto captured_spans = spans.spans();
+    const auto reload_spans = std::ranges::count_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.graph_body_reload";
+    });
+    EXPECT_GE(reload_spans, 2U);
+    EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.graph_body_reload")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            const auto* released = std::get_if<bool>(&field.value);
+            return field.key == "recode.global_dfg.graph_body.service_lock_released" && released && *released;
+        });
+    })) << "Every cold graph reload used by this resolver must report that the service lock was released.";
+    EXPECT_NE(caller_site, tail_site);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies structural SCC indexing uses published metadata instead of reloading every cold graph body.
 /// A local input query needs only the root body; the unrelated mutual-recursion cycle still contributes two call edges
 /// to the structural index, proving that avoiding body reads does not silently omit other installed functions.

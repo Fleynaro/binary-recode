@@ -4853,7 +4853,7 @@ public:
             return std::unexpected(*error);
         }
         std::set<std::string> active_calls;
-        auto result = resolve_call_input_locked(call, callee_location, policy, active_calls, 0U);
+        auto result = resolve_call_input_locked(call, callee_location, policy, active_calls, 0U, &lock);
         if (!result) {
             span.fail(result.error(), "resolve_call_input");
             return std::unexpected(result.error());
@@ -8697,6 +8697,60 @@ private:
         return LocatedCall{graph->second, &graph->second->call_boundaries[index->second]};
     }
 
+    /// Locates a caller boundary while allowing tail-input expansion to reload its cold owner outside the service lock.
+    /// @param site Stable call-boundary identity from the reverse caller index.
+    /// @param policy Query overlay whose source snapshot must remain valid across a cold reload.
+    /// @param query_lock Held service snapshot lock; null preserves legacy nested resolver behavior.
+    /// @return Exact owner and call boundary, or a typed missing, stale, or body-store diagnostic.
+    [[nodiscard]] Result<LocatedCall> locate_tail_input_caller_locked(
+        std::string_view site, const GlobalDfgQueryPolicy& policy,
+        std::shared_lock<std::shared_mutex>* query_lock) const {
+        const std::string stable_site{site};
+        if (query_lock == nullptr) {
+            const auto call = locate_call_locked(stable_site);
+            if (!call.graph || !call.boundary)
+                return std::unexpected(missing_call_error());
+            return call;
+        }
+
+        const auto fact = call_site_facts_.find(stable_site);
+        if (fact == call_site_facts_.end())
+            return std::unexpected(missing_call_error());
+        const std::string owner_key = function_key(fact->second.owner_function);
+        const auto owner_revision = fact->second.graph_version;
+        auto resident = functions_.try_acquire_resident_by_key(owner_key, owner_revision);
+        if (!resident)
+            return std::unexpected(resident.error());
+        if (*resident)
+            return locate_call_locked(stable_site, std::move(**resident));
+
+        if (const auto error = query_overlay_validation_error_locked(policy))
+            return std::unexpected(*error);
+        const auto pinned_target_snapshot = target_snapshot_version_;
+        query_lock->unlock();
+        const auto reloaded = functions_.acquire_by_key(owner_key, owner_revision);
+        query_lock->lock();
+
+        // The reverse caller row and query's already-consumed target facts belong to one epoch; discard the reload
+        // when publication replaced either view while storage I/O was in progress.
+        if (target_snapshot_version_ != pinned_target_snapshot)
+            return std::unexpected(Error::make(
+                DiagnosticCode::conflict, "Tail-input caller snapshot changed while its graph body was reloading",
+                "Retry call-input resolution after Global DFG publication or target updates complete."));
+        if (const auto error = query_overlay_validation_error_locked(policy))
+            return std::unexpected(*error);
+        if (!reloaded)
+            return std::unexpected(reloaded.error());
+        const auto current_fact = call_site_facts_.find(stable_site);
+        if (current_fact == call_site_facts_.end() ||
+            current_fact->second.graph_version != owner_revision ||
+            function_key(current_fact->second.owner_function) != owner_key)
+            return std::unexpected(stale_revision_error(
+                "graph", owner_revision,
+                current_fact == call_site_facts_.end() ? 0U : current_fact->second.graph_version));
+        return locate_call_locked(stable_site, std::move(*reloaded));
+    }
+
     /// Indexes one absolute memory access so traversal can find overlapping locations without rescanning every graph.
     struct GlobalMemoryAccessIndexEntry final {
         /// Inclusive first byte of the constant-address memory interval.
@@ -10914,7 +10968,8 @@ private:
     /// @return Caller-state alternatives with the call-site provenance attached.
     [[nodiscard]] Result<GlobalDfgResolutionResult> resolve_call_input_locked(
         const LocatedCall& call, GlobalDfgLocation callee_location, const GlobalDfgQueryPolicy& policy,
-        std::set<std::string>& active_calls, std::size_t call_depth) const {
+        std::set<std::string>& active_calls, std::size_t call_depth,
+        std::shared_lock<std::shared_mutex>* query_lock = nullptr) const {
         if (!call.boundary || !call.graph)
             return std::unexpected(missing_call_error());
         const auto [candidate_keys, residual_target, target_revision] =
@@ -11129,8 +11184,10 @@ private:
         result->visited_states += prior_stack_states;
         if (call.boundary->kind == GlobalDfgCallKind::tail &&
             callee_location.storage.space.name() == "stack") {
-            const auto callers = incoming_calls_.find(function_key(call.graph->function));
-            if (callers != incoming_calls_.end()) {
+            const std::string tail_caller_key = function_key(call.graph->function);
+            const auto indexed_callers = incoming_calls_.find(tail_caller_key);
+            const auto caller_count = indexed_callers == incoming_calls_.end() ? 0U : indexed_callers->second.size();
+            if (caller_count != 0U) {
                 auto expanded = *result;
                 expanded.alternatives.clear();
                 for (const auto& alternative : result->alternatives) {
@@ -11141,10 +11198,31 @@ private:
                         continue;
                     }
                     bool found_caller = false;
-                    for (const auto& caller_site : callers->second) {
-                        const auto caller = locate_call_locked(caller_site);
-                        if (!caller.boundary || !caller.graph)
+                    for (std::size_t caller_index = 0U; caller_index < caller_count; ++caller_index) {
+                        // Copy each site before a possible lock handoff; publication may replace the reverse-index
+                        // vector while the body store is blocked, even though the caller's graph handle stays pinned.
+                        const auto current_callers = incoming_calls_.find(tail_caller_key);
+                        if (current_callers == incoming_calls_.end() ||
+                            caller_index >= current_callers->second.size())
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::conflict,
+                                "Tail-input caller index changed while resolving a cold caller body",
+                                "Retry call-input resolution after Global DFG publication completes."));
+                        const std::string caller_site = current_callers->second[caller_index];
+                        const auto caller_result = locate_tail_input_caller_locked(caller_site, policy, query_lock);
+                        if (!caller_result) {
+                            if (caller_result.error().code == DiagnosticCode::conflict)
+                                return std::unexpected(caller_result.error());
+                            found_caller = true;
+                            expanded.has_unresolved_remainder = true;
+                            if (expanded.incomplete_reason.empty())
+                                expanded.incomplete_reason = "tail_input_caller_graph_unavailable";
+                            append_alternative(expanded, unknown_alternative(
+                                call.graph->function, callee_location.storage,
+                                "tail input caller boundary could not be loaded from its immutable body record"));
                             continue;
+                        }
+                        const auto caller = *caller_result;
                         const auto [caller_targets, caller_residual, caller_target_version] =
                             target_keys_locked(caller_site, *caller.boundary, &policy);
                         static_cast<void>(caller_target_version);
@@ -11167,7 +11245,7 @@ private:
                         caller_calls.insert(caller_site);
                         auto caller_input = resolve_call_input_locked(
                             caller, GlobalDfgLocation{mapped.storage, false, {}}, policy, caller_calls,
-                            call_depth + 1U);
+                            call_depth + 1U, query_lock);
                         if (!caller_input) {
                             expanded.has_unresolved_remainder = true;
                             if (expanded.incomplete_reason.empty())

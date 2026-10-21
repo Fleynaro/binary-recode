@@ -55,8 +55,10 @@ preserved-register flow read compact ABI range facts from body-free function met
 cold target merely to classify argument, return, or preserved register ranges. Transparent value-flow now shares the
 slice's lock-releasing body acquisition path for its root, cross-function values, operation witnesses, and call owners;
 a publication during reload discards that result with `stale_target_snapshot`. Nested memory-resolution helpers called
-by value-flow, tail-input caller expansion, and recursive SCC proof-member walks still have paths that can acquire graph
-bodies while the service state lock is held; those paths remain P2 follow-up work.
+by value-flow and recursive SCC proof-member walks still have paths that can acquire graph bodies while the service
+state lock is held. Public tail-stack `resolve_call_input` also reloads cold incoming caller bodies outside the lock and
+returns a conflict if publication changes the target epoch; nested tail-input resolution entered from other locked
+resolver paths still needs the same handoff. These paths remain P2 follow-up work.
 
 Queries that must share one source generation can bind a `GlobalDfgQueryTargetEnvironment` through
 `GlobalDfgQueryPolicy::bind_target_environment`. The inventory supplies its process-local service identity together

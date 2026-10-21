@@ -58,9 +58,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   absolute-memory roots use the global access index directly without a placeholder function body. Input-summary roots
   reuse the pinned body, and transit-summary callees use the same lock handoff. Transparent value-flow uses the same
   lock release and epoch revalidation for root, cross-function value, operation-witness, and call-owner bodies; it
-  drops partial transitions if a publication changes the target snapshot during reload. Some nested memory-resolution
-  helpers, tail-input caller expansion, and recursive SCC proof-member walks still have cold-acquisition paths under
-  the graph-state lock and remain follow-up work. Its
+  drops partial transitions if a publication changes the target snapshot during reload. Public tail-stack call-input
+  expansion also reloads cold incoming callers outside the lock and rejects a changed target epoch; nested tail-input
+  calls initiated by other locked resolvers still need that handoff. Nested memory-resolution helpers and recursive
+  SCC proof-member walks still have cold-acquisition paths under the graph-state lock and remain follow-up work. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the
