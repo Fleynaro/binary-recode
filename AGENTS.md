@@ -6,6 +6,15 @@
 - The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
 - Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
+## Performance and Resource Budgets
+
+- Backend optimization must balance execution speed with RAM consumption. Do not trade an unbounded or unmeasured amount of RAM for speed by loading whole datasets, indexes, or intermediate results into memory.
+- Evaluate scalability against a large-binary planning baseline of approximately 200,000 functions, 10 million instructions, and 500,000 references, as well as any other relevant project data. These figures are practical scale checks, not hard limits; estimate how data volume, peak memory, and runtime grow, and extrapolate the design to this scale before choosing an approach.
+- Keep persistent and queryable analysis data in the SQLite projection. Design SQL for the actual access patterns: select only required columns and rows, avoid repeated per-item queries and unnecessary full scans, and add or adjust indexes that support measured query and ordering patterns without creating excessive write or disk overhead. Inspect query plans or benchmark representative workloads when query efficiency is uncertain.
+- RAM use for bounded working sets and caches is allowed when it improves performance, including chunked instruction data. For every such cache or retained working set, define and document a concrete size or memory budget, its growth behavior, and an eviction or release policy so unused data does not accumulate. Consider peak concurrent work as well as the size of a single cached item.
+- Disk space may be exchanged for speed or lower RAM use, for example through SQLite projection data or bounded on-disk intermediates, but keep the resulting storage growth reasonable and account for cleanup and lifecycle behavior.
+- Before adopting an optimization, state the expected speed benefit and its RAM and disk costs at the large-binary baseline. Prefer measured results or defensible estimates over assumptions, and include focused validation for both performance and resource bounds when the change affects them.
+
 ## Task Execution Reports
 
 - Every agent must create and maintain an English Markdown execution report for every non-trivial task, including investigation-only, implementation, debugging, review, and documentation tasks.
