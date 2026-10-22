@@ -1561,8 +1561,7 @@ private:
                                                         : static_cast<debugger_contracts::VmStepAction>(255U);
                     if (std::to_underlying(policy) > std::to_underlying(debugger_contracts::VmStepAction::out))
                         throw RpcError{-32602, "Live step action must be 'into', 'over', or 'out'"};
-                    // VM stepping remains asynchronous because the emulator advances through its worker scheduler.
-                    return vm->step_at_granularity(boundary, policy, context).get();
+                    return vm->step_at_granularity(boundary, policy, context);
                 }
                 if (action == "into" && source_level)
                     return record->live->step_source_line(true, context);

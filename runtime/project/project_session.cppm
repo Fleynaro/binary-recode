@@ -1346,8 +1346,8 @@ public:
             return decode_entry(entry, correlation, upper_bound);
         };
         auto loaded = project_loading::PrimaryBinaryLoader::load(
-            config_, state_, next_operation_, loader_, workers_, image_, decoder_, decompiler_, architecture_,
-            projection_, span, object_store_, commit_callback, decode_entry_callback);
+            config_, state_, next_operation_, loader_, image_, decoder_, decompiler_, architecture_, projection_, span,
+            object_store_, commit_callback, decode_entry_callback);
         // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
         if (loaded)
             decoder_read_handle_.store(decoder_, std::memory_order_release);

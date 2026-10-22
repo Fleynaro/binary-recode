@@ -273,63 +273,72 @@ public:
     /// Rejects native launch requests because VM sessions require prepared snapshot state.
     /// @param request Unsupported native process launch request.
     /// @param context Operation cancellation and lifecycle state.
-    [[nodiscard]] contracts::Task<core::Result<debugger::Process>>
-    launch(debugger::LaunchRequest request, contracts::OperationContext context) override {
+    /// @return An unsupported diagnostic because VM sessions are created from prepared snapshots.
+    [[nodiscard]] core::Result<debugger::Process> launch(debugger::LaunchRequest request,
+                                                        contracts::OperationContext context) override {
         static_cast<void>(request);
-        return ready_task<debugger::Process>(std::unexpected(unsupported("P-Code sessions are initialized from snapshots")), context);
+        static_cast<void>(context);
+        return std::unexpected(unsupported("P-Code sessions are initialized from snapshots"));
     }
     /// Rejects attachment to operating-system processes.
     /// @param request Unsupported native process identity.
     /// @param context Operation cancellation and lifecycle state.
-    [[nodiscard]] contracts::Task<core::Result<debugger::Process>>
-    attach(debugger::AttachRequest request, contracts::OperationContext context) override {
+    /// @return An unsupported diagnostic because VM sessions do not attach to native processes.
+    [[nodiscard]] core::Result<debugger::Process> attach(debugger::AttachRequest request,
+                                                        contracts::OperationContext context) override {
         static_cast<void>(request);
-        return ready_task<debugger::Process>(std::unexpected(unsupported("P-Code sessions do not attach to native processes")), context);
+        static_cast<void>(context);
+        return std::unexpected(unsupported("P-Code sessions do not attach to native processes"));
     }
     /// Continues VM execution until a natural stop, breakpoint, cancellation, or budget boundary.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    continue_execution(contracts::OperationContext context) override {
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> continue_execution(contracts::OperationContext context) override {
         if (context.cancellation.stop_requested())
-            return ready_task<debugger::StopReason>(std::unexpected(cancelled("P-Code execution was cancelled")), context);
+            return std::unexpected(cancelled("P-Code execution was cancelled"));
         auto result = vm_->continue_execution(context);
-        if (!result) return ready_task<debugger::StopReason>(std::unexpected(result.error()), context);
-        return ready_task<debugger::StopReason>(publish_stop(*result), context);
+        if (!result)
+            return std::unexpected(result.error());
+        return publish_stop(*result);
     }
     /// Requests a pause at the next VM operation boundary.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    pause(contracts::OperationContext context) override {
+    /// @return Pause stop details, or a VM pause error.
+    [[nodiscard]] core::Result<debugger::StopReason> pause(contracts::OperationContext context) override {
+        if (context.cancellation.stop_requested())
+            return std::unexpected(cancelled("P-Code pause was cancelled"));
         auto result = vm_->pause();
-        if (!result) return ready_task<debugger::StopReason>(std::unexpected(result.error()), context);
+        if (!result)
+            return std::unexpected(result.error());
         debugger::StopReason reason{debugger::StopReasonKind::pause};
         reason.description = "P-Code execution pause requested";
-        return ready_task<debugger::StopReason>(std::move(reason), context);
+        return reason;
     }
     /// Steps one generic operation through DAP's legacy step-into entry point.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    step_into(contracts::OperationContext context) override {
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_into(contracts::OperationContext context) override {
         return step_vm(contracts::VmStepGranularity::operation, contracts::VmStepAction::into, std::move(context));
     }
     /// Steps one original instruction through DAP's legacy step-over entry point.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    step_over(contracts::OperationContext context) override {
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_over(contracts::OperationContext context) override {
         return step_vm(contracts::VmStepGranularity::instruction, contracts::VmStepAction::over, std::move(context));
     }
     /// Steps one source line and applies the requested call policy.
     /// @param step_into Whether a call on the line should be entered.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    step_source_line(bool step_into, contracts::OperationContext context) override {
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_source_line(
+        bool step_into, contracts::OperationContext context) override {
         return step_vm(contracts::VmStepGranularity::source_line,
             step_into ? contracts::VmStepAction::into : contracts::VmStepAction::over, std::move(context));
     }
     /// Runs until the active VM call frame returns.
     /// @param context Operation identity and cancellation signal.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>>
-    step_out(contracts::OperationContext context) override {
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_out(contracts::OperationContext context) override {
         return step_vm(contracts::VmStepGranularity::instruction, contracts::VmStepAction::out, std::move(context));
     }
     /// Rejects PDB local inspection for the emulated process.
@@ -459,11 +468,12 @@ public:
     [[nodiscard]] core::Result<contracts::VmExecutionPosition> execution_position() const override {
         return vm_->position();
     }
-    /// Steps at a generic operation, instruction, or source-line boundary.
+    /// Steps at a generic operation, instruction, or source-line boundary before returning to the caller.
     /// @param granularity Requested engine-neutral stop boundary.
     /// @param action Whether to enter, skip, or exit guest calls.
     /// @param context Cancellation and operation identity.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>> step_at_granularity(
+    /// @return The portable stop reason or a structured execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_at_granularity(
         contracts::VmStepGranularity granularity, contracts::VmStepAction action,
         contracts::OperationContext context) override {
         return step_vm(granularity, action, std::move(context));
@@ -471,28 +481,17 @@ public:
     /// Rejects loading a host runtime library into a virtual process.
     /// @param request Native library to load into a host process.
     /// @param context Operation identity and cancellation state.
-    [[nodiscard]] contracts::Task<core::Result<core::RuntimeLibraryLoadOutcome>>
-    load_runtime_library(core::RuntimeLibraryLoadRequest request, contracts::OperationContext context) override {
+    /// @return A portable unsupported result because a P-Code process cannot load a host library.
+    [[nodiscard]] core::Result<core::RuntimeLibraryLoadOutcome> load_runtime_library(
+        core::RuntimeLibraryLoadRequest request, contracts::OperationContext context) override {
         static_cast<void>(request);
-        core::RuntimeLibraryLoadOutcome outcome{std::unexpected(core::RuntimeLibraryLoadFailure{
+        static_cast<void>(context);
+        return core::RuntimeLibraryLoadOutcome{std::unexpected(core::RuntimeLibraryLoadFailure{
             core::RuntimeLibraryLoadErrorCode::unsupported, "P-Code sessions cannot load native libraries",
             "Use a native debugger session to load a runtime library."})};
-        return ready_task<core::RuntimeLibraryLoadOutcome>(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)}, context);
     }
 
 private:
-    /// Creates a completed task for this adapter's synchronous execution boundary.
-    /// @param result Value or structured error to make available to task consumers.
-    /// @param context Caller operation state whose terminal status must be updated.
-    template <class T> [[nodiscard]] static contracts::Task<core::Result<T>>
-    ready_task(core::Result<T> result, contracts::OperationContext& context) {
-        auto control = context.operation ? context.operation : std::make_shared<contracts::OperationControl>();
-        std::promise<core::Result<T>> promise;
-        promise.set_value(std::move(result));
-        control->set_status(control->cancellation().stop_requested() ? contracts::OperationStatus::cancelled
-                                                                     : contracts::OperationStatus::completed);
-        return contracts::Task<core::Result<T>>{promise.get_future().share(), std::move(control)};
-    }
     /// Produces a resource-unavailable diagnostic for missing VM state.
     /// @param message Concise user-facing explanation of the unavailable value.
     [[nodiscard]] static core::Error unavailable(std::string message) {
@@ -574,18 +573,20 @@ private:
                                                               : contracts::VmWatchpointAccess::read_write;
         return contracts::VmWatchpoint{item.location, static_cast<std::size_t>(item.size), access};
     }
-    /// Executes one VM step, publishes warnings and a portable stop event, then returns a ready task.
+    /// Executes one VM step and publishes warnings and a portable stop event before returning.
     /// @param granularity Generic boundary at which to stop.
     /// @param action Guest-call policy for this step.
     /// @param context Cancellation and operation identity.
-    [[nodiscard]] contracts::Task<core::Result<debugger::StopReason>> step_vm(
+    /// @return Portable stop details, or a cancellation/execution error.
+    [[nodiscard]] core::Result<debugger::StopReason> step_vm(
         contracts::VmStepGranularity granularity, contracts::VmStepAction action,
         contracts::OperationContext context) {
         if (context.cancellation.stop_requested())
-            return ready_task<debugger::StopReason>(std::unexpected(cancelled("P-Code stepping was cancelled")), context);
+            return std::unexpected(cancelled("P-Code stepping was cancelled"));
         auto result = vm_->step(granularity, action, context);
-        if (!result) return ready_task<debugger::StopReason>(std::unexpected(result.error()), context);
-        return ready_task<debugger::StopReason>(publish_stop(*result), context);
+        if (!result)
+            return std::unexpected(result.error());
+        return publish_stop(*result);
     }
     /// Translates a VM outcome and delivers observations after the engine call has returned.
     /// @param result Stop kind, cursor, and description returned by the VM.

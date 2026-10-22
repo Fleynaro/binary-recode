@@ -475,8 +475,8 @@ public:
     /// @param granularity Operation, original-instruction, or source-line stop boundary.
     /// @param action Whether the step enters, skips, or exits a guest call.
     /// @param context Operation identity and cancellation state for this request.
-    /// @return A portable debugger stop reason after the requested boundary is reached.
-    [[nodiscard]] virtual Task<Result<recode::core::debugger::StopReason>> step_at_granularity(
+    /// @return A portable debugger stop reason after the requested boundary is reached, or a structured execution error.
+    [[nodiscard]] virtual Result<recode::core::debugger::StopReason> step_at_granularity(
         VmStepGranularity granularity, VmStepAction action, OperationContext context) = 0;
 };
 

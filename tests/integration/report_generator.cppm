@@ -649,9 +649,14 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     if (!std::filesystem::exists(sla))
         return std::unexpected("Missing integration SLA fixture: " + sla.string());
     std::error_code error;
-    std::filesystem::remove_all(report_path.parent_path(), error);
+    // Other CTest targets write their own artifacts beneath the same build/test-reports parent, so only remove this
+    // pipeline's project and Markdown outputs instead of deleting the shared directory while those tests run.
+    std::filesystem::remove_all(directory, error);
     if (error)
-        return std::unexpected("Unable to reset integration report directory: " + error.message());
+        return std::unexpected("Unable to reset integration project directory: " + error.message());
+    std::filesystem::remove(report_path, error);
+    if (error)
+        return std::unexpected("Unable to reset integration report file: " + error.message());
 
     project::ProjectConfig config;
     config.id = core::ProjectId{"architecture-integration"};

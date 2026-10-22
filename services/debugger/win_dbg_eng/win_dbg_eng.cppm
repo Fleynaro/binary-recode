@@ -2598,6 +2598,14 @@ private:
         const HRESULT result = control_.get()->SetExecutionStatus(status);
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugControl::SetExecutionStatus", result));
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            // Publish a new wait generation before exposing `running`, so a racing pause can target this wait even
+            // when its first SetInterrupt arrives just before WaitForEvent begins.
+            active_execution_wait_id_ = ++next_execution_wait_id_;
+            if (active_execution_wait_id_ == 0U)
+                active_execution_wait_id_ = ++next_execution_wait_id_;
+        }
         state_.store(model::SessionState::running, std::memory_order_release);
         waiting_for_event_ = true;
         return {};
@@ -2728,16 +2736,18 @@ private:
         return {};
     }
 
-    /// Sets the interrupt-worker request bit and wakes its condition variable; it performs no DbgEng call itself.
+    /// Records the currently active wait generation and wakes its helper; it performs no DbgEng call itself.
     void request_interrupt() noexcept {
         {
             std::scoped_lock lock(interrupt_mutex_);
             interrupt_requested_ = true;
+            interrupt_requested_wait_id_ = active_execution_wait_id_;
         }
         interrupt_condition_.notify_one();
     }
 
-    /// Waits for pause, timeout, or shutdown and invokes only `SetInterrupt`, the DbgEng call permitted off-thread.
+    /// Waits for pause, timeout, or shutdown and retries `SetInterrupt` only while the targeted wait generation is
+    /// active. This closes the race where a one-shot interrupt arrives just before DbgEng enters `WaitForEvent`.
     /// @param stop Stop token used to end the helper after the engine thread has joined.
     void interrupt_loop(std::stop_token stop) noexcept {
         std::unique_lock lock(interrupt_mutex_);
@@ -2768,21 +2778,47 @@ private:
                 });
             if (stop.stop_requested())
                 break;
-            // Keep the interrupt worker alive while the engine thread is
-            // shutting down. The first SetInterrupt can race with the
-            // engine entering WaitForEvent, so repeated calls are required
-            // until the engine has left that call and joined successfully.
             const bool should_interrupt =
                 interrupt_requested_ || timed_out || stopping_.load(std::memory_order_acquire);
+            // Timeout and shutdown apply to the current wait. Ordinary queued interrupts keep the generation captured
+            // by request_interrupt(), so a late request cannot spill into the next execution operation.
+            const auto wait_id = timed_out || stopping_.load(std::memory_order_acquire)
+                                     ? active_execution_wait_id_
+                                     : interrupt_requested_ ? interrupt_requested_wait_id_ : active_execution_wait_id_;
             interrupt_requested_ = false;
+            interrupt_requested_wait_id_ = 0U;
             if (!should_interrupt)
                 continue;
-            lock.unlock();
-            if (control_) {
-                const HRESULT result = control_.get()->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
-                static_cast<void>(result);
+
+            // DbgEng may accept an interrupt just before entering WaitForEvent and then block in that call anyway.
+            // Repeat at a short cadence while the same engine-thread wait remains active; the generation check avoids
+            // interrupting a later request after the original stop has been delivered.
+            for (;;) {
+                if (wait_id == 0U && active_execution_wait_id_ != 0U &&
+                    !stopping_.load(std::memory_order_acquire))
+                    break;
+                if (wait_id != 0U && active_execution_wait_id_ != wait_id)
+                    break;
+                lock.unlock();
+                if (control_) {
+                    const HRESULT result = control_.get()->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
+                    static_cast<void>(result);
+                }
+                lock.lock();
+                if (wait_id == 0U || active_execution_wait_id_ != wait_id || stop.stop_requested())
+                    break;
+                interrupt_condition_.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                    return stop.stop_requested() || active_execution_wait_id_ != wait_id;
+                });
+                if (stop.stop_requested() || active_execution_wait_id_ != wait_id)
+                    break;
             }
-            lock.lock();
+            // Coalesce repeated pause/timeout notifications for the same wait without consuming a newer generation's
+            // interrupt request that may have arrived while the native call was in flight.
+            if (interrupt_requested_ && interrupt_requested_wait_id_ == wait_id) {
+                interrupt_requested_ = false;
+                interrupt_requested_wait_id_ = 0U;
+            }
         }
     }
 
@@ -2828,7 +2864,18 @@ private:
     void pump_event() {
         if (pending_ && pending_->cancellation.stop_requested())
             request_interrupt();
+        std::uint64_t wait_id{};
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            wait_id = active_execution_wait_id_;
+        }
         const HRESULT result = control_.get()->WaitForEvent(DEBUG_WAIT_DEFAULT, INFINITE);
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            if (active_execution_wait_id_ == wait_id)
+                active_execution_wait_id_ = 0U;
+        }
+        interrupt_condition_.notify_all();
         if (result == S_FALSE)
             return;
         if (FAILED(result)) {
@@ -4853,6 +4900,12 @@ private:
     std::condition_variable interrupt_condition_;
     /// Coalesced cross-thread request consumed by the interrupt worker.
     bool interrupt_requested_{};
+    /// Monotonic identity assigned to each new DbgEng event wait; protected by `interrupt_mutex_`.
+    std::uint64_t next_execution_wait_id_{};
+    /// Identity of the active `WaitForEvent` generation, or zero when the engine is outside that wait.
+    std::uint64_t active_execution_wait_id_{};
+    /// Generation captured by the most recent queued interrupt, preventing stale requests from reaching later waits.
+    std::uint64_t interrupt_requested_wait_id_{};
     /// Deadline for the current execution wait; absent means no watchdog is armed.
     std::optional<std::chrono::steady_clock::time_point> deadline_;
     /// Cross-thread timeout latch consumed after `WaitForEvent` returns to its owner thread.
