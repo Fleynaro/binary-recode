@@ -5011,7 +5011,8 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
 /// Verifies explicit module mappings make the complete local identity hierarchy independent of an ASLR load base.
 /// The fixture exercises branch targets, unique-space temporaries, CFG edges, SSA values, snapshot reload, and stale
 /// body rejection so no graph-local allocation detail can leak into a relocated semantic identity. It also proves
-/// inventory compaction preserves the exact function/revision validation guard and releases both rich metadata rows.
+/// inventory compaction preserves the exact function/revision validation guard, then releases both that guard and
+/// the rich inventory descriptors once the final source comparison succeeds.
 TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -5189,6 +5190,39 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
         return remaining_rows != log.fields.end() && std::get_if<std::int64_t>(&remaining_rows->value) != nullptr &&
                *std::get_if<std::int64_t>(&remaining_rows->value) == 0;
     })) << "The final validation snapshot must be released after its comparison completes.";
+    const auto inventory_revision_guard_release_span = std::ranges::find(
+        captured_handoff_spans, "class_recovery.release_validated_inventory_revision_guard",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(inventory_revision_guard_release_span, captured_handoff_spans.end());
+    /// Finds one revision-guard release metric without relying on lifecycle attribute order.
+    /// @param key Exact metric key emitted after the ordered source revision comparison.
+    /// @return Iterator to the metric or the span's end iterator if the metric was not emitted.
+    const auto inventory_revision_guard_release_metric = [&](std::string_view key) {
+        return std::ranges::find(inventory_revision_guard_release_span->attributes, key,
+                                 &telemetry::Field::key);
+    };
+    const auto released_revision_guard_rows = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.row_count");
+    const auto revision_guard_capacity = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.capacity_bytes");
+    const auto remaining_revision_guard_rows = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.remaining_row_count");
+    ASSERT_NE(released_revision_guard_rows, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(revision_guard_capacity, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(remaining_revision_guard_rows, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_revision_guard_rows->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&revision_guard_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_revision_guard_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&released_revision_guard_rows->value), 1);
+    EXPECT_GT(*std::get_if<std::int64_t>(&revision_guard_capacity->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_revision_guard_rows->value), 0);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" || log.message != "Released validated inventory revision guards")
+            return false;
+        const auto remaining_rows = std::ranges::find(log.fields, "remaining_row_count", &telemetry::Field::key);
+        return remaining_rows != log.fields.end() && std::get_if<std::int64_t>(&remaining_rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_rows->value) == 0;
+    })) << "The exact revision guard should live only through the final ordered source comparison.";
 
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();

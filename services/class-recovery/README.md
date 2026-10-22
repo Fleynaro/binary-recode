@@ -216,7 +216,8 @@ and graph revision needed for the final source-stability check. This drops unuse
 continuation-key strings, and excess inventory-vector capacity while preserving an ordered per-function comparison;
 the `class_recovery.compact_inventory_revision_guard` span and lifecycle log report row parity and retained/reclaimed
 vector capacity. The separately fetched validation page is also released immediately after the ordered comparison,
-with `class_recovery.release_validated_source_inventory` reporting the validated rows and released descriptor capacity.
+with `class_recovery.release_validated_source_inventory` reporting the validated rows and released descriptor capacity;
+the compact function/revision guard is freed at the same boundary after its final consumer.
 The staged function inventory is already sorted by durable function anchor and content ID, so cross-function owner
 lookups binary-search that vector directly instead of retaining a second `std::map` with one copied anchor string and
 tree node per function. Equal anchors select the first content-sorted row, matching the former map's insertion result.

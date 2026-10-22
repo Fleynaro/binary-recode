@@ -7010,7 +7010,7 @@ public:
             return std::unexpected(error);
         }
 
-        /// Retains exactly the source identity needed to detect graph changes after initial analysis.
+        /// Owns one moved function/revision pair through the final source check without retaining a graph body.
         struct FunctionInventoryRevisionGuardRow final {
             /// Stable function identity compared against the final revision-pinned inventory page.
             FunctionKey function;
@@ -17285,6 +17285,44 @@ public:
                 return std::unexpected(error);
             }
         }
+        // The exact source rows are needed through the comparison, but retaining their function-key strings adds no
+        // value to the subsequent model canonicalization and snapshot publication stages.
+        telemetry::Span inventory_revision_guard_release_span{
+            "class_recovery.release_validated_inventory_revision_guard", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery"};
+        const auto validated_revision_guard_row_count = inventory.revision_guard.size();
+        std::uint64_t validated_revision_guard_capacity_bytes{};
+        add_capacity_bytes(validated_revision_guard_capacity_bytes, inventory.revision_guard.capacity(),
+                           sizeof(FunctionInventoryRevisionGuardRow));
+        std::vector<FunctionInventoryRevisionGuardRow>{}.swap(inventory.revision_guard);
+        const auto remaining_revision_guard_row_count = inventory.revision_guard.size();
+        inventory_revision_guard_release_span.attribute(
+            "class_recovery.inventory_revision_guard_release.row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(validated_revision_guard_row_count)));
+        inventory_revision_guard_release_span.attribute(
+            "class_recovery.inventory_revision_guard_release.capacity_bytes",
+            bounded_handoff_count(validated_revision_guard_capacity_bytes));
+        inventory_revision_guard_release_span.attribute(
+            "class_recovery.inventory_revision_guard_release.remaining_row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(remaining_revision_guard_row_count)));
+        inventory_revision_guard_release_span.attribute(
+            "class_recovery.inventory_revision_guard_release.released_after",
+            "ordered_function_and_graph_revision_comparison");
+        inventory_revision_guard_release_span.attribute(
+            "class_recovery.inventory_revision_guard_release.estimate_scope",
+            "revision_guard_vector_capacity; nested_function_identity_strings_excluded");
+        inventory_revision_guard_release_span.result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released validated inventory revision guards",
+            std::array{telemetry::Field{"row_count",
+                                        bounded_handoff_count(
+                                            static_cast<std::uint64_t>(validated_revision_guard_row_count))},
+                       telemetry::Field{"capacity_bytes",
+                                        bounded_handoff_count(validated_revision_guard_capacity_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_handoff_count(
+                                            static_cast<std::uint64_t>(remaining_revision_guard_row_count))},
+                       telemetry::Field{"released_after", "ordered_function_and_graph_revision_comparison"}});
         // The re-read inventory has served its sole purpose once every ordered function/revision pair matches.
         telemetry::Span validated_inventory_release_span{
             "class_recovery.release_validated_source_inventory", telemetry::current_operation_id(),

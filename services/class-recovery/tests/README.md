@@ -86,7 +86,8 @@ documentation-only oracles and are never passed to the analyzer.
   The same regression checks that the paged inventory is reduced to one exact function/revision guard, that its row
   count is preserved with zero rich metadata rows remaining, and that telemetry reports positive descriptor capacity
   reclaimed alongside the released continuation key. It also checks that the final inventory reread is released after
-  the ordered revision comparison and leaves zero descriptor rows in its staging snapshot.
+  the ordered revision comparison and leaves zero descriptor rows in its staging snapshot; the compact revision guard
+  is also released only after the same exact comparison and reports zero remaining rows.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`

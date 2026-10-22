@@ -280,8 +280,9 @@ semantic model.
   order, while unused operation/value/memory/call counts, continuation-key strings, and excess descriptor-vector
   capacity are released. The compaction span/log report source and retained row counts, vector-capacity delta,
   nonempty cursor-key count, and row parity. The final re-read inventory is released immediately after exact comparison;
-  its separate span/log reports descriptor count, capacity, and zero remaining rows. The module-relative relocation test
-  checks both lifecycle boundaries.
+  its separate span/log reports descriptor count, capacity, and zero remaining rows. The compact revision guard is
+  released at the same boundary after the exact ordered comparison, with its own row/capacity span and log. The
+  module-relative relocation test checks all three lifecycle boundaries.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
