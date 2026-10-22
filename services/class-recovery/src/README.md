@@ -117,6 +117,11 @@ semantic model.
   and symmetric related-group links are materialized first; no later type, guard, or layout pass reads the discovery
   containers. The release span/log expose per-container counts, zero residual rows, and a scoped key-value plus vector
   buffer estimate that excludes tree-node allocator overhead and nested payloads transferred into model relations.
+- After normalized memory-access projection, the runtime-address support index and lifetime/recursive-frontier
+  membership sets are also released before compact field-index construction. Any support occurrences needed for
+  SameObject facts have already been copied into durable relation provenance, and affected frontiers are in the model.
+  The lifecycle span/log report each container's rows, scoped map-value/vector/set-key payload estimates, the last
+  consumer, and zero remaining rows; ordered field postings and certainty facts remain model-owned.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

@@ -10595,6 +10595,118 @@ public:
             }
         }
 
+        // Every access has now materialized its lifetime/activation frontiers, and any same-address proof has copied
+        // the required support occurrences into a durable relation. Release the supporting lookup and deduplication
+        // indexes before sorting per-function field postings and constructing later model indexes.
+        std::optional<telemetry::Span> object_view_staging_release_span;
+        object_view_staging_release_span.emplace(
+            "class_recovery.release_consumed_object_view_staging",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto resolved_address_support_root_count =
+            static_cast<std::uint64_t>(resolved_runtime_address_supports_by_root.size());
+        std::uint64_t resolved_address_support_occurrence_count{};
+        std::uint64_t estimated_object_view_staging_payload_bytes{};
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes,
+                           resolved_runtime_address_supports_by_root.size(),
+                           sizeof(decltype(resolved_runtime_address_supports_by_root)::value_type));
+        for (const auto& [root_key, supports] : resolved_runtime_address_supports_by_root) {
+            static_cast<void>(root_key);
+            add_saturated(resolved_address_support_occurrence_count,
+                          static_cast<std::uint64_t>(supports.size()));
+            add_capacity_bytes(estimated_object_view_staging_payload_bytes, supports.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        const auto lifetime_history_ambiguous_operation_count =
+            static_cast<std::uint64_t>(lifetime_history_ambiguous_operations.size());
+        const auto emitted_lifetime_frontier_key_count =
+            static_cast<std::uint64_t>(emitted_lifetime_frontiers.size());
+        const auto emitted_ambiguous_lifetime_frontier_key_count =
+            static_cast<std::uint64_t>(emitted_ambiguous_lifetime_frontiers.size());
+        const auto emitted_recursive_activation_group_count =
+            static_cast<std::uint64_t>(emitted_recursive_activation_frontiers.size());
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes,
+                           lifetime_history_ambiguous_operations.size(),
+                           sizeof(decltype(lifetime_history_ambiguous_operations)::value_type));
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes, emitted_lifetime_frontiers.size(),
+                           sizeof(decltype(emitted_lifetime_frontiers)::value_type));
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes,
+                           emitted_ambiguous_lifetime_frontiers.size(),
+                           sizeof(decltype(emitted_ambiguous_lifetime_frontiers)::value_type));
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes,
+                           emitted_recursive_activation_frontiers.size(),
+                           sizeof(decltype(emitted_recursive_activation_frontiers)::value_type));
+        decltype(resolved_runtime_address_supports_by_root){}.swap(resolved_runtime_address_supports_by_root);
+        decltype(lifetime_history_ambiguous_operations){}.swap(lifetime_history_ambiguous_operations);
+        decltype(emitted_lifetime_frontiers){}.swap(emitted_lifetime_frontiers);
+        decltype(emitted_ambiguous_lifetime_frontiers){}.swap(emitted_ambiguous_lifetime_frontiers);
+        decltype(emitted_recursive_activation_frontiers){}.swap(emitted_recursive_activation_frontiers);
+        std::uint64_t remaining_object_view_staging_row_count{};
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(resolved_runtime_address_supports_by_root.size()));
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(lifetime_history_ambiguous_operations.size()));
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(emitted_lifetime_frontiers.size()));
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(emitted_ambiguous_lifetime_frontiers.size()));
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(emitted_recursive_activation_frontiers.size()));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.resolved_address_support_root_count",
+            bounded_telemetry_count(resolved_address_support_root_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.resolved_address_support_occurrence_count",
+            bounded_telemetry_count(resolved_address_support_occurrence_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.lifetime_history_ambiguous_operation_count",
+            bounded_telemetry_count(lifetime_history_ambiguous_operation_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.emitted_lifetime_frontier_key_count",
+            bounded_telemetry_count(emitted_lifetime_frontier_key_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.emitted_ambiguous_lifetime_frontier_key_count",
+            bounded_telemetry_count(emitted_ambiguous_lifetime_frontier_key_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.emitted_recursive_activation_group_count",
+            bounded_telemetry_count(emitted_recursive_activation_group_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.estimated_payload_bytes",
+            bounded_telemetry_count(estimated_object_view_staging_payload_bytes));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.remaining_row_count",
+            bounded_telemetry_count(remaining_object_view_staging_row_count));
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.last_consumer",
+            "normalized_memory_access_to_object_view_projection");
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.strategy", "swap_after_frontier_and_relation_materialization");
+        object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.estimate_scope",
+            "map_value_and_nested_support_capacity_plus_set_key_values_excludes_tree_nodes_allocator");
+        object_view_staging_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed object-view staging",
+            std::array{telemetry::Field{"resolved_address_support_root_count",
+                                        bounded_telemetry_count(resolved_address_support_root_count)},
+                       telemetry::Field{"resolved_address_support_occurrence_count",
+                                        bounded_telemetry_count(resolved_address_support_occurrence_count)},
+                       telemetry::Field{"lifetime_history_ambiguous_operation_count",
+                                        bounded_telemetry_count(lifetime_history_ambiguous_operation_count)},
+                       telemetry::Field{"emitted_lifetime_frontier_key_count",
+                                        bounded_telemetry_count(emitted_lifetime_frontier_key_count)},
+                       telemetry::Field{"emitted_ambiguous_lifetime_frontier_key_count",
+                                        bounded_telemetry_count(emitted_ambiguous_lifetime_frontier_key_count)},
+                       telemetry::Field{"emitted_recursive_activation_group_count",
+                                        bounded_telemetry_count(emitted_recursive_activation_group_count)},
+                       telemetry::Field{"estimated_payload_bytes",
+                                        bounded_telemetry_count(estimated_object_view_staging_payload_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_object_view_staging_row_count)},
+                       telemetry::Field{"last_consumer",
+                                        "normalized_memory_access_to_object_view_projection"},
+                       telemetry::Field{"strategy", "swap_after_frontier_and_relation_materialization"}});
+        object_view_staging_release_span.reset();
+
         // Memory-access IDs are unique within their owning graph, and only normalized accesses produce a field row.
         // Sort the compact append-only associations once so later packed-flow and caller-context joins can binary-search.
         telemetry::Span field_index_span{"class_recovery.compact_field_index", telemetry::current_operation_id(),

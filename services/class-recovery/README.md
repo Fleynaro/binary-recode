@@ -217,6 +217,12 @@ once address roots have been mapped to object groups and the accepted proofs hav
 buffer estimate, the last-consumer boundary, and zero remaining rows; tree-node allocator overhead and nested relation
 payloads transferred to the model are excluded. The constructor-phase vbtable integration fixture verifies that its
 MUST `SubobjectAt(+0x40)` proof remains in the durable model across the release.
+After memory-access projection consumes address supports needed for durable relations and emits every
+activation/lifetime frontier, `class_recovery.release_consumed_object_view_staging` drops the support index and
+uncertainty-frontier deduplication sets before field-index sorting. Its span/log report support roots and occurrences, ambiguity/frontier
+keys, recursive activation rows, a scoped map-value/vector/set-key payload estimate, and zero remaining rows. Tree-node
+allocator overhead is excluded. The CFG-joined lifetime-history regression verifies that its durable ambiguity frontier
+survives this release and that the release precedes field-index construction.
 Local use-observation extraction resolves operation memory-access IDs through the checked dense view and joins
 ordered operation/call-boundary rows with a streaming cursor. Its stage span and aggregate build span/log report both
 avoided index row counts. The one-access zero-cache regression and two-tail-boundary role regression check exact

@@ -392,7 +392,9 @@ documentation-only oracles and are never passed to the analyzer.
   `SubobjectAt(+0x40)` relations to cite their own table LOADs, one shared field owner, and a separate right-base
   view at `+0x18`. Its paired [semantic-model report](reports/semantic_model/VbtableCanonicalPositiveRoutesConverge.md)
   and [raw Global DFG report](reports/global_dfg/control_flow/VbtableCanonicalPositiveRoutesConverge.md) show the
-  table bytes, address routes, and backward/forward traversals. The backward raw traversal is explicitly partial at
+  table bytes, address routes, and backward/forward traversals. It also confirms the consumed address-support rows
+  are released while their MUST SameObject relation and both LOAD supports remain durable. The backward raw traversal
+  is explicitly partial at
   the image-backed memory boundary; exact image bytes are rendered separately and the semantic model is complete.
   The original negative-offset route, table-only mutation, and unknown-table frontier have their own paired reports:
   [shared virtual base](reports/semantic_model/VbtableRoutesResolveOneSharedVirtualBase.md),
@@ -430,7 +432,9 @@ documentation-only oracles and are never passed to the analyzer.
   unresolved call and the lower-address merge block appears before the call block in the raw graph. The semantic view
   is computed from reachable CFG predecessors, gives the post-merge access a separate lifetime key, marks it
   incomplete, and records a `lifetime_history_join_is_ambiguous` frontier. Its semantic and raw graph reports include
-  forward and backward traversals from both field reads.
+  forward and backward traversals from both field reads. It also checks that the uncertainty-operation membership,
+  emitted-frontier deduplication keys, and address-support staging are released after object-view projection while the
+  durable frontier remains present, and that this release precedes compact field-index construction.
   Together these cases close the S2.9 fixture gate: constructor/destructor chronology and address reuse are checked
   against exact STORE/LOAD/relocation routes, while unresolved deallocation remains a possible lifetime end and never
   becomes an unsupported must-destroy or universal destructor claim.

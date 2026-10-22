@@ -2088,16 +2088,18 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
          "Backward raw-DFG traversal marks image-backed memory dependencies as unmodeled; exact relocation and "
          "table-byte evidence is shown separately in the machine-image and static-read sections."});
 
+    const auto captured_spans = spans.spans();
+    const auto captured_logs = logs.logs();
     const auto build_span = std::ranges::find(
-        spans.spans(), "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(build_span, spans.spans().end());
+        captured_spans, "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured_spans.end());
     const auto relation_count = std::ranges::find(
         build_span->attributes, "class_recovery.table_backed_subobject_relation_count",
         &recode::runtime::telemetry::Field::key);
     ASSERT_NE(relation_count, build_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(relation_count->value));
     EXPECT_EQ(std::get<std::int64_t>(relation_count->value), 2);
-    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
         return record.component == "class_recovery" &&
                std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
                    return field.key == "table_backed_subobject_relation_count" &&
@@ -2105,6 +2107,59 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
                           std::get<std::int64_t>(field.value) == 2;
                });
     }));
+    /// Reads one signed integer metric from a completed build-stage span.
+    /// @param span Captured span that owns the lifecycle attribute.
+    /// @param key Fully qualified, bounded telemetry attribute name.
+    /// @return The attribute value, or no value when it is absent or not an integer.
+    /// @pre The span is an immutable copy from the active capture scope.
+    /// @post Neither the span nor capture state is changed.
+    const auto integer_stage_attribute = [](const recode::runtime::telemetry::CapturedSpanRecord& span,
+                                            std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(span.attributes, key,
+                                                 &recode::runtime::telemetry::Field::key);
+        if (attribute == span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    // This two-route fixture materializes an exact SameObject proof supported by both independent vbtable loads.
+    // At least one release span must therefore show consumed address-support rows while the returned relation above
+    // remains durable in the model.
+    /// Selects a release record that actually carried address-support provenance, not an empty staging instance.
+    /// @param span Completed captured span candidate from either immutable-image build in this fixture.
+    /// @return True only when the object-view release stage consumed at least one support occurrence.
+    /// @pre `captured_spans` contains owned copies of this test's stage records.
+    /// @post Neither telemetry data nor the durable semantic model is modified.
+    const auto support_release = std::ranges::find_if(captured_spans, [&](
+        const recode::runtime::telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.release_consumed_object_view_staging" &&
+               integer_stage_attribute(
+                   span, "class_recovery.object_view_staging_release.resolved_address_support_occurrence_count")
+                       .value_or(0) > 0;
+    });
+    ASSERT_NE(support_release, captured_spans.end());
+    EXPECT_GT(integer_stage_attribute(
+                  *support_release,
+                  "class_recovery.object_view_staging_release.resolved_address_support_root_count").value_or(0), 0);
+    EXPECT_EQ(integer_stage_attribute(
+                  *support_release,
+                  "class_recovery.object_view_staging_release.remaining_row_count"),
+              std::optional<std::int64_t>{0});
+    const auto compact_field_index_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_field_index",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(compact_field_index_span, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), support_release),
+              std::ranges::distance(captured_spans.begin(), compact_field_index_span));
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released consumed object-view staging" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "resolved_address_support_occurrence_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) > 0;
+               });
+    })) << "The lifecycle log must record consumed support rows that now live in the durable SameObject fact.";
 }
 
 /// Verifies indirect calls through left, right, and shared-virtual-base views preserve their distinct receiver values.
@@ -3792,6 +3847,66 @@ TEST(ClassRecoveryDispatchIntegration, JoinsLifetimeHistoryByControlFlowRatherTh
         {}, traversal_origins,
         {"The raw graph address order places the merge read before the call block; the semantic model must still "
          "join the effect from the call predecessor and keep the post-merge field view separate."});
+
+    const auto captured_spans = spans.spans();
+    const auto captured_logs = logs.logs();
+    const auto object_view_release = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_object_view_staging",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(object_view_release, captured_spans.end());
+    const auto field_index_stage = std::ranges::find(
+        captured_spans, "class_recovery.compact_field_index",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(field_index_stage, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), object_view_release),
+              std::ranges::distance(captured_spans.begin(), field_index_stage))
+        << "Object-view certainty staging must end before the next field-index pass.";
+    /// Reads a named integer metric from the captured object-view staging span.
+    /// @param span Span record that emitted the lifecycle measurement.
+    /// @param key Fully qualified telemetry attribute key to inspect.
+    /// @return The signed integer value, or no value if the attribute is absent or not an integer.
+    /// @pre The record is an owned copy from this test's active span capture scope.
+    /// @post The capture record and telemetry state remain unchanged.
+    const auto object_view_integer_attribute = [](
+        const recode::runtime::telemetry::CapturedSpanRecord& span,
+        std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(span.attributes, key,
+                                                 &recode::runtime::telemetry::Field::key);
+        if (attribute == span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    // The fixture proves that a branch-joined lifetime history is ambiguous; preserve its durable frontier even
+    // though the temporary operation-membership and emitted-frontier deduplication keys are reclaimed.
+    EXPECT_GT(object_view_integer_attribute(
+                  *object_view_release,
+                  "class_recovery.object_view_staging_release.lifetime_history_ambiguous_operation_count").value_or(0),
+              0);
+    EXPECT_GT(object_view_integer_attribute(
+                  *object_view_release,
+                  "class_recovery.object_view_staging_release.emitted_ambiguous_lifetime_frontier_key_count").value_or(0),
+              0);
+    EXPECT_TRUE(object_view_integer_attribute(
+                    *object_view_release,
+                    "class_recovery.object_view_staging_release.resolved_address_support_root_count").has_value());
+    EXPECT_GT(object_view_integer_attribute(
+                  *object_view_release,
+                  "class_recovery.object_view_staging_release.estimated_payload_bytes").value_or(0),
+              0);
+    EXPECT_EQ(object_view_integer_attribute(
+                  *object_view_release,
+                  "class_recovery.object_view_staging_release.remaining_row_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released consumed object-view staging" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "remaining_row_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 0;
+               });
+    })) << "The aggregate lifecycle log must confirm the object-view staging rows were reclaimed.";
 }
 
 /// Verifies a lifetime-changing call in a loop converges to one explicitly incomplete abstract object view.
