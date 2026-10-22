@@ -139,6 +139,94 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     EXPECT_FALSE(invalidated->has_value());
 }
 
+/// Verifies a generated-source task stays running after SQLite persistence until its output publisher confirms disk writes.
+TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished) {
+    ScopedDependencyIndexDirectory directory{"source-output-completion"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{
+        "decompilation", "decompile_function", "function:consumer", "function:consumer",
+        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U, 10,
+        std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:source-output", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:source-output");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
+    const auto publication = (*index)->publish_before_output_completion(
+        std::move(artifact), std::move(dependencies), claimed->value().lease_owner);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    ASSERT_EQ(*publication, decompilation_index::ArtifactPublicationStatus::published);
+    const auto during_output = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(during_output) << (during_output ? "" : during_output.error().message);
+    EXPECT_EQ(during_output->status, "running");
+    EXPECT_EQ(during_output->result_key, "");
+
+    // The successful guard stands in for the source callback's completed `.cpp` and `.h` writes.
+    const auto authorization = (*index)->authorize_output_publication(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner);
+    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
+    ASSERT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::published);
+    const auto completion = (*index)->complete_after_output_publication(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner,
+        "source:" + std::to_string(enqueued->front().task_id));
+    ASSERT_TRUE(completion) << (completion ? "" : completion.error().message);
+    ASSERT_EQ(*completion, decompilation_index::ArtifactPublicationStatus::published);
+    const auto after_output = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(after_output) << (after_output ? "" : after_output.error().message);
+    EXPECT_EQ(after_output->status, "completed");
+    EXPECT_EQ(after_output->result_key, "source:" + std::to_string(enqueued->front().task_id));
+}
+
+/// Verifies a newer generation queued during source publication prevents the older task from writing files.
+TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration) {
+    ScopedDependencyIndexDirectory directory{"source-output-successor"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    queue::TaskRequest original{
+        "decompilation", "decompile_function", "function:consumer", "function:consumer",
+        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U,
+        10, std::nullopt};
+    const auto first = (*queue)->enqueue_page(std::span{&original, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto old_claim = (*queue)->claim_next("decompilation", "lease:source-old", std::chrono::minutes{1});
+    ASSERT_TRUE(old_claim) << (old_claim ? "" : old_claim.error().message);
+    ASSERT_TRUE(old_claim->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:source-output-successor");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(first->front().task_id);
+    const auto persisted = (*index)->publish_before_output_completion(
+        std::move(artifact), std::move(dependencies), old_claim->value().lease_owner);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_EQ(*persisted, decompilation_index::ArtifactPublicationStatus::published);
+
+    auto successor = original;
+    successor.input_fingerprint = "input:6";
+    successor.requested_revision = 6U;
+    const auto second = (*queue)->enqueue_page(std::span{&successor, 1U});
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_EQ(second->size(), 1U);
+
+    const auto authorization = (*index)->authorize_output_publication(
+        static_cast<std::uint64_t>(first->front().task_id), "function:consumer", old_claim->value().lease_owner);
+    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
+    EXPECT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto stale_task = (*queue)->read_task(first->front().task_id);
+    ASSERT_TRUE(stale_task) << (stale_task ? "" : stale_task.error().message);
+    EXPECT_EQ(stale_task->status, "superseded");
+    const auto current_task = (*queue)->read_task(second->front().task_id);
+    ASSERT_TRUE(current_task) << (current_task ? "" : current_task.error().message);
+    EXPECT_EQ(current_task->status, "pending");
+}
+
 /// Verifies a running result cannot publish after a duplicate request created its pending successor.
 TEST(RuntimeDependencyIndex, RunningSuccessorFencesAndSupersedesTheOlderPublication) {
     ScopedDependencyIndexDirectory directory{"successor-fence"};

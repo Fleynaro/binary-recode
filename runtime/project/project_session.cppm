@@ -38,6 +38,38 @@ import recode.runtime.decompilation_index.snapshot;
 
 namespace project_session_detail {
 
+/// Carries the two project-owned task behaviors that are allowed to reuse a persisted native result.
+struct DurableTaskOptions final {
+    /// Requests generated source/header publication before the queue task is marked complete.
+    bool publish_generated_source{};
+    /// Forces the native provider to run even if the same input fingerprint already has a durable artifact.
+    bool force_native_decompilation{};
+};
+
+/// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
+/// @param options Handler behaviors selected by a typed project API call.
+/// @return Stable versioned JSON consumed by this project-session module after the task is claimed.
+[[nodiscard]] std::string serialize_task_options(DurableTaskOptions options) {
+    if (!options.publish_generated_source)
+        return R"({"schemaVersion":1})";
+    return options.force_native_decompilation
+               ? R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})"
+               : R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})";
+}
+
+/// Parses only the versioned task payloads produced by this project composition root.
+/// @param payload_json Durable handler input stored by the generic task queue.
+/// @return Supported task options, or no value when persisted input is malformed or from an unsupported version.
+[[nodiscard]] std::optional<DurableTaskOptions> parse_task_options(std::string_view payload_json) {
+    if (payload_json == R"({"schemaVersion":1})")
+        return DurableTaskOptions{};
+    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})")
+        return DurableTaskOptions{true, false};
+    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})")
+        return DurableTaskOptions{true, true};
+    return std::nullopt;
+}
+
 /// Creates a process-unique session key that stays distinct across rapid reopen operations.
 /// @return Stable-format identity derived from wall-clock milliseconds and a process-local sequence.
 [[nodiscard]] std::string make_runtime_session_id() {
@@ -236,6 +268,11 @@ namespace storage_objects = recode::runtime::storage::objects;
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
 
+/// Publishes one queued function's generated source while the task remains running.
+/// The callback must return only after both the `.cpp` and `.h` paths have been published to disk or an error is known.
+using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
+    const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&)>;
+
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
@@ -348,14 +385,19 @@ public:
         auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
-        // Background listing scopes share the bounded cache with interactive RPCs, so prevent one project from
-        // occupying every worker slot while still allowing two independent decompilations to make progress.
-        constexpr std::size_t maximum_background_decompilation_workers{2U};
-        const auto decompilation_workers = std::clamp(
-            workers->worker_count(), std::size_t{1U}, maximum_background_decompilation_workers);
+        // The shared pool defaults to logical processors minus one, but a decompilation may pin a sizable SQLite
+        // listing scope while it runs. Four queue workers allow CPU parallelism without letting that bounded cache
+        // crowd out the next interactive Listing page; smaller explicit pools remain authoritative.
+        const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
+        constexpr std::size_t maximum_decompilation_workers{4U};
+        const auto requested_decompilation_workers = std::max<std::size_t>(1U, (shared_worker_count + 1U) / 2U);
+        const auto decompilation_workers =
+            std::min(requested_decompilation_workers, maximum_decompilation_workers);
         if (const auto configured = (*runtime_queue)->configure_queue(
                 "decompilation", static_cast<std::uint32_t>(decompilation_workers)); !configured)
             return fail_open("runtime_task_queue_configure", configured.error());
+        open_span.attribute("recode.task_queue.decompilation_concurrency_limit",
+                            static_cast<std::int64_t>(decompilation_workers));
         auto dependency_index = decompilation_index::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
                                                                          config.id.value());
         if (!dependency_index)
@@ -445,7 +487,10 @@ public:
         }
         if (const auto subscribed = session->subscribe_to_automatic_analysis(); !subscribed)
             return fail_open("analysis_trigger_subscription", subscribed.error());
-        session->task_dispatcher_->enable_dispatch();
+        if (!session->config_.defer_task_dispatch_until_callbacks_registered) {
+            session->task_dispatcher_->enable_dispatch();
+            session->decompilation_dispatch_enabled_.store(true, std::memory_order_release);
+        }
         if (const auto started = session->start_dependency_backfill_worker(); !started)
             return fail_open("dependency_backfill_start", started.error());
         open_span.attribute("recode.project.open.created", created);
@@ -605,6 +650,43 @@ public:
         return dependency_index_;
     }
 
+    /// Registers the source-layer callback required by backend decompilation tasks before terminal completion.
+    /// @param publisher Backend source service that builds and writes the function's generated `.cpp` and `.h` files.
+    /// @post Deferred tasks remain paused until `enable_decompilation_processing()` confirms startup inputs are stable.
+    void set_generated_source_task_publisher(GeneratedSourceTaskPublisher publisher) {
+        {
+            std::scoped_lock lock{generated_source_task_publisher_mutex_};
+            generated_source_task_publisher_ = std::move(publisher);
+        }
+    }
+
+    /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
+    /// @return Success when the activation request is retained, or a lifecycle/output configuration diagnostic.
+    [[nodiscard]] core::Result<void> enable_decompilation_processing() {
+        if (config_.publish_decompilation_source_files) {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_source_task_publisher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Generated source publisher must be installed before decompilation starts"));
+        }
+        {
+            std::scoped_lock session_lock{mutex_};
+            if (state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                         "Project is closing or closed"));
+        }
+        decompilation_activation_requested_.store(true, std::memory_order_release);
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        telemetry::Span span{"project.decompilation.activation_request", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task_queue.decompilation.deferred", !decompilation_dispatch_enabled_.load());
+        span.result("retained");
+        return {};
+    }
+
     /// Returns one indexed page of functions whose current artifact depends on the requested stable entity.
     /// @param key Stable entity category/identity and optional facet to resolve.
     /// @param after_function_identity Exclusive cursor from the previous page, or empty for the first page.
@@ -681,12 +763,14 @@ public:
     /// @param timeout Maximum caller wait; durable work remains queued if this observation times out.
     /// @param force_refresh Whether to enqueue a successor even when a same-fingerprint artifact already exists.
     /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains available.
-    /// @return Current native artifact, or an error describing queue, worker, timeout, cancellation, or revision failure.
+    /// @param publish_generated_source Whether the task must also publish `.cpp` and `.h` files before completion.
+    /// @return Current native artifact, or an error describing queue, worker, output, timeout, cancellation, or revision failure.
     [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
     materialize_durable_artifact(std::string_view function_identity,
                                  std::chrono::milliseconds timeout = std::chrono::minutes{10},
                                  bool force_refresh = false,
-                                 std::stop_token cancellation = {}) {
+                                 std::stop_token cancellation = {},
+                                 bool publish_generated_source = false) {
         if (function_identity.empty() || timeout <= std::chrono::milliseconds::zero())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Durable artifact materialization requires a function and positive timeout"));
@@ -705,7 +789,8 @@ public:
                                                      "Function is unavailable for local decompilation"));
 
         const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
-        if (!force_refresh) {
+        const bool publish_source_files = publish_generated_source || config_.publish_decompilation_source_files;
+        if (!force_refresh && !publish_source_files) {
             if (const auto current = dependency_index_->get_artifact(function_identity, fingerprint); !current)
                 return std::unexpected(current.error());
             else if (current->has_value())
@@ -716,14 +801,15 @@ public:
                                                      "Stopped waiting for durable function decompilation",
                                                      "The durable task queue remains intact for a later reader."));
 
-        // A pending request coalesces; a running request receives a successor so its older snapshot cannot race this
-        // interactive read's desired generation or publish after a newer mutation.
+        // Pending requests coalesce, but a claimed task is immutable: even an identical request becomes a successor
+        // so the active worker cannot absorb work that arrived after it began executing.
         const task_queue::TaskRequest request{
             .queue_name = "decompilation",
             .task_kind = "decompile_function",
             .deduplication_key = std::string(function_identity),
             .function_identity = std::string(function_identity),
-            .payload_json = R"({"schemaVersion":1})",
+            .payload_json = project_session_detail::serialize_task_options(
+                project_session_detail::DurableTaskOptions{publish_source_files, force_refresh}),
             .input_fingerprint = fingerprint,
             .requested_revision = query_snapshot->current_revision().value,
             .priority = 0,
@@ -770,13 +856,6 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
                     "Function inputs changed while awaiting durable decompilation; retry against the current revision"));
-            const auto artifact = dependency_index_->get_artifact(function_identity, fingerprint);
-            if (!artifact)
-                return std::unexpected(artifact.error());
-            if (artifact->has_value()) {
-                span.result("published");
-                return std::move(artifact->value());
-            }
             const auto task = task_queue_->read_task(task_id);
             if (!task)
                 return std::unexpected(task.error());
@@ -787,6 +866,14 @@ public:
                                                      detail);
                 span.fail(error, task->status);
                 return std::unexpected(error);
+            }
+            const auto artifact = dependency_index_->get_artifact(function_identity, fingerprint);
+            if (!artifact)
+                return std::unexpected(artifact.error());
+            if (artifact->has_value() &&
+                (!publish_source_files || task->status == "completed")) {
+                span.result(publish_source_files ? "files_published" : "artifact_published");
+                return std::move(artifact->value());
             }
             if (task->status == "completed" || task->status == "superseded") {
                 // A newer request may arrive after this generation commits but before its waiter observes the
@@ -827,7 +914,7 @@ public:
     }
 
 private:
-    /// Starts the resumable dependency scan only after project recovery and durable queue dispatch are available.
+    /// Starts the resumable scanner after recovery; deferred compositions gate admission at the initialization barrier.
     /// @return Success when the worker thread is created, or a resource diagnostic when the runtime cannot start it.
     [[nodiscard]] core::Result<void> start_dependency_backfill_worker() {
         if (dependency_backfill_thread_.joinable())
@@ -842,6 +929,43 @@ private:
                 error.what()));
         }
         return {};
+    }
+
+    /// Opens the durable lane after startup has no remaining analysis inputs that could immediately stale its first pass.
+    /// @return Whether backfill may proceed, after enabling dispatch exactly once for deferred compositions.
+    [[nodiscard]] bool activate_decompilation_runtime_if_ready() {
+        if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
+            return true;
+        if (!decompilation_activation_requested_.load(std::memory_order_acquire))
+            return false;
+
+        {
+            // Analysis owns this mutex while publishing canonical changes, so a ready check cannot race a commit wave.
+            std::scoped_lock session_lock{mutex_};
+            if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
+                state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return false;
+            // Preserve the same session-then-mailbox lock order used by analysis completion and event callbacks.
+            std::scoped_lock trigger_lock{automatic_analysis_mutex_};
+            if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
+                automatic_analysis_full_refresh_required_)
+                return false;
+        }
+        if (config_.publish_decompilation_source_files) {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_source_task_publisher_)
+                return false;
+        }
+
+        if (!decompilation_dispatch_enabled_.exchange(true, std::memory_order_acq_rel)) {
+            // Recovered tasks and the first indexed page must wait for the same stable startup boundary.
+            if (task_dispatcher_)
+                task_dispatcher_->enable_dispatch();
+            telemetry::log(telemetry::Severity::info, "task_queue",
+                           "Initial decompilation backfill activated after project analysis stabilized",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()}});
+        }
+        return true;
     }
 
     /// Stops and joins the project-owned scanner before closing its SQLite and projection resources.
@@ -894,6 +1018,10 @@ private:
         };
 
         while (!stop.stop_requested()) {
+            if (!activate_decompilation_runtime_if_ready()) {
+                wait_briefly();
+                continue;
+            }
             bool owns_lease{};
             try {
                 const auto initial_snapshot = projection_->pinned_snapshot();
@@ -991,7 +1119,9 @@ private:
                             .task_kind = "decompile_function",
                             .deduplication_key = identity,
                             .function_identity = identity,
-                            .payload_json = R"({"schemaVersion":1})",
+                            .payload_json = project_session_detail::serialize_task_options(
+                                project_session_detail::DurableTaskOptions{
+                                    config_.publish_decompilation_source_files, false}),
                             .input_fingerprint = fingerprints_by_identity.at(identity),
                             .requested_revision = revision,
                             .priority = 20,
@@ -1053,10 +1183,10 @@ private:
         }
     }
 
-    /// Runs one durable decompilation request against a revision-pinned query and publishes its result atomically.
+    /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
     /// @param task Durable row whose function identity and generation were claimed by the queue.
     /// @param stop Cooperative dispatcher shutdown signal checked before and after the synchronous native call.
-    /// @return Compact task result, including whether publication already recorded the terminal queue state.
+    /// @return Compact task result, including whether artifact/file publication already recorded terminal queue state.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
         telemetry::Span span{"task_queue.decompile_function", telemetry::current_operation_id(),
@@ -1067,9 +1197,12 @@ private:
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Decompilation stopped before native work began"));
-        if (task.task_kind != "decompile_function" || task.function_identity.empty())
+        const auto task_options = project_session_detail::parse_task_options(task.payload_json);
+        if (task.task_kind != "decompile_function" || task.function_identity.empty() || !task_options)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "The decompilation queue received an unsupported task payload"));
+        const bool publish_source_files =
+            task_options->publish_generated_source || config_.publish_decompilation_source_files;
         if (!decompiler_ || !decoder_ || !dependency_index_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Decompiler runtime providers are unavailable",
@@ -1087,6 +1220,65 @@ private:
                 return std::unexpected(removed.error());
             span.result("obsolete_function");
             return task_queue::TaskHandlerResult{"obsolete:function_unavailable", false};
+        }
+
+        const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact)
+            -> core::Result<task_queue::TaskHandlerResult> {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Source publication stopped before writing generated files"));
+            GeneratedSourceTaskPublisher publisher;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                publisher = generated_source_task_publisher_;
+            }
+            if (!publisher)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Generated-source task publisher is not registered for this project",
+                    "Open the project through the backend source service before dispatching source-output tasks."));
+            const auto output = publisher(selected->value(), artifact);
+            if (!output)
+                return std::unexpected(output.error());
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Source publication stopped before queue completion"));
+            // The queue row already carries function_identity; keep the result key bounded independently of that ID.
+            const auto result_key = "source:" + std::to_string(task.task_id);
+            const auto completed = dependency_index_->complete_after_output_publication(
+                static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner, result_key);
+            if (!completed)
+                return std::unexpected(completed.error());
+            const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
+                                     ? std::string_view{"source_published"}
+                                     : std::string_view{"superseded"};
+            span.attribute("recode.source.task_output_published", *completed ==
+                                                                         decompilation_index::ArtifactPublicationStatus::published);
+            span.result(outcome);
+            return task_queue::TaskHandlerResult{std::string(outcome), true};
+        };
+
+        if (publish_source_files && !task_options->force_native_decompilation) {
+            const auto existing = dependency_index_->get_artifact(
+                task.function_identity,
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value()));
+            if (!existing)
+                return std::unexpected(existing.error());
+            if (existing->has_value()) {
+                const auto authorization = dependency_index_->authorize_output_publication(
+                    static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner);
+                if (!authorization)
+                    return std::unexpected(authorization.error());
+                if (*authorization == decompilation_index::ArtifactPublicationStatus::superseded) {
+                    span.result("superseded");
+                    return task_queue::TaskHandlerResult{"superseded", true};
+                }
+                auto published = publish_source_and_complete(existing->value());
+                // An older durable envelope may not contain enough builder provenance to create editor files. In
+                // that case this same leased task upgrades the artifact with a fresh native result before retrying.
+                if (published || published.error().code != core::DiagnosticCode::unsupported)
+                    return published;
+            }
         }
 
         core::contracts::DecompileRequest request;
@@ -1142,6 +1334,28 @@ private:
             selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id));
         if (!snapshot)
             return std::unexpected(snapshot.error());
+        if (publish_source_files) {
+            const auto publication = dependency_index_->publish_before_output_completion(
+                snapshot->artifact, snapshot->dependencies, task.lease_owner);
+            if (!publication)
+                return std::unexpected(publication.error());
+            if (*publication == decompilation_index::ArtifactPublicationStatus::superseded) {
+                span.result("superseded");
+                return task_queue::TaskHandlerResult{"superseded", true};
+            }
+            auto published = publish_source_and_complete(snapshot->artifact);
+            if (!published)
+                return std::unexpected(published.error());
+            if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
+                                          "Dependency coverage could not be reconciled after artifact publication",
+                                          reconciled.error());
+            span.attribute("recode.dependency.count",
+                           static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
+            span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
+            return published;
+        }
+
         const auto publication = dependency_index_->publish_and_complete(
             snapshot->artifact, snapshot->dependencies, task.lease_owner);
         if (!publication)
@@ -1150,7 +1364,9 @@ private:
             telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
                                       "Dependency coverage could not be reconciled after artifact publication",
                                       reconciled.error());
-        const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published ? "published" : "superseded";
+        const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published
+                                 ? "published"
+                                 : "superseded";
         span.attribute("recode.dependency.count", static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
         span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
         span.result(outcome);
@@ -2217,8 +2433,10 @@ private:
                 if (function_id.empty())
                     continue;
                 requests.push_back(task_queue::TaskRequest{
-                    "decompilation", "decompile_function", function_id, function_id, R"({"schemaVersion":1})", "",
-                    target_revision, 20, **gate_batch_id});
+                    "decompilation", "decompile_function", function_id, function_id,
+                    project_session_detail::serialize_task_options(project_session_detail::DurableTaskOptions{
+                        config_.publish_decompilation_source_files, false}),
+                    "", target_revision, 20, **gate_batch_id});
             }
             if (requests.empty())
                 return {};
@@ -3038,6 +3256,10 @@ private:
     bool analysis_running_{};
     /// Cancellation handle shared with the coordinator so close() can stop unlocked analyzer work.
     std::shared_ptr<workers::OperationControl> active_analysis_operation_;
+    /// Records that backend composition has requested initial decompilation after initialization.
+    std::atomic_bool decompilation_activation_requested_{false};
+    /// Records whether recovered work and first-pass backfill are released from the initialization barrier.
+    std::atomic_bool decompilation_dispatch_enabled_{false};
     /// Mutable project state updated as events are committed.
     ProjectState state_;
     /// Worker pool that runs analysis and decompilation work for the project.
@@ -3078,6 +3300,10 @@ private:
     std::shared_ptr<task_queue::SqliteTaskQueue> task_queue_;
     /// Durable artifacts and indexed dependency relationships for decompiled functions.
     std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index_;
+    /// Protects replacement of the optional source-layer callback used by file-publishing queue tasks.
+    mutable std::mutex generated_source_task_publisher_mutex_;
+    /// Source-layer callback retained only by the active project composition root.
+    GeneratedSourceTaskPublisher generated_source_task_publisher_;
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.

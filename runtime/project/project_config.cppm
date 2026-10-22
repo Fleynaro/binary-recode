@@ -7,7 +7,7 @@ import recode.core;
 
 export namespace recode::runtime::project {
 
-/// Stores durable project-open options and the primary input identity.
+/// Stores project-open options and the primary input identity.
 struct ProjectConfig {
     /// Stable identity of the project represented by this value.
     core::ProjectId id;
@@ -27,6 +27,10 @@ struct ProjectConfig {
     bool auto_recover{true};
     /// Whether matching project commits schedule native delta analysis before the user starts a full profile.
     bool automatic_analysis_enabled{true};
+    /// Defers backfill admission and recovered-task dispatch until composition and initial analysis are ready.
+    bool defer_task_dispatch_until_callbacks_registered{};
+    /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
+    bool publish_decompilation_source_files{};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};

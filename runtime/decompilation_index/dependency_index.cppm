@@ -276,10 +276,10 @@ struct FunctionArtifactEnvelope final {
     std::uint64_t task_id{};
 };
 
-/// Reports whether an atomic decompilation publication won its function generation fence.
+/// Reports whether a decompilation artifact or its task finalization won the function generation fence.
 enum class ArtifactPublicationStatus : std::uint8_t {
-    published,  ///< Artifact, dependency rows, and current task completion committed together.
-    superseded, ///< A newer durable task existed, so this task was terminalized without replacing the artifact.
+    published,  ///< The requested artifact/output task transition committed for the latest generation.
+    superseded, ///< A newer durable task existed, so this task was terminalized without replacing current data.
 };
 
 /// Returns a bounded page of functions using one dependency entity and the index coverage state.
@@ -400,7 +400,159 @@ public:
         if (lease_owner.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Atomic artifact publication requires its queue lease owner"));
-        return publish_internal(std::move(artifact), std::move(dependencies), lease_owner);
+        return publish_internal(std::move(artifact), std::move(dependencies), lease_owner, true);
+    }
+
+    /// Publishes SQLite artifact and dependency rows while leaving the running task leased for file publication.
+    /// @param artifact Portable source/CFG/DFG payloads produced by the leased task.
+    /// @param dependencies Dependency rows extracted from the same immutable decompilation result.
+    /// @param lease_owner Owner token that must still hold the task's running lease.
+    /// @return Published or superseded disposition, or an error that preserves prior artifact and queue state.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    publish_before_output_completion(FunctionArtifactEnvelope artifact, FunctionDependencySnapshot dependencies,
+                                     std::string_view lease_owner) {
+        if (lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Artifact publication requires its queue lease owner"));
+        return publish_internal(std::move(artifact), std::move(dependencies), lease_owner, false);
+    }
+
+    /// Checks the source-task generation fence before reusing an already durable artifact for file publication.
+    /// @param task_id Stable queue row that owns the prospective output publication.
+    /// @param function_identity Function identity whose generated files would be written.
+    /// @param lease_owner Owner token that must still hold the task's running lease.
+    /// @return Published when this task is still the newest generation, or superseded after terminalizing stale work.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    authorize_output_publication(std::uint64_t task_id, std::string_view function_identity,
+                                 std::string_view lease_owner) {
+        if (task_id == 0U || task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            function_identity.empty() || lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source publication requires a valid task, function, and lease"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto task_id_text = std::to_string(task_id);
+        const std::array<std::string, 3> owner_values{task_id_text, std::string(function_identity),
+                                                      std::string(lease_owner)};
+        const auto running_task = connection_->query_text_rows(
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
+            owner_values);
+        if (!running_task)
+            return std::unexpected(running_task.error());
+        if (running_task->size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Source task no longer owns its durable queue lease"));
+        const auto latest_task = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
+            return std::unexpected(latest_task ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Runtime queue generation query returned an invalid row")
+                                               : latest_task.error());
+        const auto latest_task_id = dependency_index_detail::parse_u64(
+            latest_task->front().front(), "latest source task identity");
+        if (!latest_task_id)
+            return std::unexpected(latest_task_id.error());
+        if (*latest_task_id <= task_id) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return ArtifactPublicationStatus::published;
+        }
+        const auto now = std::to_string(now_milliseconds());
+        const auto superseded = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
+            "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
+            "AND lease_owner=?;",
+            std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
+        if (!superseded)
+            return std::unexpected(superseded.error());
+        if (*superseded != 1)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Source-task successor advanced before stale work was fenced"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return ArtifactPublicationStatus::superseded;
+    }
+
+    /// Completes a source-publishing task only after its generated files have reached disk.
+    /// @param task_id Stable queue row that produced or reused the current function artifact.
+    /// @param function_identity Function identity whose source files were published.
+    /// @param lease_owner Owner token that must still hold the task's running lease.
+    /// @param result_key Bounded key describing the durable source output without embedding its contents.
+    /// @return Published or superseded disposition after one SQLite transaction, or a lease/storage error.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    complete_after_output_publication(std::uint64_t task_id, std::string_view function_identity,
+                                      std::string_view lease_owner, std::string_view result_key) {
+        if (task_id == 0U || task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            function_identity.empty() || lease_owner.empty() || result_key.empty() || result_key.size() > 512U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source-task completion requires a valid task, function, lease, and bounded result key"));
+
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto task_id_text = std::to_string(task_id);
+        const std::array<std::string, 3> owner_values{task_id_text, std::string(function_identity),
+                                                      std::string(lease_owner)};
+        const auto running_task = connection_->query_text_rows(
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
+            owner_values);
+        if (!running_task)
+            return std::unexpected(running_task.error());
+        if (running_task->size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Source task no longer owns its durable queue lease"));
+
+        const auto latest_task = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
+            return std::unexpected(latest_task ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Runtime queue generation query returned an invalid row")
+                                               : latest_task.error());
+        const auto latest_task_id = dependency_index_detail::parse_u64(
+            latest_task->front().front(), "latest source task identity");
+        if (!latest_task_id)
+            return std::unexpected(latest_task_id.error());
+        const auto now = std::to_string(now_milliseconds());
+        if (*latest_task_id > task_id) {
+            const auto superseded = connection_->execute_cached(
+                "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
+                "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
+                "AND lease_owner=?;",
+                std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
+            if (!superseded)
+                return std::unexpected(superseded.error());
+            if (*superseded != 1)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Source-task successor advanced before stale work was fenced"));
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return ArtifactPublicationStatus::superseded;
+        }
+
+        const auto completed = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
+            "completed_at_ms=?,updated_at_ms=?,last_error='' WHERE task_id=? AND status='running' AND lease_owner=?;",
+            std::array<std::string, 5>{std::string(result_key), now, now, task_id_text, std::string(lease_owner)});
+        if (!completed)
+            return std::unexpected(completed.error());
+        if (*completed != 1)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Source-task lease changed before generated files were completed"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return ArtifactPublicationStatus::published;
     }
 
 private:
@@ -411,7 +563,7 @@ private:
     /// @return Published or superseded disposition after commit, or a diagnostic that leaves prior rows intact.
     [[nodiscard]] core::Result<ArtifactPublicationStatus>
     publish_internal(FunctionArtifactEnvelope artifact, FunctionDependencySnapshot dependencies,
-                     std::optional<std::string_view> lease_owner) {
+                     std::optional<std::string_view> lease_owner, bool complete_task = false) {
         if (artifact.function_identity.empty() || artifact.input_fingerprint.empty() ||
             artifact.function_identity != dependencies.function_identity ||
             artifact.input_fingerprint != dependencies.input_fingerprint ||
@@ -518,7 +670,7 @@ private:
                                        backfill_status, std::to_string(artifact.project_revision), now});
         if (!indexed_function)
             return std::unexpected(indexed_function.error());
-        if (lease_owner) {
+        if (lease_owner && complete_task) {
             const auto now = std::to_string(now_milliseconds());
             const auto result_key = "artifact:" + artifact.function_identity + ":" + std::to_string(artifact.task_id);
             const auto completed = connection_->execute_cached(

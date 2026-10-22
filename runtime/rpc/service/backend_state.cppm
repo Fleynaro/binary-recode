@@ -21,6 +21,33 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
+/// Marks serialized RPC waiters whose awaited decompiler worker may need the backend state lock to publish its result.
+/// The waiter's release/acquire counter lets a source publisher borrow immutable request state without waiting on a
+/// lock held by the RPC that cannot return until the worker completes.
+class QueuedTaskWaiterGuard final {
+public:
+    /// Registers one RPC wait before it blocks on durable or interactive decompiler work that can publish source.
+    /// @param waiters Shared publisher handoff counter owned by BackendService for its full lifetime.
+    explicit QueuedTaskWaiterGuard(std::atomic_uint32_t& waiters) : waiters_(waiters) {
+        waiters_.fetch_add(1U, std::memory_order_release);
+    }
+
+    /// Clears this RPC's handoff signal after the worker returns or the wait exits with an error.
+    ~QueuedTaskWaiterGuard() {
+        waiters_.fetch_sub(1U, std::memory_order_release);
+    }
+
+    /// Prevents copying from unbalancing the shared waiter count.
+    QueuedTaskWaiterGuard(const QueuedTaskWaiterGuard&) = delete;
+
+    /// Prevents assignment from changing the counter reference owned by an active wait.
+    QueuedTaskWaiterGuard& operator=(const QueuedTaskWaiterGuard&) = delete;
+
+private:
+    /// Counter whose lifetime is owned by the composing BackendService.
+    std::atomic_uint32_t& waiters_;
+};
+
     /// Stores the frontend project identity while the runtime facade owns project resources.
     struct BackendProjectDescriptor final {
         /// Identity of the project described by this descriptor.

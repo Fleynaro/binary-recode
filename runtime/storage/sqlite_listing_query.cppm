@@ -1308,6 +1308,9 @@ private:
             // Returning a pressure diagnostic is safer than decoding an unaccounted scope beyond the shared cap.
             const auto reported_bytes = std::min<std::uint64_t>(
                 estimated_resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+            const auto cache_usage = cache_budget_->snapshot();
+            const auto& listing_usage = cache_usage.by_category[listing_category_index];
+            const auto& listing_limit = limits.category_limits[listing_category_index];
             telemetry::log(
                 telemetry::Severity::warning, "storage", "Listing scope admission exceeded the shared cache budget",
                 std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
@@ -1322,7 +1325,10 @@ private:
                                                             : "interactive"}}});
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
-                "The shared runtime cache budget cannot admit this listing scope",
+                std::format("The shared runtime cache budget cannot admit this listing scope (requested {} resident "
+                            "bytes; listing chunks reserve {}/{} bytes; process reserve {}/{} bytes)",
+                            estimated_resident_bytes, listing_usage.resident_bytes, listing_limit.resident_bytes,
+                            cache_usage.total.resident_bytes, limits.total_resident_bytes),
                 "Finish or cancel other large reads, reduce concurrent project activity, or retry a smaller listing page."));
         }
         replacement.resident_budget = std::move(*resident_budget);

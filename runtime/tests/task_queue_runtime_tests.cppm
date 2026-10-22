@@ -195,8 +195,8 @@ TEST(RuntimeTaskQueue, AbandonedGateStaysClosedAcrossSidecarReopenUntilRecovery)
     EXPECT_EQ(claimable->value().task_id, inserted->front().task_id);
 }
 
-/// Verifies pending requests coalesce to the newest desired generation while running work receives a successor row.
-TEST(RuntimeTaskQueue, CoalescesOnlyPendingWorkAndKeepsRunningSuccessors) {
+/// Verifies pending requests coalesce, while every request arriving after claim remains a durable successor.
+TEST(RuntimeTaskQueue, CoalescesPendingRequestsAndQueuesRunningSuccessors) {
     ScopedTaskQueueDirectory directory{"pending-running"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
@@ -237,14 +237,20 @@ TEST(RuntimeTaskQueue, CoalescesOnlyPendingWorkAndKeepsRunningSuccessors) {
     ASSERT_TRUE(running->has_value());
     EXPECT_EQ(running->value().input_fingerprint, "input-5");
 
+    const auto running_successor = (*store)->enqueue_page(std::span{&newer, 1U});
+    ASSERT_TRUE(running_successor) << (running_successor ? "" : running_successor.error().message);
+    ASSERT_EQ(running_successor->size(), 1U);
+    EXPECT_FALSE(running_successor->front().coalesced);
+    EXPECT_NE(running_successor->front().task_id, running->value().task_id);
+
     newer.input_fingerprint = "input-6";
     newer.requested_revision = 6U;
     newer.payload_json = R"({"functionId":"function-B","revision":6})";
     const auto successor = (*store)->enqueue_page(std::span{&newer, 1U});
     ASSERT_TRUE(successor) << (successor ? "" : successor.error().message);
     ASSERT_EQ(successor->size(), 1U);
-    EXPECT_FALSE(successor->front().coalesced);
-    EXPECT_NE(successor->front().task_id, running->value().task_id);
+    EXPECT_TRUE(successor->front().coalesced);
+    EXPECT_EQ(successor->front().task_id, running_successor->front().task_id);
 
     const auto next = (*store)->claim_next("decompilation", "worker-two", std::chrono::seconds{30});
     ASSERT_TRUE(next) << (next ? "" : next.error().message);

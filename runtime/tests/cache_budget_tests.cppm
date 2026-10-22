@@ -75,4 +75,31 @@ TEST(RuntimeCacheBudget, TransfersAndReleasesReservationsWithLeaseOwnership) {
                     .has_value());
 }
 
+/// Confirms four decompilation-sized listing leases and a same-sized interactive read fit without raising the process cap.
+TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideFourConcurrentScans) {
+    storage::CacheBudgetManager manager;
+    constexpr std::uint64_t scope_resident_bytes{30ULL * 1024ULL * 1024ULL};
+    std::vector<storage::CacheBudgetLease> decompilation_scopes;
+    decompilation_scopes.reserve(4U);
+
+    // Each worker temporarily owns one decoded scope; retaining the small vector makes all four leases overlap.
+    for (std::size_t worker = 0U; worker < 4U; ++worker) {
+        auto lease = manager.try_reserve(storage::CacheCategory::listing_chunks,
+                                         {scope_resident_bytes, 0U, 0U},
+                                         storage::CacheAccessPattern::sequential_scan);
+        ASSERT_TRUE(lease.has_value()) << "decompilation worker " << worker;
+        decompilation_scopes.push_back(std::move(*lease));
+    }
+
+    // The interactive range stays admissible beside four active scopes under the unchanged 256 MiB total cap.
+    auto interactive_page = manager.try_reserve(storage::CacheCategory::listing_chunks,
+                                                {scope_resident_bytes, 0U, 0U},
+                                                storage::CacheAccessPattern::interactive);
+    ASSERT_TRUE(interactive_page.has_value());
+    EXPECT_EQ(manager.limits().total_resident_bytes, 256ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(manager.snapshot().by_category[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
+                  .resident_bytes,
+              150ULL * 1024ULL * 1024ULL);
+}
+
 } // namespace recode::runtime::tests

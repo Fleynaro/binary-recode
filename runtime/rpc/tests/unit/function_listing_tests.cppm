@@ -195,6 +195,8 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
     std::map<core::Address, std::size_t> instruction_positions;
+    std::map<core::Address, std::size_t> function_index_by_entry;
+    std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id{"image.durable-source"};
     std::uint64_t listing_version{};
     const std::string project_id{"project.durable-source"};
@@ -213,6 +215,8 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
         .functions = functions,
         .instructions = instructions,
         .instruction_index_by_address = instruction_positions,
+        .function_index_by_entry = function_index_by_entry,
+        .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
         .listing_version = listing_version,
         .find_function = find_fixture_function,
@@ -251,6 +255,8 @@ TEST(RuntimeRpcFunction, DecompilerGetFallsBackToDurableSourceWithoutCurrentArti
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
     std::map<core::Address, std::size_t> instruction_positions;
+    std::map<core::Address, std::size_t> function_index_by_entry;
+    std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id{"image.durable-fallback"};
     std::uint64_t listing_version{};
     const std::string project_id{"project.durable-fallback"};
@@ -268,6 +274,8 @@ TEST(RuntimeRpcFunction, DecompilerGetFallsBackToDurableSourceWithoutCurrentArti
         .functions = functions,
         .instructions = instructions,
         .instruction_index_by_address = instruction_positions,
+        .function_index_by_entry = function_index_by_entry,
+        .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
         .listing_version = listing_version,
         .find_function = find_fixture_function,
@@ -299,6 +307,8 @@ TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
     std::map<core::Address, std::size_t> instruction_positions;
+    std::map<core::Address, std::size_t> function_index_by_entry;
+    std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id = "image.phi";
     std::uint64_t listing_version = 1U;
     const std::string project_id = "project.phi";
@@ -420,6 +430,8 @@ TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
         .functions = functions,
         .instructions = instructions,
         .instruction_index_by_address = instruction_positions,
+        .function_index_by_entry = function_index_by_entry,
+        .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
         .listing_version = listing_version,
         .find_function = find_fixture_function,

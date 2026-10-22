@@ -109,6 +109,8 @@ public:
               .generation_configuration = function_generation_configuration_,
               .generation_worker = source_generation_worker_,
               .state_mutex = mutex_,
+              .queued_task_waiters = queued_task_waiters_,
+              .source_publication_mutex = source_publication_mutex_,
               .refresh_model = [this](bool preserve) { refresh_model(preserve); },
               .entity_last_modified = [this](std::string_view id) { return entity_last_modified(id); },
               .invalidate_function_source_artifacts =
@@ -583,6 +585,7 @@ private:
                 .instructions = query_state_.instructions,
                 .function_index_by_entry = query_state_.function_index_by_entry,
                 .function_instruction_indices = query_state_.function_instruction_indices,
+                .queued_task_waiters = queued_task_waiters_,
                 .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
                     return find_function(id);
                 },
@@ -1674,8 +1677,13 @@ private:
                                                          .count()));
         }
         clear_listing_breakpoints_from_debug_sessions();
-        if (project_state_.facade)
+        if (project_state_.facade) {
+            // Queue source publishers may need the backend mutex to finish. Releasing it while the dispatcher drains
+            // lets them complete or report a retry before the project facade destroys their runtime session.
+            state_lock.unlock();
             project_state_.facade->close();
+            state_lock.lock();
+        }
         remove_generated_root(previous_root);
         project_state_.facade.reset();
         query_state_.functions.clear();
@@ -1768,6 +1776,10 @@ private:
         // Initial image and fixture writes must finish before analysis can retain SQLite readers across commits.
         // A full refresh is queued below for profiles that previously enabled load-triggered delta analysis.
         config.automatic_analysis_enabled = false;
+        // Durable decompilation work waits until this service registers the required function-file publisher below.
+        config.defer_task_dispatch_until_callbacks_registered = true;
+        // Dependency backfill and targeted refresh share one decompilation task whose terminal state includes files.
+        config.publish_decompilation_source_files = true;
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -1805,6 +1817,11 @@ private:
                                                        project_state_.descriptor.fixtureProfile}});
         }
         refresh_model();
+        // The runtime stays source-agnostic; registration alone does not release first-pass work before analysis settles.
+        project_state_.facade->set_generated_source_task_publisher(
+            [this](const auto& function, const auto& artifact) {
+                return source_rpc_.publish_queued_function_source(function, artifact);
+            });
         write_descriptor();
         if (project_state_.descriptor.analysisComplete)
             run_native_analysis();
@@ -1812,6 +1829,9 @@ private:
             // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
             project_state_.facade->enable_automatic_analysis();
         }
+        // Queue admission follows the latest startup analysis snapshot, keeping initial generations near one per function.
+        if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
+            throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
     }
 
     /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
@@ -2071,6 +2091,8 @@ private:
             .functions = query_state_.functions,
             .instructions = query_state_.instructions,
             .instruction_index_by_address = query_state_.instruction_index_by_address,
+            .function_index_by_entry = query_state_.function_index_by_entry,
+            .function_instruction_indices = query_state_.function_instruction_indices,
             .image_id = query_state_.image_id,
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
@@ -3106,6 +3128,10 @@ private:
     /// Serializes RPC lifecycles while a project transition releases the state mutex to drain background work.
     mutable std::mutex request_mutex_;
     mutable std::mutex mutex_;
+    /// Counts lock-held RPCs awaiting decompiler workers so output publishers can break state-lock cycles safely.
+    std::atomic_uint32_t queued_task_waiters_{};
+    /// Serializes task callbacks that publish generated-source cache and files concurrently.
+    std::mutex source_publication_mutex_;
     /// Background worker for generated function sources; decompilation runs without the backend request lock.
     std::jthread source_generation_worker_;
     /// Persistent generated-source adapter; its worker captures remain valid until backend shutdown.

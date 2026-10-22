@@ -6,6 +6,8 @@ export module recode.runtime.rpc.service.backend_source_rpc;
 import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.api.project;
+import recode.runtime.decompilation_index.index;
+import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.workers.task;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
@@ -28,6 +30,7 @@ export namespace recode::runtime::rpc::service {
 namespace api = recode::runtime::api;
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
+namespace decompilation_index = recode::runtime::decompilation_index;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::object;
@@ -62,6 +65,10 @@ struct BackendSourceRpcContext final {
     std::jthread& generation_worker;
     /// State mutex shared with the worker and request router while generated artifacts are published.
     std::mutex& state_mutex;
+    /// Indicates that a lock-held RPC is waiting for decompiler work whose source publisher needs the state lock.
+    std::atomic_uint32_t& queued_task_waiters;
+    /// Serializes concurrent task callbacks because two decompilation workers may publish presentation state at once.
+    std::mutex& source_publication_mutex;
     /// Callback that rebuilds canonical query projections under the backend lifecycle lock.
     std::function<void(bool)> refresh_model;
     /// Callback that reads a durable revision timestamp from the active project facade.
@@ -83,6 +90,114 @@ public:
     /// Binds stable backend-owned state and callbacks for the lifetime of the composing BackendService.
     /// @param context Borrowed state references and lifecycle callbacks owned by BackendService.
     explicit BackendSourceRpcService(BackendSourceRpcContext context) : context_(std::move(context)) {}
+
+    /// Builds and writes one function's generated files before the durable task can become completed.
+    /// @param function Immutable canonical snapshot associated with the queued input fingerprint.
+    /// @param artifact Durable native artifact that the task published or reused from SQLite.
+    /// @return Success only after both generated files are ready, or a retryable diagnostic for the queue handler.
+    [[nodiscard]] core::Result<void>
+    publish_queued_function_source(const core::FunctionSnapshot& function,
+                                   const decompilation_index::FunctionArtifactEnvelope& artifact) {
+        telemetry::Span span{"source.function.task_publish", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.task.id", static_cast<std::int64_t>(artifact.task_id));
+        span.attribute("recode.function.id", function.key.entity.value());
+        span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(artifact.project_revision));
+        std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
+        while (!state_lock.try_lock()) {
+            // A lock-held RPC may begin waiting after this publisher starts. Recheck the handoff signal so the task
+            // does not occupy a worker while waiting for a mutex held by the RPC awaiting this same queue lane.
+            if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        // A waiting RPC cannot mutate the borrowed maps until its awaited task returns. The separate publication mutex
+        // serializes this temporary lock bypass with other queue workers that publish through the same state view.
+        std::scoped_lock publication_lock{context_.source_publication_mutex};
+        if (!context_.project_state.facade || artifact.function_identity != function.key.entity.value()) {
+            const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                 "Generated-source task no longer matches the active project function");
+            span.fail(error, "stale_project_snapshot");
+            return std::unexpected(error);
+        }
+        bool has_saved_source{};
+        bool has_builder_input{};
+        std::optional<JsonValue> task_envelope;
+        try {
+            task_envelope = JsonValue::parse(artifact.artifact_json);
+            if (const auto* presentation = task_envelope->find("rpcArtifact");
+                presentation && presentation->is_object()) {
+                const auto* source_text = presentation->find("source");
+                has_saved_source = source_text != nullptr && source_text->is_string() && !source_text->string().empty();
+            }
+            has_builder_input = task_envelope->find("rpcBuildInput") != nullptr;
+        } catch (const std::exception&) {
+            // A fresh native snapshot repairs malformed legacy envelopes in this same leased source task.
+        }
+        if (!has_saved_source && !has_builder_input) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Durable function artifact lacks generated-source builder inputs",
+                "Refresh the function through the source task so the current native artifact is stored first.");
+            span.fail(error, "legacy_artifact_upgrade");
+            return std::unexpected(error);
+        }
+        try {
+            std::shared_ptr<const GeneratedFunctionArtifact> generated;
+            if (has_builder_input) {
+                // Build from this lease's immutable result: asking the durable facade for the same function here would
+                // enqueue a successor and make this publisher wait for its own current task to complete.
+                auto source_function = function;
+                if (!source_function.signature) {
+                    // The leased snapshot may predate signature projection; keep its durable ABI when rendering C so
+                    // a completed task publishes the same calling convention used by metadata and report snapshots.
+                    source_function.signature = signature_from_durable_artifact(artifact, *task_envelope);
+                }
+                const auto native = source::GeneratedFunctionArtifactBuilder::restore_from_durable(
+                    source_function, *task_envelope);
+                generated = generated_function_artifact(source_function, &native, nullptr, {}, false, &*task_envelope);
+            } else {
+                const auto* presentation = task_envelope->find("rpcArtifact");
+                if (presentation == nullptr || !presentation->is_object())
+                    throw std::runtime_error("Legacy task artifact has no generated-source presentation");
+                auto signature = function.signature;
+                if (!signature)
+                    signature = signature_from_durable_artifact(artifact, *task_envelope);
+                generated = std::make_shared<const GeneratedFunctionArtifact>(
+                    GeneratedFunctionArtifact::from_json(*presentation, std::move(signature)));
+            }
+            if (!generated || generated->source.empty())
+                throw std::runtime_error("The generated function source is empty");
+            const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+            const auto source_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+            const auto header_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
+            std::error_code error;
+            source::GeneratedSourceRepository::write_generated(source_path, generated->source, error);
+            if (error)
+                throw std::runtime_error("Unable to publish generated function source: " + error.message());
+            source::GeneratedSourceRepository::write_generated(
+                header_path, generated_function_header(function, generated->source, generated->signature), error);
+            if (error)
+                throw std::runtime_error("Unable to publish generated function header: " + error.message());
+            context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+            span.attribute("recode.source.materialization.file_count", std::int64_t{2});
+            span.result("published_to_disk");
+            telemetry::log(telemetry::Severity::info, "source",
+                           "Generated function files were published before task completion",
+                           std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                      telemetry::Field{"recode.task.id", static_cast<std::int64_t>(artifact.task_id)},
+                                      telemetry::Field{"recode.source.materialization.file_count", std::int64_t{2}}});
+            return {};
+        } catch (const std::exception& error) {
+            const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                      "Unable to publish generated function files",
+                                                      error.what());
+            span.fail(diagnostic, "disk_publication");
+            return std::unexpected(diagnostic);
+        }
+    }
 
 private:
     /// Converts a required JSON string member to a stable invalid-parameter diagnostic.
@@ -130,97 +245,38 @@ private:
     BackendSourceRpcContext context_;
 
 private:
-    /// Finds directly called project functions from lazy listing pages used by generated-source reports.
-    /// @param function Caller snapshot whose body bounds the listing reads and whose flow targets are resolved locally.
-    /// @param project_query Optional caller query reused for all listing-page reads.
+    /// Finds directly called project functions from the caller's precomputed instruction ownership index.
+    /// @param function Caller snapshot whose precomputed instruction index bounds flow-target inspection.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
-    /// @throws std::runtime_error when a listing page fails or violates its pagination contract.
-    [[nodiscard]] std::vector<const core::FunctionSnapshot*>
-    called_functions(
-        const core::FunctionSnapshot& function,
-        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+    [[nodiscard]] std::vector<const core::FunctionSnapshot*> called_functions(
+        const core::FunctionSnapshot& function) const {
         const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
         if (function_index == context_.query_state.function_index_by_entry.end())
             return {};
+        if (function_index->second >= context_.query_state.function_instruction_indices.size())
+            return {};
 
-        std::map<core::Address, core::Instruction> instructions_by_address;
-        const auto query = project_query ? std::move(project_query) : context_.query_state.project_query;
-        bool use_snapshot_fallback = !query;
-        if (query) {
-            for (const auto& body_range : function.body.ranges()) {
-                std::size_t offset{};
-                std::optional<std::size_t> expected_total;
-                for (;;) {
-                    const core::contracts::ListingQueryRange range{
-                        .address_space = body_range.start.space,
-                        .start_offset = body_range.start.offset,
-                        .end_offset_inclusive = body_range.end.offset,
-                        .offset = offset,
-                        .limit = core::contracts::maximum_listing_query_page_size,
-                        .direction = core::contracts::ListingQueryDirection::forward,
-                    };
-                    const auto page = query->listing_range_page(
-                        range, {}, core::contracts::QueryAccessPattern::sequential_scan);
-                    if (!page && page.error().code == core::DiagnosticCode::unsupported) {
-                        // Older focused providers may expose direct snapshots without the lazy listing contract.
-                        use_snapshot_fallback = true;
-                        break;
-                    }
-                    if (!page && page.error().code == core::DiagnosticCode::projection_failure &&
-                        page.error().message.find("different revisions") != std::string::npos) {
-                        // A concurrent SQLite publication can briefly separate its listing and model revisions;
-                        // generated reports can still resolve callees from the backend's matching copied rows.
-                        use_snapshot_fallback = true;
-                        telemetry::log(
-                            telemetry::Severity::warning, "source",
-                            "Generated-source call lookup used the current backend snapshot during SQLite publication",
-                            std::array{telemetry::Field{"recode.project.id", context_.project_state.descriptor.id},
-                                       telemetry::Field{"recode.error.code",
-                                                        std::string{"sqlite_query_revision_mismatch"}}});
-                        break;
-                    }
-                    if (!page)
-                        throw std::runtime_error("Unable to read generated-source call targets for " +
-                                                 function.key.entity.value() + ": " + page.error().message);
-                    const auto valid_page = core::contracts::validate_listing_query_page(
-                        *page, offset, range.limit, expected_total);
-                    if (!valid_page)
-                        throw std::runtime_error("Invalid generated-source listing page for " +
-                                                 function.key.entity.value() + ": " + valid_page.error().message);
-                    expected_total = page->total_count;
-                    // Use the same first-candidate rule as function reports so generated includes agree with links.
-                    for (const auto& candidate : page->records)
-                        instructions_by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
-                    if (!page->has_more || page->records.empty())
-                        break;
-                    offset += page->records.size();
-                }
-                if (use_snapshot_fallback)
-                    break;
-            }
-        }
-        if (use_snapshot_fallback) {
-            instructions_by_address.clear();
-            for (const auto& instruction : context_.query_state.instructions)
-                if (instruction.key.address.space == function.key.entry.space &&
-                    function.body.contains(instruction.key.address))
-                    instructions_by_address.try_emplace(instruction.key.address, instruction);
-        }
-
+        // Reuse the instruction ownership index built with the current query snapshot. This avoids opening another
+        // listing cache scope for each queue worker and cannot increase the project's resident instruction set.
         std::set<std::size_t> callee_indices;
-        for (const auto& [address, instruction] : instructions_by_address) {
-            static_cast<void>(address);
+        /// Adds a direct in-project target while scanning the caller's already-indexed instructions.
+        /// @param instruction One instruction already owned by the current query snapshot.
+        const auto add_callee = [&](const core::Instruction& instruction) {
             const bool is_call = instruction.flow.kind == core::FlowKind::call ||
                                  instruction.flow.kind == core::FlowKind::conditional_call ||
                                  instruction.flow.kind == core::FlowKind::indirect_call ||
                                  instruction.flow.kind == core::FlowKind::branch ||
                                  instruction.flow.kind == core::FlowKind::conditional_branch;
             if (!is_call || !instruction.flow.target)
-                continue;
+                return;
             const auto callee = context_.query_state.function_index_by_entry.find(*instruction.flow.target);
             if (callee != context_.query_state.function_index_by_entry.end() &&
                 context_.query_state.functions[callee->second].key.entity != function.key.entity)
                 callee_indices.insert(callee->second);
+        };
+        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
+            if (instruction_index < context_.query_state.instructions.size())
+                add_callee(context_.query_state.instructions[instruction_index]);
         }
         std::vector<const core::FunctionSnapshot*> result;
         result.reserve(callee_indices.size());
@@ -267,6 +323,18 @@ public:
         const auto current_source_version = source_version();
         const auto project_id = context_.project_state.descriptor.id;
         const auto generated_root = std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
+        /// Confirms a function file-pair marker still corresponds to two regular files on disk.
+        const auto function_files_exist = [&generated_root](const auto& function) {
+            std::error_code source_error;
+            std::error_code header_error;
+            const bool source_exists = std::filesystem::is_regular_file(
+                generated_root / source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp"),
+                source_error);
+            const bool header_exists = std::filesystem::is_regular_file(
+                generated_root / source::GeneratedSourceRepository::function_source_relative_path(function, ".h"),
+                header_error);
+            return source_exists && header_exists && !source_error && !header_error;
+        };
         // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
         const bool full_function_generation_allowed =
             source::should_generate_all_functions(
@@ -281,7 +349,8 @@ public:
                        context_.generation_configuration.invalid_override);
         const bool manifest_current =
             function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
-                                              generated_root, current_source_version, context_.query_state.functions);
+                                              generated_root, current_source_version, context_.query_state.functions) &&
+            std::ranges::all_of(context_.query_state.functions, function_files_exist);
         if (context_.source_state.generation_project_id != project_id) {
             context_.source_state.materialized_function_ids.clear();
             if (context_.source_state.generation_worker_running) {
@@ -360,16 +429,22 @@ public:
         pending_functions.reserve(context_.query_state.functions.size());
         pending_keys.reserve(context_.query_state.functions.size());
         for (const auto& function : context_.query_state.functions) {
+            const auto& function_id = function.key.entity.value();
+            const bool file_pair_exists = function_files_exist(function);
             if (function_generation_allowed &&
-                (manifest_current || context_.source_state.materialized_function_ids.contains(function.key.entity.value()))) {
+                file_pair_exists &&
+                (manifest_current || context_.source_state.materialized_function_ids.contains(function_id))) {
                 ++materialized_function_file_count;
                 continue;
             }
+            // A stale in-memory marker must not make a deleted or partially written pair look complete.
+            if (!file_pair_exists)
+                context_.source_state.materialized_function_ids.erase(function_id);
             if (function_generation_allowed &&
                 context_.source_state.repository.contains_artifact(source_artifact_cache_key(function))) {
                 ++cached_function_artifact_count;
-                continue;
             }
+            // Cached presentation data still needs a queued source task when its `.cpp` or `.h` is absent on disk.
             pending_functions.push_back(function);
             pending_keys.push_back(function.key);
         }
@@ -458,9 +533,6 @@ public:
             .cached_function_artifact_count = cached_function_artifact_count,
             .materialized_function_file_count = materialized_function_file_count,
             .generation_candidate_count = pending_keys.size(),
-            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation_allowed &&
-                                                    context_.source_state.generation_complete &&
-                                                    context_.source_state.generation_errors.empty(),
             .function_generation = generation,
             .render_type_file =
                 [&source_tree_text_context](const auto& bound_types, std::string_view relative_path) {
@@ -474,11 +546,8 @@ public:
                     if (pending_keys.empty())
                         return;
                     for (const auto& function : pending_functions)
-                        static_cast<void>(generated_function_artifact(function));
+                        static_cast<void>(generated_function_artifact(function, nullptr, nullptr, {}, true));
                 },
-            .function_artifact = [this](const auto& function) -> source::GeneratedArtifactHandle {
-                return generated_function_artifact(function);
-            },
             .function_artifact_available =
                 [this, function_generation_allowed](const auto& function) {
                     return function_generation_allowed &&
@@ -488,10 +557,6 @@ public:
                 [this, function_generation_allowed](const auto& function) {
                     return function_generation_allowed &&
                            context_.source_state.materialized_function_ids.contains(function.key.entity.value());
-                },
-            .render_function_header =
-                [this](const auto& function, const auto& artifact) {
-                    return generated_function_header(function, artifact.source, artifact.signature);
                 },
             .prepare_global_source =
                 [this, defer_function_materialization, manifest_current, generation_revision_matches] {
@@ -580,7 +645,7 @@ public:
                        {"errors", std::move(errors)}});
     }
 
-    /// Runs a small batch of native decompilations outside the backend request lock and publishes each file under it.
+    /// Runs bounded concurrent source-publishing queue tasks outside the backend request lock and records each file pair.
     /// @param facade Stable project facade retained for the lifetime of this generation pass.
     /// @param functions Function snapshots whose missing source/header artifacts must be generated.
     /// @param generation_epoch Token used to discard late work after a project replacement.
@@ -594,54 +659,85 @@ public:
             telemetry::ContextScope context_scope{parent_context};
             telemetry::Span span{"source.functions.background_generation", telemetry::current_operation_id(),
                                  telemetry::SpanKind::internal, "source", &parent_context};
-            for (const auto& function : functions) {
-                if (stop.stop_requested())
-                    break;
-                try {
-                    // The runtime queue owns native execution and persists its complete artifact before this source
-                    // worker turns that result into editor files. Waiting outside state_mutex keeps RPC status live,
-                    // and forwarding the token lets project close release this join without discarding durable work.
-                    const auto durable = facade->materialize_durable_artifact(
-                        function.key.entity.value(), std::chrono::minutes{10}, false, stop);
-                    if (!durable)
-                        throw RpcError{-32001, durable.error().message};
-                } catch (const std::exception& error) {
+            const auto task_context = telemetry::capture_context(telemetry::current_operation_id());
+            std::size_t generation_worker_count{1U};
+            const auto queue_configuration = facade->runtime_task_configuration();
+            if (queue_configuration) {
+                generation_worker_count = std::max<std::size_t>(
+                    1U, static_cast<std::size_t>(queue_configuration->concurrency_limit));
+            } else {
+                telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                          "Unable to read decompilation queue capacity; source generation will use one worker",
+                                          queue_configuration.error());
+            }
+            generation_worker_count = std::min(generation_worker_count, functions.size());
+            span.attribute("recode.source.generation.worker_count",
+                           static_cast<std::int64_t>(generation_worker_count));
+            std::atomic_size_t next_function_index{};
+
+            // Each feeder keeps one queue request in flight, so the durable lane can use its configured parallelism
+            // instead of waiting for a single producer to enqueue the next function after the previous one finishes.
+            const auto process_functions = [&](std::stop_token worker_stop) {
+                telemetry::ContextScope worker_context{task_context};
+                while (!worker_stop.stop_requested() && !stop.stop_requested()) {
+                    const auto function_index = next_function_index.fetch_add(1U, std::memory_order_relaxed);
+                    if (function_index >= functions.size())
+                        return;
+                    const auto& function = functions[function_index];
+                    std::string failure_message;
+                    try {
+                        // Each durable task stays running until its publisher has written both files; this wait holds
+                        // no backend state lock and keeps cancellation tied to project shutdown.
+                        const auto durable = facade->materialize_durable_artifact(
+                            function.key.entity.value(), std::chrono::minutes{10}, false, stop, true);
+                        if (!durable)
+                            failure_message = durable.error().message;
+                    } catch (const std::exception& error) {
+                        failure_message = error.what();
+                    } catch (...) {
+                        failure_message = "Source-output task failed with an unknown exception";
+                    }
+
                     std::unique_lock lock{context_.state_mutex};
                     if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested())
-                        break;
-                    if (context_.source_state.generation_errors.size() < 100U)
+                        return;
+                    if (!failure_message.empty() && context_.source_state.generation_errors.size() < 100U)
                         context_.source_state.generation_errors.push_back(
-                            source::SourceTreeGenerationError{function.key.entity.value(), error.what()});
+                            source::SourceTreeGenerationError{function.key.entity.value(), std::move(failure_message)});
+                    // Success means the queue publisher wrote and registered the file pair before the wait returned.
                     ++context_.source_state.generation_completed_functions;
-                    continue;
                 }
+            };
 
-                std::unique_lock lock{context_.state_mutex};
-                if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested())
-                    break;
-                try {
-                    // Presentation construction now reads the just-published provenance from SQLite instead of
-                    // consuming a transient worker result that cannot survive process restart.
-                    const auto artifact = generated_function_artifact(function);
-                    const auto generated_root =
-                        std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
-                    const auto source_path =
-                        generated_root / source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-                    const auto header_path =
-                        generated_root / source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
-                    std::error_code error;
-                    source::GeneratedSourceRepository::write_generated(source_path, artifact->source, error);
-                    source::GeneratedSourceRepository::write_generated(
-                        header_path, generated_function_header(function, artifact->source, artifact->signature), error);
-                    context_.source_state.materialized_function_ids.insert(function.key.entity.value());
-                    ++context_.source_state.generation_completed_functions;
-                } catch (const std::exception& error) {
-                    if (context_.source_state.generation_errors.size() < 100U)
-                        context_.source_state.generation_errors.push_back(
-                            source::SourceTreeGenerationError{function.key.entity.value(), error.what()});
-                    ++context_.source_state.generation_completed_functions;
+            // Keep the caller as one feeder so a thread-creation failure reduces throughput but never abandons work.
+            std::vector<std::jthread> task_workers;
+            try {
+                task_workers.reserve(generation_worker_count > 0U ? generation_worker_count - 1U : 0U);
+                for (std::size_t index = 1U; index < generation_worker_count; ++index) {
+                    try {
+                        task_workers.emplace_back(process_functions);
+                    } catch (const std::exception& error) {
+                        const auto diagnostic = core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Unable to start every generated-source feeder; remaining workers will continue", error.what());
+                        span.attribute("recode.source.generation.worker_start_failed", true);
+                        telemetry::log_diagnostic(telemetry::Severity::warning, "source", "Source feeder startup",
+                                                  diagnostic);
+                        break;
+                    }
                 }
+            } catch (const std::exception& error) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Unable to reserve generated-source worker state; one feeder will continue", error.what());
+                span.attribute("recode.source.generation.worker_start_failed", true);
+                telemetry::log_diagnostic(telemetry::Severity::warning, "source", "Source feeder allocation",
+                                          diagnostic);
             }
+            process_functions({});
+            for (auto& worker : task_workers)
+                if (worker.joinable())
+                    worker.join();
             if (stop.stop_requested()) {
                 std::unique_lock lock{context_.state_mutex};
                 context_.source_state.generation_worker_running = false;
@@ -1171,11 +1267,16 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
     /// @param project_query Optional caller query reused by nested source metadata reads.
+    /// @param publish_source_files Whether the owning durable task must write `.cpp` and `.h` before completion.
+    /// @param supplied_durable_envelope Optional envelope owned by the current queue lease; using it avoids waiting
+    /// for the same task to finish before its publisher can write the source output.
     [[nodiscard]] source::GeneratedArtifactHandle
     generated_function_artifact(const core::FunctionSnapshot& function,
                                 const core::Decompilation* supplied_decompilation = nullptr,
                                 bool* cache_hit = nullptr,
-                                std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+                                std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+                                bool publish_source_files = false,
+                                const JsonValue* supplied_durable_envelope = nullptr) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = source_artifact_cache_key(function);
@@ -1186,8 +1287,8 @@ public:
         const auto has_function_scoped_overlay = [&](const auto& values, std::string_view prefix) {
             return std::ranges::any_of(values, [&](const auto& value) { return value.first.starts_with(prefix); });
         };
-        // Durable RPC presentations do not include session-only symbol spelling. Scope these checks to the requested
-        // function so one edit does not force unrelated functions to rebuild from native decompilation.
+        // Process-local edits can change the presentation without changing the durable native generation. They must
+        // be applied while reconstructing a missing file pair from saved builder provenance.
         const bool has_function_scoped_overlays = context_.source_state.function_renames.contains(function_id) ||
                                                   has_function_scoped_overlay(context_.source_state.variable_renames,
                                                                                function_prefix) ||
@@ -1206,7 +1307,114 @@ public:
         const bool has_process_local_overlays = has_function_scoped_overlays ||
                                                 !context_.source_state.global_renames.empty() ||
                                                 !context_.source_state.global_type_overrides.empty();
-        if (has_process_local_overlays) {
+        if (publish_source_files) {
+            // Queue rows represent native decompilation work. If SQLite already owns this exact generation, repair a
+            // missing editor file pair from its saved artifact here instead of adding a publication-only task row.
+            const auto durable = context_.project_state.facade->durable_artifact(function_id);
+            if (!durable)
+                throw RpcError{-32000, durable.error().message};
+            const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+            const auto source_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+            const auto header_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
+            std::error_code source_error;
+            std::error_code header_error;
+            const bool source_exists = std::filesystem::is_regular_file(source_path, source_error);
+            const bool header_exists = std::filesystem::is_regular_file(header_path, header_error);
+            const auto input_fingerprint =
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function);
+            bool durable_generation_is_current{};
+            bool durable_source_is_current{};
+            bool force_native_decompilation{};
+            std::optional<JsonValue> publication_envelope;
+            if (durable->has_value()) {
+                try {
+                    publication_envelope = JsonValue::parse(durable->value().artifact_json);
+                    const auto* presentation = publication_envelope->find("rpcArtifact");
+                    const auto* schema_version = presentation != nullptr && presentation->is_object()
+                                                      ? presentation->find("schemaVersion")
+                                                      : nullptr;
+                    const auto* presented_source = presentation != nullptr && presentation->is_object()
+                                                       ? presentation->find("source")
+                                                       : nullptr;
+                    const bool has_presented_source = presented_source != nullptr && presented_source->is_string() &&
+                                                      !presented_source->string().empty();
+                    const bool has_current_presentation =
+                        schema_version != nullptr && schema_version->is_integer() &&
+                        schema_version->integer() == GeneratedFunctionArtifact::presentation_schema_version;
+                    durable_generation_is_current = durable->value().input_fingerprint == input_fingerprint;
+                    durable_source_is_current =
+                        has_presented_source && has_current_presentation && durable_generation_is_current;
+                    const bool has_builder_input = publication_envelope->find("rpcBuildInput") != nullptr;
+                    force_native_decompilation = !has_builder_input &&
+                                                 (!has_presented_source || !has_current_presentation ||
+                                                  has_process_local_overlays);
+                } catch (const std::exception&) {
+                    publication_envelope.reset();
+                    force_native_decompilation = true;
+                }
+            }
+            // The durable presentation cannot certify process-local rename/type overlays: those may change while
+            // the native fingerprint and saved SQLite source remain identical. Rebuild the existing file pair from
+            // the durable builder input whenever an overlay is active so the editor never reads the stale spelling.
+            const bool outputs_are_current = source_exists && !source_error && header_exists && !header_error &&
+                                             durable_source_is_current && !has_process_local_overlays;
+            if (!outputs_are_current) {
+                std::shared_ptr<const GeneratedFunctionArtifact> saved_generation;
+                if (durable_generation_is_current && publication_envelope) {
+                    auto source_function = function;
+                    if (!source_function.signature && durable->has_value())
+                        source_function.signature =
+                            signature_from_durable_artifact(durable->value(), *publication_envelope);
+                    if (durable_source_is_current && !has_process_local_overlays) {
+                        const auto* presentation = publication_envelope->find("rpcArtifact");
+                        if (presentation != nullptr && presentation->is_object())
+                            saved_generation = std::make_shared<const GeneratedFunctionArtifact>(
+                                GeneratedFunctionArtifact::from_json(*presentation, source_function.signature));
+                    } else if (publication_envelope->find("rpcBuildInput") != nullptr) {
+                        // Cached builder provenance is sufficient to reconstruct files; native decompilation remains
+                        // the only operation that creates a durable queue row for this function generation.
+                        saved_generation = generated_function_artifact(source_function, nullptr, nullptr, {}, false,
+                                                                        &*publication_envelope);
+                    }
+                }
+                if (saved_generation && !saved_generation->source.empty()) {
+                    std::error_code publication_error;
+                    source::GeneratedSourceRepository::write_generated(source_path, saved_generation->source,
+                                                                        publication_error);
+                    if (publication_error)
+                        throw RpcError{-32001, "Unable to publish generated function source for " + function_id +
+                                                   ": " + publication_error.message()};
+                    source::GeneratedSourceRepository::write_generated(
+                        header_path,
+                        generated_function_header(function, saved_generation->source, saved_generation->signature),
+                        publication_error);
+                    if (publication_error)
+                        throw RpcError{-32001, "Unable to publish generated function header for " + function_id +
+                                                   ": " + publication_error.message()};
+                    context_.source_state.materialized_function_ids.insert(function_id);
+                } else {
+                    // Only an absent or stale native generation enters the durable task lane; its worker publishes both
+                    // source files as the final stage of that same decompilation task.
+                    QueuedTaskWaiterGuard waiter{context_.queued_task_waiters};
+                    const auto published = context_.project_state.facade->materialize_durable_artifact(
+                        function_id, std::chrono::minutes{10}, force_native_decompilation, {}, true);
+                    if (!published) {
+                        const auto& failure = published.error();
+                        auto message = "Generated function files were not published for " + function_id + ": " +
+                                       failure.message;
+                        if (!failure.remediation.empty())
+                            message += " (" + failure.remediation + ")";
+                        throw RpcError{-32001, std::move(message)};
+                    }
+                }
+            } else
+                context_.source_state.materialized_function_ids.insert(function_id);
+            }
+        // Durable RPC presentations do not include session-only symbol spelling. Scope these checks to the requested
+        // function so one edit does not force unrelated functions to rebuild from native decompilation.
+        if (has_process_local_overlays && supplied_durable_envelope == nullptr) {
             // The overlay map is process-local input and the canonical sidecar cannot validate this presentation.
             if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
                 if (cache_hit != nullptr)
@@ -1215,8 +1423,12 @@ public:
             }
         }
         std::optional<JsonValue> durable_envelope;
+        std::optional<core::FunctionSignature> durable_inferred_signature;
         bool existing_artifact_needs_upgrade{};
-        if (!has_process_local_overlays) {
+        if (supplied_durable_envelope != nullptr) {
+            // A queue publisher already owns the generation-fenced artifact even if SQLite has not exposed its row yet.
+            durable_envelope = *supplied_durable_envelope;
+        } else if (!has_process_local_overlays) {
             // Rebuildable presentation data is part of the durable artifact envelope, so a clean session can restore
             // source maps and High-Pcode DTOs without invoking native decompilation after an LRU eviction or restart.
             const auto durable = context_.project_state.facade->durable_artifact(function.key.entity.value());
@@ -1229,6 +1441,8 @@ public:
                 existing_artifact_needs_upgrade = true;
                 try {
                     const auto envelope = JsonValue::parse(durable->value().artifact_json);
+                    if (!function.signature)
+                        durable_inferred_signature = signature_from_durable_artifact(durable->value(), envelope);
                     const auto* presentation = envelope.find("rpcArtifact");
                     if (presentation != nullptr) {
                         if (!presentation->is_object())
@@ -1236,17 +1450,22 @@ public:
                         const auto* presented_source = presentation->find("source");
                         if (presented_source == nullptr || !presented_source->is_string())
                             throw RpcError{-32000, "Durable generated-function presentation has no source text"};
-                        if (!presented_source->string().empty()) {
+                        const auto* schema_version = presentation->find("schemaVersion");
+                        const bool has_current_presentation =
+                            schema_version != nullptr && schema_version->is_integer() &&
+                            schema_version->integer() == GeneratedFunctionArtifact::presentation_schema_version;
+                        if (!presented_source->string().empty() && has_current_presentation &&
+                            !has_process_local_overlays) {
                             auto signature = function.signature;
                             if (!signature)
-                                signature = parse_durable_signature(durable->value().inferred_prototype_json);
+                                signature = durable_inferred_signature;
                             auto artifact =
                                 source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
                             return context_.source_state.repository.get_or_create_artifact(
                                 cache_key, [&] { return std::move(artifact); });
                         }
-                        // Empty presentation text is not a usable source artifact. Rebuild it from the durable native
-                        // provenance below, which preserves SQLite as the input of record without serving a blank file.
+                        // Empty or older presentation text is rebuilt from durable native provenance so builder fixes
+                        // take effect without repeating expensive native decompilation when rpcBuildInput is present.
                     }
                     // The durable task retains native provenance as well as display-only graph summaries. Defer RPC
                     // artifact construction until the project lookups below are captured, then rebuild from this copy.
@@ -1261,6 +1480,7 @@ public:
             if (!durable_envelope) {
                 // New durable jobs preserve the full builder provenance. Legacy rows without it are refreshed through
                 // the same queue so this read never bypasses generation fencing or races a running worker.
+                QueuedTaskWaiterGuard waiter{context_.queued_task_waiters};
                 const auto materialized = context_.project_state.facade->materialize_durable_artifact(
                     function.key.entity.value(), std::chrono::minutes{10}, existing_artifact_needs_upgrade);
                 if (!materialized) {
@@ -1339,7 +1559,7 @@ public:
                     return std::string{};
                 return context_.project_state.facade->register_name(space, offset, size);
             },
-            .called_functions = [this, query](const auto& target) { return called_functions(target, query); },
+            .called_functions = [this](const auto& target) { return called_functions(target); },
             .function_source_relative_path =
                 [](const auto& target, std::string_view extension) {
                     return GeneratedSourceRepository::function_source_relative_path(target, extension);
@@ -1362,7 +1582,10 @@ public:
         std::optional<core::Decompilation> owned_decompilation;
         if (!result && (requires_native_local_type_overrides || !durable_envelope)) {
             // Process-local type locks require a request-specific native input; clean-session reads otherwise reuse the
-            // complete durable native result and avoid repeating work after its worker has exited.
+            // complete durable native result and avoid repeating work after its worker has exited. Keep the publication
+            // handoff active while this lock-held RPC waits on the shared worker pool, so queued publishers can make
+            // progress instead of occupying every worker behind the backend state mutex.
+            QueuedTaskWaiterGuard waiter{context_.queued_task_waiters};
             auto task = context_.project_state.facade->decompile(
                 function.key, recode::runtime::workers::WorkPriority::interactive, false,
                 std::move(local_variable_overrides),
@@ -1376,10 +1599,13 @@ public:
             owned_decompilation.emplace(std::move(*decompiled));
             result = &*owned_decompilation;
         }
+        auto build_function = function;
+        if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
+            build_function.signature = durable_inferred_signature;
         auto artifact = result != nullptr
-                            ? source::GeneratedFunctionArtifactBuilder::build(function, *result, context)
-                            : source::GeneratedFunctionArtifactBuilder::build_from_durable(function, *durable_envelope,
-                                                                                           context);
+                            ? source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context)
+                            : source::GeneratedFunctionArtifactBuilder::build_from_durable(
+                                  build_function, *durable_envelope, context);
         if (!has_process_local_overlays) {
             // Presentation caching is opportunistic: source generation remains available if the sidecar is read-only,
             // while a successful update makes later clean-session source/High-Pcode reads independent of native work.
@@ -1876,7 +2102,13 @@ public:
             if (!durable)
                 throw RpcError{-32000, durable.error().message};
             if (durable->has_value()) {
-                auto signature = parse_durable_signature(durable->value().inferred_prototype_json);
+                JsonValue envelope;
+                try {
+                    envelope = JsonValue::parse(durable->value().artifact_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32000, "Durable function artifact is malformed while recovering its prototype"};
+                }
+                auto signature = signature_from_durable_artifact(durable->value(), envelope);
                 if (signature) {
                     context_.source_state.recovered_function_signatures.insert_or_assign(
                         function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
@@ -1902,6 +2134,23 @@ public:
         context_.source_state.recovered_function_signatures.insert_or_assign(
             function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
         return signature;
+    }
+
+    /// Restores a function ABI from the indexed prototype column or its equivalent portable artifact member.
+    /// @param artifact Durable native artifact whose optional inferred-prototype column may be empty.
+    /// @param envelope Parsed durable artifact object containing the recovered-signature fallback.
+    /// @return Recovered ABI when either durable representation has one, or no value when both are absent.
+    /// @throws RpcError when a non-empty persisted signature is malformed or lacks required fields.
+    [[nodiscard]] static std::optional<core::FunctionSignature> signature_from_durable_artifact(
+        const decompilation_index::FunctionArtifactEnvelope& artifact, const JsonValue& envelope) {
+        if (const auto signature = parse_durable_signature(artifact.inferred_prototype_json); signature)
+            return signature;
+        const auto* recovered_signature = envelope.find("recoveredSignature");
+        if (recovered_signature == nullptr || recovered_signature->is_null())
+            return std::nullopt;
+        if (!recovered_signature->is_object())
+            throw RpcError{-32000, "Durable recovered signature must be a JSON object"};
+        return parse_durable_signature(recovered_signature->stringify());
     }
 
     /// Parses the portable inferred-prototype JSON stored with a durable function artifact.
@@ -2149,29 +2398,15 @@ public:
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.source.materialization.scope", "single_function");
         try {
-            // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
+            // The queue callback writes the selected function files before the decompilation task reaches completed;
             // the project-wide source worker may continue filling the rest of the tree at background priority.
-            const auto artifact = generated_function_artifact(*function);
+            const auto artifact = generated_function_artifact(*function, nullptr, nullptr, {}, true);
             if (!artifact)
                 throw RpcError{-32001, "Generated function artifact could not be pinned for source materialization"};
-            const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
             const auto source_relative =
                 source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
             const auto header_relative =
                 source::GeneratedSourceRepository::function_source_relative_path(*function, ".h");
-            const auto source_path = generated_root / source_relative;
-            const auto header_path = generated_root / header_relative;
-            std::error_code source_error;
-            source::GeneratedSourceRepository::write_generated(source_path, artifact->source, source_error);
-            if (source_error)
-                throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
-            std::error_code header_error;
-            source::GeneratedSourceRepository::write_generated(
-                header_path, generated_function_header(*function, artifact->source, artifact->signature), header_error);
-            if (header_error)
-                throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
-
-            context_.source_state.materialized_function_ids.insert(entity_id);
             span.attribute("recode.source.materialization.file_count", std::int64_t{2});
             span.result("materialized");
             telemetry::log(telemetry::Severity::info, "source",

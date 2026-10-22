@@ -237,7 +237,7 @@ void subtract(CacheFootprint& current, CacheFootprint released) noexcept {
 CacheBudgetLimits::CacheBudgetLimits()
     : total_resident_bytes(256ULL * 1024ULL * 1024ULL), total_compressed_bytes(128ULL * 1024ULL * 1024ULL),
       total_mapped_bytes(512ULL * 1024ULL * 1024ULL), interactive_reserve_bytes(64ULL * 1024ULL * 1024ULL),
-      category_limits{{{128ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
+      category_limits{{{160ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},

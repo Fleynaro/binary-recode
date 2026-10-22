@@ -109,6 +109,19 @@ public:
         return session_->dependency_index();
     }
 
+    /// Registers the backend-owned source publisher required by opted-in durable tasks.
+    /// @param publisher Callback that writes both generated function files before the queue task becomes complete.
+    /// @post Deferred tasks remain paused until decompilation processing is explicitly activated after startup analysis.
+    void set_generated_source_task_publisher(project::GeneratedSourceTaskPublisher publisher) {
+        session_->set_generated_source_task_publisher(std::move(publisher));
+    }
+
+    /// Starts deferred decompilation after the backend's callback and initial analysis setup are complete.
+    /// @return Success when the request is retained, or a project lifecycle/output configuration diagnostic.
+    [[nodiscard]] core::Result<void> enable_decompilation_processing() const {
+        return session_->enable_decompilation_processing();
+    }
+
     /// Queries stable reverse dependency edges through the durable project index.
     /// @param key Stable entity category, identity, and optional facet to resolve.
     /// @param after_function_identity Exclusive identity cursor, or empty to begin the result page.
@@ -155,18 +168,21 @@ public:
         return session_->durable_artifact(function_identity);
     }
 
-    /// Ensures the current native result is produced by the durable queue and waits for atomic artifact publication.
+    /// Ensures the current native result is produced by the durable queue and waits for required output publication.
     /// @param function_identity Stable function ID selected from the current project revision.
     /// @param timeout Maximum caller wait; queued work remains durable if this caller stops waiting.
     /// @param force_refresh Whether to enqueue a successor when a current artifact is present but lacks supported input.
     /// @param cancellation Caller-owned signal that ends this wait without cancelling durable queued work.
-    /// @return Current native artifact or a queue/worker/timeout/cancellation/revision diagnostic.
+    /// @param publish_generated_source Whether this queue task must also publish the matching `.cpp` and `.h` files.
+    /// @return Current native artifact or a queue/worker/output/timeout/cancellation/revision diagnostic.
     [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
     materialize_durable_artifact(std::string_view function_identity,
                                  std::chrono::milliseconds timeout = std::chrono::minutes{10},
                                  bool force_refresh = false,
-                                 std::stop_token cancellation = {}) const {
-        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh, cancellation);
+                                 std::stop_token cancellation = {},
+                                 bool publish_generated_source = false) const {
+        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh, cancellation,
+                                                      publish_generated_source);
     }
 
     /// Persists one RPC-ready function presentation beside the exact durable native artifact generation.

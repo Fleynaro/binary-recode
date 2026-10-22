@@ -121,7 +121,7 @@ struct TaskRequest final {
     std::string queue_name;
     /// Stable handler kind registered by the runtime when the project opens.
     std::string task_kind;
-    /// Resource key used to coalesce only still-pending equivalent work.
+    /// Resource key used to coalesce pending work while preserving a new request behind running work.
     std::string deduplication_key;
     /// Optional stable function identity for function-scoped work.
     std::string function_identity;
@@ -141,7 +141,7 @@ struct TaskRequest final {
 struct EnqueueResult final {
     /// SQLite-generated task identity that remains stable across process restarts.
     std::int64_t task_id{};
-    /// True when the request updated an existing pending task instead of inserting another row.
+    /// True when the request reused an existing pending row.
     bool coalesced{};
 };
 
@@ -153,7 +153,7 @@ struct TaskRecord final {
     std::string queue_name;
     /// Handler kind that selects the runtime operation.
     std::string task_kind;
-    /// Resource identity used for pending-only coalescing.
+    /// Resource identity used to find pending work; running generations always receive successors.
     std::string deduplication_key;
     /// Optional function entity identity associated with this task.
     std::string function_identity;
@@ -351,7 +351,7 @@ public:
         return static_cast<std::int64_t>(*batch_id);
     }
 
-    /// Atomically coalesces pending tasks and inserts missing rows for one bounded fan-out page.
+    /// Atomically coalesces pending work and inserts a successor whenever its matching generation is already running.
     /// @param requests Serializable task descriptions for one page of impacted functions.
     /// @return One durable identity per input request, including coalesced requests, or a rolled-back page error.
     [[nodiscard]] core::Result<std::vector<EnqueueResult>> enqueue_page(std::span<const TaskRequest> requests) {
@@ -417,6 +417,8 @@ public:
                 continue;
             }
 
+            // A request arriving after claim is a distinct successor even when its inputs are byte-for-byte equal;
+            // only pending work is replaceable, so an executing generation can never consume a newer request.
             const auto now = std::to_string(task_queue_detail::now_milliseconds());
             const std::array<std::string, 11> insert_values{
                 request.queue_name, request.task_kind, request.deduplication_key, request.function_identity,

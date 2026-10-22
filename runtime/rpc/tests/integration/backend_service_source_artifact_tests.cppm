@@ -297,7 +297,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
                                                          {"ownerTypeId", function->at("id").string()},
                                                          {"newTypeId", "type.rpc.rooted"}})));
 
-    const auto source_tree = wait_for_generated_source_tree();
+    // Parameter edits publish their own file pair; the test only needs that target plus canonical type headers.
+    const auto source_tree = service().handle("source/tree", object({}));
     const auto type_file = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
         return candidate.at("relativePath").string() == "types/rpc-rooted.h";
     });
@@ -336,7 +337,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
                                                                        {"ownerTypeId", function_id},
                                                                        {"newTypeId", "type.int4"}})));
 
-    const auto source_tree = wait_for_generated_source_tree();
+    // Parameter edits publish their own file pair; the test only needs that target plus canonical type headers.
+    const auto source_tree = service().handle("source/tree", object({}));
     const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
     });

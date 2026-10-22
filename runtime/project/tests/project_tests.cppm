@@ -608,8 +608,8 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies the durable decompilation lane preserves worker and cache headroom when the shared runtime pool is larger.
-TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsBackgroundConcurrency) {
+/// Verifies durable decompilation scales with the configured shared worker budget while reserving SMT sibling capacity.
+TEST(ProjectRuntimeTest, DurableDecompilationQueueScalesWithSharedWorkerBudget) {
     ProjectConfig config;
     config.id = core::ProjectId{"durable-decompilation-worker-cap-project"};
     config.directory = std::filesystem::temp_directory_path() /
@@ -628,7 +628,73 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsBackgroundConcurrency) {
 
     const auto configuration = session->runtime_task_configuration();
     ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
-    EXPECT_EQ(configuration->concurrency_limit, 2U);
+    EXPECT_EQ(configuration->concurrency_limit, 4U);
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+/// Verifies the first durable backfill waits for composition and creates one generation per stable local function.
+TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActivation) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"deferred-decompilation-backfill-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-deferred-decompilation-backfill-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto opened = recode::runtime::project::ProjectSession::open(
+        config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto functions = session->query()->functions();
+    const auto local_function_count = static_cast<std::uint64_t>(std::ranges::count_if(
+        functions, [](const auto& function) { return !function.external; }));
+    ASSERT_GT(local_function_count, 0U);
+    // Queue state counts generations across every lifecycle state, matching the task history total shown in the UI.
+    const auto task_total = [](const auto& counts) {
+        return counts.pending + counts.running + counts.retry_wait + counts.completed + counts.failed +
+               counts.cancelled + counts.superseded;
+    };
+    const auto before_activation = session->runtime_task_counts();
+    ASSERT_TRUE(before_activation) << (before_activation ? "" : before_activation.error().message);
+    EXPECT_EQ(task_total(*before_activation), 0U)
+        << "The scanner must not snapshot functions before backend composition has finished";
+
+    const auto enabled = session->enable_decompilation_processing();
+    ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    std::uint64_t observed_task_total{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto counts = session->runtime_task_counts();
+        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+        observed_task_total = task_total(*counts);
+        if (observed_task_total >= local_function_count)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    EXPECT_EQ(observed_task_total, local_function_count)
+        << "A stable initial scan should produce one durable decompilation generation per local function";
 
     session->close();
     session.reset();

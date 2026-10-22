@@ -274,7 +274,18 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     });
     ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
     const auto function_name = function->at("name").string();
-    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
+    /// Reads the canonical parameter type after each durable edit so source publication can be compared with SQLite.
+    const auto canonical_parameter_type = [&service = service(), &function_id](std::size_t ordinal) {
+        const auto metadata = service.handle("function/get", object({{"functionId", function_id}}));
+        const auto& parameters = metadata.at("prototype").at("parameters").array();
+        if (ordinal >= parameters.size())
+            throw std::runtime_error("Canonical function prototype is missing an edited parameter");
+        return parameters[ordinal].at("typeId").string();
+    };
+    // This regression edits one prototype, so materialize only its function; a project-wide pass would race unrelated
+    // queue publishers against the synchronous type changes and make the result depend on background timing.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -320,6 +331,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                          {"ownerTypeId", function_id},
                                                          {"newTypeId", "type.uint64"}}));
     EXPECT_EQ(first_parameter_2_type.at("entityId").string(), parameter_2_id);
+    EXPECT_EQ(canonical_parameter_type(1U), "type.uint64");
     const auto first_typed_source = read_source();
     EXPECT_NE(first_typed_source.find("uint64_t param_2"), std::string::npos) << first_typed_source;
     EXPECT_EQ(parameter_declaration(first_typed_source, "param_1"), original_param_1) << first_typed_source;
@@ -330,6 +342,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                          {"ownerTypeId", function_id},
                                                          {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(second_parameter_2_type.at("entityId").string(), parameter_2_id);
+    EXPECT_EQ(canonical_parameter_type(1U), "type.uint32");
     const auto second_typed_source = read_source();
     EXPECT_NE(second_typed_source.find("uint32_t param_2"), std::string::npos) << second_typed_source;
     EXPECT_EQ(parameter_declaration(second_typed_source, "param_1"), original_param_1) << second_typed_source;

@@ -34,6 +34,10 @@ struct FunctionRpcContext final {
     const std::vector<core::Instruction>& instructions;
     /// Instruction positions indexed by their program addresses.
     const std::map<core::Address, std::size_t>& instruction_index_by_address;
+    /// Function positions indexed by their unique entry addresses in the current model snapshot.
+    const std::map<core::Address, std::size_t>& function_index_by_entry;
+    /// Existing instruction ownership rows built with the model snapshot, avoiding new listing-cache admissions.
+    const std::vector<std::vector<std::size_t>>& function_instruction_indices;
     /// Identity of the binary image loaded into the project.
     const std::string& image_id;
     /// Version of listing state associated with this snapshot.
@@ -1133,67 +1137,36 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
-    /// Loads only the chunk-backed instruction ranges owned by one function and merges direct snapshot fallbacks.
-    /// Sequential-scan access keeps bulk report generation from promoting every visited listing chunk into cache.
-    /// @param function Function whose exact body ranges bound the listing reads.
+    /// Selects the function's rows from the current snapshot ownership index without opening additional Listing scopes.
+    /// The copied instruction vector already belongs to this RPC snapshot; reusing its positional index prevents
+    /// project-wide report generation from competing with interactive Listing reads for shared cache admission.
+    /// @param function Function whose body ranges bound the indexed instruction rows.
     /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
-    /// @throws RpcError when a pinned listing range cannot be read or validated.
     [[nodiscard]] std::vector<core::Instruction>
     function_listing_instructions(const core::FunctionSnapshot& function) const {
         std::map<core::Address, core::Instruction> by_address;
-        if (context_.project_query) {
-            const auto& query = context_.project_query;
-            bool lazy_listing_available = true;
-            for (const auto& body_range : function.body.ranges()) {
-                std::size_t offset{};
-                for (;;) {
-                    const core::contracts::ListingQueryRange range{
-                        .address_space = body_range.start.space,
-                        .start_offset = body_range.start.offset,
-                        .end_offset_inclusive = body_range.end.offset,
-                        .offset = offset,
-                        .limit = core::contracts::maximum_listing_query_page_size,
-                        .direction = core::contracts::ListingQueryDirection::forward,
-                    };
-                    const auto page = query->listing_range_page(
-                        range, {}, core::contracts::QueryAccessPattern::sequential_scan);
-                    if (!page && page.error().code == core::DiagnosticCode::unsupported) {
-                        // Fall back to direct projected rows when a focused provider omits the lazy listing contract.
-                        lazy_listing_available = false;
-                        break;
-                    }
-                    if (!page && page.error().code == core::DiagnosticCode::projection_failure &&
-                        page.error().message.find("different revisions") != std::string::npos) {
-                        // A concurrent publication can separate listing and model checkpoints past the bounded retry
-                        // window; report generation still has the matching copied instruction rows to use.
-                        lazy_listing_available = false;
-                        telemetry::log(
-                            telemetry::Severity::warning, "analysis",
-                            "Function report used copied listing rows during SQLite publication",
-                            std::array{telemetry::Field{"recode.project.id", context_.project_id},
-                                       telemetry::Field{"recode.error.code",
-                                                        std::string{"sqlite_query_revision_mismatch"}}});
-                        break;
-                    }
-                    if (!page)
-                        throw RpcError{-32001, "Unable to read function listing " + function.key.entity.value() +
-                                                   ": " + page.error().message};
-                    for (const auto& candidate : page->records)
-                        by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
-                    if (!page->has_more || page->records.empty())
-                        break;
-                    offset += page->records.size();
-                }
-                if (!lazy_listing_available)
-                    break;
+        const auto function_index = context_.function_index_by_entry.find(function.key.entry);
+        bool owner_index_available{};
+        if (function_index != context_.function_index_by_entry.end() &&
+            function_index->second < context_.function_instruction_indices.size() &&
+            function_index->second < context_.functions.size() &&
+            context_.functions[function_index->second].key.entity == function.key.entity) {
+            owner_index_available = true;
+            for (const auto instruction_index : context_.function_instruction_indices[function_index->second]) {
+                if (instruction_index >= context_.instructions.size())
+                    continue;
+                const auto& instruction = context_.instructions[instruction_index];
+                if (instruction.key.address.space == function.key.entry.space &&
+                    function.body.contains(instruction.key.address))
+                    by_address.try_emplace(instruction.key.address, instruction);
             }
-            if (!lazy_listing_available)
-                by_address.clear();
         }
-        // Some focused query providers expose direct rows without implementing chunk-backed range reads.
-        for (const auto& instruction : context_.instructions)
-            if (instruction.key.address.space == function.key.entry.space && function.body.contains(instruction.key.address))
-                by_address.try_emplace(instruction.key.address, instruction);
+        // Keep older or intentionally narrow contexts usable when they do not carry the snapshot ownership index.
+        if (!owner_index_available)
+            for (const auto& instruction : context_.instructions)
+                if (instruction.key.address.space == function.key.entry.space &&
+                    function.body.contains(instruction.key.address))
+                    by_address.try_emplace(instruction.key.address, instruction);
 
         std::vector<core::Instruction> result;
         result.reserve(by_address.size());

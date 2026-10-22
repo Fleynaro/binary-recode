@@ -234,7 +234,13 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
 
     const auto serialized = artifact.to_json().stringify();
     const auto decoded = JsonValue::parse(serialized);
+    EXPECT_EQ(decoded.at("schemaVersion").integer(),
+              source::GeneratedFunctionArtifact::presentation_schema_version);
     const auto restored = source::GeneratedFunctionArtifact::from_json(decoded, signature);
+    auto legacy_decoded = decoded;
+    legacy_decoded.object()["schemaVersion"] = std::int64_t{1};
+    // Version-one rows remain readable during migration, while production reads rebuild them from retained native input.
+    EXPECT_NO_THROW(static_cast<void>(source::GeneratedFunctionArtifact::from_json(legacy_decoded, signature)));
     const auto serialize_array = [](const JsonValue::Array& values) { return JsonValue{values}.stringify(); };
 
     EXPECT_EQ(restored.source, artifact.source);
@@ -493,6 +499,8 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
     branch.flow.target = callee.key.entry;
     std::vector<core::Instruction> instructions{branch};
     const std::map<core::Address, std::size_t> instruction_positions{{branch.key.address, 0U}};
+    const std::map<core::Address, std::size_t> function_index_by_entry{{caller.key.entry, 0U}, {callee.key.entry, 1U}};
+    const std::vector<std::vector<std::size_t>> function_instruction_indices{{0U}, {}};
     const std::string image_id{"report-tail-branch-image"};
     const std::uint64_t listing_version{};
     const std::string project_id{"report-tail-branch-project"};
@@ -517,6 +525,8 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
         .functions = functions,
         .instructions = instructions,
         .instruction_index_by_address = instruction_positions,
+        .function_index_by_entry = function_index_by_entry,
+        .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
         .listing_version = listing_version,
         .facade = project.facade(),

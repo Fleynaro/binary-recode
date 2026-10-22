@@ -118,7 +118,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "generateAll must be a boolean");
 }
 
-/// Verifies on-demand generated source, conditional source-selection ranges, and durable source-map resolution.
+/// Verifies queue-owned on-demand source publication, conditional source-selection ranges, and durable source-map resolution.
 /// The type rename assertion also protects cursor resolution from a stale Listing query after a canonical edit.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -139,18 +139,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         << "A source inventory read must not start project-wide native decompilation";
     EXPECT_FALSE(initial_tree.at("generationPending").boolean());
     EXPECT_EQ(initial_tree.at("generation").at("state").string(), "idle");
-    EXPECT_GT(std::ranges::count_if(initial_tree.at("files").array(),
-                                    [](const auto& file) {
-                                        return (file.at("kind").string() == "function-source" ||
-                                                file.at("kind").string() == "function-header") &&
-                                               !file.at("materialized").boolean();
-                                    }),
-              0U);
+    // This endpoint only inventories files; the project's durable backfill may already be publishing some pairs.
+    for (const auto& file : initial_tree.at("files").array())
+        if ((file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") &&
+            file.at("materialized").boolean())
+            EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
+                << "A function marked materialized must already have its queued output on disk";
     const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
     ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
         << "source/tree must create recode/functions while publishing the project source inventory";
 
-    // Materialize only the known PDB-backed function so this source-map case exercises demand work, not a project pass.
+    // Refresh one known PDB-backed function while dependency backfill may already own the same durable generation.
     const auto function_id = function_id_for_export("update_entity_pointer");
     const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
@@ -164,8 +163,47 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_LT(std::chrono::steady_clock::now() - selected_function_refresh_started, std::chrono::seconds{10})
         << "One selected function must not wait for every generated source artifact";
     EXPECT_EQ(selected_function_refresh.at("entityId").string(), selected_function_id);
-    EXPECT_EQ(selected_function_refresh.at("changedFiles").array().size(), 2U);
+    EXPECT_LE(selected_function_refresh.at("changedFiles").array().size(), 2U);
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
+    auto selected_function_header_path = std::filesystem::path(selected_function_source_path);
+    selected_function_header_path.replace_extension(".h");
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
+    const auto source_output_history = service().handle(
+        "taskQueue/list", object({{"functionIdPrefix", selected_function_id}, {"limit", std::int64_t{500}}}));
+    const auto completed_source_task = std::ranges::find_if(
+        source_output_history.at("tasks").array(), [](const auto& task) {
+            const auto* result_key = task.find("resultKey");
+            return result_key != nullptr && result_key->is_string() && result_key->string().starts_with("source:");
+        });
+    ASSERT_NE(completed_source_task, source_output_history.at("tasks").array().end())
+        << "Per-function disk publication must have a durable source-output queue record";
+    EXPECT_EQ(completed_source_task->at("status").string(), "completed");
+    const auto selected_function_task_count = std::ranges::count_if(
+        source_output_history.at("tasks").array(), [&](const auto& task) {
+            return task.at("functionId").string() == selected_function_id;
+        });
+    // Simulate externally lost editor output while retaining SQLite's current native artifact; repair must use that
+    // saved generation synchronously because publishing files alone is not another decompilation task.
+    std::error_code remove_source_error;
+    ASSERT_TRUE(std::filesystem::remove(selected_function_source_path, remove_source_error))
+        << remove_source_error.message();
+    ASSERT_FALSE(remove_source_error) << remove_source_error.message();
+    std::error_code remove_header_error;
+    ASSERT_TRUE(std::filesystem::remove(selected_function_header_path, remove_header_error))
+        << remove_header_error.message();
+    ASSERT_FALSE(remove_header_error) << remove_header_error.message();
+    const auto repeated_function_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", selected_function_id}}));
+    EXPECT_EQ(repeated_function_refresh.at("entityId").string(), selected_function_id);
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
+    const auto repeated_source_output_history = service().handle(
+        "taskQueue/list", object({{"functionIdPrefix", selected_function_id}, {"limit", std::int64_t{500}}}));
+    EXPECT_EQ(std::ranges::count_if(repeated_source_output_history.at("tasks").array(), [&](const auto& task) {
+                  return task.at("functionId").string() == selected_function_id;
+              }),
+              selected_function_task_count)
+        << "A second refresh of the same published generation must not create a duplicate queue task";
     const auto selected_function_map =
         service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
     EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());

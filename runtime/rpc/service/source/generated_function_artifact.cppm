@@ -148,6 +148,9 @@ using recode::runtime::rpc::JsonValue;
 /// Stores one immutable generated C artifact and its source/navigation mappings.
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
+    /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
+    static constexpr std::int64_t presentation_schema_version{2};
+
     /// Complete generated C source for this function.
     std::string source;
     /// High-level P-code representation used for debugger inspection.
@@ -192,7 +195,7 @@ struct GeneratedFunctionArtifact final {
         for (const auto& [identity, variable] : local_symbol_bindings)
             serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
         return JsonValue::Object{
-            {"schemaVersion", std::int64_t{1}}, {"source", source}, {"highPcode", high_pcode},
+            {"schemaVersion", presentation_schema_version}, {"source", source}, {"highPcode", high_pcode},
             {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
             {"highPcodeLocalVariables", high_pcode_local_variables}, {"localSymbolBindings", std::move(serialized_locals)},
             {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
@@ -209,7 +212,9 @@ struct GeneratedFunctionArtifact final {
     [[nodiscard]] static GeneratedFunctionArtifact from_json(const JsonValue& value,
                                                               std::optional<recode::core::FunctionSignature>
                                                                   recovered_signature = std::nullopt) {
-        if (!value.is_object() || !value.at("schemaVersion").is_integer() || value.at("schemaVersion").integer() != 1)
+        if (!value.is_object() || !value.at("schemaVersion").is_integer() ||
+            value.at("schemaVersion").integer() < 1 ||
+            value.at("schemaVersion").integer() > presentation_schema_version)
             throw std::runtime_error("Generated artifact presentation schema is unsupported");
         GeneratedFunctionArtifact artifact;
         artifact.source = value.at("source").string();

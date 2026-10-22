@@ -781,7 +781,12 @@ public:
                 std::vector<std::pair<std::string, bool>> affected_functions;
                 for (const auto& function : context.functions) {
                     const auto function_id = function.key.entity.value();
-                    const bool was_materialized = context.materialized_function_ids.contains(function_id);
+                    // The in-memory materialized set can be cleared by a model refresh even though the generated
+                    // editor file remains on disk, so rename propagation uses the physical output as its authority.
+                    const auto source_path = context.project_root / "recode" /
+                                             GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+                    std::error_code source_error;
+                    const bool was_materialized = std::filesystem::is_regular_file(source_path, source_error);
                     const auto artifact = context.repository.find_artifact(context.source_artifact_cache_key(function));
                     const bool artifact_references_global =
                         artifact && std::ranges::any_of(artifact->globals, [&](const auto& global) {
@@ -810,8 +815,9 @@ public:
                 context.refresh_model(true);
                 for (const auto& [function_id, was_materialized] : affected_functions) {
                     context.invalidate_function_source_artifacts(function_id);
-                    if (was_materialized)
+                    if (was_materialized) {
                         static_cast<void>(context.materialize_function_source(function_id));
+                    }
                 }
             }
             if (!found_symbol) {
@@ -987,8 +993,6 @@ private:
         std::vector<std::string> function_ids;
         for (const auto& function : context.functions) {
             const auto function_id = function.key.entity.value();
-            if (!context.materialized_function_ids.contains(function_id))
-                continue;
             const auto source_path = context.project_root / "recode" /
                                      GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
             std::ifstream source_file(source_path, std::ios::binary);

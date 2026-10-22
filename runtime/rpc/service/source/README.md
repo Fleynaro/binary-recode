@@ -23,15 +23,33 @@ omit the decompiler's `default` label when it represents an unknown calling
 convention, keeping declarations valid C++ while the native ABI model remains
 responsible for call behavior.
 `GeneratedFunctionArtifactBuilder` turns a completed
-decompilation into generated source and mapping values. `SourceMappingService`
+decompilation into generated source and mapping values. Backend
+`decompile_function` tasks keep their queue row running after the native artifact
+and dependency rows are committed to `runtime.sqlite`; the source callback then
+writes the matching function `.cpp` and `.h` files before task completion.
+Dependency-index backfill, mutation refresh, and on-demand source requests use
+this same task kind. Pending requests coalesce; any request arriving after a
+worker claims its row receives a successor, even with identical inputs. Missing
+files for an already-current SQLite generation are rebuilt synchronously from
+its saved presentation or native builder input, without a publication-only
+queue row. If a queued task fails to publish either output, the queue retries
+it and does not report it as completed. Background recovery keeps up to
+the configured lane concurrency in flight instead of waiting for each function
+before queuing the next. `SourceMappingService`
 owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
 instruction-address resolution, and `GeneratedSourceTreeService` owns staged
 generated-file publication and stale-path reconciliation. Workspace-open tree
-requests return immediately and schedule missing functions in low-priority
-background batches; the returned inventory marks not-yet-written function files
-as `materialized: false`, and per-function C/header files are published as they
-complete. A status endpoint reports progress/errors, and the manifest lets later
-opens reuse the finished tree without re-decompilation.
+requests return immediately and schedule missing function outputs through the
+same durable task lane when full recovery is enabled; the returned inventory
+marks not-yet-written function files as `materialized: false`, and per-function
+C/header files are published as the tasks complete. A status endpoint reports
+recovery progress/errors, and the manifest lets later opens reuse the finished
+tree without re-decompilation.
+When a current SQLite generation already has reusable native builder input,
+missing `.cpp` or `.h` outputs are reconstructed synchronously from that input
+instead of creating a publication-only task row. Presentation schema upgrades
+also rebuild from the retained native input, so updated source rendering takes
+effect without rerunning native decompilation.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
 rename and local-type overlays. Function-scoped parameter and local renames
@@ -71,20 +89,25 @@ LOAD use.
 
 For Listing and Global Search navigation, `BackendService` handles
 `source/refreshEntity` for a function directly: it resolves one analyzed
-function, obtains its interactive decompilation artifact, and publishes that
-function's `.cpp` and `.h` without waiting for the low-priority whole-project
-source worker. Non-function refreshes continue through
+function, obtains its durable `decompile_function` task result, and publishes
+that function's `.cpp` and `.h` before the task completes. Dependency backfill,
+mutation refresh, and source requests share this task kind. An identical source
+request joins an in-flight task, while a new input revision or event-gated
+mutation gets a successor. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
-After analysis, automatic full-project function generation is retained for
-projects at or below `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` (default `0`, which disables automatic project-wide
-generation). A selected function is still materialized on demand; the explicit Generate All command opts into the
-background pass.
+The task queue's project-wide dependency backfill decompiles each eligible
+function and publishes its files as part of that same task. The optional
+`RECODE_AUTO_FUNCTION_GENERATION_LIMIT` still controls whether `source/tree`
+starts an additional recovery pass for missing files in already-indexed
+projects. A selected function is always repaired on demand; the explicit
+Generate All command opts into the background recovery pass.
 The backend reads this nonnegative decimal setting from the process environment,
 then the executable-adjacent `.env`, then the working-directory `.env`; invalid
 values use the default. Restart the backend after changing the setting. Larger
-projects publish the generated file inventory but leave missing function
-artifacts deferred; opening a function requests only its own source. The typed
+projects publish the generated file inventory but leave missing legacy outputs
+deferred; opening a function requests only its own source through the same
+durable task. The typed
 `source/tree` `generateAll` flag is reserved for the explicit **ReCode: Generate
 All Function Sources** Command Palette action, which reuses the existing
 low-priority worker and generation-status endpoint.
@@ -138,7 +161,10 @@ low-priority worker and generation-status endpoint.
 - [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
   reconciliation, async generation status, and editor inventory DTOs.
   `BackendService` supplies the canonical query and generated-artifact callbacks
-  while retaining background scheduling and cache ownership.
+  while retaining background scheduling and cache ownership. Missing function
+  files are routed through the durable decompilation task publisher, so a returned
+  completed task means its `.cpp` and `.h` already exist on disk; type/global
+  headers and the source-tree manifest remain part of the enclosing tree pass.
 - [`artifact_change_set.cppm`](artifact_change_set.cppm) owns changed, removed,
   and invalidated path values plus source/canonical revisions returned to RPC
   callers.

@@ -8,6 +8,7 @@ import recode.observability.telemetry;
 import recode.runtime.api.project;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.service.backend_state;
 import recode.runtime.rpc.service.snapshot_targets;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -55,6 +56,8 @@ struct TraceTestSnapshotRpcContext final {
     const std::map<core::Address, std::size_t>& function_index_by_entry;
     /// Ordered instruction positions owned by each function in the canonical query snapshot.
     const std::vector<std::vector<std::size_t>>& function_instruction_indices;
+    /// Shared publication waiter count used while this lock-held RPC waits for queued decompilation results.
+    std::atomic_uint32_t& queued_task_waiters;
     /// Backend function lookup that preserves the RPC layer's stable unknown-function diagnostic.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Backend path validator that rejects traces outside the active project's finalized trace catalog.
@@ -999,6 +1002,9 @@ private:
         if (!context_.facade)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Snapshot generation requires an open project"));
+        // A publishing task must borrow this request's immutable backend snapshot rather than wait on the state lock
+        // held by the RPC that cannot finish until this durable decompilation returns.
+        QueuedTaskWaiterGuard waiter{context_.queued_task_waiters};
         const auto artifact = context_.facade->materialize_durable_artifact(function.key.entity.value());
         if (!artifact)
             return std::unexpected(artifact.error());
