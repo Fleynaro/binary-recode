@@ -2069,7 +2069,17 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             otel::sdk::common::internal_log::GlobalLogHandler::SetLogHandler(sdk_log_handler);
 
             auto trace_exporter = otel::exporter::otlp::OtlpHttpExporterFactory::Create();
-            const otel::sdk::trace::BatchSpanProcessorOptions trace_options{};
+            otel::sdk::trace::BatchSpanProcessorOptions trace_options{};
+            // Bulk decompilation emits many nested stage spans at once; the SDK drops ended spans when its queue
+            // fills and reports that only through its internal diagnostic handler. Keep standard OTel overrides,
+            // but provide bounded headroom and a faster drain for normal desktop runs when they are absent.
+            if (std::getenv("OTEL_BSP_MAX_QUEUE_SIZE") == nullptr)
+                trace_options.max_queue_size = 32768U;
+            if (std::getenv("OTEL_BSP_SCHEDULE_DELAY") == nullptr)
+                trace_options.schedule_delay_millis = std::chrono::milliseconds{1000};
+            if (std::getenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE") == nullptr)
+                trace_options.max_export_batch_size = std::max<std::size_t>(
+                    1U, std::min<std::size_t>(1024U, trace_options.max_queue_size));
             auto trace_processor =
                 std::make_unique<otel::sdk::trace::BatchSpanProcessor>(std::move(trace_exporter), trace_options);
             current.tracer_provider =

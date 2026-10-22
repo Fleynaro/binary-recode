@@ -42,6 +42,13 @@ parent trace without sharing SDK internals across module boundaries. Backend
 tracer/logger/meter instrumentation scope is `recode.backend`; the existing
 `recode.runtime.*` operation metric names remain stable for query compatibility.
 
+The OTLP span processor defaults to a 32,768-record queue, a one-second export
+schedule, and batches of up to 1,024 spans so bursts of nested decompiler stages
+do not immediately exhaust the SDK's 2,048-record default. The standard
+`OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`, and
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` environment variables override these defaults;
+when only the queue size is overridden, the default batch is capped to fit it.
+
 ## Build and tests
 
 Run `build.bat observability` for the focused library build and
