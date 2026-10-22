@@ -9,7 +9,8 @@ documentation-only oracles and are never passed to the analyzer.
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
 - [class_recovery_snapshot_store_tests.cppm](class_recovery_snapshot_store_tests.cppm) verifies content-addressed PSM
   snapshot publication, atomic generation reuse, reload integrity, path-safe locators, concurrent same-byte writers,
-  per-record and aggregate disk budgets, failure preservation, erasure, and bounded telemetry without rebuilding DFGs.
+  per-record and aggregate disk budgets, preflight/scan/precommit cancellation, staging cleanup, prior-generation
+  preservation, erasure, and bounded telemetry without rebuilding DFGs.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
   exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
   unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic

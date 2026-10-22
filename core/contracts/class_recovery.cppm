@@ -2832,10 +2832,14 @@ public:
 
     /// Publishes one bounded encoded snapshot as an immutable generation.
     /// @param encoded_snapshot Versioned bytes returned by IClassRecoveryService::encode_snapshot.
+    /// @param is_cancelled Optional nonblocking cancellation probe; it may be called before storage work, during quota
+    ///                     enumeration, and immediately before atomic publication. It must not reenter this store.
     /// @return Stable content-addressed locator that can be used in a later load or erase operation.
-    /// @errors Returns invalid_argument for an empty payload or invalid limits, resource_unavailable for a byte
-    ///         budget or I/O failure, and conflict only if a content-address collision is detected.
-    [[nodiscard]] virtual Result<std::string> publish_snapshot(std::string_view encoded_snapshot) = 0;
+    /// @errors Returns invalid_argument for an empty payload, invalid limits, or a throwing cancellation probe;
+    ///         cancelled for requested cancellation, resource_unavailable for a byte budget or I/O failure, and
+    ///         conflict only if a content-address collision is detected.
+    [[nodiscard]] virtual Result<std::string> publish_snapshot(
+        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) = 0;
 
     /// Loads and verifies one previously published immutable generation.
     /// @param locator Stable content-addressed locator previously returned by publish_snapshot.

@@ -244,8 +244,11 @@ semantic model.
 - [semantic_snapshot_store.cppm](semantic_snapshot_store.cppm) implements the injected
   `ISemanticSnapshotStore` capability as an immutable file-backed artifact repository. It derives stable SHA-256
   locators from exact encoded bytes, bounds per-generation and aggregate disk use, verifies content on reload, and
-  exposes complete snapshot directories only after an atomic same-filesystem rename. The codec remains responsible
-  for semantic schema validation; repository paths and graph-body residency are not inferred or retained.
+  exposes complete snapshot directories only after an atomic same-filesystem rename. Publication polls the caller's
+  cancellation probe before mutation, during large quota scans, and immediately before rename; cancellation removes
+  staging bytes while preserving committed generations. The callback must not reenter the same store while its
+  repository lock is held, and spans distinguish successful cleanup from storage cleanup failure. The codec remains
+  responsible for semantic schema validation; repository paths and graph-body residency are not inferred or retained.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,

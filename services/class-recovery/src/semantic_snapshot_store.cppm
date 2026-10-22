@@ -29,17 +29,45 @@ public:
 
     /// Writes a bounded snapshot into a staging directory and atomically publishes its immutable locator directory.
     /// @param encoded_snapshot Versioned bytes previously returned by IClassRecoveryService::encode_snapshot.
+    /// @param is_cancelled Optional nonblocking probe checked before mutation, during quota enumeration, and before
+    ///                     rename; it must not reenter this store because publication owns the repository lock.
     /// @return Stable `psm-snapshot-sha256-v1-...` locator for this exact encoded byte sequence.
-    /// @errors Returns invalid_argument for empty bytes or invalid limits, resource_unavailable for size, disk-budget,
-    ///         or I/O failures, and conflict if a SHA-256 locator already contains different bytes.
-    /// @sideeffects Creates at most one immutable generation directory; failed publication removes its staging tree.
-    [[nodiscard]] recode::core::Result<std::string> publish_snapshot(std::string_view encoded_snapshot) override {
+    /// @errors Returns invalid_argument for empty bytes, invalid limits, or a throwing cancellation probe; cancelled
+    ///         for requested cancellation, resource_unavailable for size/disk/I/O failures, and conflict if a
+    ///         SHA-256 locator already contains different bytes.
+    /// @sideeffects Creates at most one immutable generation directory; failure or cancellation removes its staging tree.
+    [[nodiscard]] recode::core::Result<std::string> publish_snapshot(
+        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) override {
         using recode::core::DiagnosticCode;
         using recode::core::Error;
         telemetry::Span span{"class_recovery.snapshot_store.publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded_snapshot.size()));
         span.attribute("class_recovery.snapshot_store.limits_valid", limits_are_valid());
+        span.attribute("class_recovery.snapshot_store.cancellation_probe_present", static_cast<bool>(is_cancelled));
+        std::uint64_t cancellation_probe_calls{};
+        const std::function<recode::core::Result<bool>()> cancellation_probe = [&]() {
+            if (cancellation_probe_calls != std::numeric_limits<std::uint64_t>::max())
+                ++cancellation_probe_calls;
+            return query_cancellation(is_cancelled);
+        };
+        const auto check_cancellation = [&](std::string_view stage) -> recode::core::Result<void> {
+            auto requested = cancellation_probe();
+            if (!requested) {
+                span.fail(requested.error(), stage);
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          requested.error());
+                return std::unexpected(requested.error());
+            }
+            if (!*requested)
+                return {};
+            auto error = Error::make(DiagnosticCode::cancelled,
+                                     "Semantic snapshot publication was cancelled before generation commit");
+            span.attribute("class_recovery.snapshot_store.cancelled_stage", stage);
+            span.fail(error, stage);
+            telemetry::log_diagnostic(telemetry::Severity::info, "class_recovery", "snapshot_store_publish", error);
+            return std::unexpected(std::move(error));
+        };
         if (!limits_are_valid()) {
             auto error = Error::make(DiagnosticCode::invalid_argument,
                                      "Semantic snapshot-store limits are invalid",
@@ -67,9 +95,24 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        // Cancellation before acquiring the repository lock avoids creating a root or temporary artifact for work
+        // that the owning operation has already abandoned.
+        auto initial_cancellation = check_cancellation("cancelled_before_staging");
+        if (!initial_cancellation) {
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            return std::unexpected(initial_cancellation.error());
+        }
+
         const auto locator = make_snapshot_locator(encoded_snapshot);
         span.attribute("class_recovery.snapshot_store.locator_valid", is_valid_locator(locator));
         std::lock_guard lock{repository_mutex_};
+        auto locked_cancellation = check_cancellation("cancelled_after_repository_lock");
+        if (!locked_cancellation) {
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            return std::unexpected(locked_cancellation.error());
+        }
 
         std::error_code filesystem_error;
         std::filesystem::create_directories(root_directory_, filesystem_error);
@@ -112,11 +155,15 @@ public:
             return locator;
         }
 
-        auto repository_bytes = measure_repository_bytes();
+        auto repository_bytes = measure_repository_bytes(cancellation_probe);
         if (!repository_bytes) {
-            span.fail(repository_bytes.error(), "measure_repository");
-            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
-                                      repository_bytes.error());
+            const bool cancelled = repository_bytes.error().code == DiagnosticCode::cancelled;
+            const auto stage = cancelled ? "cancelled_during_repository_measurement" : "measure_repository";
+            span.fail(repository_bytes.error(), stage);
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            telemetry::log_diagnostic(cancelled ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "snapshot_store_publish", repository_bytes.error());
             return std::unexpected(repository_bytes.error());
         }
         span.attribute("class_recovery.snapshot_store.repository_bytes_before", byte_attribute(*repository_bytes));
@@ -131,6 +178,13 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
                                       error);
             return std::unexpected(std::move(error));
+        }
+
+        auto budget_cancellation = check_cancellation("cancelled_after_repository_measurement");
+        if (!budget_cancellation) {
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            return std::unexpected(budget_cancellation.error());
         }
 
         auto staging = create_staging_directory(locator);
@@ -173,6 +227,26 @@ public:
             }
         }
 
+        // The final cooperative cancellation point precedes the rename that makes a generation addressable. A late
+        // request after this check observes a committed immutable generation rather than a partial directory.
+        auto precommit_cancellation = check_cancellation("cancelled_before_atomic_publish");
+        if (!precommit_cancellation) {
+            span.attribute("class_recovery.snapshot_store.staged_snapshot_bytes",
+                           byte_attribute(encoded_snapshot.size()));
+            const bool staging_discarded = discard_staging_directory(*staging);
+            span.attribute("class_recovery.snapshot_store.staging_discarded", staging_discarded);
+            if (!staging_discarded) {
+                span.attribute("class_recovery.snapshot_store.staging_cleanup_failed", true);
+                const auto cleanup_error = storage_error(
+                    "Cancelled semantic snapshot staging directory could not be removed");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "snapshot_store_cancel_cleanup", cleanup_error);
+            }
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            return std::unexpected(precommit_cancellation.error());
+        }
+
         // The generation directory appears only after its complete snapshot file has been closed successfully.
         std::filesystem::rename(*staging, destination, filesystem_error);
         if (filesystem_error) {
@@ -208,6 +282,8 @@ public:
             return std::unexpected(std::move(error));
         }
         span.attribute("class_recovery.snapshot_store.generation_reused", false);
+        span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                       byte_attribute(cancellation_probe_calls));
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "class_recovery",
                        "Published immutable semantic snapshot generation",
@@ -331,6 +407,27 @@ private:
         return "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(encoded_snapshot);
     }
 
+    /// Invokes one nonblocking cancellation probe and translates callback exceptions into a typed caller error.
+    /// @param probe Optional caller-owned cancellation function; an empty function means publication may continue.
+    /// @return True when cancellation was requested, false when absent or not requested.
+    /// @errors Returns invalid_argument when the supplied callback throws, without exposing exception text.
+    [[nodiscard]] static recode::core::Result<bool> query_cancellation(
+        const std::function<bool()>& probe) {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        if (!probe)
+            return false;
+        try {
+            return probe();
+        } catch (const std::exception&) {
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot cancellation probe threw an exception"));
+        } catch (...) {
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot cancellation probe failed unexpectedly"));
+        }
+    }
+
     /// Resolves one already validated locator beneath the repository root.
     /// @param locator Locator checked by is_valid_locator before this helper is called.
     /// @return The generation directory whose existence is the atomic publication marker.
@@ -365,10 +462,13 @@ private:
 
     /// Removes a failed staging tree without replacing the primary publication diagnostic.
     /// @param staging_directory Temporary directory owned by the current publish operation.
-    /// @return None; cleanup failure is left on disk and will be counted against the repository budget next time.
-    void discard_staging_directory(const std::filesystem::path& staging_directory) const noexcept {
-        std::error_code ignored_error;
-        std::filesystem::remove_all(staging_directory, ignored_error);
+    /// @return True when the staging path is absent after cleanup; false when storage left residue behind.
+    bool discard_staging_directory(const std::filesystem::path& staging_directory) const noexcept {
+        std::error_code filesystem_error;
+        std::filesystem::remove_all(staging_directory, filesystem_error);
+        if (filesystem_error)
+            return false;
+        return !std::filesystem::exists(staging_directory, filesystem_error) && !filesystem_error;
     }
 
     /// Reads a regular snapshot file only after rejecting links, empty artifacts, and oversized content.
@@ -409,11 +509,15 @@ private:
     }
 
     /// Measures all regular bytes in the dedicated repository, including leftover staging data after interruption.
+    /// @param cancellation_probe Nonblocking wrapper that also counts checks for the publication span.
     /// @return Checked aggregate file size used to enforce maximum_store_bytes before staging another generation.
-    /// @errors Returns resource_unavailable when enumeration fails or the byte total overflows.
-    [[nodiscard]] recode::core::Result<std::uint64_t> measure_repository_bytes() const {
+    /// @errors Returns cancelled when requested, invalid_argument for callback failure or symbolic links, and
+    ///         resource_unavailable when enumeration fails or the byte total overflows.
+    [[nodiscard]] recode::core::Result<std::uint64_t> measure_repository_bytes(
+        const std::function<recode::core::Result<bool>()>& cancellation_probe) const {
         using recode::core::DiagnosticCode;
         using recode::core::Error;
+        constexpr std::uint64_t cancellation_poll_interval = 256U;
         std::error_code filesystem_error;
         if (!std::filesystem::exists(root_directory_, filesystem_error)) {
             if (filesystem_error)
@@ -422,12 +526,22 @@ private:
         }
 
         std::uint64_t total{};
+        std::uint64_t entries_visited{};
         std::filesystem::recursive_directory_iterator entry{
             root_directory_, std::filesystem::directory_options::none, filesystem_error};
         const std::filesystem::recursive_directory_iterator end;
         if (filesystem_error)
             return std::unexpected(storage_error("Semantic snapshot repository could not be enumerated"));
         while (entry != end) {
+            if (entries_visited % cancellation_poll_interval == 0U) {
+                const auto cancelled = cancellation_probe();
+                if (!cancelled)
+                    return std::unexpected(cancelled.error());
+                if (*cancelled)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::cancelled,
+                        "Semantic snapshot publication was cancelled during repository budget measurement"));
+            }
             const auto status = entry->symlink_status(filesystem_error);
             if (filesystem_error)
                 return std::unexpected(storage_error("Semantic snapshot repository entry could not be inspected"));
@@ -443,6 +557,8 @@ private:
             entry.increment(filesystem_error);
             if (filesystem_error)
                 return std::unexpected(storage_error("Semantic snapshot repository enumeration was interrupted"));
+            if (entries_visited != std::numeric_limits<std::uint64_t>::max())
+                ++entries_visited;
         }
         return total;
     }
