@@ -8300,6 +8300,26 @@ public:
         std::uint64_t static_dispatch_dense_value_lookup_rows_avoided{};
         std::uint64_t static_dispatch_dense_operation_lookup_rows_avoided{};
         std::uint64_t static_dispatch_dense_memory_access_lookup_rows_avoided{};
+        // Shared saturating accounting lets early build-local directory releases report safe metrics before CFG
+        // staging.
+        const auto add_saturated = [](std::uint64_t& total, std::uint64_t amount) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            total = amount > maximum - total ? maximum : total + amount;
+        };
+        // Capacity estimates include owned inline/vector buffers only; indirect strings and allocator metadata stay
+        // explicit exclusions.
+        const auto add_capacity_bytes = [&](std::uint64_t& total, std::size_t count, std::size_t element_size) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (count > maximum / element_size) {
+                total = maximum;
+                return;
+            }
+            add_saturated(total, static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size));
+        };
+        const auto bounded_telemetry_count = [](std::uint64_t count) {
+            return static_cast<std::int64_t>(std::min(
+                count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
 
         // Discover callee register formals used as memory addresses before quantity grouping. This avoids
         // interpreting a thunk's `this + constant` as an integer quantity merely because the dereference happens
@@ -8417,6 +8437,86 @@ public:
             }
         }
 
+        // The formal directory only classifies pointer-valued ABI inputs during direct-call prepass construction.
+        // Later binding uses cached pointer results when present and resolves other ABI slots independently.
+        std::optional<telemetry::Span> pointer_formal_directory_release_span;
+        pointer_formal_directory_release_span.emplace(
+            "class_recovery.release_consumed_pointer_register_formals",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_pointer_formal_function_count{};
+        std::uint64_t released_pointer_formal_storage_count{};
+        std::uint64_t estimated_pointer_formal_directory_capacity_bytes{};
+        for (const auto& [function_index, formals] : pointer_register_formals) {
+            static_cast<void>(function_index);
+            if (!formals.empty())
+                add_saturated(released_pointer_formal_function_count, 1U);
+            add_saturated(released_pointer_formal_storage_count, static_cast<std::uint64_t>(formals.size()));
+            add_capacity_bytes(estimated_pointer_formal_directory_capacity_bytes, 1U,
+                               sizeof(std::pair<const std::uint32_t, std::vector<StorageLocation>>));
+            add_capacity_bytes(estimated_pointer_formal_directory_capacity_bytes, formals.capacity(),
+                               sizeof(StorageLocation));
+        }
+        const auto released_pointer_formal_map_entry_count =
+            static_cast<std::uint64_t>(pointer_register_formals.size());
+        std::map<std::uint32_t, std::vector<StorageLocation>>{}.swap(pointer_register_formals);
+        const auto remaining_pointer_formal_map_entry_count =
+            static_cast<std::uint64_t>(pointer_register_formals.size());
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.map_entry_count",
+            bounded_telemetry_count(released_pointer_formal_map_entry_count));
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.nonempty_function_count",
+            bounded_telemetry_count(released_pointer_formal_function_count));
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.storage_row_count",
+            bounded_telemetry_count(released_pointer_formal_storage_count));
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_pointer_formal_directory_capacity_bytes));
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.remaining_map_entry_count",
+            bounded_telemetry_count(remaining_pointer_formal_map_entry_count));
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.last_consumer",
+            "direct_call_pointer_formal_prepass");
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.strategy",
+            "swap_after_direct_call_prepass");
+        pointer_formal_directory_release_span->attribute(
+            "class_recovery.pointer_register_formal_release.estimate_scope",
+            "map_value_and_formal_vector_capacity_excludes_nested_space_names_and_tree_overhead");
+        pointer_formal_directory_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed pointer-register formal directory",
+            std::array{telemetry::Field{"map_entry_count",
+                                        bounded_telemetry_count(released_pointer_formal_map_entry_count)},
+                       telemetry::Field{"nonempty_function_count",
+                                        bounded_telemetry_count(released_pointer_formal_function_count)},
+                       telemetry::Field{"storage_row_count",
+                                        bounded_telemetry_count(released_pointer_formal_storage_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_pointer_formal_directory_capacity_bytes)},
+                       telemetry::Field{"remaining_map_entry_count",
+                                        bounded_telemetry_count(remaining_pointer_formal_map_entry_count)},
+                       telemetry::Field{"last_consumer", "direct_call_pointer_formal_prepass"},
+                       telemetry::Field{"strategy", "swap_after_direct_call_prepass"}});
+        pointer_formal_directory_release_span.reset();
+
+        std::uint64_t interprocedural_address_root_function_count{};
+        std::uint64_t interprocedural_address_root_value_count{};
+        std::uint64_t estimated_interprocedural_address_root_capacity_bytes{};
+        for (const auto& [function_index, roots] : interprocedural_address_roots) {
+            static_cast<void>(function_index);
+            add_saturated(interprocedural_address_root_function_count, 1U);
+            add_saturated(interprocedural_address_root_value_count, static_cast<std::uint64_t>(roots.size()));
+            add_capacity_bytes(estimated_interprocedural_address_root_capacity_bytes, 1U,
+                               sizeof(std::pair<const std::uint32_t, std::vector<GlobalDfgId>>));
+            add_capacity_bytes(estimated_interprocedural_address_root_capacity_bytes, roots.capacity(),
+                               sizeof(GlobalDfgId));
+        }
+        std::uint64_t transferred_interprocedural_address_root_function_count{};
+        std::uint64_t transferred_interprocedural_address_root_value_count{};
+
         for (auto& item : work) {
             const auto& graph = *item.graph;
             // These per-function views replace temporary whole-graph hash tables during quantity and address scans.
@@ -8436,8 +8536,15 @@ public:
                     address_pending.push_back(*call.target_value);
             }
             if (const auto call_roots = interprocedural_address_roots.find(item.function_index);
-                call_roots != interprocedural_address_roots.end())
+                call_roots != interprocedural_address_roots.end()) {
                 address_pending.insert(address_pending.end(), call_roots->second.begin(), call_roots->second.end());
+                // The active function-local worklist now owns these roots, so later functions need not retain the
+                // consumed map node or its vector allocation during address-expression classification.
+                add_saturated(transferred_interprocedural_address_root_function_count, 1U);
+                add_saturated(transferred_interprocedural_address_root_value_count,
+                              static_cast<std::uint64_t>(call_roots->second.size()));
+                interprocedural_address_roots.erase(call_roots);
+            }
             while (!address_pending.empty()) {
                 const auto current = address_pending.back();
                 address_pending.pop_back();
@@ -9189,6 +9296,72 @@ public:
             // Operations absent from block membership keep the implicit empty epoch and remain queryable.
         }
 
+        // Root IDs are transferred into each function's address worklist above and have no later consumers. Reclaim
+        // any unexpected unclaimed owner too, while reporting whether every valid source function was visited.
+        std::uint64_t remaining_interprocedural_address_root_value_count{};
+        for (const auto& [function_index, roots] : interprocedural_address_roots) {
+            static_cast<void>(function_index);
+            add_saturated(remaining_interprocedural_address_root_value_count,
+                          static_cast<std::uint64_t>(roots.size()));
+        }
+        std::optional<telemetry::Span> address_root_directory_release_span;
+        address_root_directory_release_span.emplace(
+            "class_recovery.release_consumed_interprocedural_address_roots",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::map<std::uint32_t, std::vector<GlobalDfgId>>{}.swap(interprocedural_address_roots);
+        const auto remaining_interprocedural_address_root_function_count =
+            static_cast<std::uint64_t>(interprocedural_address_roots.size());
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.function_count",
+            bounded_telemetry_count(interprocedural_address_root_function_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.root_value_count",
+            bounded_telemetry_count(interprocedural_address_root_value_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_interprocedural_address_root_capacity_bytes));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.transferred_function_count",
+            bounded_telemetry_count(transferred_interprocedural_address_root_function_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.transferred_root_value_count",
+            bounded_telemetry_count(transferred_interprocedural_address_root_value_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.unclaimed_root_value_count",
+            bounded_telemetry_count(remaining_interprocedural_address_root_value_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.remaining_function_count",
+            bounded_telemetry_count(remaining_interprocedural_address_root_function_count));
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.last_consumer",
+            "address_value_seed_discovery");
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.strategy",
+            "erase_after_per_function_seed_transfer_then_swap_remainder");
+        address_root_directory_release_span->attribute(
+            "class_recovery.interprocedural_address_root_release.estimate_scope",
+            "map_value_and_root_vector_capacity_excludes_tree_overhead");
+        address_root_directory_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed interprocedural address roots",
+            std::array{telemetry::Field{"function_count",
+                                        bounded_telemetry_count(interprocedural_address_root_function_count)},
+                       telemetry::Field{"root_value_count",
+                                        bounded_telemetry_count(interprocedural_address_root_value_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_interprocedural_address_root_capacity_bytes)},
+                       telemetry::Field{"transferred_function_count",
+                                        bounded_telemetry_count(transferred_interprocedural_address_root_function_count)},
+                       telemetry::Field{"transferred_root_value_count",
+                                        bounded_telemetry_count(transferred_interprocedural_address_root_value_count)},
+                       telemetry::Field{"unclaimed_root_value_count",
+                                        bounded_telemetry_count(remaining_interprocedural_address_root_value_count)},
+                       telemetry::Field{"remaining_function_count",
+                                        bounded_telemetry_count(remaining_interprocedural_address_root_function_count)},
+                       telemetry::Field{"last_consumer", "address_value_seed_discovery"},
+                       telemetry::Field{"strategy", "erase_after_per_function_seed_transfer"}});
+        address_root_directory_release_span.reset();
+
         // Basic-block instruction and adjacency vectors are no longer consulted after lifetime epochs are built.
         // Reclaim their backing storage before the later memory and packed-flow stages amplify model-side facts.
         telemetry::Span cfg_block_release_span{"class_recovery.release_consumed_cfg_blocks",
@@ -9199,20 +9372,6 @@ public:
         std::uint64_t released_cfg_operation_membership_count{};
         std::uint64_t released_cfg_edge_membership_count{};
         std::uint64_t estimated_released_cfg_block_bytes{};
-        // Diagnostic totals must remain representable even when a malformed graph advertises enormous capacities.
-        const auto add_saturated = [](std::uint64_t& total, std::uint64_t amount) {
-            const auto maximum = std::numeric_limits<std::uint64_t>::max();
-            total = amount > maximum - total ? maximum : total + amount;
-        };
-        // Estimate only the vector-owned element buffers; allocator metadata and nested indirect payloads are excluded.
-        const auto add_capacity_bytes = [&](std::uint64_t& total, std::size_t count, std::size_t element_size) {
-            const auto maximum = std::numeric_limits<std::uint64_t>::max();
-            if (count > maximum / element_size) {
-                total = maximum;
-                return;
-            }
-            add_saturated(total, static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size));
-        };
         for (auto& item : work) {
             auto& blocks = item.graph->blocks;
             add_saturated(released_cfg_block_count, static_cast<std::uint64_t>(blocks.size()));
@@ -9233,10 +9392,6 @@ public:
             }
             std::vector<GlobalDfgBlock>{}.swap(blocks);
         }
-        const auto bounded_telemetry_count = [](std::uint64_t count) {
-            return static_cast<std::int64_t>(std::min(
-                count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
-        };
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.block_count",
                                          bounded_telemetry_count(released_cfg_block_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.instruction_count",

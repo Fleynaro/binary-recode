@@ -129,6 +129,11 @@ before callback and memory-state projection. The
 `class_recovery.release_consumed_pointer_call_input_cache` span and lifecycle log report entry/alternative/cache-hit
 counts, zero remaining entries, and an estimate for map value objects plus owned key strings and alternative-vector
 capacity. Nested alternative payloads and allocator/node overhead are excluded from the estimate.
+The pointer-formal directory is released once the direct-call prepass has finished populating that cache. During the
+following address scan, each interprocedural root vector is erased as soon as its IDs have moved into that function's
+address worklist, shortening the overlap with later function scans. Their lifecycle spans and structured logs report
+formal/root row counts, transferred roots, estimate scope, and unclaimed or remaining rows; the adjustor regression
+checks both releases and confirms the complete root set was consumed.
 Address-expression membership now uses a dense vector indexed by the frozen function position rather than a tree map.
 Discovery fills each set in place, eliminating the copied set and map node per function; both membership consumers
 retain the old out-of-range/missing behavior through an explicit bounds check. The vector of address-value sets is

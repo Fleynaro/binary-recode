@@ -8769,11 +8769,101 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         &telemetry::CapturedSpanRecord::name);
     const auto memory_state_projection = std::ranges::find(
         captured_before_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    const auto pointer_formal_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_pointer_register_formals",
+        &telemetry::CapturedSpanRecord::name);
+    const auto address_root_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_interprocedural_address_roots",
+        &telemetry::CapturedSpanRecord::name);
+    const auto address_value_directory_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_address_value_directory",
+        &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(call_input_cache_release, captured_before_spans.end());
     ASSERT_NE(memory_state_projection, captured_before_spans.end());
+    ASSERT_NE(pointer_formal_release, captured_before_spans.end());
+    ASSERT_NE(address_root_release, captured_before_spans.end());
+    ASSERT_NE(address_value_directory_release, captured_before_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), pointer_formal_release),
+              std::ranges::distance(captured_before_spans.begin(), address_root_release))
+        << "The ABI formal directory ends after prepass cache construction and before root seed expansion.";
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), address_root_release),
+              std::ranges::distance(captured_before_spans.begin(), address_value_directory_release))
+        << "Interprocedural roots transfer into per-function worklists before the address-value directory is consumed.";
     EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), call_input_cache_release),
               std::ranges::distance(captured_before_spans.begin(), memory_state_projection))
         << "Call-input alternatives must be reclaimed after ABI binding and before memory-state projection.";
+    // Resolve integer attributes against any captured stage so the lifecycle checks are not tied to field order.
+    const auto span_metric = [](const telemetry::CapturedSpanRecord& record,
+                                std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(record.attributes, key, &telemetry::Field::key);
+        if (field == record.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    ASSERT_TRUE(span_metric(*pointer_formal_release,
+                            "class_recovery.pointer_register_formal_release.storage_row_count"));
+    EXPECT_GT(*span_metric(*pointer_formal_release,
+                           "class_recovery.pointer_register_formal_release.storage_row_count"), 0);
+    ASSERT_TRUE(span_metric(*pointer_formal_release,
+                            "class_recovery.pointer_register_formal_release.estimated_capacity_bytes"));
+    EXPECT_GT(*span_metric(*pointer_formal_release,
+                           "class_recovery.pointer_register_formal_release.estimated_capacity_bytes"), 0);
+    ASSERT_TRUE(span_metric(*pointer_formal_release,
+                            "class_recovery.pointer_register_formal_release.remaining_map_entry_count"));
+    EXPECT_EQ(*span_metric(*pointer_formal_release,
+                           "class_recovery.pointer_register_formal_release.remaining_map_entry_count"), 0);
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.root_value_count"));
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.transferred_root_value_count"));
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.estimated_capacity_bytes"));
+    EXPECT_GT(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.root_value_count"), 0);
+    EXPECT_GT(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.estimated_capacity_bytes"), 0);
+    EXPECT_EQ(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.transferred_root_value_count"),
+              *span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.root_value_count"));
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.function_count"));
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.transferred_function_count"));
+    EXPECT_EQ(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.transferred_function_count"),
+              *span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.function_count"));
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.unclaimed_root_value_count"));
+    EXPECT_EQ(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.unclaimed_root_value_count"), 0);
+    ASSERT_TRUE(span_metric(*address_root_release,
+                            "class_recovery.interprocedural_address_root_release.remaining_function_count"));
+    EXPECT_EQ(*span_metric(*address_root_release,
+                           "class_recovery.interprocedural_address_root_release.remaining_function_count"), 0);
+    // Structured logs mirror the span's zero-residual state so operational consumers can verify reclamation too.
+    const auto formal_release_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Released consumed pointer-register formal directory";
+    });
+    ASSERT_NE(formal_release_log, logs.logs().end());
+    const auto formal_log_remaining = std::ranges::find(
+        formal_release_log->fields, "remaining_map_entry_count", &telemetry::Field::key);
+    ASSERT_NE(formal_log_remaining, formal_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&formal_log_remaining->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&formal_log_remaining->value), 0);
+    const auto root_release_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Released consumed interprocedural address roots";
+    });
+    ASSERT_NE(root_release_log, logs.logs().end());
+    const auto root_log_unclaimed = std::ranges::find(
+        root_release_log->fields, "unclaimed_root_value_count", &telemetry::Field::key);
+    ASSERT_NE(root_log_unclaimed, root_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&root_log_unclaimed->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&root_log_unclaimed->value), 0);
     // Keyed metric lookup keeps the assertions stable if the cache-release span gains additional attributes.
     const auto release_metric = [&](std::string_view key) -> std::optional<std::int64_t> {
         const auto field = std::ranges::find(call_input_cache_release->attributes, key, &telemetry::Field::key);

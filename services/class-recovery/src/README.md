@@ -92,6 +92,10 @@ semantic model.
   memory-state projection. Span/log telemetry reports entry, alternative, and hit counts, an explicitly scoped
   capacity estimate, and the zero-entry remainder; nested alternative payloads and allocator/node overhead are
   excluded.
+- The pointer-register formal directory is released after direct-call prepass construction, when the call-input cache
+  is its only durable downstream product. Interprocedural root vectors are erased individually after transfer to each
+  function's active address worklist; aggregate span/log telemetry reports all discovered and transferred root IDs,
+  estimated row capacity, unclaimed roots, and the zero remaining map rows.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local
