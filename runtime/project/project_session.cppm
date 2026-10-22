@@ -385,11 +385,11 @@ public:
         auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
-        // The shared pool defaults to logical processors minus one, but a decompilation may pin a sizable SQLite
-        // listing scope while it runs. Four queue workers allow CPU parallelism without letting that bounded cache
-        // crowd out the next interactive Listing page; smaller explicit pools remain authoritative.
+        // A decompilation pins a SQLite listing scope, so keep half of the shared pool available for other project
+        // work and cap this lane at eight snapshots. The fixed cap bounds concurrent cache pressure while allowing
+        // 16-logical-processor hosts to use eight decompilers; smaller explicit pools remain authoritative.
         const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
-        constexpr std::size_t maximum_decompilation_workers{4U};
+        constexpr std::size_t maximum_decompilation_workers{8U};
         const auto requested_decompilation_workers = std::max<std::size_t>(1U, (shared_worker_count + 1U) / 2U);
         const auto decompilation_workers =
             std::min(requested_decompilation_workers, maximum_decompilation_workers);

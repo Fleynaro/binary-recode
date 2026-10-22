@@ -608,19 +608,19 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies durable decompilation scales with the configured shared worker budget while reserving SMT sibling capacity.
+/// Verifies a 16-worker shared pool admits eight decompilers while reserving the other half for project work.
 TEST(ProjectRuntimeTest, DurableDecompilationQueueScalesWithSharedWorkerBudget) {
     ProjectConfig config;
-    config.id = core::ProjectId{"durable-decompilation-worker-cap-project"};
+    config.id = core::ProjectId{"durable-decompilation-eight-worker-project"};
     config.directory = std::filesystem::temp_directory_path() /
-                       ("recode-decompilation-worker-cap-" +
+                       ("recode-decompilation-eight-worker-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
     ASSERT_FALSE(filesystem_error) << filesystem_error.message();
 
     auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
-        recode::runtime::workers::WorkerPoolConfig{8U, 64U});
+        recode::runtime::workers::WorkerPoolConfig{16U, 64U});
     auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
     auto opened = recode::runtime::project::ProjectSession::open(config, workers, bus);
     ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
@@ -628,7 +628,7 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueScalesWithSharedWorkerBudget) 
 
     const auto configuration = session->runtime_task_configuration();
     ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
-    EXPECT_EQ(configuration->concurrency_limit, 4U);
+    EXPECT_EQ(configuration->concurrency_limit, 8U);
 
     session->close();
     session.reset();
