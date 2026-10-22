@@ -185,6 +185,10 @@ struct TaskRecord final {
     std::string result_key;
     /// Bounded diagnostic retained for queue inspection, with binary/request data excluded by handlers.
     std::string last_error;
+    /// Per-task correlation identity retained so one history row opens only its own telemetry operation.
+    std::string operation_id;
+    /// W3C parent context captured at task creation and restored by the dispatcher before execution.
+    std::string traceparent;
 };
 
 /// Aggregates task counts without returning a project-sized task list.
@@ -419,15 +423,28 @@ public:
 
             // A request arriving after claim is a distinct successor even when its inputs are byte-for-byte equal;
             // only pending work is replaceable, so an executing generation can never consume a newer request.
+            // Each durable row owns a separate trace root so one task's viewer link cannot expand to every sibling
+            // created by the same bulk request. The saved parent lets delayed execution continue this task trace.
+            const auto parent_operation_id = telemetry::current_operation_id();
+            const auto operation_id = telemetry::make_operation_id();
+            const auto task_root = telemetry::create_root_context(operation_id);
+            telemetry::Span created_span{"task_queue.task.enqueued", operation_id, telemetry::SpanKind::internal,
+                                         "task_queue", &task_root};
+            created_span.attribute("recode.task.kind", request.task_kind);
+            created_span.attribute("recode.task_queue.name", request.queue_name);
+            if (!parent_operation_id.empty())
+                created_span.attribute("recode.task_queue.enqueue_operation_id", parent_operation_id.value());
+            const auto traceparent = telemetry::capture_context(operation_id).traceparent();
             const auto now = std::to_string(task_queue_detail::now_milliseconds());
-            const std::array<std::string, 11> insert_values{
+            const std::array<std::string, 13> insert_values{
                 request.queue_name, request.task_kind, request.deduplication_key, request.function_identity,
                 request.payload_json, request.input_fingerprint, std::to_string(request.requested_revision),
-                std::to_string(request.priority), gate_text, now, now};
+                std::to_string(request.priority), gate_text, now, now, operation_id.value(), traceparent};
             const auto inserted = connection_->execute_cached(
                 "INSERT INTO runtime_tasks(queue_name, task_kind, deduplication_key, function_identity, payload_json, "
-                "input_fingerprint, requested_revision, status, priority, gate_batch_id, created_at_ms, updated_at_ms) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULLIF(?, ''), ?, ?);",
+                "input_fingerprint, requested_revision, status, priority, gate_batch_id, created_at_ms, updated_at_ms, "
+                "operation_id, traceparent) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULLIF(?, ''), ?, ?, ?, ?);",
                 insert_values);
             if (!inserted)
                 return std::unexpected(inserted.error());
@@ -436,6 +453,8 @@ public:
                 return std::unexpected(task_id ? core::Error::make(core::DiagnosticCode::projection_failure,
                                                                     "Task identity exceeds the supported range")
                                                : task_id.error());
+            created_span.attribute("recode.task.id", static_cast<std::int64_t>(*task_id));
+            created_span.result("created");
             results.push_back(EnqueueResult{static_cast<std::int64_t>(*task_id), false});
         }
         if (const auto committed = transaction->commit(); !committed)
@@ -564,6 +583,17 @@ public:
         auto record = read_task_locked(*task_id);
         if (!record)
             return std::unexpected(record.error());
+        if (record->operation_id.empty()) {
+            // Pre-correlation rows acquire an execution identity at first claim; completed legacy history remains
+            // explicitly unlinked because its original enqueue context cannot be reconstructed safely.
+            record->operation_id = telemetry::make_operation_id().value();
+            const std::array<std::string, 2> correlation_values{record->operation_id, std::to_string(*task_id)};
+            if (const auto correlated = connection_->execute_cached(
+                    "UPDATE runtime_tasks SET operation_id=? WHERE task_id=? AND operation_id='';",
+                    correlation_values);
+                !correlated)
+                return std::unexpected(correlated.error());
+        }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return std::optional<TaskRecord>{std::move(*record)};
@@ -927,7 +957,8 @@ private:
                 "priority INTEGER NOT NULL DEFAULT 100, gate_batch_id INTEGER REFERENCES queue_batches(batch_id), "
                 "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, lease_expires_at_ms INTEGER, retry_at_ms INTEGER, "
                 "created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, started_at_ms INTEGER, completed_at_ms INTEGER, "
-                "result_key TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '');"
+                "result_key TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', "
+                "operation_id TEXT NOT NULL DEFAULT '', traceparent TEXT NOT NULL DEFAULT '');"
                 "CREATE UNIQUE INDEX IF NOT EXISTS runtime_tasks_one_pending_resource "
                 "ON runtime_tasks(queue_name, task_kind, deduplication_key) WHERE status='pending';"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_dispatch "
@@ -952,6 +983,28 @@ private:
                 "DELETE FROM runtime_task_search_fts WHERE rowid=OLD.task_id; END;");
             !schema)
             return std::unexpected(schema.error());
+        const auto task_columns = connection_->query_text_rows("PRAGMA table_info(runtime_tasks);");
+        if (!task_columns)
+            return std::unexpected(task_columns.error());
+        const bool has_operation_id = std::ranges::any_of(*task_columns, [](const auto& column) {
+            return column.size() > 1U && column[1] == "operation_id";
+        });
+        if (!has_operation_id) {
+            // Existing durable rows have no creation trace; the empty default lets later execution add one safely.
+            if (const auto migrated = connection_->execute(
+                    "ALTER TABLE runtime_tasks ADD COLUMN operation_id TEXT NOT NULL DEFAULT '';");
+                !migrated)
+                return std::unexpected(migrated.error());
+        }
+        const bool has_traceparent = std::ranges::any_of(*task_columns, [](const auto& column) {
+            return column.size() > 1U && column[1] == "traceparent";
+        });
+        if (!has_traceparent) {
+            if (const auto migrated = connection_->execute(
+                    "ALTER TABLE runtime_tasks ADD COLUMN traceparent TEXT NOT NULL DEFAULT '';");
+                !migrated)
+                return std::unexpected(migrated.error());
+        }
         const auto queue_columns = connection_->query_text_rows("PRAGMA table_info(runtime_queues);");
         if (!queue_columns)
             return std::unexpected(queue_columns.error());
@@ -981,10 +1034,10 @@ private:
         std::uint64_t stored_version{};
         if (version->empty()) {
             if (const auto recorded = connection_->execute_cached(
-                    "INSERT INTO runtime_schema_versions(component, version) VALUES('task_queue', '2');");
+                    "INSERT INTO runtime_schema_versions(component, version) VALUES('task_queue', '4');");
                 !recorded)
                 return std::unexpected(recorded.error());
-            stored_version = 2U;
+            stored_version = 4U;
         } else {
             const auto stored = task_queue_detail::parse_u64(version->front().front(), "task queue schema version");
             if (!stored)
@@ -1006,7 +1059,7 @@ private:
                 "INSERT INTO runtime_task_search_fts(rowid,search_text) "
                 "SELECT task_id,CAST(task_id AS TEXT)||' '||queue_name||' '||task_kind||' '||deduplication_key||' '||"
                 "function_identity||' '||status||' '||result_key||' '||last_error FROM runtime_tasks;"
-                "UPDATE runtime_schema_versions SET version='3' WHERE component='task_queue';"
+                "UPDATE runtime_schema_versions SET version='4' WHERE component='task_queue';"
                 "COMMIT;");
             if (!migrated) {
                 static_cast<void>(connection_->execute("ROLLBACK;"));
@@ -1014,7 +1067,14 @@ private:
             }
             return {};
         }
-        if (stored_version != 3U)
+        if (stored_version == 3U) {
+            if (const auto upgraded = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='4' WHERE component='task_queue';");
+                !upgraded)
+                return std::unexpected(upgraded.error());
+            stored_version = 4U;
+        }
+        if (stored_version != 4U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Runtime task queue database schema is not supported",
@@ -1030,12 +1090,12 @@ private:
             "SELECT task_id, queue_name, task_kind, deduplication_key, function_identity, payload_json, "
             "input_fingerprint, requested_revision, status, attempt_count, COALESCE(lease_owner, ''), "
             "COALESCE(lease_expires_at_ms, 0), COALESCE(gate_batch_id, 0), created_at_ms, updated_at_ms, "
-            "COALESCE(started_at_ms, 0), COALESCE(completed_at_ms, 0), result_key, last_error "
+            "COALESCE(started_at_ms, 0), COALESCE(completed_at_ms, 0), result_key, last_error, operation_id, traceparent "
             "FROM runtime_tasks WHERE task_id=?;",
             std::array<std::string, 1>{std::to_string(task_id)});
         if (!rows)
             return std::unexpected(rows.error());
-        if (rows->size() != 1U || rows->front().size() != 19U)
+        if (rows->size() != 1U || rows->front().size() != 21U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Runtime task does not exist or has an invalid row shape"));
         const auto row_id = task_queue_detail::parse_i64(rows->front()[0], "task identity");
@@ -1078,7 +1138,9 @@ private:
                           *started_at,
                           *completed_at,
                           rows->front()[17],
-                          rows->front()[18]};
+                          rows->front()[18],
+                          rows->front()[19],
+                          rows->front()[20]};
         return record;
     }
 

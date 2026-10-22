@@ -205,7 +205,11 @@ private:
 
             auto record = std::move(**claimed);
             ++claimed_count;
-            telemetry::Span task_span{"task_queue.execute", telemetry::current_operation_id(),
+            const core::OperationId task_operation_id =
+                record.operation_id.empty() ? telemetry::make_operation_id() : core::OperationId{record.operation_id};
+            const auto task_context = telemetry::extract_context(record.traceparent, "", task_operation_id);
+            telemetry::ContextScope task_context_scope{task_context};
+            telemetry::Span task_span{"task_queue.execute", task_operation_id,
                                       telemetry::SpanKind::internal, "task_queue"};
             task_span.attribute("recode.task_queue.name", record.queue_name);
             task_span.attribute("recode.task.id", record.task_id);

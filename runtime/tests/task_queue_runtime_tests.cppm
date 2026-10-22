@@ -17,10 +17,12 @@ import recode.runtime.task_queue.dispatcher;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.tests.persistence_child_process;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::runtime::tests {
 namespace task_queue = recode::runtime::task_queue;
+namespace telemetry = recode::observability::telemetry;
 
 #ifdef _WIN32
 namespace {
@@ -101,6 +103,69 @@ TEST(RuntimeTaskQueue, GatedTasksCannotRunBeforeTheirMutationBoundary) {
     ASSERT_TRUE(claimed->has_value());
     EXPECT_EQ(claimed->value().task_id, enqueued->front().task_id);
     EXPECT_EQ(claimed->value().status, "running");
+}
+
+/// Verifies one bulk request creates separate durable telemetry roots and pending coalescing preserves each root.
+TEST(RuntimeTaskQueue, BulkEnqueuePersistsIndependentPerTaskTelemetryContexts) {
+    telemetry::initialize("runtime-task-queue-context-test");
+    ScopedTaskQueueDirectory directory{"task-context"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-context-a",
+                                "function-context-a", "{}", "fingerprint-context-a", 7U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-context-b",
+                                "function-context-b", "{}", "fingerprint-context-b", 7U, 10, std::nullopt},
+    };
+    std::array<std::int64_t, 2> task_ids{};
+    std::string bulk_trace_id;
+    {
+        const core::OperationId bulk_operation_id{"op_task_queue_bulk_context"};
+        telemetry::Span bulk_span{"test.task_queue.bulk_enqueue", bulk_operation_id, telemetry::SpanKind::internal,
+                                  "task_queue"};
+        ASSERT_TRUE(bulk_span.valid());
+        bulk_trace_id = bulk_span.trace_id();
+        const auto inserted = (*store)->enqueue_page(requests);
+        ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+        ASSERT_EQ(inserted->size(), task_ids.size());
+        for (std::size_t index = 0; index < task_ids.size(); ++index)
+            task_ids[index] = inserted->at(index).task_id;
+
+        // Pending duplicate requests share the existing row and therefore keep its original task-level trace.
+        const auto coalesced = (*store)->enqueue_page(requests);
+        ASSERT_TRUE(coalesced) << (coalesced ? "" : coalesced.error().message);
+        ASSERT_EQ(coalesced->size(), task_ids.size());
+        for (std::size_t index = 0; index < task_ids.size(); ++index) {
+            EXPECT_TRUE(coalesced->at(index).coalesced);
+            EXPECT_EQ(coalesced->at(index).task_id, task_ids[index]);
+        }
+    }
+
+    // Reopening proves the task link is durable SQLite data, not an in-memory queue side table.
+    auto first_connection = std::move(*store);
+    first_connection.reset();
+    store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    std::array<std::string, 2> operation_ids;
+    std::array<std::string, 2> trace_ids;
+    for (std::size_t index = 0; index < task_ids.size(); ++index) {
+        const auto persisted = (*store)->read_task(task_ids[index]);
+        ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+        EXPECT_FALSE(persisted->operation_id.empty());
+        EXPECT_NE(persisted->operation_id, "op_task_queue_bulk_context");
+        EXPECT_TRUE(persisted->traceparent.starts_with("00-"));
+        const auto restored = telemetry::extract_context(
+            persisted->traceparent, "", core::OperationId{persisted->operation_id});
+        ASSERT_TRUE(restored.valid());
+        operation_ids[index] = persisted->operation_id;
+        trace_ids[index] = restored.trace_id();
+    }
+    EXPECT_NE(operation_ids[0], operation_ids[1]);
+    EXPECT_NE(trace_ids[0], trace_ids[1]);
+    EXPECT_NE(trace_ids[0], bulk_trace_id);
+    EXPECT_NE(trace_ids[1], bulk_trace_id);
 }
 
 /// Verifies pending-task coalescing replaces an already released gate with the newer mutation's gate.
@@ -704,6 +769,7 @@ TEST(RuntimeTaskQueueProcessClaim, ChildDrainsQueue) {
 
 /// Verifies the dispatcher claims durable work, invokes its handler without payload leakage, and records completion.
 TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
+    telemetry::initialize("runtime-task-queue-dispatch-context-test");
     ScopedTaskQueueDirectory directory{"dispatcher"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
@@ -712,10 +778,28 @@ TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
     const task_queue::TaskRequest request{"decompilation", "test_handler", "function-dispatch", "function-dispatch",
                                           R"({"functionId":"function-dispatch"})", "fingerprint-1", 4U, 10,
                                           std::nullopt};
-    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
-    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
-    ASSERT_EQ(enqueued->size(), 1U);
+    const core::OperationId caller_operation_id{"op_dispatcher_bulk_caller"};
+    std::string caller_trace_id;
+    std::int64_t task_id{};
+    {
+        telemetry::Span caller_span{"test.task_queue.dispatch_caller", caller_operation_id,
+                                    telemetry::SpanKind::internal, "task_queue"};
+        ASSERT_TRUE(caller_span.valid());
+        caller_trace_id = caller_span.trace_id();
+        const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+        ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+        ASSERT_EQ(enqueued->size(), 1U);
+        task_id = enqueued->front().task_id;
+    }
+    const auto persisted = (*store)->read_task(task_id);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    const auto expected_task_context = telemetry::extract_context(
+        persisted->traceparent, "", core::OperationId{persisted->operation_id});
+    ASSERT_TRUE(expected_task_context.valid());
 
+    std::mutex observed_mutex;
+    std::string observed_operation_id;
+    std::string observed_trace_id;
     std::atomic_uint32_t executions{};
     task_queue::DurableTaskDispatcher dispatcher{
         *store, "decompilation", "session-dispatcher", "session-dispatcher:worker",
@@ -723,6 +807,12 @@ TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
             if (record.function_identity != "function-dispatch" || record.task_kind != "test_handler")
                 return recode::core::Result<task_queue::TaskHandlerResult>{std::unexpected(recode::core::Error::make(
                     recode::core::DiagnosticCode::invalid_argument, "Dispatcher delivered the wrong durable row"))};
+            const auto observed_context = telemetry::capture_context(core::OperationId{record.operation_id});
+            {
+                std::scoped_lock observed_lock{observed_mutex};
+                observed_operation_id = telemetry::current_operation_id().value();
+                observed_trace_id = observed_context.trace_id();
+            }
             executions.fetch_add(1U, std::memory_order_relaxed);
             return recode::core::Result<task_queue::TaskHandlerResult>{
                 task_queue::TaskHandlerResult{"artifact:function-dispatch:fingerprint-1", false}};
@@ -741,6 +831,13 @@ TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
     EXPECT_EQ(counts->completed, 1U);
     EXPECT_EQ(counts->running, 0U);
     EXPECT_EQ(executions.load(std::memory_order_relaxed), 1U);
+    {
+        std::scoped_lock observed_lock{observed_mutex};
+        EXPECT_EQ(observed_operation_id, persisted->operation_id);
+        EXPECT_NE(observed_operation_id, caller_operation_id.value());
+        EXPECT_EQ(observed_trace_id, expected_task_context.trace_id());
+        EXPECT_NE(observed_trace_id, caller_trace_id);
+    }
 }
 
 /// Verifies the persisted queue concurrency limit admits multiple workers and no slot is lost to a blocked handler.

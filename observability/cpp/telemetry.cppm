@@ -212,10 +212,17 @@ public:
     /// Returns the W3C trace ID in lowercase hexadecimal, or an empty string when invalid.
     [[nodiscard]] std::string trace_id() const;
 
+    /// Serializes the captured active span as a W3C traceparent for durable asynchronous work.
+    /// @return Valid W3C traceparent text, or an empty string when no valid span context is available.
+    [[nodiscard]] std::string traceparent() const;
+
 private:
     /// Captures the active trace context and logical operation identity.
     friend ContextSnapshot
         capture_context(core::OperationId /* Logical operation identity to propagate with the trace context. */);
+    /// Creates an explicit empty OTel context so a delayed operation can begin a new trace root.
+    friend ContextSnapshot
+        create_root_context(core::OperationId /* Logical operation identity assigned to the new trace root. */);
     /// Extracts W3C trace context and logical operation identity from request metadata.
     friend ContextSnapshot
         extract_context(std::string_view /* Traceparent header containing the remote trace and parent span identity. */,
@@ -387,6 +394,10 @@ public:
     /// @param outcome Result category recorded when the span completes.
     void result(std::string_view outcome) noexcept;
 
+    /// Ends the span at an explicit stage boundary and restores its prior trace and operation identity.
+    /// @return Nothing; repeated calls are safe and leave an already-ended span inactive.
+    void end() noexcept;
+
     /// Returns the trace ID associated with this span, or an empty string when invalid.
     [[nodiscard]] std::string trace_id() const;
 
@@ -414,6 +425,11 @@ void shutdown() noexcept;
 /// Captures the current OpenTelemetry context and logical operation identity by value.
 /// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 [[nodiscard]] ContextSnapshot capture_context(core::OperationId operation_id = {});
+
+/// Creates a valid empty OTel context that explicitly prevents a child span from inheriting the caller's trace.
+/// @param operation_id Logical operation identity assigned to the independent root operation.
+/// @return A context snapshot whose OTel context is empty but whose operation identity is retained.
+[[nodiscard]] ContextSnapshot create_root_context(core::OperationId operation_id);
 
 /// Extracts a validated W3C trace context and operation ID from RPC metadata.
 /// @param traceparent W3C traceparent header value received with the request.
@@ -501,6 +517,15 @@ core::OperationId& active_operation_id() {
 [[nodiscard]] std::string format_trace_id(const otel::trace::TraceId& trace_id) {
     std::array<char, otel::trace::TraceId::kSize * 2> bytes{};
     trace_id.ToLowerBase16(otel::nostd::span<char, otel::trace::TraceId::kSize * 2>{bytes.data(), bytes.size()});
+    return {bytes.data(), bytes.size()};
+}
+
+/// Converts one fixed-width OTel span ID into the lowercase W3C hexadecimal representation.
+/// @param span_id Span identifier to format for a persisted traceparent field.
+/// @return The 16-character lowercase hexadecimal span identifier.
+[[nodiscard]] std::string format_span_id(const otel::trace::SpanId& span_id) {
+    std::array<char, otel::trace::SpanId::kSize * 2> bytes{};
+    span_id.ToLowerBase16(otel::nostd::span<char, otel::trace::SpanId::kSize * 2>{bytes.data(), bytes.size()});
     return {bytes.data(), bytes.size()};
 }
 
@@ -1571,6 +1596,20 @@ std::string ContextSnapshot::trace_id() const {
     return format_trace_id(otel::trace::GetSpan(context)->GetContext().trace_id());
 }
 
+/// Serializes the captured span context so SQLite-backed work can restore the exact parent after a delay or restart.
+std::string ContextSnapshot::traceparent() const {
+    if (!valid())
+        return {};
+    const auto span_context = otel::trace::GetSpan(*static_cast<const otel::context::Context*>(context_.get()))
+                                 ->GetContext();
+    if (!span_context.IsValid())
+        return {};
+    // The backend owns W3C extraction but does not install a process-global injection propagator. Serialize the
+    // active SpanContext directly so durable tasks always retain a usable parent across queue delay and restart.
+    return "00-" + format_trace_id(span_context.trace_id()) + "-" + format_span_id(span_context.span_id()) + "-" +
+           (span_context.trace_flags().IsSampled() ? "01" : "00");
+}
+
 ContextScope::ContextScope(const ContextSnapshot& snapshot) {
     auto scope = std::make_shared<ContextState>();
     scope->previous_operation_id = active_operation_id();
@@ -1652,6 +1691,11 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
 
 /// Releases resources owned by the traced operation.
 Span::~Span() {
+    state_.reset();
+}
+
+/// Ends a measured stage before its owning scope exits so later work cannot inflate its duration.
+void Span::end() noexcept {
     state_.reset();
 }
 
@@ -2259,6 +2303,12 @@ ContextSnapshot capture_context(core::OperationId operation_id) {
     if (operation_id.empty())
         operation_id = active_operation_id();
     auto context = std::make_shared<otel::context::Context>(otel::context::RuntimeContext::GetCurrent());
+    return ContextSnapshot{std::move(context), std::move(operation_id)};
+}
+
+/// Creates an empty parent token so independent queued operations never inherit a bulk caller's trace.
+ContextSnapshot create_root_context(core::OperationId operation_id) {
+    auto context = std::make_shared<otel::context::Context>();
     return ContextSnapshot{std::move(context), std::move(operation_id)};
 }
 

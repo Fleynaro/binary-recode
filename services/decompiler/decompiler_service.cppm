@@ -2990,6 +2990,8 @@ public:
             }
             const bool provider_architecture_selected =
                 request.providers.architecture && !request.providers.architecture->registers.empty();
+            // Keep architecture selection separate from project-backed provider queries; the latter can read many
+            // reference events and must not be misreported as loading the compiled SLEIGH language specification.
             telemetry::Span architecture_prepare_span{"decompiler.architecture.prepare",
                                                       telemetry::current_operation_id(),
                                                       telemetry::SpanKind::internal, "decompiler"};
@@ -3008,7 +3010,20 @@ public:
                                                   static_cast<std::int64_t>(architecture.spaces.size()));
             architecture_prepare_span.attribute("recode.decompiler.architecture.register_count",
                                                   static_cast<std::int64_t>(architecture.registers.size()));
-            architecture_prepare_span.result(provider_architecture_selected ? "provider_selected" : "default_selected");
+            architecture_prepare_span.result(provider_architecture_selected ? "provider_selected"
+                                                                             : "default_selected");
+            architecture_prepare_span.end();
+            recode::decompiler::ProviderContext native_context;
+            std::shared_ptr<QueryPrototypeProvider> prototype_provider;
+            std::shared_ptr<QueryFunctionProvider> function_provider;
+            std::shared_ptr<QueryFlowProvider> flow_provider;
+            // The project context stage owns only project-backed symbol, type, prototype, function, and flow reads;
+            // ending it here keeps native decompilation and result materialization in their own measured stages.
+            telemetry::Span project_context_prepare_span{"decompiler.project_context.prepare",
+                                                         telemetry::current_operation_id(),
+                                                         telemetry::SpanKind::internal, "decompiler"};
+            project_context_prepare_span.attribute("recode.function.address_hex",
+                                                   hex_offset(request.function.key.entry.offset));
             exception_stage = "imported_symbol_recovery";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, legacy_pcode, address_space, request.function, exception_stage);
@@ -3058,7 +3073,6 @@ public:
                            static_cast<std::int64_t>(imported_tail_evidence.branch_indirect_count));
             span.attribute("recode.decompiler.imported_tail_matching_slot_count",
                            static_cast<std::int64_t>(imported_tail_evidence.matching_import_slot_count));
-            recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
             const auto readonly_ranges = legacy_memory->readonly_ranges();
@@ -3073,7 +3087,7 @@ public:
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
             span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
             native_context.variables = std::make_shared<QueryVariableProvider>(request.function);
-            const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
+            prototype_provider = std::make_shared<QueryPrototypeProvider>(
                 provider_project, address_space, request.function, imported_tail_calls, architecture, project_types,
                 guard_dispatch_fixup_enabled);
             native_context.prototypes = prototype_provider;
@@ -3081,13 +3095,13 @@ public:
                 native_context.injections = std::make_shared<GuardDispatchInjectionProvider>(
                     std::move(*guard_dispatch_fixup));
             exception_stage = "function_and_flow_provider_setup";
-            const auto function_provider =
-                std::make_shared<QueryFunctionProvider>(provider_project, request.function);
+            function_provider = std::make_shared<QueryFunctionProvider>(provider_project, request.function);
             native_context.functions = function_provider;
-            const auto flow_provider =
-                std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
-                                                    imported_tail_calls);
+            flow_provider = std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
+                                                                imported_tail_calls);
             native_context.flow = flow_provider;
+            project_context_prepare_span.result("providers_ready");
+            project_context_prepare_span.end();
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
             exception_stage = "native_architecture_initialization";

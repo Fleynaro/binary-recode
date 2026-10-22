@@ -68,7 +68,7 @@ public:
     }
 };
 
-/// Verifies one decompiler operation reuses its pinned project revision across symbol and type provider reads.
+/// Verifies one decompiler operation reuses its pinned project revision and separates provider setup from architecture selection.
 TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     telemetry::SpanCaptureScope spans;
     auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
@@ -91,6 +91,22 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
         return span.name == "projection.query_snapshot";
     });
     EXPECT_EQ(projection_snapshot_count, 1U);
+    const auto architecture_span =
+        std::ranges::find(spans.spans(), "decompiler.architecture.prepare", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(architecture_span, spans.spans().end());
+    const auto architecture_result =
+        std::ranges::find(architecture_span->attributes, "recode.result", &telemetry::Field::key);
+    ASSERT_NE(architecture_result, architecture_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&architecture_result->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&architecture_result->value), "default_selected");
+    const auto project_context_span =
+        std::ranges::find(spans.spans(), "decompiler.project_context.prepare", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(project_context_span, spans.spans().end());
+    const auto project_context_result =
+        std::ranges::find(project_context_span->attributes, "recode.result", &telemetry::Field::key);
+    ASSERT_NE(project_context_result, project_context_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&project_context_result->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&project_context_result->value), "providers_ready");
     EXPECT_EQ(spans.truncated_span_count(), 0U);
 }
 

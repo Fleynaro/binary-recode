@@ -112,6 +112,8 @@ public:
                                   {"stage", task.status == "retry_wait" ? "retry_backoff" : task.status},
                                   {"workerLane", task.status == "running" ? task.queue_name + "-dispatcher" : ""},
                                   {"resultKey", task.result_key}};
+            if (!task.operation_id.empty())
+                row.emplace("operationId", task.operation_id);
             if (!task.input_fingerprint.empty())
                 row.emplace("inputFingerprint", task.input_fingerprint);
             if (!task.function_identity.empty()) {
